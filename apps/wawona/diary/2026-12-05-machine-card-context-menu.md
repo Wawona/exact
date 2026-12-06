@@ -27,10 +27,9 @@ Stop / Edit / Delete. More (`symbol:more`) opens the same menu.
 ```bash
 ./target/debug/contract build apps/wawona/app.contract --errors-only
 bun scripts/no-tells.mjs apps/wawona/app.contract
-# Exact agent (macOS tip), after host assemble:
-bun scripts/agent.mjs macos --app wawona --size 1100x760 \
-  "tap wwn.machines.card.desk contextmenu" "tree machine-menu" \
-  "screenshot apps/wawona/diary/artifacts/2026-12-05-machine-ctxmenu.png"
+# Exact agent (macOS tip), after host assemble. Wide layout uses list rows.
+cargo xtask agent drive macos -- --reset-storage \
+  "tap wwn.machines.row.lab contextmenu" "clock settle" "tree machine-menu"
 ```
 
 ## Proof (2026-12-05)
