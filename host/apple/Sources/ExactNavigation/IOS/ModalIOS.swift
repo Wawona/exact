@@ -1,7 +1,7 @@
 // @ref LLP 1008 §9 — UIKit owns modal presentation and its keyboard guide.
 // @ref LLP 1123 D2 — a presentation mounts only its own navigation: the
 // session's viewport and the document stay in the session's view.
-#if os(iOS) || os(visionOS) || os(tvOS)
+#if os(iOS) || os(tvOS)
 import UIKit
 import ExactKit
 
@@ -292,7 +292,6 @@ final class ModalController: UIViewController, UIGestureRecognizerDelegate {
         ThemeRoles.adopt(view, from: host?.presenter.root)
         // Its presenter's tint, as the root's (LLP 1095 D4): a sheet sits outside it.
         if let tint = ThemeRoles.color("AccentColor", in: view) { view.tintColor = tint }
-        #if os(iOS)
         paintSurface()
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self, UITraitPreferredContentSizeCategory.self, UITraitDisplayScale.self]) { (controller: ModalController, _: UITraitCollection) in
             controller.paintSurface()
