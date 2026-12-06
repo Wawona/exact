@@ -3,6 +3,7 @@ name = "wawona-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+workspace = ".."
 description = "Wawona Exact chrome data source (M1: empty; M3 domain seam later)"
 publish = false
 

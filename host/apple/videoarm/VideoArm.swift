@@ -546,6 +546,7 @@ private final class VideoArm: NSObject, NowPlayingPlayer {
         set(\.automaticallyWaitsToMinimizeStalling, bool("automaticallyWaitsToMinimizeStalling", true))
         #if !os(visionOS)
         set(\.preventsDisplaySleepDuringVideoPlayback, bool("preventsDisplaySleepDuringVideoPlayback", true))
+        #endif
         // HTML's loop starts over at the end without pausing (no pause, play
         // or ended). The queue advances into the item's copy; a seek to the
         // start instead leaves an audible gap.

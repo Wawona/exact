@@ -11,6 +11,7 @@
     "id": "com.aspauldingcode.wawona.exact",
     "name": "Wawona"
   },
+  "modules": ["wayland-present"],
   "host": {
     "ios": {
       "minimumOS": "17.0",

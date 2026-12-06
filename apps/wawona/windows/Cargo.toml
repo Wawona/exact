@@ -5,6 +5,7 @@ name = "wawona-windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+workspace = ".."
 description = "Wawona Exact Contract chrome on the Windows host"
 publish = false
 build = "build.rs"

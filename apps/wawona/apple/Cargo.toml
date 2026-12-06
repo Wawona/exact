@@ -3,6 +3,7 @@ name = "wawona-apple"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+workspace = ".."
 description = "Wawona on Apple platforms: Exact Contract chrome (Machines, Settings, Present stub)"
 publish = false
 build = "build.rs"
@@ -14,6 +15,7 @@ test = false
 bench = false
 
 [dependencies]
+ibex2-sqlite = { path = "../../../vendor/ibex/crates/ibex2-sqlite" }
 exact-logic = { path = "../../../logic" }
 exact-apple = { path = "../../../host/apple" }
 wawona-data = { path = "../data" }
