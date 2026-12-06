@@ -13,7 +13,7 @@ export async function heldClock(s, words) {
   let bound;
   ({ words, bound } = boundOf('clock held', words));
   // On Apple the driver takes the clock over first (platform timing), as any other clock does, so it stays frozen.
-  if (['ios', 'host-ios', 'macos', 'host'].includes(s.carrier.host)) s.now = (await s.op({ op: 'clock', take: true })).clock;
+  if (['ios', 'tvos', 'host-ios', 'macos', 'host'].includes(s.carrier.host)) s.now = (await s.op({ op: 'clock', take: true })).clock;
   // The host's `held` op (the held asks and the replies landed for them), lighter than `state`, which a host
   // without it answers instead.
   const look = async () => { const r = await s.op({ op: 'held' }).catch(() => null); return r && Array.isArray(r.held) ? r : (st => ({ held: (st.pending ?? []).filter((p) => p.held), heldReplies: st.heldReplies }))(await s.op({ op: 'state' })); };
@@ -103,7 +103,7 @@ export async function untilClock(s, spec) {
     const record = await s.op({ op: 'state', reveal });
     return { ...stateAt(record, name, fields, reveal ? kind : (v) => JSON.stringify(v)?.slice(0, 200)), tasks: record.tasks ?? {} };
   };
-  if (['ios', 'host-ios', 'macos', 'host'].includes(s.carrier.host)) s.now = (await s.op({ op: 'clock', take: true })).clock;
+  if (['ios', 'tvos', 'host-ios', 'macos', 'host'].includes(s.carrier.host)) s.now = (await s.op({ op: 'clock', take: true })).clock;
   // Every look races the bound: one that answers past it counts nothing, so a value is never met late.
   const t0 = performance.now(), end = t0 + bound, met = (r) => r != null && 'value' in r && equal(r.value, want);
   const look = () => {

@@ -8,7 +8,7 @@
 // (a rotation, a split) and every change of the insets. Bounded
 // containment: the session's page scrolls inside this view exactly as the
 // standalone host's does.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// The catalogue's components, emitted by host/apple/assets.mjs so the host
@@ -165,7 +165,7 @@ public final class ExactView: UIView {
     /// The adapter's hook for the head's title (LLP 1048.003 D1): the scene
     /// title is the app's to set. It hears the current title when set.
     public var onTitle: ((String?) -> Void)? { didSet { onTitle?(session.presenter.title) } }
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// The status bar's style the app declared (LLP 1105), for the
     /// controller that hosts this view to return from
     /// `preferredStatusBarStyle`; whether the system bars give way, for
@@ -179,6 +179,7 @@ public final class ExactView: UIView {
     public var systemBarsHidden: Bool { session.presenter.statusBar.hidden }
     public var statusBarUpdateAnimation: UIStatusBarAnimation { session.presenter.statusBarUpdateAnimation }
     public var onStatusBarStyle: ((UIStatusBarStyle) -> Void)? { didSet { onStatusBarStyle?(statusBarStyle) } }
+    #if os(iOS)
     /// The session's orientation lock (LLP 1133.029 D5), for the controller
     /// that hosts this view to return from `supportedInterfaceOrientations`
     /// (nil: its own answer) and `prefersInterfaceOrientationLocked`. The
@@ -186,6 +187,7 @@ public final class ExactView: UIView {
     /// that does not own its window (`hatchesOwnWindow`) asks for none.
     public var orientationMask: UIInterfaceOrientationMask? { session.presenter.orientationLock.supported }
     public var orientationLocked: Bool { session.presenter.orientationLock.locked }
+    #endif
     #endif
 
     public init(session: ExactSession) {
@@ -203,7 +205,7 @@ public final class ExactView: UIView {
         session.presenter.onViewportFit = { [weak self] in self?.setNeedsLayout(); self?.onViewportFit?() }
         session.presenter.onCanvasColor = { [weak self] color in self?.canvas = color; self?.paintUnderKeys(); self?.onCanvasColor?(color) }
         session.presenter.onTitle = { [weak self] title in self?.onTitle?(title) }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         session.presenter.onStatusBar = { [weak self] choice in self?.onStatusBarStyle?(choice.style) }
         KeyboardWindow.watch() // before an editor in this view takes the keys (KeysCoverIOS.swift)
         KeyboardGeometryCoordinatorIOS.shared.watch()
@@ -425,7 +427,7 @@ public final class ExactView: UIView {
         fit()
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     // aria-keyshortcuts as key commands (ShortcutsIOS, gallery F18).
     // Shortcut focus is not text entry. UIKit may reload a menu's previous
     // responder's input views; an explicit empty view prevents its default
@@ -568,7 +570,7 @@ public final class ExactView: UIView {
                 session.presenter.navigation.mounted()
                 session.natives.setScreensMounted(true, in: self)
                 session.presenter.syncAccessibility()
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 // Nothing focused (autofocus has run): this view holds the
                 // focus, so a hardware keyboard's shortcuts are heard (ShortcutsIOS).
                 syncKeyboardFocus()
@@ -743,13 +745,13 @@ public final class ExactView: UIView {
         // past keys that end the area (`resizes-content`), nor on tvOS,
         // whose safe area is the overscan margin.
         var physical = frame
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if !whole {
             let bottom = frame.maxY < bounds.inset(by: safe).maxY - 0.5 ? frame.maxY : bounds.maxY
             physical = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bottom - bounds.minY)
         }
         #endif
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if physical.maxY < bounds.maxY {
             physical.size.height += min(presenter.keyboardAccessoryHeight, bounds.maxY - physical.maxY)
         }

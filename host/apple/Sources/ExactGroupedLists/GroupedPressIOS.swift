@@ -1,5 +1,5 @@
 import ExactKit
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension GroupedCell {

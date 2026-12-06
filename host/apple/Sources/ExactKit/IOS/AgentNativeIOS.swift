@@ -10,7 +10,7 @@
 // controller's view — what is not a node is counted `opaque`, and any node
 // found there is still matched. The walks are the presenter's, so a test
 // drives them with frames of its own; the agent gathers their inputs.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// Where a running scroll shows (LLP 1012 `layout`, ruled 2026-11-12). UIKit

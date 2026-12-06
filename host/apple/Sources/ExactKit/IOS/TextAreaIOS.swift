@@ -1,5 +1,5 @@
 // Contract textarea: UITextView keeps Enter as a newline, never a submission.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 // The software keyboard calls UIKeyInput directly, including deletion in an
@@ -672,7 +672,7 @@ extension NodeView {
         f.textContainerInset = .zero
         f.textContainer.lineFragmentPadding = 0
         f.delegate = self
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         // Not the screen's scroller: the status bar scrolls that (LLP 1115).
         f.scrollsToTop = false
         #endif
@@ -681,7 +681,7 @@ extension NodeView {
     }
     func configureMarkup() {
         guard let f = textArea as? TextArea else { return }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         f.pasteDelegate = props["markup"] == "markdown" ? nil : self
         #endif
         if props["markup"] == "markdown" {

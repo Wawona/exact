@@ -35,7 +35,9 @@ pub(crate) const HOST_NAME: &str = if cfg!(windows) {
 };
 
 pub(crate) fn refusal(subsystem: &str, message: &str) -> serde_json::Value {
-    let host = if cfg!(windows) {
+    let host = if std::env::var_os("EXACT_AGENT_HOST").as_deref() == Some("asteroid".as_ref()) {
+        "asteroid"
+    } else if cfg!(windows) {
         "windows"
     } else if cfg!(target_os = "android") {
         "android"
@@ -490,7 +492,7 @@ fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
             if let Some(edit) = field_str(line, "clipboard") {
                 // This host's clipboard carries text: a paste's `files` is empty.
                 if line.contains(r#""files":"#) || line.contains(r#""image":"#) {
-                    return error(&format!("unsupported: the {HOST_NAME} host pastes text only (a `ClipboardEvent`'s `files` is empty); paste --file and --image drive the browser's page or an Apple host"));
+                    return error(&format!("unsupported: the {} host pastes text only (a `ClipboardEvent`'s `files` is empty); paste --file and --image drive the browser's page or an Apple host", agent_host_name()));
                 }
                 let text = field_str(line, "text").unwrap_or_default();
                 return p.clipboard(id, &edit, &text).unwrap_or_else(|e| error(&e));

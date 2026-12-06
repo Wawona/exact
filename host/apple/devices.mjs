@@ -67,7 +67,10 @@ const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
  * driver that resolved Xcode apart from the build could not find `simctl`
  * where the build had just installed the app (shop F20, recipes F16). Every
  * `xcrun` here goes through it, the build's and the driver's alike; an
- * explicit `DEVELOPER_DIR` is kept. Said on stderr: a drive's stdout is its reply. */
+ * explicit `DEVELOPER_DIR` is kept. Said on stderr: a drive's stdout is its reply.
+ * A Swift toolchain ahead of Xcode's on PATH (swiftly's) is put behind it: its compiler is not the one the SDK's
+ * modules were built by, and the build ran `swift` by name (Swift 6.3 against Xcode 27's SDK crashed, signal 11). */
+let xcodeSwiftChecked = false;
 export function useXcode() {
   if (process.platform !== 'darwin' || process.env.DEVELOPER_DIR) return;
   const selected = spawnSync('xcode-select', ['-p'], { encoding: 'utf8' }).stdout?.trim() ?? '', xcode = developerDir();
@@ -489,7 +492,7 @@ export function simulators(set) {
   return Object.entries(JSON.parse(r.stdout).devices).flatMap(([runtime, list]) => list.map((d) => ({ udid: d.udid, name: d.name, runtime, state: d.state, type: d.deviceTypeIdentifier?.split('.').pop() ?? '' })));
 }
 
-/** The simulator to use — `pick` (a udid or a name; EXACT_SIM by default), else the one booted iPhone, else the iPhone Pro on the newest iOS — booted and waited for. When several are booted, the one `app` (a bundle id) is installed on, and of several so, the one the app in `dir` last used (its `.exact/simulator`, written when a simulator is named or chosen so), said on stderr; refused when that is none or several, naming how to choose: `hint`, the caller's own way. With `tv`, the same choice among Apple TVs on tvOS. An iPhone is one by its device type, not its name: a simulator renamed `work-phone` is still one. */
+/** The simulator to use — `pick` (a udid or a name; EXACT_SIM by default), else the one booted iPhone, else the iPhone Pro on the newest iOS — booted and waited for. When several are booted, the one `app` (a bundle id) is installed on, and of several so, the one the app in `dir` last used (its `.exact/simulator`, written when a simulator is named or chosen so), said on stderr; refused when that is none or several, naming how to choose: `hint`, the caller's own way. With `tv`, the same choice among Apple TVs on tvOS; with `vision`, among Apple Vision Pros on visionOS. An iPhone is one by its device type, not its name: a simulator renamed `work-phone` is still one. */
 const saidSimulator = new Set(); // a verify opens a dozen sessions: the choice is said once
 export function simulator(pick = process.env.EXACT_SIM, options = {}) {
   const dev = chooseSimulator(pick, options);
@@ -570,7 +573,7 @@ export function chooseSimulator(pick = process.env.EXACT_SIM, { tv = false, hint
     const mine = has.length > 1 ? has.find((d) => d.udid === last) : null;
     if (has.length === 1 || mine) {
       dev = mine ?? has[0]; chosen = true;
-      if (!saidSimulator.has(dev.udid)) { saidSimulator.add(dev.udid); console.error(`${booted.length} ${tv ? 'Apple TV' : 'iPhone'} simulators are booted; using ${dev.name} ${dev.udid}, ${mine ? `the one this app last used of those with ${app} installed` : `the one with ${app} installed`}; name another with ${hint}`); }
+      if (!saidSimulator.has(dev.udid)) { saidSimulator.add(dev.udid); console.error(`${booted.length} ${family.device} simulators are booted; using ${dev.name} ${dev.udid}, ${mine ? `the one this app last used of those with ${app} installed` : `the one with ${app} installed`}; name another with ${hint}`); }
     } else {
       const named = (d) => `${d.name} ${d.udid}${has.includes(d) ? ` (has ${app})` : ''}`;
       throw Object.assign(new Error(`${booted.length} ${tv ? 'Apple TV' : 'iPhone'} simulators are booted (${booted.map(named).join(', ')})${app ? `, ${has.length ? 'several' : 'none'} with ${app} installed` : ''}: name one with ${hint}`), { code: 'EXACT_SIMULATOR_AMBIGUOUS', candidates: booted });

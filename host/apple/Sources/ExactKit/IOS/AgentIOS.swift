@@ -10,7 +10,7 @@
 // it (the web's chaining rule); `type` puts text through the field's own
 // `insertText`; `screenshot` draws the viewport's hierarchy to PNG, including Metal.
 // `window: true` or a UIKit presentation captures the window, including its alert, action sheet, popover or sheet.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension Agent {
@@ -382,7 +382,7 @@ extension Agent {
         if presenter.inlineText(UInt32(id)) != nil { native["inline"] = true }
         if let canvas = visibility.canvas { native["canvas"] = "#\(canvas.id)" }
         if let f = host.field { native["editor"] = String(describing: Swift.type(of: f)); native["firstResponder"] = f.isFirstResponder }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if let stepper = host.stepperObservation { native["stepper"] = stepper }
         #endif
         if let t = host.textArea { native["editor"] = String(describing: Swift.type(of: t)); native["firstResponder"] = t.isFirstResponder }
@@ -728,7 +728,7 @@ extension Agent {
             // there. UIKit synthesizes neither, so the selection is the
             // recognized one; a long press's stops there, as a finger's does.
             var selection: [String: Any]?
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             if event == "contextmenu", let target = hit as? NodeView,
                presenter.menus.eligible(target, contextMenu: true),
                let run = target.inlineContextTarget(at: target.convert(p, from: nil)) {
@@ -816,7 +816,7 @@ extension Agent {
             return ["tapped": Int(v.id), "wheel": wheel, "at": at]
         }
         if v.kind == "iframe" { return delivered(session.webviews.tap(v, request: req, at: at), hit) }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         // A finger on a number input's stepper steps it (LLP 1116.007 D4).
         if plain, let text = hit as? NodeView, presenter.textSelection.hasSelection(in: text) {
             presenter.textSelection.clear()
@@ -1266,7 +1266,7 @@ extension Agent {
                     (f.delegate as? PromptField)?.heard = nil
                 } else if presenter.controls.roleKey(focus, name, held: held) || presenter.controls.radioKey(focus, name, held: held) { // LLP 1166.000; x2apps survey #2
                 } else {
-                    #if os(iOS)
+                    #if os(iOS) || os(visionOS)
                     _ = focus.activateKey(name)
                     #else
                     if focus.handlers.contains("press") || focus.defaultLink != nil, name == "Enter" || (name == " " && focus.props["href"] == nil) { presenter.press(focus.id) }
@@ -1394,7 +1394,7 @@ extension Agent {
         guard let window = presenter.viewport.window, let root = window.rootViewController else { return nil }
         visit(root)
         if let alert = found as? UIAlertController { return alert.preferredStyle == .alert ? "alert" : "action sheet" }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if found is UIActivityViewController { return "share sheet" }
         #endif
         // A menu one of the popovers gave UIKit (`--touch platform`), however

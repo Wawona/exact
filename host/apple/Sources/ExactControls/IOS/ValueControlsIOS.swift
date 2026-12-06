@@ -9,7 +9,7 @@
 import UIKit
 import ExactKit
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 private final class SelectButtonIOS: UIButton {
     /// The node the select is the control of.
     weak var owner: NodeView?
@@ -87,7 +87,7 @@ extension ControlHost {
         #else
         config.contentInsets = .zero
         #endif
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         let button = SelectButtonIOS(configuration: config)
         button.contentHorizontalAlignment = .fill
         #else
@@ -114,7 +114,7 @@ extension ControlHost {
         (button as? SelectButtonIOS)?.owner = owner
         #endif
         assign(button, \.tintColor, accent)
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if let select = button as? SelectButtonIOS {
             select.valueAlignment = valueAlignment(owner)
             let direction: UISemanticContentAttribute = owner.style["direction"]?.string == "rtl" ? .forceRightToLeft : .forceLeftToRight
@@ -135,7 +135,7 @@ extension ControlHost {
         install(button, menu, id: owner.id, showing: menu.chosen)
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// Align closed select and date values; logical edges follow the computed direction.
     func valueAlignment(_ owner: NodeView) -> UIControl.ContentHorizontalAlignment {
         let rtl = owner.style["direction"]?.string == "rtl"
@@ -221,7 +221,7 @@ extension ControlHost {
         return size == .zero ? button.intrinsicContentSize : CGSize(width: ceil(size.width), height: ceil(size.height))
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// The select's height at `width`, its shown title wrapped there (a
     /// frame-sized button's Auto Layout fitting answers its one-line size).
     func selectHeight(_ button: UIButton, width: CGFloat) -> CGFloat {

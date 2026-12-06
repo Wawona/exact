@@ -7,7 +7,7 @@
 // @ref LLP 1115.000 D5.2, D5.3 — which routes show the bar (`routeShowsBar`,
 // by `NavigationRules.bar`): each route's own header, the system Back alone
 // on a pushed route with none, and no bar where the route says so.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 import ExactKit
 
@@ -800,8 +800,8 @@ extension NavigationHost {
         let item = c.navigationItem
         let group = HeaderShape.presented(shape?.group, segments: shape?.segments)
         let drawn = group?.drawn ?? false
-        // tvOS's navigation item has no subtitle.
-        #if !os(tvOS)
+        // tvOS's and visionOS's navigation items have no subtitle.
+        #if os(iOS)
         if #available(iOS 26.0, *) {
             let subtitle = drawn ? nil : group?.subtitle
             if subtitle != c.subtitle {

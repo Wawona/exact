@@ -4,7 +4,7 @@
 // transform is CSS's matrix (WebKit draws CSS 3D with it); its sublayers
 // flatten into its plane, which is CSS's initial `transform-style: flat`.
 import QuartzCore
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 #else
 import AppKit
@@ -84,7 +84,7 @@ extension NodeView {
     /// box not in space (UIKit converts through a 2D transform); on macOS an
     /// untransformed box, and a child a canvas's surface places itself.
     var plane: [Double]? {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         let own: CALayer? = standsInSpace ? layer : nil
         #else
         // AppKit sees no layer transform at all: translate, rotate, scale, a
@@ -171,7 +171,7 @@ extension NodeView {
     /// `perspective` on the box that holds the children, about
     /// `perspective-origin`, and `backface-visibility` on the box itself.
     func applyPerspective() {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         let own: CALayer? = layer
         let holder: CALayer? = container.layer
         #else
@@ -291,7 +291,7 @@ extension NodeView {
     /// canvas then carried out the same way — `local` the other way.
     func drawnPoint(_ p: CGPoint, in top: SpaceView? = nil) -> CGPoint {
         func out(_ v: NodeView, _ p: CGPoint, _ top: SpaceView?) -> CGPoint {
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             return v.convert(p, to: top)
             #else
             return v.ascend(p, to: top)

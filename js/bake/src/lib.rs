@@ -182,7 +182,7 @@ fn build_sources(
     composer: Option<Composer<'_>>,
     outside: bool,
 ) -> Result<(), String> {
-    if !matches!(platform, "web" | "macos" | "ios" | "linux" | "windows") {
+    if !matches!(platform, "web" | "macos" | "ios" | "linux" | "windows" | "asteroid") {
         return Err(format!(
             "module client executor is not yet implemented for {platform}"
         ));

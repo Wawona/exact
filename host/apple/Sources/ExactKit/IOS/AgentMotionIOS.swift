@@ -6,7 +6,7 @@
 // A native module's motion on the wall clock goes on under the
 // agent's: `clock` waits for its animations to end, and a tap for an overlay
 // the app laid over the screen to go.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension Agent {

@@ -4,7 +4,8 @@
 //! lock the check's thread shares with the presenter, the check over
 //! ibex2's transport — rustls off Apple, the platform's on a Mac, the
 //! executor's own (`executor.rs`) — and its outcome delivered like a reply:
-//! one byte on a socketpair the display loop polls beside the executor's,
+//! one byte on a socketpair the display loop polls beside the executor's
+//! (on Windows, a bit whose write posts the window loop's wake),
 //! the line on a channel the presenter drains (`Presenter::poll_update`).
 //!
 //! Where the store lives: `<base>/exact/<install id>/update` — Android's
@@ -25,8 +26,9 @@ use exact_runner::Delivery;
 use exact_update::{Client, Generation, PreparedSelection, Status};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use exact_linux::WakeStream;
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -95,7 +97,7 @@ impl Updates {
             checking: Arc::new(AtomicBool::new(false)),
             lines: Arc::new(Mutex::new(VecDeque::new())),
             wake,
-            signal,
+            signal: Arc::new(signal),
             note: None,
             generation,
         })
@@ -164,6 +166,7 @@ impl Updates {
     }
 
     /// The wake's reading end: readable when a check ended (for `poll`).
+    #[cfg(unix)]
     pub fn fd(&self) -> RawFd {
         self.wake.as_raw_fd()
     }
@@ -530,7 +533,7 @@ mod tests {
             checking: Arc::new(AtomicBool::new(false)),
             lines: Arc::new(Mutex::new(VecDeque::new())),
             wake,
-            signal,
+            signal: Arc::new(signal),
             note: None,
             generation: Generation {
                 entry: None,

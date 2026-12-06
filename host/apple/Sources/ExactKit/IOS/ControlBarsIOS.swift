@@ -4,7 +4,7 @@
 // them, and they draw over its content with UIKit's scroll edge effect, as a
 // hand-built iOS 26 screen's list runs under a `safeAreaBar`. Layout does not
 // change: the bands are its scroll view's (`PageEdgesIOS.swift`).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// One pass's answers (`Presenter.reachPageEdges`), so sibling scrollers share

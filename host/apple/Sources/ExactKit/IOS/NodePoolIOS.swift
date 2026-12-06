@@ -60,7 +60,7 @@
 // the batch does not destroy (it may be moving elsewhere).
 // While VoiceOver or Switch Control runs nothing parks: its cursor stays on
 // the element it was on, never on a view that is now another row.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 final class NodePool {
@@ -375,7 +375,7 @@ final class NodePool {
             assert(!presenter.menus.context.isPreviewed(view), "a view handed to UIKit in a context preview must not park")
             #endif
             view.incarnation = 0
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             presenter.menus.context.parked(view)
             presenter.dragOut?.parked(view)
             presenter.dragIn?.parked(view)
@@ -462,7 +462,7 @@ final class NodePool {
     /// it follows the style, which the next row's create ops set again
     /// (`rebind` drops the paint it shows).
     private func lookAtRest(_ recognizer: UIGestureRecognizer, of v: NodeView) -> Bool {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         guard recognizer === v.lookHoverRecognizer, recognizer.state == .possible else { return false }
         // (Not a hover held there: the hold's own recognizer goes with the hold.)
         return MainActor.assumeIsolated { !(HeldState.view === v && HeldState.state == "hover") }
@@ -492,7 +492,7 @@ final class NodePool {
         return recognizer === v.contextRecognizer
     }
     private func contextual(_ interaction: UIInteraction, of v: NodeView) -> Bool {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return presenter.menus.context.owns(interaction, on: v) && presenter.menus.context.open?.source !== v
             || presenter.dragOut?.owns(interaction, on: v) == true
             || presenter.dragIn?.owns(interaction, on: v) == true

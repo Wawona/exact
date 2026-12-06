@@ -104,8 +104,8 @@ export async function phoneScreenshot({ ask, udid, appId, container, path, windo
  * that opens a drive says it). */
 export async function openStdio({ host, plan, world, size, app, appServerUrl, env: extra = {}, session, documents = [], device = false, phone: pick, touch = 'agent', reader = !!process.env.EXACT_ANDROID_READER, onProcess }) {
   const a = resolveApp(app);
-  const linux = host === 'linux', android = host === 'android'; // @ref LLP 1107 — Android: the Linux host on a phone, under adb
-  const windows = host === 'windows', portable = linux || windows || android;
+  const linux = host === 'linux', asteroid = host === 'asteroid', android = host === 'android'; // @ref LLP 1107 — Android: the Linux host on a phone, under adb
+  const windows = host === 'windows', portable = linux || asteroid || windows || android;
   const sample = host === 'host';
   const artifacts = portable ? null : appleArtifacts(a, { destination: device ? 'ios' : 'macos', host: sample });
   const deviceBundle = artifacts?.bundle;
@@ -135,7 +135,7 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
     const receipt = resolve(bakeOutput(a), `windows-${bakeTarget('windows')}.build.json`);
     refuseStale('windows', bin, packagedBuildChanges(receipt, dirname(bin), a, { launch: childEnv }), windowsRebuild());
   }
-  else if ((linux && process.env.EXACT_LINUX_BIN) || (android && process.env.EXACT_ANDROID_BIN)) unchecked(host, android ? 'EXACT_ANDROID_BIN' : 'EXACT_LINUX_BIN');
+  else if ((linux && process.env.EXACT_LINUX_BIN) || (asteroid && process.env.EXACT_ASTEROID_BIN) || (android && process.env.EXACT_ANDROID_BIN)) unchecked(host, android ? 'EXACT_ANDROID_BIN' : asteroid ? 'EXACT_ASTEROID_BIN' : 'EXACT_LINUX_BIN');
   else if (android && bin.endsWith('.apk')) refuseStale(host, bin, [...apkChanges(a, bin), ...bakedSettingChanges(bin, a)], androidRebuild(a, true));
   else if (linux || android) refuseStale(host, bin, [...(linux ? linuxDevStaleChanges(depInfoChanges(bin, a), !!(extra.EXACT_DEV_PLAN || process.env.EXACT_DEV_PLAN)) : depInfoChanges(bin, a)), ...bakedSettingChanges(bin, a, { launch: linux ? childEnv : null })], android ? androidRebuild(a, false) : linuxRebuild(a));
   else if (!device && process.env.EXACT_MAC_BIN) unchecked(host, 'EXACT_MAC_BIN');

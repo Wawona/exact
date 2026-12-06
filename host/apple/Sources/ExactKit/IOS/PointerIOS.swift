@@ -6,7 +6,7 @@
 // pointer hovering is not delivered). An observer, not a gesture: it never
 // recognizes, so it takes nothing from a press, a pan, a long press or the
 // scroll view, and it fires before any of them has decided.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension Presenter {
@@ -31,7 +31,7 @@ extension Presenter {
 }
 #endif
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 import UIKit
 
 final class PointerRecognizer: UIGestureRecognizer {
@@ -337,7 +337,7 @@ extension NodeView {
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// The responder hop taken on down, not a gesture recognizer. Weak view and
@@ -783,7 +783,7 @@ extension NodeView {
         var at: UIView? = hit, takesHit = false
         while let cur = at, !(cur is NodeView) {
             takesHit = takesHit || cur === field || (cur as? UIControl)?.isEnabled == true && !(cur is NativeButtonIOS)
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             takesHit = takesHit || (cur as? UITextView)?.isEditable == true
             #endif
             at = cur.superview
@@ -880,7 +880,7 @@ extension NodeView {
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension NodeView {
     /// Whether `view` keeps out of the focus a touch whose `pointerdown` an
     /// action prevented (`Presenter.preventedTouches`): the view it went down

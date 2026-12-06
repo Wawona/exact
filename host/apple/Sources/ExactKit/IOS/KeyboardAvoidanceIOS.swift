@@ -12,7 +12,7 @@
 // edge (an absolute bar riding the keyboard): what a pinned bar hides of the
 // port is not the field's to be shown in, as a UIKit table whose bottom inset
 // takes in its toolbar scrolls the field above it.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// One keyboard contribution to a scroll view's shared bottom insets.
@@ -36,6 +36,17 @@ package final class KeyboardInset {
 }
 
 extension Presenter {
+    var interactiveKeyboardDrag: Bool {
+        #if os(visionOS)
+        // visionOS has no interactive keyboard dismissal.
+        return false
+        #else
+        let drags = { (sv: UIScrollView) in sv.keyboardDismissMode == .interactive && (sv.isTracking || sv.isDragging) }
+        return drags(viewport) || scrollers.contains { views[$0]?.scrollView.map(drags) ?? false }
+            || navigation.primaryRoutes.contains { $0.contentViewport.map(drags) ?? false }
+        #endif
+    }
+
     /// Scroll a node into the part of the viewport the keyboard leaves —
     /// the browser's rule for a focused field — through every scroll
     /// container above it, each moving only as far as it must, never past

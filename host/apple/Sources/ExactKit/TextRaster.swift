@@ -72,7 +72,7 @@ struct TextRasterKey: Hashable {
 
 struct TextRasterImage {
     var diagnosticFallback: UInt8 = 0
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     let content: TextInk
     #else
     let surface: IOSurface
@@ -85,7 +85,7 @@ struct TextRasterImage {
     /// above 1 for HDR (LLP 1100 D8).
     var headroom: Float = 0
     /// An HDR `text-shadow` alone, the same size, for a layer under the ink's.
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     var cast: CGImage? = nil
     #else
     var cast: IOSurface? = nil
@@ -96,7 +96,7 @@ struct TextRasterImage {
     var ink = CGRect.null, shadows = CGRect.null
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// A paragraph keeps colored pixels, reusable glyph values, or single-color coverage.
 enum TextInk {
     case pixels(CGImage)
@@ -144,7 +144,7 @@ final class TextDrawing {
 #endif
 
 extension TextRasterImage {
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A drawing-backed coverage result carries its immutable glyph values with its painted mask.
     var drawing: TextDrawing? {
         switch content {
@@ -486,7 +486,7 @@ struct TextRasterJob {
             paint(lines, positions, frame: frame, height: height, scale: scale, pass: .ink, into: $0)
         }) else { return nil }
         var out = TextRasterImage(ink.pixels, frame: frame, covered: covered, headroom: headroom)
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         out.diagnosticFallback = fallbackReason
         #endif
         out.ink = painted; out.shadows = shadowed
@@ -602,7 +602,7 @@ struct TextRasterJob {
         return CFGetTypeID(ref) == CGColor.typeID ? (ref as! CGColor) : nil
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     private typealias Pixels = CGImage
     #else
     private typealias Pixels = IOSurface

@@ -47,6 +47,16 @@ fn monotonic_to_boottime(t: Duration) -> f64 {
     t.as_secs_f64() + (boottime() - clock(libc::CLOCK_MONOTONIC))
 }
 
+#[cfg(not(unix))]
+fn monotonic_to_boottime(t: Duration) -> f64 {
+    t.as_secs_f64()
+}
+
+#[cfg(not(unix))]
+fn process_start() -> Option<(f64, f64)> {
+    None
+}
+
 /// The process start in seconds since boot, and the tick length in ms.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn process_start() -> Option<(f64, f64)> {

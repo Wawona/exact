@@ -430,7 +430,7 @@ export function report(runs, trees, host) {
 export async function checkOp(s, args = [], { shots, accept = [] } = {}) {
   const word = args[0] ?? 'current';
   if (!['current', 'light', 'dark', 'both'].includes(word) || args.length > 1) throw new MalformedOperation('check [light|dark|both]: the presented screen, judged in text; `check dark` under prefers-color-scheme dark, `check both` under each');
-  if (!['web', 'ios', 'host-ios'].includes(s.host)) throw new Error(`check: the web and iOS hosts carry it, not ${s.host}`);
+  if (!['web', 'ios', 'tvos', 'host-ios', 'linux', 'windows'].includes(s.host)) throw new Error(`check: the web, iOS, tvOS, Linux and Windows hosts carry it, not ${s.host}`);
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-check-'));
   // The web's wasm target answers the runner's op table, which has no `check`: name that, not the wire's reply.
   const first = await s.op({ op: 'check' }).catch((e) => {

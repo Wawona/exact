@@ -6,7 +6,7 @@
 // and opacity come from presentation values, about the center. Everything
 // a node reaches beyond itself — the text engine, the canvases, the web
 // views — it reaches through its presenter's session (LLP 1031 D1).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import ImageIO
 import UIKit
 
@@ -502,7 +502,7 @@ package final class NodeView: UIView, UITextViewDelegate, UITextFieldDelegate, U
         if ok, presenter?.menus.focus.quiet != true { presenter?.blur(id) }
         return ok
     }
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// A focused node is not text entry, as the view's shortcut focus is not
     /// (ExactViewIOS): a menu that reloads its responder's input views (a
     /// `select`'s) raised the software keyboard over its options once a

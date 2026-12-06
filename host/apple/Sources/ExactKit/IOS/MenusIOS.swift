@@ -9,7 +9,7 @@
 // Items are rebuilt every time the menu opens (UIDeferredMenuElement
 // .uncached), after the invoker's own press has gone to the runner — both
 // fire, D1 — so the menu shows rows refreshed by that press.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 package final class MenuHost {
@@ -84,7 +84,7 @@ package final class MenuHost {
     /// The layers lifted over a dialog's sheet: outside the viewport and the route mounts.
     var sheetLayers: [UIView] { agentOpen.values.sorted { $0.order < $1.order }.map(\.layer).filter { $0.sheet != nil && $0.superview != nil } }
     func logicalParent(of view: UIView) -> UIView? {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if let parent = context.logicalParent(of: view) { return parent }
         #endif
         return agentOpen.values.first { $0.popover === view }?.parent
@@ -127,7 +127,7 @@ package final class MenuHost {
         /// This opening stands in for UIKit's menu; `source` only positions it.
         let substitutesMenu: Bool
         let layer: PopoverLayer
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         var relay: MountRelay?
         #endif
         init(source: UInt32?, popover: NodeView, order: Int, ancestor: String?, context: Bool, substitutesMenu: Bool, presenter: Presenter) {
@@ -221,7 +221,7 @@ package final class MenuHost {
                   opens(v, pop)
             else { continue }
             if v.isNativeButton {
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 if pop.props["accessibilityRole"] == "menu", !isConfirmation(pop), let native = presenter.controls.controls[v.id] as? NativeButtonIOS {
                     let heading = pop.props["accessibilityLabel"] ?? ""
                     nativeMenu(native, of: v, popover: pop, shape: "\(target)|\(heading)", heading: heading)
@@ -275,7 +275,7 @@ package final class MenuHost {
                 overlays[v.id] = b
                 return b
             }()
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             if let native = button as? MenuButton {
                 if native.popover !== pop { native.dismissMenu() }
                 native.popover = pop
@@ -324,7 +324,7 @@ package final class MenuHost {
     /// D13: activation finished; now read the surviving control's live target.
     func invoke(_ source: NodeView, bubbled: Bool = false) {
         guard source !== invocationOwner else { return }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         let custom = source.kind == "button" && (source.props["href"] ?? "").isEmpty
         #else
         let custom = false
@@ -757,7 +757,7 @@ package final class MenuHost {
     }
     private func showsInViews(_ node: NodeView) -> Bool {
         if sheets.owns(node) || agentOpen.values.contains(where: { $0.popover === node }) { return true }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return context.open?.popover === node
         #else
         return false
@@ -775,13 +775,13 @@ package final class MenuHost {
     /// drops closes.
     /// A frame op on `node`: a context menu's lifted row takes it as its home.
     func framed(_ node: NodeView) {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         context.framed(node)
         #endif
         sheets.framed(node)
     }
     func children(_ parent: UIView, _ wanted: [NodeView]) {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         context.children(parent, wanted)
         #endif
         sheets.children(parent, wanted)
@@ -800,7 +800,7 @@ package final class MenuHost {
 
     func lift(_ entry: Lifted) {
         guard let presenter, let pop = entry.popover else { return }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if entry.relay == nil { entry.relay = MountRelay(presenter, mount: entry.layer) }
         #endif
         entry.layer.mount(in: presenter)
@@ -1100,7 +1100,7 @@ package final class MenuHost {
         return owner.finishing || owner.alert.isBeingPresented || owner.alert.isBeingDismissed
     }
     func observation() -> [String: Any]? {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if let open = context.observation() { return open }
         #endif
         if confirmation == nil, let open = agentOpen.values.max(by: { $0.order < $1.order }), let pop = open.popover {

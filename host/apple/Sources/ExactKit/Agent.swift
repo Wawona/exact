@@ -66,7 +66,7 @@ public final class Agent {
     var pictureHoldGeneration: Int?
     var pictureHeld: Bool { pictureHoldGeneration == session.generation }
     #endif
-    #if EXACT_WIDGET_GALLERY && (os(iOS) || os(macOS))
+    #if EXACT_WIDGET_GALLERY && ((os(iOS) || os(visionOS)) || os(macOS))
     var widgetPreview: WidgetPreview?
     var activityPreview: ActivityPreview?
     #endif
@@ -94,7 +94,7 @@ public final class Agent {
         if let drawn { bounds = drawn }
         else if let id = request["id"] as? UInt32, let run = presenter.inlineText(id) {
             let fragments = node.inlineRects(run).filter { !$0.isEmpty }.map { box(node, region: $0) }
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             let reach = presenter.reach(of: node)
             #else
             let reach = CGRect(origin: .zero, size: presenter.viewportSize)
@@ -323,7 +323,7 @@ public final class Agent {
             }
         }
         if req["widget"] != nil || req["activity"] != nil {
-            #if EXACT_WIDGET_GALLERY && (os(iOS) || os(macOS))
+            #if EXACT_WIDGET_GALLERY && ((os(iOS) || os(visionOS)) || os(macOS))
             if op != "clock" {
                 emit(req["activity"] != nil ? ActivityAgent.answer(op, request: req, agent: self) : WidgetGallery.answer(op, request: req, agent: self))
                 return
@@ -945,7 +945,7 @@ public final class Agent {
     /// `rows` (each at least 1), `gap` (points, 0 by default). Each refusal
     /// names its fact (LLP 1078 D10); nothing applies unless all are known.
     private func preferFold(_ fold: [String: Any]) -> [String: Any]? {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         // The hinge interaction reports after the view attaches, a turn or two
         // after boot; a drive's first `prefer` can arrive before it. Give it a
         // bounded moment on a 27.1 device so the answer is the device's.
@@ -977,7 +977,7 @@ public final class Agent {
             // The window's segments, as the host sends them (LLP 1075.003 §9.11).
             do { next.rects = try Segments.even(viewport: session.screenSize ?? presenter.viewportSize, cols: next.cols, rows: next.rows, gap: gap) } catch { return ["error": "prefer: \(error)"] }
         }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if let view = session.view { return view.prefer(next).map { ["error": "prefer: \($0)"] } }
         #endif
         return session.segments(next).map { ["error": "prefer: \($0)"] }
@@ -1097,7 +1097,7 @@ public final class Agent {
         guard var to = target, to.isFinite else { return ["malformed": true, "error": "clock needs \"to\" (ms) or \"settle\": true"] }
         guard to >= from else { return ["error": "the clock cannot go backwards (\(from) → \(to))"] }
         var rounds = 0, hatchDrains = 0
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         var wallDeadline: Date?, scrollDeadline: Date?
         #endif
         var world = WorldClock()
@@ -1152,7 +1152,7 @@ public final class Agent {
             // source's ask it made lands first (LLP 1133.009 D10 item 7).
             guard settle else {
                 waitForPolls(until: deadline)
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 // The app's own native motion on the wall clock has as long as
                 // the whole jump (`jump`: the driver's seek in steps), up to
                 // 1.5 s, once: after its last step (`step` marks the others);
@@ -1192,7 +1192,7 @@ public final class Agent {
                 continue
             }
             if next <= landed && !world.pending {
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 // The app's own native motion on the wall clock ends first,
                 // within 1.5 s for the whole call, or the call is not settled;
                 // what its completion starts is checked below.
@@ -1217,7 +1217,7 @@ public final class Agent {
                 let nativeDeadline = Date(timeIntervalSinceNow: 2)
                 var wasBusy = nativeInFlight()
                 while true {
-                    #if !(os(iOS) || os(tvOS))
+                    #if !(os(iOS) || os(visionOS) || os(tvOS))
                     if !wasBusy { break }
                     #endif
                     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))

@@ -20,7 +20,7 @@
 // an element on the web.
 // `GCKeyboard` cannot tell when to skip this: the simulator reports a
 // keyboard while UIKit shows its software one.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 package final class MenuFocus {
@@ -103,7 +103,7 @@ package final class MenuFocus {
         suspended = false
         waitsForTouch = false
         untilNextTouch = false
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         defer { presenter?.session?.view?.syncKeyboardFocus(afterMenu: true) }
         #endif
         guard let responder = held else { return }
@@ -150,7 +150,7 @@ final class BarTouch: UIGestureRecognizer, UIGestureRecognizerDelegate {
 }
 #endif
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 /// An invoker's pull-down (`MenuHost` overlays): the focus set aside while its
 /// menu shows, and the invoker, not this transparent overlay, the shape the
 /// menu grows out of and shrinks back into. UIKit hides the view it previews

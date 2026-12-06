@@ -111,7 +111,7 @@ extension Agent {
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// Whether a hit view's touches are a surface's (a scroll or a modal lets them go).
 package enum CanvasInputs {
     package static func owns(_ hit: UIView?) -> Bool {
@@ -295,7 +295,7 @@ extension Agent {
 #endif
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension NodeView {
     func pressedControls(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
         Set(presses.filter { press in

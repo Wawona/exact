@@ -1,5 +1,5 @@
 import ExactKit
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 // Keep the detail button while UIKit refreshes the cell for accessibility.
@@ -323,7 +323,7 @@ final class GroupedCell: UICollectionViewListCell {
         }
         contentConfiguration = c
     }
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// A touch its row leaves to no control goes to the row's one field: the
     /// cell is the field (LLP 1116.005 D2).
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {

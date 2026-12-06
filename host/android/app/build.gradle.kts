@@ -115,6 +115,19 @@ android {
     providers.gradleProperty("localeFilters").orNull?.split(',')?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }?.let {
         androidResources { localeFilters += it }
     }
+    // The upload key Google Play knows the app by (Play App Signing re-signs what it delivers), from the environment so
+    // that no password is in a command line or a file here. Without it a release build is signed with the debug key,
+    // which installs by adb but which Play refuses.
+    // https://developer.android.com/studio/publish/app-signing#sign_release
+    val upload = System.getenv("EXACT_ANDROID_UPLOAD_KEYSTORE")?.let { store ->
+        signingConfigs.create("upload") {
+            storeFile = file(store)
+            storePassword = System.getenv("EXACT_ANDROID_UPLOAD_STORE_PASSWORD")
+                ?: throw GradleException("EXACT_ANDROID_UPLOAD_KEYSTORE is set without EXACT_ANDROID_UPLOAD_STORE_PASSWORD")
+            keyAlias = System.getenv("EXACT_ANDROID_UPLOAD_KEY_ALIAS") ?: "upload"
+            keyPassword = System.getenv("EXACT_ANDROID_UPLOAD_KEY_PASSWORD") ?: storePassword
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = true

@@ -47,7 +47,7 @@ final class ElementHatches: ElementHatching {
     /// What a hatched node gives up on this host: on iOS its flat leaf, and
     /// its row's reuse unless its hatch is `reusable`.
     static func lost(reusable: Bool) -> [String] {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         reusable ? ["flat"] : ["flat", "pool"]
         #else
         []
@@ -206,7 +206,7 @@ final class ElementHatches: ElementHatching {
         if entry.node.kind == "iframe", event != .ended { presenter.session?.webViewHatched(id) }
         // What the node's hatch registered ends with it; a view lent to another node starts clean.
         if event == .ended { regions.ended(node: id) }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         // The answer is the view's while it is still this node's: a click
         // inside the hatch (after the batch) can have replaced the node and
         // given its view to another. At `ended` it is the last word.
@@ -263,7 +263,7 @@ final class ElementHatches: ElementHatching {
         for entry in nodes.values {
             let word = entry.node.props["hatch"] ?? ""
             live[word, default: 0] += 1
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             if entry.node.hatchReusable { reused[word, default: 0] += 1 }
             #endif
         }
@@ -408,7 +408,7 @@ final class ElementHatches: ElementHatching {
             guard !node.disabled else { return refuse("the field is disabled") }
             guard node.props["editable"] != "false", node.props["readonly"] != "true" else { return refuse("the field is readonly") }
             let value = TextInputLimit.prefix(text, props: node.props)
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             if let f = node.field {
                 guard f.markedTextRange == nil else { return refuse("the field is composing") }
                 f.text = value

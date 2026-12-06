@@ -3,7 +3,7 @@
 // scroller at the area's top or foot reaches into that band, as a
 // hand-built screen's scroll view fills the screen. Layout is the area's,
 // unchanged: only where the page is drawn moves.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension UIScrollView {

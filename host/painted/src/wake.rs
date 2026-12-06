@@ -43,10 +43,12 @@ mod desktop_unix {
         pub(crate) fn try_clone(&self) -> io::Result<Self> {
             self.0.try_clone().map(Self)
         }
-        pub(crate) fn pair() -> io::Result<(Self, Self)> {
+        /// Two connected ends: one the worker writes, one the loop drains.
+        pub fn pair() -> io::Result<(Self, Self)> {
             UnixStream::pair().map(|(a, b)| (Self(a), Self(b)))
         }
-        pub(crate) fn set_nonblocking(&self, value: bool) -> io::Result<()> {
+        /// The socket's own mode, as `UnixStream::set_nonblocking`.
+        pub fn set_nonblocking(&self, value: bool) -> io::Result<()> {
             self.0.set_nonblocking(value)
         }
     }
@@ -99,11 +101,13 @@ mod windows {
 
     pub(crate) struct Stream(Arc<AtomicBool>);
     impl Stream {
-        pub(crate) fn pair() -> io::Result<(Self, Self)> {
+        /// Two connected ends: one the worker writes, one the loop drains.
+        pub fn pair() -> io::Result<(Self, Self)> {
             let ready = Arc::new(AtomicBool::new(false));
             Ok((Self(ready.clone()), Self(ready)))
         }
-        pub(crate) fn set_nonblocking(&self, _: bool) -> io::Result<()> {
+        /// Reads never block on this platform's ends; kept for the socket's signature.
+        pub fn set_nonblocking(&self, _: bool) -> io::Result<()> {
             Ok(())
         }
     }

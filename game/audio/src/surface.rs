@@ -2,7 +2,7 @@
 use crate::AndroidOutput as Device;
 #[cfg(all(
     not(test),
-    any(target_os = "macos", target_os = "ios", target_os = "tvos")
+    any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "visionos")
 ))]
 use crate::AppleOutput as Device;
 #[cfg(all(not(test), target_arch = "wasm32"))]

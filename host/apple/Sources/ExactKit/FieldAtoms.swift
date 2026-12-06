@@ -528,7 +528,7 @@ extension TextArea {
             }
         }
     }
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// What follows a pointer (a trackpad's, a mouse's) over the pills.
     private final class AtomHover: NSObject {
         weak var field: TextArea?

@@ -6,7 +6,7 @@ import AppKit
 import UIKit
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension NodeView {
     /// A button with no name that shows only a symbol is named by it, as a
     /// `UIButton` whose image is an SF Symbol is: UIKit's own name for the
@@ -1140,7 +1140,7 @@ extension Presenter {
             .max { inFront($1, of: $0) }
     }
     #endif
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// `aria-modal` (LLP 1080.003), after a batch and after a native
     /// transition settles. A view is modal while its prop is true and it is
     /// exposed: attached, displayed, not hidden, inert or leaving, with no

@@ -361,7 +361,7 @@ extension Agent {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
             characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9) else { return false }
         return presenter.shortcuts.perform(down)
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         guard let node = presenter.shortcut(key: "v", held: "Meta+", focus: v) else { return false }
         presenter.press(node.id)
         return true

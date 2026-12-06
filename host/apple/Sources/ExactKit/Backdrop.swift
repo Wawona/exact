@@ -25,7 +25,7 @@
 // spelling and wins on a node that has both, on every host.
 import CExact
 import CoreGraphics
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 #else
 import AppKit
@@ -75,7 +75,7 @@ package enum Materials {
         return ["name": name, "drawn": apple, "standIn": standIn]
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A `UIBlurEffect.Style` by its Swift name.
     static func blurStyle(_ apple: String) -> UIBlurEffect.Style? {
         switch apple {
@@ -272,7 +272,7 @@ extension NodeView {
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// The system material approximation, remembering its authored functions.
 final class BackdropEffectView: UIVisualEffectView {
     var operations: [BackdropOperation] = []
@@ -295,12 +295,15 @@ extension NodeView {
     func materialEffect(_ kind: String, interactive: Bool) -> UIVisualEffect {
         let apple = Materials.resolve(kind) { [weak self] in self?.presenter?.session?.log($0) }
         if apple == "glass" || apple == "glassClear" {
+            // visionOS has no UIGlassEffect: its windows are glass already.
+            #if !os(visionOS)
             if #available(iOS 26.0, tvOS 26.0, *) {
                 let glass = UIGlassEffect(style: apple == "glass" ? .regular : .clear)
                 glass.isInteractive = interactive
                 glass.tintColor = glassTint.map { UIColor(cgColor: $0) }
                 return glass
             }
+            #endif
             #if os(tvOS)
             // tvOS has no system materials; .regular is its nearest blur.
             return UIBlurEffect(style: .regular)

@@ -948,7 +948,7 @@ package final class Presenter {
                 landFocus()
                 #endif
                 flushPendingFocus(); elementScrolls.flush()
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 session?.view?.syncKeyboardFocus()
                 #endif
                 owners.refreshFittedAfterBatch()
@@ -1338,8 +1338,8 @@ package final class Presenter {
         // it when it is already there. One already there stays.
         for child in want where child.superview !== container && navigation.lifted?.holds(child, under: parent) != true { placedAnew.append(child.id) }
         let heldByArrangement: (NodeView) -> Bool = { node in
-            #if os(iOS)
-            if #available(iOS 27.1, *) { return self.arrangements.owns(node, under: parent) }
+            #if os(iOS) || os(visionOS)
+            if #available(iOS 27.1, visionOS 27.1, *) { return self.arrangements.owns(node, under: parent) }
             #endif
             return false
         }

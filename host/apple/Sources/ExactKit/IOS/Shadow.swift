@@ -13,7 +13,7 @@
 // shadow tree cannot be committed (`mirror(_:in:width:height:scale:)`).
 import Metal
 import QuartzCore
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 package final class Shadow {

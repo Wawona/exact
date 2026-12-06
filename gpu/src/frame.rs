@@ -1078,7 +1078,12 @@ fn ride_next_submit(
 
 /// How many drawables this queue has presented with the submit that drew
 /// them; `None` off Metal.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos"
+))]
 fn presented_with_submit(queue: &wgpu::Queue) -> Option<usize> {
     // SAFETY: a counter of the queue wgpu owns is read; nothing is encoded.
     unsafe { queue.as_hal::<wgpu::hal::api::Metal>() }.map(|q| q.counts().presented_with_submit)

@@ -78,14 +78,14 @@ package enum ColorRange {
 }
 
 /// `dynamic-range-limit` as a layer's range.
-@available(iOS 26, macOS 26, tvOS 26, *)
+@available(iOS 26, macOS 26, tvOS 26, visionOS 26, *)
 package func layerRange(_ limit: String?) -> CALayer.DynamicRange {
     limit == "standard" ? .standard : limit == "constrained" ? .constrainedHigh : .high
 }
 
 extension CALayer {
     private func setColorRange(hdr: Bool, limit: String?) {
-        if #available(iOS 26, macOS 26, tvOS 26, *) {
+        if #available(iOS 26, macOS 26, tvOS 26, visionOS 26, *) {
             let range: CALayer.DynamicRange = hdr ? layerRange(limit) : .standard
             if preferredDynamicRange != range { preferredDynamicRange = range }
         } else {
@@ -157,7 +157,7 @@ extension CALayer {
         if hdr {
             applyDynamicRange(hdr: true, headroom: max(1, h), limit: limit)
         } else {
-            if #available(iOS 26, macOS 26, tvOS 26, *), contentsHeadroom != 0 { contentsHeadroom = 0 }
+            if #available(iOS 26, macOS 26, tvOS 26, visionOS 26, *), contentsHeadroom != 0 { contentsHeadroom = 0 }
             applyColorRange(limit: limit)
         }
         return contentsFormat != previous
@@ -252,7 +252,7 @@ extension NodeView {
     /// at whatever headroom other layers raised the display to.
     func applyColorRanges(drawing: Bool = false) {
         let limit = style["dynamic_range_limit"]?.string
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         let own: CALayer? = layer
         let ink = textRasterLayer
         #else

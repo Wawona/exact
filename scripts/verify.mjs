@@ -378,12 +378,6 @@ const readsAx = (host) => host === 'ios' && 'try'; // if the simulator allows: `
 async function checkHere(s, { screen, sizes = [null], shot, state, ax = true }) {
   const [{ checkOp }, { axHere }] = await Promise.all([import('./agent-check.mjs'), import('./verify-ax.mjs')]);
   const failed = Object.entries(state?.failed ?? {}).map(([name, why]) => `  failed   resource ${name}: ${why}; the screen shows its placeholder or last value`);
-  // The Windows host has no `check` observation yet: the screen's capture alone, `unchecked`, its failed resources still said.
-  if (s.host === 'windows') {
-    const vp = (await s.layout().catch(() => null))?.viewport ?? {}, kept = shot?.(vp, 'light');
-    if (kept) await s.screenshot(kept);
-    return [{ screen, size: [vp.w, vp.h], scheme: 'light', unchecked: true, ...(kept ? { shot: kept } : {}), findings: [], accepted: [], lines: failed, hidden: 0, advice: [] }];
-  }
   const runs = [];
   if (s.host === 'android') return (await import('./agent-android.mjs')).androidCaptures(s, { screen, shot, failed });
   const read = ax ? await axHere(s, screen, ACCEPT) : null;

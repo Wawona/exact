@@ -5,7 +5,7 @@
 // (ShareInbox.swift) and completes the request, or cancels it with the
 // error when the share cannot be written; the extension never opens the app.
 import Foundation
-#if canImport(UIKit)
+#if canImport(Social) && canImport(UIKit)
 import Social
 import UIKit
 import UniformTypeIdentifiers

@@ -981,6 +981,10 @@ pub struct Composed {
     pub hatches: Option<crate::hatches::Install>,
     /// Its packages' implementations for this platform.
     pub packages: Vec<crate::package::Entry>,
+    /// The delivery adapter's store opener, for a host whose loop attaches
+    /// it (Windows; LLP 1030 D4): `compat.json`, the baked plan and the
+    /// embedded assets' directory. Linux composes through `exact-linux-update`.
+    pub updates: Option<OpenStore>,
 }
 
 static ROW_REUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -25,7 +25,7 @@ final class SurfacesHost: SurfacesCapability {
     func canvas2D() -> Canvas2DCanvases { Canvas2DHost() }
     func makeMetalView() -> MetalView { MetalCanvasView(frame: .zero) }
     var pointerLockPreferred: Bool {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         CanvasInputHost.lockOwner != nil
         #else
         false

@@ -256,7 +256,7 @@ export function assembleIOS({intents, shared, library, moduleLibraries = [], pac
   mkdirSync(resolve(bundle, 'Frameworks'), { recursive: true });
   if (shared) cpSync(shared.framework, resolve(bundle, 'Frameworks/ExactCore.framework'), { recursive: true });
   copyFileSync(bin, resolve(bundle, paths.executable));
-  writeFileSync(resolve(bundle, 'Info.plist'), infoPlist(app, device, { development, distributed: distribution, reach: appleReach, tv }));
+  writeFileSync(resolve(bundle, 'Info.plist'), infoPlist(app, device, { development, distributed: distribution, reach: appleReach, tv, vision }));
   const refused = webRefusal(app, distribution, tv);
   if (refused) console.log(refused);
   const unclaimed = tv && unclaimedNote(app.manifest, 'tvos');

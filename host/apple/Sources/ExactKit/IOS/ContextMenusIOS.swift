@@ -1045,7 +1045,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
                     padding.addSubview(live)
                 } else {
                     live.frame = frame.offsetBy(dx: -within.frame.minX, dy: -within.frame.minY)
-                    if #available(iOS 26.0, *) { live.cornerConfiguration = material.cornerConfiguration } else { (live.layer.cornerRadius, live.clipsToBounds) = (material.layer.cornerRadius, true) }
+                    if #available(iOS 26.0, visionOS 26.0, *) { live.cornerConfiguration = material.cornerConfiguration } else { (live.layer.cornerRadius, live.clipsToBounds) = (material.layer.cornerRadius, true) }
                     within.addSubview(live)
                 }
             }
@@ -1140,7 +1140,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
     /// `copy` asks for the dynamic range `layer` asks for, with its headroom
     /// and tone mapping (`applyDynamicRange`, `mapsExtendedRange`)
     private static func takeRange(of layer: CALayer, into copy: CALayer) {
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, visionOS 26.0, *) {
             (copy.preferredDynamicRange, copy.contentsHeadroom) = (layer.preferredDynamicRange, layer.contentsHeadroom)
         } else {
             copy.wantsExtendedDynamicRangeContent = layer.wantsExtendedDynamicRangeContent
@@ -1247,7 +1247,7 @@ final class ContextMenuHost: NSObject, UIContextMenuInteractionDelegate, UIEditM
 
     private static func effect(of view: UIVisualEffectView) -> Effect {
         if view.effect is UIBlurEffect { return .material }
-        if #available(iOS 26.0, *), view.effect is UIGlassEffect { return .material }
+        if #available(iOS 26.0, visionOS 26.0, *), view.effect is UIGlassEffect { return .material }
         return view.effect is UIVibrancyEffect ? .vibrancy : .container
     }
 

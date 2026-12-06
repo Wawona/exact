@@ -20,7 +20,7 @@
 // thread in a fast fling of the Extra Heavy feed — to reach the few it can
 // focus. Only viewports and content mounts answer: UIKit logs, at every
 // init, each view of a class that answers `focusItems(in:)`.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 enum FocusSearch {

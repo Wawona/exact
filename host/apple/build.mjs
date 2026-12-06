@@ -394,8 +394,8 @@ export const bundleVersion = () => ({
 /** The iOS `Info.plist` from the manifest (LLP 1030 D2: one declaration; `build.mjs` consumes what it generates). The dev client's local-networking permission is `host.ios.localNetworking` (a string: the prompt); the store-required version numbers are counters bake owns, not authored. */
 export const infoPlist = (app, device = false, { executable = appleExecutableName(app, true), id = app.id, name = app.displayName, development = null, icon = {}, distribution = null, distributed = false, reach = null, tv = false, clip = false } = {}) => {
   const ios = app.manifest.host?.ios ?? {};
-  // tvOS reuses the manifest's iOS section; Apple TV is device family 3.
-  const families = tv ? [3] : (ios.deviceFamily ?? ['iphone', 'ipad']).map((f) => (f === 'ipad' ? 2 : 1));
+  // tvOS and visionOS reuse the manifest's iOS section; Apple TV is device family 3, Apple Vision 7.
+  const families = vision ? [7] : tv ? [3] : (ios.deviceFamily ?? ['iphone', 'ipad']).map((f) => (f === 'ipad' ? 2 : 1));
   const dict = { ...(app.manifest.moduleConfig ? { ExactModuleConfig: app.manifest.moduleConfig } : {}),
     CFBundleExecutable: executable,
     CFBundleIdentifier: id,
@@ -557,8 +557,10 @@ async function main(args, lockHeld = false) {
   try { launchEnv = developmentLaunchEnvironment(args); }
   catch (e) { console.error(e.message); process.exitCode = 1; return; }
   const device = args.includes('--device');
-  // tvOS runs the iOS simulator path with tvOS's target, SDK and plist.
-  const tv = args.includes('--tvos');
+  // tvOS runs the iOS simulator path with tvOS's target, SDK and plist. visionOS
+  // does too, and leaves out what tvOS leaves out (`tv`); `vision` names its own target, SDK and plist.
+  const vision = args.includes('--visionos');
+  const tv = vision || args.includes('--tvos');
   const ios = device || tv || args.includes('--ios');
   // Every Mac drive needs the bundle's identity and transport policy.
   if (!ios && !args.includes('--bundle')) args = [...args, '--bundle'];
@@ -626,7 +628,7 @@ async function main(args, lockHeld = false) {
   // A build of this app already running (a --prebuild's) is waited for, as test and agent wait for it, and a background
   // build's failure is said by the next build (scripts/agent-build.mjs `waitForBuild`, `reportPrebuild`).
   const running = !lockHeld && !args.includes('--prebuild') && existsSync(appleArtifacts(app).lock);
-  const prebuilt = existsSync(resolve(app.dir, '.exact', `${tv ? 'tvos' : ios ? 'ios' : 'macos'}-prebuild.json`));
+  const prebuilt = existsSync(resolve(app.dir, '.exact', `${vision ? 'visionos' : tv ? 'tvos' : ios ? 'ios' : 'macos'}-prebuild.json`));
   const agentBuild = running || prebuilt || args.includes('--prebuild') ? await import('../../scripts/agent-build.mjs') : null;
   if (running) await agentBuild.waitForBuild(app);
   if (prebuilt) await agentBuild.reportPrebuild(app, args);

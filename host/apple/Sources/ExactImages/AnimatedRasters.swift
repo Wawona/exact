@@ -61,7 +61,7 @@ final class AnimatedRasters: AnimatedImages {
         guard let image = (view.raster as? NativeRasterLease)?.decoded, let animation = image.animation else { players.removeValue(forKey: key); return }
         if players[key]?.image === image { return }
         players[key] = Player(view: view, image: image, animation: animation, agent: view.presenter?.session?.clock != nil)
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         // Its scroll, layout and window notices are the ones video uses.
         if view.presenter?.videoVisibility == nil { view.presenter?.videoVisibility = VideoVisibilityHost() }
         #endif

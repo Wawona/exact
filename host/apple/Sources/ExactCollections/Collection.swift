@@ -330,7 +330,7 @@ final class CollectionHost: ListHosting {
     var pendingSerial: [UInt32: Int] = [:]
     var pendingToken: [UInt32: Int] = [:]
     var nextPendingToken = 0
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     var offsetDrivers: [UInt32: OffsetDriver] = [:]
     #endif
     /// The running animation's number, for each animating list only: a
@@ -353,7 +353,7 @@ final class CollectionHost: ListHosting {
     func reportAgain(_ view: UInt32) { dirty.insert(view); schedule() }
     func stopAnimation(_ view: UInt32) {
         startOwed.remove(view); pendingSerial[view] = nil; pendingToken[view] = nil
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         offsetDrivers.removeValue(forKey: view)?.cancel()
         #else
         haltClip(view)
@@ -1079,7 +1079,7 @@ final class CollectionHost: ListHosting {
             if filling?() == true { return }
             let rescue = !rescuing.isDisjoint(with: dirty)
             guard budget.begin(rescue: rescue) else { return }
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             let focus = focusFound ?? focusedView()
             focusFound = focus
             #else
@@ -1257,7 +1257,7 @@ final class CollectionHost: ListHosting {
                     entry.lastSequence = entry.cursor.sequence
                     entry.lastLimit = limit
                     reported = true
-                    #if os(iOS) || os(tvOS)
+                    #if os(iOS) || os(visionOS) || os(tvOS)
                     reportCovered(id, entry)
                     #endif
                     // While its outer list moves, an inner list builds only
@@ -1296,7 +1296,7 @@ final class CollectionHost: ListHosting {
             budget.nextTurn()
             if refreshPins {
                 refreshPins = false; dirty.formUnion(entries.keys)
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 focusFound = nil
                 #endif
             }

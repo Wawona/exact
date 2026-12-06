@@ -12,14 +12,14 @@ import ExactKit
 /// installing it does nothing.
 public enum ExactGroupedLists {
     public static func install() {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         GroupedListsLink.make = { GroupedListHost($0) }
         GroupedListsLink.part = GroupedListHost.part
         #endif
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import CExact
 import UIKit
 
@@ -27,7 +27,7 @@ extension Runtime {
     /// A grouped list's sections and rows (LLP 1084 D4), as the kernel's
     /// JSON. The model is read on iOS; tvOS shows a grouped list's authored nodes.
     func groupedList(_ view: UInt32) -> Data? {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return on(busy: nil) {
             let len = exact_grouped_list(rt, view)
             return Data(bytes: exact_out(rt), count: Int(len))
@@ -229,7 +229,7 @@ final class GroupedListHost: GroupedLists {
     init(_ presenter: Presenter) { self.presenter = presenter }
 
     func rows(for id: UInt32) -> [[UInt32]]? {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return model(id)?.sections.map { $0.rows.map(\.view) }
         #else
         return nil
@@ -587,7 +587,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
     private var unsized: Set<UInt32> = []
     /// Each custom row's marked leading symbol and line start (`GroupedCustomRowsIOS.swift`).
     var customLooks: [UInt32: CustomLook] = [:]
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// The list's background past the viewport's edges (`hem`), and the
     /// list's colours it was painted from.
     var skirt: UIView?
@@ -595,7 +595,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
     #endif
     /// Whether `view` is this list's background past the viewport's edges.
     func owns(skirt view: UIView) -> Bool {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return skirt === view
         #else
         return false
@@ -711,7 +711,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
             if !sidebarList { c.showsSeparators = s?.card ?? true }
             c.itemSeparatorHandler = { [weak self] path, separator in self?.separator(separator, at: path) ?? separator }
             #endif
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             // A row that names swipe actions swipes as a hand-built list's
             // cell does (LLP 1116.001 D1): UIKit's actions, a full swipe the first.
             c.leadingSwipeActionsConfigurationProvider = { [weak self] path in self?.swipeActions(at: path, leading: true) }
@@ -777,7 +777,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
         return layout
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// A custom row's swipe actions on one side, as the swipe host offers
     /// them (`swipeContent`, LLP 1008 §9); nil for any other row.
     func swipeActions(at path: IndexPath, leading: Bool) -> UISwipeActionsConfiguration? {
@@ -836,7 +836,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
             }
         }
         snapshot.reconfigureItems(changed.filter { $0 != flipping })
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         // Sections each headed by one letter (Contacts' A to Z) have UIKit's section index at the trailing edge, as a
         // hand-built list of them does (`indexTitles(for:)`); a jump lands on a section's first row. Sections above
         // the letters (Favorites) are left out of it.
@@ -967,7 +967,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
             section.isHidden = true
         }
         remeasure()
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         hem()
         #endif
         if resized { resized = false; collection.collectionViewLayout.invalidateLayout() }
@@ -1412,7 +1412,7 @@ final class GroupedListView: NSObject, UICollectionViewDelegate {
         restore()
         for id in Array(customLooks.keys) { forgetLook(id) }
         owner.mountNativeScrollView(nil)
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         skirt?.removeFromSuperview()
         #endif
         collection.removeFromSuperview()

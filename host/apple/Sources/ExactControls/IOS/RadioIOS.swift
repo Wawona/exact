@@ -6,7 +6,7 @@
 // GroupedListIOS.swift); a custom row carries the control.
 // tvOS keeps the drawn circle.
 // A tap never moves its own state: the group is Exact's (`Radios.swift`).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 import ExactKit
 

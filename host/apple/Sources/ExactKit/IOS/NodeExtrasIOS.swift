@@ -1,7 +1,7 @@
 // The fields a node's view rarely sets, apart from the view (LLP 1010 §6:
 // a list's memory is its rows'). Every accessor reads and writes as the
 // stored property it replaces did.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// How the native navigation container represents this child of its mount.
@@ -315,7 +315,7 @@ final class NodeExtras {
     weak var activeReadingAnchor: NodeView?
     /// A plain scroller's anchor across a batch (`ScrollAnchoring.swift`).
     var scrollAnchor: (node: NodeView, y: CGFloat)?
-    #if !os(tvOS)
+    #if os(iOS)
     lazy var swipeFeedback = UISelectionFeedbackGenerator()
     #endif
 }
@@ -638,7 +638,7 @@ extension NodeView {
         get { extras?.scrollAnchor }
         set { if newValue != nil || extras != nil { more.scrollAnchor = newValue } }
     }
-    #if !os(tvOS)
+    #if os(iOS)
     var swipeFeedback: UISelectionFeedbackGenerator { more.swipeFeedback }
     #endif
 }

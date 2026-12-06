@@ -102,7 +102,7 @@ extension Presenter {
         supersedePress()
         #endif
         let prevented = keyEvent("key", at: target, KeyPress(held + name, code: code, repeats: repeats, composing: composing))
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if !prevented, (name == "ContextMenu" && held.isEmpty || name == "F10" && held == "Shift+"), contextMenuKey() { return true }
         #endif
         #if canImport(UIKit)
@@ -191,7 +191,7 @@ extension Presenter {
             if let node, views[node.id] === node, !node.formDisabled, !node.authoredInert {
                 path.append((node.id, node.handlers))
             }
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             // Keys leave the sheet; eventParent's inertness walks stay inside it.
             if let parent = declaredParent(of: view) { next = parent }
             else if let node, let parent = dialogs.authoredParent(of: node) { next = parent }

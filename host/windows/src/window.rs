@@ -41,6 +41,7 @@ use theme::system_theme;
 
 struct App<D: DataSource> {
     service_causes: u8,
+    check: crate::delivery::Check,
     proxy: EventLoopProxy<crate::accessibility::Event>,
     accessibility: Option<crate::accessibility::Access>,
     name: String,
@@ -184,8 +185,7 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
         eprintln!("exact-windows: {why}");
         return 1;
     }
-    if exact_runner::Delivery::default().with_compat(compat).store != '0' {
-        eprintln!("exact-windows: update-store delivery is not implemented; bake store level 0");
+    let Some(open_store) = crate::delivery::opener(compat, composed.updates) else {
         return 1;
     }
     let frame_limit = match std::env::var("EXACT_AGENT_WINDOW_FRAMES") {
@@ -329,6 +329,7 @@ pub(super) fn run<D: DataSource + Default + 'static, const DEVELOPMENT: bool>(
     });
     let state = App::<D> {
         service_causes: 0,
+        check: Default::default(),
         proxy,
         accessibility: None,
         name: name.to_owned(),
@@ -718,6 +719,7 @@ impl<D: DataSource + Default + 'static> App<D> {
         // Activation can leave the baked picture unchanged. A clean frame need
         // not present again just to acknowledge that its data source is ready.
         p.first_pixel();
+        self.check.presented();
         let activated_at = frame_started.elapsed().as_secs_f64() * 1000.;
         // A screen's ready marker can exclude background requests that do not
         // contribute to it. Shelf's library-count appears with its seeded books.
@@ -1410,6 +1412,13 @@ impl<D: DataSource + Default + 'static> App<D> {
     }
     fn about_to_wait<const DEVELOPMENT: bool>(&mut self, events: &ActiveEventLoop) {
         self.serve_if_ready::<DEVELOPMENT>(events, true);
+    }
+}
+
+/// Wake the loop by `due` unless it already wakes sooner.
+fn wait_until(events: &ActiveEventLoop, due: Instant) {
+    if !matches!(events.control_flow(), ControlFlow::WaitUntil(t) if t <= due) {
+        events.set_control_flow(ControlFlow::WaitUntil(due));
     }
 }
 

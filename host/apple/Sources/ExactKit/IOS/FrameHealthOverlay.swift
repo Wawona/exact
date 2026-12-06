@@ -1,4 +1,4 @@
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 import UIKit
 import CExact
 import ObjectiveC
@@ -628,7 +628,7 @@ final class FrameHealthCardView: UIView {
         detailsScroll.showsVerticalScrollIndicator = false
         detailsScroll.showsHorizontalScrollIndicator = false
         detailsScroll.contentInsetAdjustmentBehavior = .never
-        if #available(iOS 26.0, *) {
+        if #available(iOS 26.0, visionOS 26.0, *) {
             for edge in [detailsScroll.topEdgeEffect, detailsScroll.leftEdgeEffect, detailsScroll.bottomEdgeEffect, detailsScroll.rightEdgeEffect] {
                 edge.isHidden = true
             }
@@ -646,7 +646,7 @@ final class FrameHealthCardView: UIView {
         // The drawing fills the bounds; the content clips it to the card's rounded outline, which in a
         // corner of the screen follows the screen's own rounding, so that rounding never cuts the card
         for view in [self, content] {
-            if #available(iOS 26.0, *) {
+            if #available(iOS 26.0, visionOS 26.0, *) {
                 view.cornerConfiguration = .corners(radius: .containerConcentric(minimum: 12))
             } else {
                 view.layer.cornerRadius = 12
@@ -1179,6 +1179,7 @@ extension DevMenu {
     static func showFrameHealthDefinitions(_ source: FrameHealthCardText.Source, from presenter: UIViewController? = nil) {
         let navigation = UINavigationController(rootViewController: FrameHealthDefinitionsController(source))
         navigation.modalPresentationStyle = .pageSheet
+        #if os(iOS)
         navigation.sheetPresentationController?.detents = [.medium(), .large()]
         navigation.sheetPresentationController?.prefersGrabberVisible = true
         if let presenter, presenter.view.window is FrameHealthWindow { presenter.present(navigation, animated: !ExactEnv.agentFreezes) }

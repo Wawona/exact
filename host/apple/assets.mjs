@@ -341,7 +341,7 @@ export function appleRefusals(app, platform, { archive = false, env = process.en
  * colours: separate passes silently replace Assets.car. No unchanged build
  * reruns actool; the cache key includes source bytes, target and toolchain. */
 export function iosAssets(app, dir, device, options = {}) {
-  return appleAssets(app, dir, { ...options, device, platform: options.tv ? 'tvos' : 'ios' });
+  return appleAssets(app, dir, { ...options, device, platform: options.vision ? 'visionos' : options.tv ? 'tvos' : 'ios' });
 }
 /** The bake graph's inputs to an app's icons and launch assets, as appleAssets and appleAssetsKey take them. */
 export const bakedAssetInputs = (graph) => ({ icons: graph.appleIcons ?? [], launch: graph.launchBackground, ground: graph.launchGround });

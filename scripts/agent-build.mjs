@@ -35,7 +35,9 @@ import { childValue, launchNames } from '../js/bake/src/__exact_env.mjs';
 import { simulatorLaunch } from '../host/apple/devices.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const label = host => host === 'ios' ? 'iOS' : host === 'windows' ? 'Windows' : 'macOS';
+const label = host => host === 'ios' ? 'iOS' : host === 'tvos' ? 'tvOS' : host === 'windows' ? 'Windows' : 'macOS';
+/** The simulator destination a drive on `host` launches, or undefined for the Mac's binary. */
+const simulatorDestination = host => ({ ios: 'ios-simulator', tvos: 'tvos-simulator' })[host];
 /** A path as receiptChanges names it, from the app's directory when it is in it. */
 const near = (app, path) => { const at = resolve(ROOT, path); return app?.dir && at.startsWith(`${app.dir}${sep}`) ? relative(app.dir, at) : path; };
 const named = (app, paths) => paths.slice(0, 3).map(path => near(app, path)).join(', ') + (paths.length > 3 ? ` and ${paths.length - 3} more` : '');
@@ -137,6 +139,11 @@ export const linuxRebuild = (app) => ownVerb(app, 'linux') ?? `bun scripts/build
 
 /** The driver's refusal (LLP 1012.001.000 D1) on what `nativeBuild` found. */
 export function refuseBuild(host, state, app, { sample = false } = {}) {
+  if (host === 'tvos') {
+    const command = `bun host/apple/build.mjs --tvos ${app.crate('apple')} --no-install`;
+    if (state.missing) throw new Error(`run ${command} first`);
+    return refuseStale('tvos', state.receipt, state.changed, command);
+  }
   const ios = host === 'ios';
   const command = sample ? `bun host/apple/build.mjs${ios ? ' --ios' : ''} ${app.crate('apple')} --host` : rebuildCommand(app, ios ? 'ios' : 'mac');
   if (state.missing) throw new Error(`run ${command} first`);

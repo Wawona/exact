@@ -375,7 +375,7 @@ extension PaintView {
         #endif
         if let picture = (self as? NodeView)?.boxFilter?.picture {
             if picture.zPosition != value { picture.zPosition = value }
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             Shadow.active?.rank(picture, value)
             #endif
         }

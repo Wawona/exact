@@ -62,7 +62,7 @@ extension Agent {
     /// mounts a route beside it, and on macOS a sheet attached to its window.
     private func axRoots(_ view: ExactView) -> [AnyObject] {
         var roots: [AnyObject] = [view]
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         roots = presenter.accessibilitySurfaces
         #else
         if presenter.navigation.stackSplit.agentSpansWindow { roots = [presenter.navigation.stackSplit.agentRoot] }
@@ -235,7 +235,7 @@ extension Presenter {
             w.modal["presented"] = presented
         }
         #endif
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         markModalLeaks(&w)
         let platform = "iOS \(UIDevice.current.systemVersion)", source = "uikit", order = "containment"
         var known = ["reading-order"]
@@ -247,7 +247,7 @@ extension Presenter {
         if w.segments { known.append("segments") }
         var coverage: [String: Any] = ["roots": roots.map { String(describing: type(of: $0)) }, "complete": !w.stopped && w.more == 0 && w.limits.isEmpty,
                                        "visited": w.visited, "limits": known]
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if !Self.axRuntimeLoaded {
             coverage["complete"] = false
             w.limits.append(["root": "process", "reason": "UIKit's accessibility runtime is not loaded (no assistive technology or automation is on), so it derives no labels, frames or field elements; on a simulator: xcrun simctl spawn <udid> defaults write com.apple.Accessibility ApplicationAccessibilityEnabled -bool true, then relaunch"])
@@ -276,7 +276,7 @@ extension Presenter {
         }
         // The states this runtime can observe (D6): UIKit's expanded status needs iOS 18.
         var observes = ["checked", "pressed", "disabled"]
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if #available(iOS 18, *) { observes.append("expanded") }
         #else
         observes += ["level", "expanded"]
@@ -298,7 +298,7 @@ extension Presenter {
         w.visited += 1
         if w.visited > w.budget || depth > 64 { w.stopped = true; return }
         if w.foreign(obj) { return } // another session's surface
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         var exclusion = exclusion
         if let v = obj as? UIView {
             if v.isHidden { exclusion.append("hidden") }
@@ -374,7 +374,7 @@ extension Presenter {
         #endif
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     static func isModal(_ obj: AnyObject) -> Bool { (obj as? NSObject)?.accessibilityViewIsModal == true && ((obj as? UIView).map { $0.window != nil && !$0.isHidden } ?? true) }
     /// UIKit loads the code that answers accessibility (a button's derived
     /// label, a view's frame, a field as an element) only for an assistive
@@ -431,7 +431,7 @@ extension Presenter {
     }
     #endif
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// The checkable role a view's author wrote, for UIKit's toggle: an
     /// `input type="checkbox"` (a `switch` with that role), or a box whose
     /// ARIA role is `checkbox` or `switch`. A radio is no toggle.
@@ -656,7 +656,7 @@ extension Presenter {
 
     /// A native segment or tab bar item whose ownership needs a projection join.
     private static func underSegments(_ obj: AnyObject) -> Bool {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         var v: UIView? = (obj as? UIView) ?? ((obj as? UIAccessibilityElement)?.accessibilityContainer as? UIView)
         while let s = v { if s is UISegmentedControl || s is UITabBar { return true }; v = s.superview }
         #else
@@ -689,7 +689,7 @@ extension Presenter {
         return value.isFinite ? value : nil
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// An element outside a session-owned modal view, and outside the
     /// siblings UIKit's rule hides, is reachable around it: `outsideModal`.
     private func markModalLeaks(_ w: inout AxWalk) {

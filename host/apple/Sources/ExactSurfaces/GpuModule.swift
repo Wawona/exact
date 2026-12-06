@@ -612,7 +612,7 @@ extension GpuModule {
         guard let headroom, highDynamicRange?(id) == 1 else { return }
         let limit = view.style["dynamic_range_limit"]?.string
         headroom(id, DisplayRange.showsHDR(view, limit: limit) ? Float(DisplayRange.headroom(view)) : 1)
-        if #available(iOS 26, macOS 26, tvOS 26, *), let layer {
+        if #available(iOS 26, macOS 26, tvOS 26, visionOS 26, *), let layer {
             let range = layerRange(limit)
             if layer.preferredDynamicRange != range { layer.preferredDynamicRange = range }
         }

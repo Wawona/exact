@@ -73,7 +73,7 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "propertyNames": { "enum": ["ios", "tvos", "macos", "web", "linux", "windows", "android"] },
+        "propertyNames": { "enum": ["ios", "tvos", "macos", "web", "linux", "windows", "android", "asteroid"] },
         "additionalProperties": { "type": "string" }
       }
     },
@@ -1191,6 +1191,11 @@
               "additionalProperties": false
             }
           },
+          "additionalProperties": false
+        },
+        "asteroid": {
+          "description": "AsteroidOS: headless Linux presenter today; Qt6/QML shell planned.",
+          "type": "object",
           "additionalProperties": false
         },
         "windows": {

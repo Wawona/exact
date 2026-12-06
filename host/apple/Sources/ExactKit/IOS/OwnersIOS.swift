@@ -1,5 +1,5 @@
 // @ref LLP 1123 D2 — session ownership and presentation crossings.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// Every node a press traversed, with the inertness rule from that side of
@@ -222,7 +222,7 @@ extension Presenter {
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// The view whose UIKit placement orders a top-layer box (LLP 1123 D2).
 package struct TopLayerBox {
     let view: UIView

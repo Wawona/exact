@@ -136,7 +136,7 @@ final class NativeEntry {
     var view: NativePlatformView?
     var props = "{}"
     var snapshotBit = false
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A native screen's controller, a child of its route's while it lives.
     var screen: UIViewController?
     /// The controller the host made for a view with none that lets it clear its safe area (LLP 1123
@@ -161,7 +161,7 @@ final class NativeEntry {
     var lent: [LentScroll] = []
     var intrinsicSize: CGSize?
     var hasIntrinsicReport = false
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     var worldLayout = NativeWorldLayout()
     #endif
     init(owner: NodeView) { self.owner = owner; self.id = owner.id }
@@ -687,7 +687,7 @@ final class NativeViews: NativeModuleHosting {
 
     /// Session teardown, after the views and the runtime: the module goes last.
     func destroyModule() {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         drainParked()
         #endif
         endScopes()
@@ -731,7 +731,7 @@ final class NativeViews: NativeModuleHosting {
         }
         entry.snapshotBit = caps["snapshot"] as? Bool == true && table.snapshot != nil
         let started = CFAbsoluteTimeGetCurrent()
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if reuse(entry, table: table, owner: owner) { return }
         #endif
         let nonce = NativeProcess.next
@@ -1148,7 +1148,7 @@ final class NativeViews: NativeModuleHosting {
         else { return dropped(nonce: nonce, kind: kind) }
         if kind == 9 { intrinsic(entry, data: data); return }
         guard kind < NativeViews.kinds.count else { return log("\(entry.name) #\(entry.id): refused event kind \(kind)") }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if kind == 7, entry.revealing { entry.revealing = false; entry.view?.alpha = 1 }
         #endif
         let name = NativeViews.kinds[Int(kind)], text = String(decoding: data, as: UTF8.self), id = entry.id
@@ -1224,7 +1224,7 @@ final class NativeViews: NativeModuleHosting {
 }
 
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension NativeViews {
     /// Parked instances per tag, and the rows one instance serves before it
     /// is destroyed (LLP 1068 §6, measured on the iPad, §0.3): an instance

@@ -2,7 +2,7 @@
 // Invert leaving a node's pixels alone (D18), a scroll container's edge
 // effect (D16, iOS 26), the iPad pointer's effect over a node (D17), and
 // a text's numerals rolling as they change (D15).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import ObjectiveC
 import UIKit
 

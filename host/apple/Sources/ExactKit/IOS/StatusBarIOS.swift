@@ -2,7 +2,7 @@
 // on any node; the declaration painted on top of what covers the bar wins.
 // `system-bars-hidden` resolves by the same rule, separately.
 // tvOS has no status bar.
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 import UIKit
 
 /// What the bar shows (D1, D4) and how a change reaches it, with the node

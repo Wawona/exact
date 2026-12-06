@@ -2,7 +2,7 @@
 // D4, LLP 1116.003): a header button's item in the navigation bar under
 // `--chrome platform`. The authored node stays hidden in the content, so
 // its own box is not where a person would touch.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 #if os(iOS)

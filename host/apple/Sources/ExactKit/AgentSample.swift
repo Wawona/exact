@@ -5,7 +5,7 @@
 import AVFoundation
 import CoreImage
 import QuartzCore
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 #else
 import AppKit

@@ -107,7 +107,7 @@ package final class ControlHost: NSObject {
             kept.tag = Int(node.id)
             controls[node.id] = kept
             kinds[node.id] = kind
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             presenter.menus.adoptNativeMenu(kept, of: node.id)
             #endif
             presenter.menus.kept.syncOwed = true
@@ -147,7 +147,7 @@ package final class ControlHost: NSObject {
             return controls[node.id] == nil && !node.subviews.contains { $0 is UIControl }
         }
         guard b.owner === node, b.superview === node, !b.isGlass, !b.isTracking, !b.isHighlighted else { return false }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return b.menuAtRest
         #else
         return true
@@ -156,7 +156,7 @@ package final class ControlHost: NSObject {
     /// `id`'s node parks: its button stays in it, out of every map, until the
     /// node's next id takes it back (`control(for:)`).
     func park(_ id: UInt32) {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         presenter.menus.parkNativeMenu(id)
         #endif
         controls.removeValue(forKey: id)
@@ -334,7 +334,7 @@ package final class ControlHost: NSObject {
                 let width = control is UISlider ? box.width : natural.width
                 #endif
                 var x = box.midX - width / 2
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 if control is UIDatePicker {
                     switch family.valueAlignment(owner) {
                     case .left: x = box.minX

@@ -10,7 +10,7 @@ import Foundation
 #if os(macOS)
 import AppKit
 typealias Pasteboard = NSPasteboard
-#elseif os(iOS)
+#elseif os(iOS) || os(visionOS)
 import UIKit
 typealias Pasteboard = UIPasteboard
 #else
@@ -32,7 +32,7 @@ extension NodeView {
     static func plainText(_ board: Pasteboard) -> String? {
         #if os(macOS)
         board.string(forType: .string)
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         board.string
         #else
         nil
@@ -128,7 +128,7 @@ extension Agent {
         }
         board.writeObjects(items)
         return body(board)
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         let board = UIPasteboard.withUniqueName()
         defer { UIPasteboard.remove(withName: board.name) }
         if !files.isEmpty { board.urls = files } else if let image { board.image = UIImage(data: image) }
