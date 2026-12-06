@@ -488,8 +488,7 @@ export function cargoBakeInputs(pkg, target, profile, env, app = null) {
   return messages => {
     const script = messages.find(m => m.reason === 'build-script-executed' && m.package_id === pkg.id);
     if (!script) return;
-    const stdout = resolve(script.out_dir, '../run/stdout');
-    const paths = cargoInputPaths(readFileSync(stdout, 'utf8'), dirname(pkg.manifest_path));
+    const paths = cargoInputPaths(readBuildScriptStdout(script.out_dir), dirname(pkg.manifest_path));
     const outDirs = [...new Set(messages.filter(m => m.reason === 'build-script-executed').map(m => m.out_dir))].sort();
     const record = {version:2, paths, outputs:outDirs, digest:watchedDigest(paths, [...outputs, ...outDirs]),
       inventory:app ? sourceInventory(app, [...outputs, ...outDirs]).sha256 : null, revision};
@@ -525,6 +524,15 @@ export function compilerPaths(text, workspace) {
 // hundreds of rules.
 // rustc records relative inputs against Cargo's workspace root, even when
 // EXACT_APP_DIR makes the invoking directory a nested app in that workspace.
+export const depWorkspaces = (workspace, sourcePath) => {
+  const roots = [workspace];
+  for (let at = dirname(resolve(sourcePath)); ; at = dirname(at)) {
+    if (existsSync(resolve(at, 'Cargo.toml'))) roots.push(at);
+    if (at === dirname(at)) break;
+  }
+  return [...new Set(roots)];
+};
+
 export function unitDepInfo(message, workspace, metadata) {
   const realPaths = new Map();
   // A path the file system will not resolve (unreadable, a link loop) is compared as written.
@@ -537,18 +545,39 @@ export function unitDepInfo(message, workspace, metadata) {
       && (!under(buildDir, real(file)) || targetDir.length > buildDir.length)
     ? resolve(metadata.build_directory, relative(targetDir, real(file))) : file;
   const source = resolve(message.target.src_path);
+  const holdsSource = text => depWorkspaces(workspace, source).some(root => holds(compilerPaths(text, root), source));
   // rustc leaves the single output path raw, but escapes dependency paths.
   // In a build directory copied from another checkout (Cargo still finds its
   // units fresh), each .d file names itself at the same place under the old root.
   let builtAt;
   const names = (dep, candidate) => {
+    for (const line of dep.split('\n').filter(line => line.includes(': '))) {
+      const output = line.slice(0, line.indexOf(': ')), written = resolve(workspace, output);
+      const besideStem = output.endsWith('.d')
+        ? resolve(dirname(written), basename(output, '.d')) : null;
+      const besideProducts = [];
+      if (besideStem) {
+        besideProducts.push(besideStem, `${besideStem}.exe`);
+        if (extname(candidate)) {
+          besideProducts.push(`${besideStem}${extname(candidate)}`);
+          besideProducts.push(resolve(dirname(besideStem), `lib${basename(besideStem)}${extname(candidate)}`));
+        }
+      }
+      if (holds([written], candidate) || holds(compilerPaths('unit: ' + output, workspace), candidate)
+        || besideProducts.some(product => holds([product], candidate))) {
+        return holdsSource(line);
+      }
+    }
     const output = dep.slice(0, dep.indexOf(': ')), written = resolve(workspace, output);
+    if (candidate.endsWith('.d') && holds([written], candidate)) {
+      return holdsSource(dep);
+    }
     if (!holds([written], candidate) && !holds(compilerPaths('unit: ' + output, workspace), candidate)) {
       const tail = metadata && under(buildDir, real(candidate)) && sep + relative(buildDir, real(candidate));
       if (tail && written.endsWith(tail)) builtAt ??= written.slice(0, -tail.length);
       return false;
     }
-    return holds(compilerPaths(dep, workspace), source);
+    return holdsSource(dep);
   };
   // Only Unix-style library archives/shared libs carry Cargo's `lib` prefix.
   const isCopiedArtifact = path => /\.(wasm|rlib|a|dylib|so|dll)$/.test(path) || (/\.lib$/.test(path) && !/\.dll\.lib$/.test(path));
@@ -556,11 +585,85 @@ export function unitDepInfo(message, workspace, metadata) {
     const name = executable ? basename(file).replace(/\.exe$/i, '') : basename(file, extname(file));
     return (executable || !/\.(rlib|rmeta|a|dylib|so)$/.test(file) ? name : name.replace(/^lib/, '')) + '.d';
   };
+  const depCandidates = file => {
+    const executable = file === message.executable;
+    const ext = extname(file);
+    // Cargo lifts some products beside the profile root (`libfoo.a` + `libfoo.d`). Unit dep-info under
+    // `deps/` keeps the hash stem (`libfoo-<hash>.a` + `foo-<hash>.d`). Try both spellings.
+    const candidates = [resolve(dirname(file), depName(file, executable))];
+    if (/\.(a|rlib|rmeta|dylib|so|wasm)$/i.test(file)) {
+      candidates.push(resolve(dirname(file), `${basename(file, ext)}.d`));
+    }
+    const stem = depName(file, executable).replace(/\.d$/i, '');
+    const parent = dirname(file);
+    const depsDir = basename(parent) === 'deps' ? parent : resolve(parent, 'deps');
+    if (existsSync(depsDir)) {
+      for (const name of readdirSync(depsDir)) {
+        if (name.startsWith(`${stem}-`) && name.endsWith('.d')) candidates.push(resolve(depsDir, name));
+      }
+    }
+    if (message.target.kind?.includes('custom-build')) {
+      const unitDir = dirname(file);
+      const buildStem = message.target.name.replaceAll('-', '_');
+      if (existsSync(unitDir)) {
+        for (const name of readdirSync(unitDir)) {
+          if (!name.endsWith('.d')) continue;
+          if (name === `${basename(file)}.d` || name.startsWith(`${buildStem}-`) || name.startsWith(`${buildStem}_`)) {
+            candidates.push(resolve(unitDir, name));
+          }
+        }
+      }
+    }
+    return candidates;
+  };
+  for (const file of message.filenames) {
+    if (buildScriptDir(file)) continue;
+    for (const candidate of depCandidates(file)) {
+      if (!existsSync(candidate)) continue;
+      const text = readFileSync(candidate, 'utf8');
+      const parent = dirname(file);
+      const depsRoot = basename(parent) === 'deps' ? parent : resolve(parent, 'deps');
+      let product = file;
+      if (under(depsRoot, candidate)) {
+        const depProduct = resolve(dirname(candidate), `lib${basename(candidate, '.d')}${extname(file)}`);
+        if (existsSync(depProduct)) product = depProduct;
+      }
+      const products = [product];
+      if (basename(parent) === 'out' && candidate.endsWith('.d')) {
+        const crateStem = basename(candidate, '.d');
+        const ext = extname(file);
+        for (const name of [`lib${crateStem}${ext}`, `${crateStem}${ext}`]) {
+          const alias = resolve(parent, name);
+          if (alias !== product) products.push(alias);
+        }
+      }
+      if (message.target.kind?.includes('custom-build')) {
+        const buildStem = message.target.name.replaceAll('-', '_');
+        const unitDir = dirname(file);
+        if (existsSync(unitDir)) {
+          for (const name of readdirSync(unitDir)) {
+            if ((name.startsWith(`${buildStem}_`) || name.startsWith(`${buildStem}-`)) && !name.endsWith('.d')) {
+              products.push(resolve(unitDir, name));
+            }
+          }
+        }
+      }
+      if (!products.some(p => names(text, p))) continue;
+      // Cargo uplift summaries beside a profile product list one or two sources and
+      // omit env-dep rows. rustc unit dep-info is broader, lives under build/.../out/, or names OUT_DIR.
+      let depCount = 0;
+      try { depCount = compilerPaths(text, workspace).length; } catch { depCount = 0; }
+      const upliftSummary = !message.target.kind?.includes('custom-build')
+        && basename(dirname(candidate)) !== 'out' && dirname(candidate) === parent;
+      if (upliftSummary && !under(depsRoot, candidate) && !text.includes('\n# env-dep:') && depCount <= 1) continue;
+      return candidate;
+    }
+  }
   for (const file of message.filenames) {
     if (!buildScriptDir(file) || basename(dirname(file)) !== 'out' || /\.dll\.lib$/.test(file)) continue;
     const executable = file === message.executable || message.target.kind?.includes('custom-build');
     const candidate = resolve(dirname(file), depName(file, executable));
-    if (existsSync(candidate) && names(readFileSync(candidate, 'utf8'), candidate)) return candidate;
+    if (existsSync(candidate) && names(readFileSync(candidate, 'utf8'), file)) return candidate;
   }
   const resolveMatch = (matches, targetName) => {
     if (matches.length === 1) return matches[0].candidate;
@@ -637,7 +740,27 @@ export function crateDir(file, manifests = new Map()) {
 /** The Cargo unit containing a file under its `out/`. */
 export const buildScriptDir = file => /^(.*[\\/]build[\\/][^\\/]+[\\/][0-9a-f]{16})[\\/]out[\\/]/.exec(file)?.[1] ?? null;
 
-export const buildScriptOutput = dir => resolve(dir, 'run/stdout');
+/** Cargo build-script stdout: `run/stdout` in the workspace target dir, or `output` under an app nested target. */
+export function buildScriptStdoutPaths(unitDir) {
+  return [resolve(unitDir, 'run/stdout'), resolve(unitDir, 'output')];
+}
+
+export const buildScriptOutput = dir => {
+  for (const path of buildScriptStdoutPaths(dir)) if (existsSync(path)) return path;
+  return buildScriptStdoutPaths(dir)[0];
+};
+
+const sleepSync = ms => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms)); };
+
+/** Cargo can emit build-script-executed before build-script stdout is visible on disk. */
+export function readBuildScriptStdout(outDir, { retries = 100, delayMs = 10 } = {}) {
+  const paths = buildScriptStdoutPaths(resolve(outDir, '..'));
+  for (let attempt = 0; attempt < retries; attempt++) {
+    for (const path of paths) if (existsSync(path)) return readFileSync(path, 'utf8');
+    if (attempt + 1 < retries) sleepSync(delayMs);
+  }
+  throw new Error(`build script stdout missing: ${paths.join(' or ')}`);
+}
 
 /** Manifests and locks are Cargo inputs even though rustc does not list them. */
 function manifestInputs(dirs) {

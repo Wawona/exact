@@ -352,9 +352,10 @@ function inputsOf({ depInfo, buildDirs, skip, recipe }) {
     for (const build of buildDirs) {
       const pkg = resolve(build, manifest.package.name);
       for (const hash of list(pkg).filter(name => /^[0-9a-f]{16}$/.test(name))) {
-        const unit = resolve(pkg, hash), dep = resolve(unit, 'out/build_script_build.d'), stdout = resolve(unit, 'run/stdout');
+        const unit = resolve(pkg, hash), dep = resolve(unit, 'out/build_script_build.d');
+        const stdout = [resolve(unit, 'run/stdout'), resolve(unit, 'output')].find(existsSync);
         // A script's run keeps its own files in `out/`; the compiled script's unit has no `run/`.
-        if (existsSync(stdout)) for (const path of cargoInputPaths(readFileSync(stdout, 'utf8'), crate)) take(path);
+        if (stdout) for (const path of cargoInputPaths(readFileSync(stdout, 'utf8'), crate)) take(path);
         else if (existsSync(dep)) for (const path of compilerPaths(readFileSync(dep, 'utf8'), ROOT)) take(path);
       }
     }
