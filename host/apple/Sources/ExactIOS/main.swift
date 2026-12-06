@@ -176,7 +176,6 @@ final class Controller: UIViewController {
     @available(iOS 26, *)
     override var prefersInterfaceOrientationLocked: Bool { exactView?.orientationLocked ?? false }
     #endif
-    #endif
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = launchColor
