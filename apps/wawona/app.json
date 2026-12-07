@@ -28,7 +28,7 @@
     },
     {
       "src": "assets/icon-tv.png",
-      "sizes": "1280x768",
+      "sizes": "1280x1280",
       "type": "image/png",
       "purpose": "any"
     }
