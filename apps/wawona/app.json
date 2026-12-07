@@ -5,8 +5,34 @@
   "id": "com.aspauldingcode.wawona.exact",
   "start_url": "/",
   "display": "standalone",
-  "theme_color": "#ffffff",
-  "background_color": "#ffffff",
+  "theme_color": "#1162a0",
+  "background_color": "#1162a0",
+  "icons": [
+    {
+      "src": "assets/icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icon-maskable.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "assets/icon-mono.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "monochrome"
+    },
+    {
+      "src": "assets/icon-tv.png",
+      "sizes": "1280x768",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
   "app": {
     "id": "com.aspauldingcode.wawona.exact",
     "name": "Wawona"
@@ -14,10 +40,12 @@
   "modules": ["wayland-present"],
   "host": {
     "ios": {
+      "icon": "art/Wawona.icon",
       "minimumOS": "17.0",
       "deviceFamily": ["iphone", "ipad"]
     },
     "macos": {
+      "icon": "art/Wawona.icon",
       "minimumOS": "14.0",
       "window": {
         "width": 1100,
@@ -36,6 +64,7 @@
       "painter": "cpu"
     },
     "web": {},
+    "linux": {},
     "asteroid": {}
   },
   "deploy": {
@@ -44,6 +73,7 @@
       "macos": "0",
       "ios": "0",
       "windows": "0",
+      "linux": "0",
       "asteroid": "0"
     }
   }
