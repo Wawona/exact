@@ -37,7 +37,7 @@
     "id": "com.aspauldingcode.wawona.exact",
     "name": "Wawona"
   },
-  "modules": ["wayland-present"],
+  "modules": [{"tag": "wayland-present", "hosts": ["ios", "tvos", "macos"]}],
   "host": {
     "ios": {
       "icon": "art/Wawona.icon",

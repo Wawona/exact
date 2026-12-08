@@ -19,6 +19,9 @@ shape Viewport
   height: number
   pointer: string
 
+shape Page
+  platform: string
+
 // Machines catalog row (wawona-data machineProfiles).
 shape Machine
   id: string
@@ -76,6 +79,7 @@ fn machineHasClientTab(mid: string, encs: string[]): bool = encs.filter(t => tab
 
 component Wawona
   resource viewport = exactViewport() as shape Viewport
+  resource page = exactPage() as shape Page
   // Machines store: rust wawona-data (Exact M3 / #67). Seed lives in profiles.rs.
   resource machines = machineProfiles() as shape Machine[] else empty()
   mutation profileSaved as shape ProfileAck refreshes machines then afterProfileSaved
@@ -144,6 +148,9 @@ component Wawona
   derive isWearable = viewport.width <= 400 and viewport.height <= 450 and viewport.height <= viewport.width * 1.2
   // tvOS / Android TV: pointer is none. Keep focus stack Settings, not desktop split.
   derive isWide = viewport.width >= 700 and viewport.pointer != "none" and not isWearable
+  // cloudkit_sync: Apple only. Desktop / LockScreen: macOS and Android only.
+  derive showCloudSync = page.platform == "ios" || page.platform == "macos" || page.platform == "tvos" || page.platform == "watchos"
+  derive showDesktop = page.platform == "macos" || page.platform == "android"
   derive title = machineId == "" ? "Machines" : machineId
   derive sectionTitle = sectionId == "display" ? "Display" : sectionId == "input" ? "Input" : sectionId == "graphics" ? "Graphics" : sectionId == "environment" ? "Env Vars" : sectionId == "icloudSync" ? "iCloud Sync" : sectionId == "desktop" ? "Desktop" : sectionId == "permissions" ? "Permissions" : sectionId == "bridge" ? "Bridge" : sectionId == "ssh" ? "SSH" : sectionId == "about" ? "About" : sectionId == "dependencies" ? "Dependencies" : "Settings"
   derive browsingMachines = activeClientTab == ""
@@ -193,10 +200,11 @@ component Wawona
     activeClientTab = ""
     nav = go(select(nav, "machines"), "/")
   action closeClientTab(enc: string)
-        clientTabEncs = clientTabEncs.filter(t => t != enc)
+    let next = clientTabEncs.filter(t => t != enc)
+    clientTabEncs = next
     if activeClientTab == enc
-      activeClientTab = match clientTabEncs.at(clientTabEncs.length - 1) { case some(v) => v, case none => "" }
-    if clientTabEncs.filter(t => tabMachineId(t) == tabMachineId(enc)).length == 0 and runningMachine == tabMachineId(enc)
+      activeClientTab = match next.at(next.length - 1) { case some(v) => v, case none => "" }
+    if next.filter(t => tabMachineId(t) == tabMachineId(enc)).length == 0 and runningMachine == tabMachineId(enc)
       runningMachine = ""
   action startMachine(id: string)
     openClientTab(id, "client", machineNameOf(machines, id))
@@ -208,9 +216,10 @@ component Wawona
       startMachine(id)
   action stopMachine(id: string)
     aimedMachine = id
-    clientTabEncs = clientTabEncs.filter(t => tabMachineId(t) != id)
+    let next = clientTabEncs.filter(t => tabMachineId(t) != id)
+    clientTabEncs = next
     if tabMachineId(activeClientTab) == id or activeClientTab == ""
-      activeClientTab = match clientTabEncs.at(clientTabEncs.length - 1) { case some(v) => v, case none => "" }
+      activeClientTab = match next.at(next.length - 1) { case some(v) => v, case none => "" }
     if runningMachine == id
       runningMachine = ""
     machinesNotice = `Stopped ${id}.`
@@ -378,10 +387,10 @@ component Wawona
                             image "symbol:settings"
                         else if browsingMachines
                           h1 "Machines" flex=1
-                          input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search"
-                          button press=openSettings aria-label="Settings" testId="toolbar-settings"
+                          input type="search" value=machineQuery input=searchMachines placeholder="Search" aria-label="Search machines" aria-keyshortcuts="Meta+f Control+f" title="Search machines" testId="machines-search" min-width=0
+                          button press=openSettings aria-label="Settings" testId="toolbar-settings" flex-shrink=0
                             image "symbol:settings"
-                          button press=openAdd testId="machine-add" aria-label="Pair remote"
+                          button press=openAdd testId="machine-add" aria-label="Pair remote" flex-shrink=0
                             image "symbol:add"
                             text "Add"
                         else
@@ -441,7 +450,10 @@ component Wawona
                     for enc in clientTabEncs key=enc
                       column role="tabpanel" id=`client-panel-${enc}` flex=1 min-height=0 display=(activeClientTab == enc ? "flex" : "none") flex-direction="column" testId=`wawona-client-panel-${tabMachineId(enc)}`
                         scroll flex=1 min-height=0 testId=`wawona-present-${tabMachineId(enc)}`
-                          wayland-present testId="wwn.compositor.surface" flex=1 min-height=240 width="100%" machine-id=tabMachineId(enc) client-key=tabClientKey(enc) aria-label="Compositor surface"
+                          if page.platform == "ios" || page.platform == "tvos" || page.platform == "macos"
+                            wayland-present testId="wwn.compositor.surface" flex=1 min-height=240 width="100%" machine-id=tabMachineId(enc) client-key=tabClientKey(enc) aria-label="Compositor surface"
+                          else
+                            text "Present is not available on this host" color="-exact-secondary-label" testId="wawona-present-unavailable"
                     // LLP 1021: right-click / long-press MachineCard → native menu chrome.
                     column id="machine-menu" popover="auto" role="menu" aria-label="Machine" testId="machine-menu" position="absolute"
                       if aimedRunning
@@ -496,7 +508,7 @@ component Wawona
                     if not isWearable
                       h1 "Settings" flex=1
                   scroll id=`content-${e.id}` flex=1 min-height=0 testId="wawona-settings"
-                    SettingsCatalogList(active="", open=openSection, wear=isWearable, native=false)
+                    SettingsCatalogList(active="", open=openSection, wear=isWearable, native=false, cloudSync=showCloudSync, desktop=showDesktop)
                 else if e.name == "section"
                   header testId="wawona-settings-section-header" display="flex" align-items="center" gap=8
                     if isWearable
@@ -513,7 +525,7 @@ component Wawona
                         text "Done"
                   if isWide
                     // Sole native Settings sidebar = catalog list (promoted). No painted column.
-                    SettingsCatalogList(active=sectionId, open=openSection, wear=false, native=true)
+                    SettingsCatalogList(active=sectionId, open=openSection, wear=false, native=true, cloudSync=showCloudSync, desktop=showDesktop)
                   scroll id=`content-${e.id}` flex=1 min-height=0 min-width=0 testId=`wawona-settings-${sectionId}`
                     list appearance="auto" listStyle="inset-grouped"
                         if sectionId == "display"
@@ -671,7 +683,10 @@ component Wawona
                     else
                       h1 title flex=1
                   scroll id=`content-${e.id}` flex=1 min-height=0 testId="wawona-present"
-                    wayland-present testId="wwn.compositor.surface" flex=1 min-height=240 width="100%" machine-id=machineId aria-label="Compositor surface"
+                    if page.platform == "ios" || page.platform == "tvos" || page.platform == "macos"
+                      wayland-present testId="wwn.compositor.surface" flex=1 min-height=240 width="100%" machine-id=machineId aria-label="Compositor surface"
+                    else
+                      text "Present is not available on this host" color="-exact-secondary-label" testId="wawona-present-unavailable"
                 else
                   text "Unknown route"
         // Gear-cover: one Machines tab only (no Machines|Settings tab strip). Hidden
@@ -690,6 +705,8 @@ component SettingsCatalogList
     open: action
     wear: bool
     native: bool
+    cloudSync: bool
+    desktop: bool
   view
     if native
       // Flat listRows for host sourceList / NavigationView promote. No section chrome.
@@ -706,12 +723,14 @@ component SettingsCatalogList
         button press=open("environment") testId="settings-section-environment" aria-selected=(active == "environment")
           text "Env Vars"
           image "symbol:forward-chevron" color="-exact-tertiary-label"
-        button press=open("icloudSync") testId="settings-section-icloudSync" aria-selected=(active == "icloudSync")
-          text "iCloud Sync"
-          image "symbol:forward-chevron" color="-exact-tertiary-label"
-        button press=open("desktop") testId="settings-section-desktop" aria-selected=(active == "desktop")
-          text "Desktop"
-          image "symbol:forward-chevron" color="-exact-tertiary-label"
+        if cloudSync
+          button press=open("icloudSync") testId="settings-section-icloudSync" aria-selected=(active == "icloudSync")
+            text "iCloud Sync"
+            image "symbol:forward-chevron" color="-exact-tertiary-label"
+        if desktop
+          button press=open("desktop") testId="settings-section-desktop" aria-selected=(active == "desktop")
+            text "Desktop"
+            image "symbol:forward-chevron" color="-exact-tertiary-label"
         button press=open("permissions") testId="settings-section-permissions" aria-selected=(active == "permissions")
           text "Permissions"
           image "symbol:forward-chevron" color="-exact-tertiary-label"
@@ -749,10 +768,12 @@ component SettingsCatalogList
             text "Graphics" color="-exact-label"
           button press=open("environment") testId="settings-section-environment" aria-selected=(active == "environment") padding="10px 16px" width="100%"
             text "Env Vars" color="-exact-label"
-          button press=open("icloudSync") testId="settings-section-icloudSync" aria-selected=(active == "icloudSync") padding="10px 16px" width="100%"
-            text "iCloud Sync" color="-exact-label"
-          button press=open("desktop") testId="settings-section-desktop" aria-selected=(active == "desktop") padding="10px 16px" width="100%"
-            text "Desktop" color="-exact-label"
+          if cloudSync
+            button press=open("icloudSync") testId="settings-section-icloudSync" aria-selected=(active == "icloudSync") padding="10px 16px" width="100%"
+              text "iCloud Sync" color="-exact-label"
+          if desktop
+            button press=open("desktop") testId="settings-section-desktop" aria-selected=(active == "desktop") padding="10px 16px" width="100%"
+              text "Desktop" color="-exact-label"
           button press=open("permissions") testId="settings-section-permissions" aria-selected=(active == "permissions") padding="10px 16px" width="100%"
             text "Permissions" color="-exact-label"
           button press=open("bridge") testId="settings-section-bridge" aria-selected=(active == "bridge") padding="10px 16px" width="100%"
