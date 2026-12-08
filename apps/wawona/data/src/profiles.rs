@@ -41,9 +41,22 @@ impl ChromeMachine {
     }
 }
 
-/// Default catalog rows (paired remotes for host-Wayland; not VM/container kinds).
+/// Default catalog rows (paired remotes for host-Wayland).
 pub(crate) fn seed() -> Vec<ChromeMachine> {
     vec![
+        ChromeMachine {
+            id: "apple-container".into(),
+            name: "Apple Container".into(),
+            subtitle: "Apple Container · bridge".into(),
+            kind: "REMOTE".into(),
+            scope: "CONTAINER".into(),
+            summary: "Linux Wayland apps in Apple Container. Guest agent publishes the bridge socket; host presents toplevels.".into(),
+            icon: "symbol:shippingbox".into(),
+            thumbnail: "assets/thumbs/vm.png".into(),
+            running: false,
+            pinned: true,
+            tag: "Local".into(),
+        },
         ChromeMachine {
             id: "desk".into(),
             name: "Desktop Linux".into(),
@@ -73,7 +86,7 @@ pub(crate) fn seed() -> Vec<ChromeMachine> {
         ChromeMachine {
             id: "lab".into(),
             name: "Lab box".into(),
-            subtitle: "ssh · waypipe advanced".into(),
+            subtitle: "ssh · bridge advanced".into(),
             kind: "REMOTE".into(),
             scope: "SSH".into(),
             summary: "Advanced: SSH reachability then bridge tunnel. Power users only.".into(),

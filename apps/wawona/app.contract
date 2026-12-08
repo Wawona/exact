@@ -65,9 +65,9 @@ fn profileField(rows: Machine[], id: string, field: string): string = match firs
   case none => ""
 }
 
-fn profileScopeForConnect(method: string): string = method == "helper" ? "HELPER" : method == "bridge" ? "BRIDGE" : method == "ssh" ? "SSH" : "REMOTE"
+fn profileScopeForConnect(method: string): string = method == "helper" ? "HELPER" : method == "bridge" ? "BRIDGE" : method == "container" ? "CONTAINER" : method == "ssh" ? "SSH" : "REMOTE"
 
-fn profileSubtitleForConnect(method: string): string = method == "helper" ? "pairing helper · bridge" : method == "bridge" ? "wawona-bridge · socket" : method == "ssh" ? "ssh · waypipe advanced" : "remote"
+fn profileSubtitleForConnect(method: string): string = method == "helper" ? "pairing helper · bridge" : method == "bridge" ? "wawona-bridge · socket" : method == "container" ? "Apple Container · bridge" : method == "ssh" ? "ssh · bridge advanced" : "remote"
 
 fn slugFromName(name: string): string = name.trim().toLowerCase().replaceAll(" ", "-")
 
@@ -230,7 +230,7 @@ component Wawona
     draftSummary = profileField(machines, id, "summary")
     draftTag = profileField(machines, id, "tag")
     let scope = profileField(machines, id, "scope")
-    draftConnect = scope == "HELPER" ? "helper" : scope == "BRIDGE" ? "bridge" : scope == "SSH" ? "ssh" : "helper"
+    draftConnect = scope == "HELPER" ? "helper" : scope == "BRIDGE" ? "bridge" : scope == "CONTAINER" ? "container" : scope == "SSH" ? "ssh" : "helper"
     nav = open(nav, path("machine", id))
   action deleteMachine(id: string)
     aimedMachine = id
@@ -414,6 +414,17 @@ component Wawona
                               text machinesNotice color="-exact-secondary-label"
                           if queryNorm != "" and shownMachines.length == 0
                             text color="-exact-secondary-label" testId="machines-empty-search" "No match."
+                          if shownMachines.length == 0 and queryNorm == ""
+                            section
+                              header
+                                text "Get started"
+                              row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="machines-empty"
+                                column flex=1 min-width=0 gap=4
+                                  text "No paired remotes" color="-exact-label"
+                                  text "Pair Apple Container or a Linux desktop to stream Wayland apps." color="-exact-secondary-label"
+                              button press=openAdd testId="machines-empty-add" aria-label="Pair remote"
+                                image "symbol:add"
+                                text "Pair remote"
                           for m in shownMachines key=m.id
                             MachineSidebarRow(id=m.id, name=m.name, subtitle=m.subtitle, icon=m.icon, running=machineHasClientTab(m.id, clientTabEncs), query=queryNorm, parts=highlightPartsOf(m.id, nameHighlights), open=openMachine, aim=aimMachine)
                       else
@@ -440,9 +451,12 @@ component Wawona
                               if queryNorm != "" and shownMachines.length == 0
                                 text color="-exact-secondary-label" testId="machines-empty-search" "No match."
                               if shownMachines.length == 0 and queryNorm == ""
-                                column gap=8 padding=24 align-items="center" testId="machines-empty"
+                                column gap=12 padding=24 align-items="center" testId="machines-empty"
                                   text font="-exact-title3" "No paired remotes"
-                                  text font="-exact-footnote" color="-exact-secondary-label" text-align="center" "Pair a Linux computer with the header Add button."
+                                  text font="-exact-footnote" color="-exact-secondary-label" text-align="center" "Pair Apple Container or a Linux desktop. Wayland apps stream over Wawona bridge."
+                                  button press=openAdd testId="machines-empty-add" aria-label="Pair remote"
+                                    image "symbol:add"
+                                    text "Pair remote"
                               else
                                 column display="grid" grid-template-columns="repeat(auto-fill, minmax(min(100%, 18rem), 1fr))" gap=14 testId="wawona-machines-grid" role="grid"
                                   for m in shownMachines key=m.id
@@ -453,7 +467,9 @@ component Wawona
                           if page.platform == "ios" || page.platform == "tvos" || page.platform == "macos"
                             wayland-present testId="wwn.compositor.surface" flex=1 min-height=240 width="100%" machine-id=tabMachineId(enc) client-key=tabClientKey(enc) aria-label="Compositor surface"
                           else
-                            text "Present is not available on this host" color="-exact-secondary-label" testId="wawona-present-unavailable"
+                            column gap=8 padding=24 align-items="center" testId="wawona-present-unavailable"
+                              text font="-exact-title3" "Present needs a native host"
+                              text font="-exact-footnote" color="-exact-secondary-label" text-align="center" "Web chrome is ready. Start guest Wayland apps in Apple Container, then open the macOS tip for compositor Present (`cargo xtask ui macos --live`)."
                     // LLP 1021: right-click / long-press MachineCard → native menu chrome.
                     column id="machine-menu" popover="auto" role="menu" aria-label="Machine" testId="machine-menu" position="absolute"
                       if aimedRunning
@@ -686,7 +702,9 @@ component Wawona
                     if page.platform == "ios" || page.platform == "tvos" || page.platform == "macos"
                       wayland-present testId="wwn.compositor.surface" flex=1 min-height=240 width="100%" machine-id=machineId aria-label="Compositor surface"
                     else
-                      text "Present is not available on this host" color="-exact-secondary-label" testId="wawona-present-unavailable"
+                      column gap=8 padding=24 align-items="center" testId="wawona-present-unavailable"
+                        text font="-exact-title3" "Present needs a native host"
+                        text font="-exact-footnote" color="-exact-secondary-label" text-align="center" "Use the macOS tip for compositor Present while this web chrome drives Machines and Settings."
                 else
                   text "Unknown route"
         // Gear-cover: one Machines tab only (no Machines|Settings tab strip). Hidden
@@ -814,44 +832,51 @@ component MachineConnectForm
           header
             text "Remote"
           row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-name"
-            text "Name" flex=1 min-width=0 color="-exact-label"
-            input type="text" value=name change=setName placeholder="Home Linux" aria-label="Remote name" testId="input-pair-name" flex-shrink=0
+            text "Name" flex-shrink=0 white-space="nowrap" color="-exact-label"
+            input type="text" value=name change=setName placeholder="Home Linux" aria-label="Remote name" testId="input-pair-name" flex=1 min-width=0
           row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-tag"
-            text "Tag" flex=1 min-width=0 color="-exact-label"
-            input type="text" value=tag change=setTag placeholder="Optional" aria-label="Tag" testId="input-pair-tag" flex-shrink=0
+            text "Tag" flex-shrink=0 white-space="nowrap" color="-exact-label"
+            input type="text" value=tag change=setTag placeholder="Optional" aria-label="Tag" testId="input-pair-tag" flex=1 min-width=0
           footer
             text hint color="-exact-secondary-label"
         section
           header
             text "Connect"
           row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-method"
-            text "Method" flex=1 min-width=0 color="-exact-label"
-            select value=connect change=setConnect aria-label="Connect method" testId="select-pair-method" flex-shrink=0
+            text "Method" flex-shrink=0 white-space="nowrap" color="-exact-label"
+            select value=connect change=setConnect aria-label="Connect method" testId="select-pair-method" flex=1 min-width=0
               option value="helper" "Pairing helper (recommended)"
+              option value="container" "Apple Container"
               option value="bridge" "Bridge socket"
               option value="ssh" "SSH (advanced)"
-          if connect == "bridge"
-            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-bridge-sock"
-              text "Socket" flex=1 min-width=0 color="-exact-label"
-              input type="text" value=bridgeSock change=setBridgeSock aria-label="Bridge control socket" testId="input-pair-bridge-sock" flex-shrink=0
-          if connect == "ssh"
-            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-ssh-host"
-              text "Host" flex=1 min-width=0 color="-exact-label"
-              input type="text" value=host change=setHost aria-label="SSH host" testId="input-pair-ssh-host" flex-shrink=0
-            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-ssh-user"
-              text "User" flex=1 min-width=0 color="-exact-label"
-              input type="text" value=user change=setUser aria-label="SSH user" testId="input-pair-ssh-user" flex-shrink=0
-            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-ssh-port"
-              text "Port" flex=1 min-width=0 color="-exact-label"
-              input type="text" value=port change=setPort aria-label="SSH port" testId="input-pair-ssh-port" flex-shrink=0
           footer
-            text "Wawona bridge carries Wayland guests. Pairing helper is the easy path on a trusted Linux desktop."
+            text connect == "container" ? "Apple Container runs Linux Wayland apps. Guest agent publishes the bridge socket; macOS tip presents toplevels." : "Wawona bridge carries Wayland guests. Prefer Apple Container on this Mac, or the pairing helper on a trusted Linux desktop."
+        if connect == "bridge" or connect == "container"
+          section
+            header
+              text "Bridge"
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-bridge-sock"
+              text "Socket" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              input type="text" value=bridgeSock change=setBridgeSock aria-label="Bridge control socket" testId="input-pair-bridge-sock" flex=1 min-width=0
+        if connect == "ssh"
+          section
+            header
+              text "SSH"
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-ssh-host"
+              text "Host" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              input type="text" value=host change=setHost aria-label="SSH host" testId="input-pair-ssh-host" flex=1 min-width=0
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-ssh-user"
+              text "User" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              input type="text" value=user change=setUser aria-label="SSH user" testId="input-pair-ssh-user" flex=1 min-width=0
+            row box-sizing="border-box" align-items="center" min-height=44 padding="10px 16px" gap=12 testId="pair-ssh-port"
+              text "Port" flex-shrink=0 white-space="nowrap" color="-exact-label"
+              input type="text" value=port change=setPort aria-label="SSH port" testId="input-pair-ssh-port" flex=1 min-width=0
         section
           header
             text "Notes"
           row box-sizing="border-box" align-items="flex-start" min-height=88 padding="10px 16px" gap=12 testId="pair-summary"
-            text "Summary" flex=1 min-width=0 color="-exact-label"
-            input type="text" value=summary change=setSummary placeholder="Optional description" aria-label="Summary" testId="input-pair-summary" flex-shrink=0
+            text "Summary" flex-shrink=0 white-space="nowrap" color="-exact-label"
+            input type="text" value=summary change=setSummary placeholder="Optional description" aria-label="Summary" testId="input-pair-summary" flex=1 min-width=0
 
 // One Settings switch row: title | platform switch (docs/settings.md row layout).
 component PrefSwitch

@@ -46,7 +46,7 @@
     },
     "macos": {
       "icon": "art/Wawona.icon",
-      "minimumOS": "14.0",
+      "minimumOS": "26.0",
       "window": {
         "width": 1100,
         "height": 760,
