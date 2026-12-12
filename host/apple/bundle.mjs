@@ -7,7 +7,7 @@ import { packageNotificationService, packageShareExtension, notificationServiceE
 import { createHash } from 'node:crypto';
 import { signingIdentityKind, spawnSync } from './toolchain.mjs';
 import { repackBase } from './native-extras.mjs';
-import { resolve, basename, dirname } from 'node:path';
+import { resolve, basename, dirname, delimiter } from 'node:path';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { verifyBakeFiles } from '../../scripts/app.mjs';
 import { unclaimedNote } from '../../scripts/links.mjs';
@@ -22,6 +22,7 @@ import { stripForDistribution, stripProductionExecutable } from './link.mjs';
 import { assertLibraryNames, placeLibrary } from '../../scripts/package-libraries.mjs';
 import { embedWatch, watchProfiles, watchSyncKeys, watchSyncSelected } from './watch.mjs';
 import { fileURLToPath } from 'node:url';
+import { closeMacClosure } from './close-closure.mjs';
 // The App Intents module the bundle places, built before the executable links it (LLP 1133.023 D8).
 export { buildIntents, shortcutKeys, searchKeys } from './intents.mjs';
 import { offeredControls } from './controls.mjs';
@@ -109,8 +110,10 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
     writeFileSync(resolve(binDir, `${paths.executable}-Info.plist`), macInfoPlist(app, { development, distributed: distribution, reach: appleReach, icon: { ...widgetKeys, ...rosterKeys, ...assetKeys, ...stamp } }));
     // Xcode's strip can leave Rust dylibs with a LINKEDIT string pool dyld refuses (build.mjs).
     // The listener is the Mac-only loose arm, with no iOS framework.
+    const closureRoots = (process.env.EXACT_DYLIB_ROOTS || '').split(delimiter).filter(Boolean);
+    const closed = closeMacClosure(binDir, { roots: closureRoots, identity: sha1 ?? '-' });
     const unstripped = [svgLoadName, canvasGpuLoadName, ...looseArms.filter(([, , , framework]) => framework === null).map(([, , name]) => name)];
-    for (const file of new Set([...loaded, ...(hasWeb ? [webLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load)])) {
+    for (const file of new Set([...loaded, ...closed, ...(hasWeb ? [webLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load)])) {
       stripProductionExecutable(resolve(binDir, file), { production, dsym: resolve(symbols, `${file}.dSYM`), strip: !unstripped.includes(file) });
       sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', resolve(binDir, file)]);
     }
