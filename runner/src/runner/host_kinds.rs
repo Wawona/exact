@@ -65,7 +65,87 @@ impl HistorySwipe {
     }
 }
 
+/// A scroll drag's release (Charlie, 2026-11-10;
+/// `issues/20261021-scroll-drag-events-and-hit-slop.md`), as UIKit's
+/// `scrollViewWillEndDragging(_:withVelocity:targetContentOffset:)` gives it:
+/// the scroller's velocity in CSS pixels (UIKit's points) per millisecond,
+/// positive the way `scrollLeft` and `scrollTop` grow, and where its
+/// momentum will come to rest, where the host knows that before it does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollDrag {
+    /// Horizontal velocity, CSS px/ms, positive as `scrollLeft` grows.
+    pub velocity_x: f64,
+    /// Vertical velocity, CSS px/ms, positive as `scrollTop` grows.
+    pub velocity_y: f64,
+    /// The `scrollLeft` and `scrollTop` the scroll will come to rest at
+    /// (UIKit's `targetContentOffset`); `None` where the host cannot say.
+    pub target: Option<(f64, f64)>,
+}
+
+impl ScrollDrag {
+    /// ABI kind 63's payload: `velocityX,velocityY`, then
+    /// `,targetLeft,targetTop` where the host knows them; all finite.
+    fn parse(payload: &str) -> Option<Self> {
+        let numbers = payload
+            .split(',')
+            .map(|n| exact_num::parse_f64(n).ok().filter(|n| n.is_finite()))
+            .collect::<Option<Vec<f64>>>()?;
+        let target = match numbers[..] {
+            [_, _] => None,
+            [_, _, left, top] => Some((left, top)),
+            _ => return None,
+        };
+        Some(Self {
+            velocity_x: numbers[0],
+            velocity_y: numbers[1],
+            target,
+        })
+    }
+
+    /// The `ScrollDragEvent` record, its fields in the compiler's order.
+    pub(super) fn value(&self) -> Value {
+        let at = |n: Option<f64>| n.map_or(Value::NONE, |n| Value::some(Value::Number(n)));
+        Value::record(vec![
+            Value::Number(self.velocity_x),
+            Value::Number(self.velocity_y),
+            at(self.target.map(|t| t.0)),
+            at(self.target.map(|t| t.1)),
+        ])
+    }
+}
+
 impl Event {
+    /// Decode the scroll event: `left,top,scrollWidth,scrollHeight,
+    /// clientWidth,clientHeight`, finite CSS pixels, the extents not negative,
+    /// then a zoomable container's zoom, above 0; a scroller that does not
+    /// zoom leaves it out.
+    pub fn scroll_payload(payload: &str) -> Option<Self> {
+        let (payload, zoom) = match payload.matches(',').count() {
+            6 => {
+                let (rest, zoom) = payload.rsplit_once(',')?;
+                (rest, exact_num::parse_f64(zoom).ok()?)
+            }
+            _ => (payload, 1.0),
+        };
+        let [left, top, width, height, client_width, client_height] =
+            super::event::tuple::<6>(payload)?;
+        ([left, top].iter().all(|v| v.is_finite())
+            && [width, height, client_width, client_height]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+            && zoom.is_finite()
+            && zoom > 0.0)
+            .then_some(Self::Scroll(super::ScrollEvent {
+                left,
+                top,
+                width,
+                height,
+                client_width,
+                client_height,
+                zoom,
+            }))
+    }
+
     /// Decode ABI kind 6 (`key`), 43 (`keyup`) or 44 (`keycapture`),
     /// 10 (contextmenu, its point when it has one), 13
     /// (scroll), 19 (media), 20 (pan), 21 (select), 28 (panrelease, LLP
@@ -78,8 +158,10 @@ impl Event {
     /// input, change, select and replacement input), 45 (intersect,
     /// `0|1,ratio`), 46 and 47 (focusin, focusout), 50 (toggle, oldState,newState)
     /// 51 (scrollend, none), 52 (field selectionchange), 53/54
-    /// (beforeinput/input metadata), or 60 (historyswipe) from its UTF-8
-    /// payload.
+    /// (beforeinput/input metadata), 60 (historyswipe), 61 (swipeleft,
+    /// none), 62 and 63 (a scroll drag's start, none, and its release,
+    /// `ScrollDrag`), or 66 (swipe, none; 64 is the Apple host's look
+    /// states, which reach no runner event) from its UTF-8 payload.
     pub fn of_host_kind(kind: u32, payload: &str) -> Result<Event, &'static str> {
         match kind {
             // A key's down (6), up (43) or capture (44, #140): the chord, then its code,
@@ -101,7 +183,7 @@ impl Event {
             21 => Event::selection_payload(payload).ok_or("invalid Markdown selection"),
             28 => Event::pan_release_payload(payload).ok_or("invalid pan release velocity"),
             // LLP 1056 §3 stage 3: the pointer's record.
-            29..=31 => Event::pointer_payload(kind, payload).ok_or("invalid pointer event"),
+            29..=31 | 65 => Event::pointer_payload(kind, payload).ok_or("invalid pointer event"),
             // The clipboard's copy, cut and paste, with its plain text.
             32..=34 => Event::clipboard_payload(kind, payload).ok_or("invalid clipboard event"),
             // The reader's selection inside a `text`: its offsets, then its text.
@@ -114,20 +196,57 @@ impl Event {
             60 => HistorySwipe::parse(payload)
                 .map(Event::Historyswipe)
                 .ok_or("invalid history swipe"),
+            // Charlie, 2026-11-10: the mirror of `swiperight` (12), and a
+            // scroll drag's start and release.
+            61 => Ok(Event::Swipeleft),
+            62 => Ok(Event::Scrolldragstart),
+            63 => ScrollDrag::parse(payload)
+                .map(Event::Scrolldragend)
+                .ok_or("invalid scroll drag"),
+            // The platform's discrete swipe (LLP 1057.001 §8.2).
+            66 => Ok(Event::Swipe),
+            67 | 68 => {
+                let [s, x, y] = super::event::tuple(payload).ok_or("invalid pinch")?;
+                let event = if kind == 67 {
+                    Event::Pinch(s, x, y)
+                } else {
+                    Event::PinchRelease(s, x, y)
+                };
+                event.invalid_payload().map_or(Ok(event), Err)
+            }
             37 => super::WheelEvent::parse(payload)
                 .map(Event::Wheel)
                 .ok_or("invalid wheel event"),
             38 => super::DropEvent::parse(payload)
                 .map(Event::Drop)
                 .ok_or("invalid drop event"),
-            // A file drag's enter (55) and leave (56): the point line alone.
-            55 | 56 => super::DropEvent::parse_point(payload)
+            // A destination's dragenter (55) and dragleave (56): point line + types JSON (LLP 1094.002 D7).
+            55 | 56 => super::DropEvent::parse_hover(payload)
                 .map(if kind == 55 {
                     Event::Dragenter
                 } else {
                     Event::Dragleave
                 })
                 .ok_or("invalid drag event"),
+            // @ref LLP 1094.000 D16 — a source's `dragstart` (69), the point
+            // line alone, and its `dragend` (70), the point line and the outcome.
+            69 => super::DropEvent::parse_point(payload)
+                .map(Event::Dragstart)
+                .ok_or("invalid dragstart event"),
+            70 => super::DropEvent::parse_end(payload)
+                .map(Event::Dragend)
+                .ok_or("invalid dragend event"),
+            // @ref LLP 1094.000 D18, LLP 1094.002 D7 — a drag's `dragover` (71):
+            // point line, host's answer, and types JSON.
+            71 => super::DropEvent::parse_over(payload)
+                .map(Event::Dragover)
+                .ok_or("invalid dragover event"),
+            // @ref LLP 1039 D11 — the keyboard's resting overlap in logical points (73).
+            73 => exact_num::parse_f64(payload)
+                .ok()
+                .filter(|h| h.is_finite() && *h >= 0.0)
+                .map(Event::KeyboardGeometryChange)
+                .ok_or("invalid keyboard geometry event"),
             57 => Event::paste_files_payload(payload).ok_or("invalid clipboard event"),
             // @ref LLP 1020.002 D2, D5 — an iframe's guest: its event, then the record.
             58 => super::event::frame_navigation::FrameNavigation::parse(payload)
@@ -242,6 +361,11 @@ impl Event {
         {
             return None;
         }
+        // A `play` or `pause` carries nothing, or `remote` for a remote
+        // command's (`event.rs`).
+        if matches!(kind, EventKind::Play | EventKind::Pause) && !matches!(value, "" | "remote") {
+            return None;
+        }
         if matches!(kind, EventKind::Timeupdate | EventKind::Durationchange)
             && !exact_num::parse_f64(value).ok()?.is_finite()
         {
@@ -331,7 +455,9 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, HistorySwipe};
+    use super::{Event, HistorySwipe, ScrollDrag};
+    use crate::runner::DropEffect;
+    use exact_plan::Value;
 
     #[test]
     fn selection_rectangles_preserve_geometry_and_verbatim_text() {
@@ -401,17 +527,88 @@ mod tests {
             );
         }
         assert!(matches!(
-            Event::of_host_kind(55, "3,4,Shift"),
-            Ok(Event::Dragenter(d)) if d.offset_y == 4.0 && d.held.shift && d.files.is_empty()
+            Event::of_host_kind(55, "3,4,13,14,Shift\n[\"files\"]"),
+            Ok(Event::Dragenter(d)) if d.offset_y == 4.0 && d.client_y == 14.0 && d.held.shift && d.files.is_empty() && d.types == ["files"]
         ));
         assert!(matches!(
-            Event::of_host_kind(56, "0,0"),
+            Event::of_host_kind(56, "0,0,0,0\n[]"),
             Ok(Event::Dragleave(_))
         ));
         assert!(matches!(
-            Event::of_host_kind(56, "0,0\ndoc:/1/a"),
+            Event::of_host_kind(56, "0,0,0,0\ndoc:/1/a"),
             Err("invalid drag event")
         ));
+        // LLP 1094.000 D16: a source's start, the point alone, and its end with what the drag did
+        let start = Event::of_host_kind(69, "10,20,110,120,Shift+");
+        assert!(matches!(&start, Ok(Event::Dragstart(d))
+            if d.offset_x == 10.0 && d.held.shift && d.drop_effect == DropEffect::None));
+        assert_eq!(
+            start.ok().and_then(|e| e.record()),
+            Some(Value::record(vec![
+                Value::Number(10.0),
+                Value::Number(20.0),
+                Value::list(Vec::new()),
+                Value::str(""),
+                Value::str(""),
+                Value::str("none"),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Number(110.0),
+                Value::Number(120.0),
+                Value::list(Vec::new()),
+                Value::list(Vec::new()),
+            ]))
+        );
+        // The record's sixth field is its `dropEffect`
+        let effect = |kind, payload| match Event::of_host_kind(kind, payload)
+            .ok()
+            .and_then(|e| e.record())
+        {
+            Some(Value::Record(fields)) => fields.get(5).cloned(),
+            _ => None,
+        };
+        assert_eq!(effect(70, "10,20,1,2,\ncopy"), Some(Value::str("copy")));
+        assert_eq!(effect(70, "10,20,1,2\nnone"), Some(Value::str("none")));
+        assert_eq!(
+            effect(38, "1,2,3,4\n[[],\"a\",\"\",[\"text/plain\"],[]]"),
+            Some(Value::str("copy")),
+            "a drop takes a copy"
+        );
+        for bad in [
+            "10,20,1,2",
+            "10,20,1,2\nmove",
+            "10,20,1,2\ncopy\nx",
+            "10,20,1,2\ncopy\n[]",
+            "10,20\ncopy",
+        ] {
+            assert_eq!(
+                Event::of_host_kind(70, bad).err(),
+                Some("invalid dragend event"),
+                "{bad:?}"
+            );
+        }
+        // LLP 1094.000 D18, LLP 1094.002 D7: a drag's `dragover`, the point line, host's answer, and types JSON
+        assert!(matches!(
+            Event::of_host_kind(71, "3,4,30,40,Shift\ncopy\n[\"files\"]"),
+            Ok(Event::Dragover(d)) if d.offset_x == 3.0 && d.client_y == 40.0 && d.held.shift && d.files.is_empty()
+                && d.drop_effect == DropEffect::Copy && d.types == ["files"]
+        ));
+        assert_eq!(effect(71, "3,4,30,40\nnone\n[]"), Some(Value::str("none")));
+        for bad in [
+            "3,4,30,40",
+            "3,4\ncopy\n[]",
+            "3,4,30,40\ncopy",
+            "3,4,30,40\nlink\n[]",
+            "3,4,30,40\ncopy\n[]\nextra",
+        ] {
+            assert_eq!(
+                Event::of_host_kind(71, bad).err(),
+                Some("invalid dragover event"),
+                "{bad:?}"
+            );
+        }
         assert!(matches!(
             Event::of_host_kind(35, "3,9,0,a, b\nc"),
             Ok(Event::SelectionChange { text, start: 3.0, end: 9.0, rects }) if text == "a, b\nc" && rects.is_empty()
@@ -463,6 +660,32 @@ mod tests {
             assert_eq!(
                 Event::of_host_kind(60, bad).err(),
                 Some("invalid history swipe"),
+                "{bad}"
+            );
+        }
+        assert_eq!(Event::of_host_kind(61, ""), Ok(Event::Swipeleft));
+        assert_eq!(Event::of_host_kind(66, ""), Ok(Event::Swipe));
+        assert_eq!(Event::of_host_kind(62, ""), Ok(Event::Scrolldragstart));
+        assert_eq!(
+            Event::of_host_kind(63, "0.5,-2.25"),
+            Ok(Event::Scrolldragend(ScrollDrag {
+                velocity_x: 0.5,
+                velocity_y: -2.25,
+                target: None,
+            }))
+        );
+        assert_eq!(
+            Event::of_host_kind(63, "0,1.5,0,840"),
+            Ok(Event::Scrolldragend(ScrollDrag {
+                velocity_x: 0.0,
+                velocity_y: 1.5,
+                target: Some((0.0, 840.0)),
+            }))
+        );
+        for bad in ["", "1", "1,2,3", "1,2,3,4,5", "NaN,0", "0,inf", "1,x"] {
+            assert_eq!(
+                Event::of_host_kind(63, bad).err(),
+                Some("invalid scroll drag"),
                 "{bad}"
             );
         }

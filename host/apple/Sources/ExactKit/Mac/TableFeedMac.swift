@@ -36,7 +36,7 @@ import AppKit
 private final class TableSeparatorRowView: NSTableRowView {
     var separates = true { didSet { if separates != oldValue { needsDisplay = true } } }
     weak var appearanceSource: NodeView? { didSet { if appearanceSource !== oldValue { needsDisplay = true } } }
-    override func drawSelection(in dirtyRect: NSRect) {
+    package override func drawSelection(in dirtyRect: NSRect) {
         guard (view(atColumn: 0) as? TableRowCell)?.paintsSelection != false else { return }
         super.drawSelection(in: dirtyRect)
     }
@@ -58,7 +58,8 @@ private final class TableSeparatorRowView: NSTableRowView {
 final class TableRowCell: NSTableCellView {
     private(set) weak var feed: TableFeed?
     private(set) weak var row: NodeView?
-    /// Where layout has the row, in the list's document.
+    private(set) weak var sectionParent: NodeView?
+    /// The row's frame in its authored parent, which can be a section or its card.
     private(set) var kernel = NSRect.zero
     /// The row, or something in it, moved since its text's start was read.
     var textMoved = true
@@ -72,6 +73,38 @@ final class TableRowCell: NSTableCellView {
         return !node.authorsPress || !node.pressed
     }
     private var paintedSelection = true
+    /// The spring-loading highlight AppKit asks for on this row (`SpringLoadMac.swift`, LLP 1094.002 D5)
+    package var springLoadingHighlight: NSSpringLoadingHighlight = .none {
+        didSet {
+            guard springLoadingHighlight != oldValue else { return }
+            updateSpringLoadingHighlight()
+        }
+    }
+    private var springHighlightLayer: CALayer?
+    private func updateSpringLoadingHighlight() {
+        switch springLoadingHighlight {
+        case .none:
+            springHighlightLayer?.removeFromSuperlayer()
+            springHighlightLayer = nil
+        case .standard, .emphasized:
+            wantsLayer = true
+            guard let layer else { return }
+            let highlight = springHighlightLayer ?? {
+                let h = CALayer()
+                h.cornerRadius = 6
+                layer.insertSublayer(h, at: 0)
+                springHighlightLayer = h
+                return h
+            }()
+            highlight.frame = bounds
+            let alpha: CGFloat = springLoadingHighlight == .emphasized ? 0.24 : 0.12
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                highlight.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(alpha).cgColor
+            }
+        @unknown default:
+            break
+        }
+    }
     func syncSelectionPaint() {
         let paints = paintsSelection
         guard paints != paintedSelection else { return }
@@ -99,18 +132,26 @@ final class TableRowCell: NSTableCellView {
     /// Take `node` in. It is placed when the cell is in its row's view
     /// (`place`): a cell the table is still making has no place yet.
     func adopt(_ node: NodeView) {
-        if row !== node { sendHome(); textMoved = true }
+        if row !== node { springLoadingHighlight = .none; sendHome(); textMoved = true }
         row = node
+        sectionParent = feed?.sectionParent(of: node)
+        if sectionParent != nil { node.hideGroupedSeparator(true) }
         syncSelectionPaint()
         if node.superview !== self {
-            // Where the presenter has it: layout's frame, in the document.
-            kernel = (node.superview as? TableRowCell)?.kernel ?? node.frame
+            // Save layout's frame before the cell places the row.
+            // A row can come from another cell (its item moved, or the
+            // runner rebound it to this one's, LLP 1078): that cell lets it
+            // go, and the selected item's ink it took there goes with it.
+            let from = node.superview as? TableRowCell
+            let inked = from.map { $0.backgroundStyle == .emphasized && $0.paintsSelection } ?? false
+            if from?.row === node { from?.row = nil }
+            kernel = from?.kernel ?? node.frame
             node.prepareToMount()
             addSubview(node)
-            feed?.moved()
+            feed?.moved(across: from != nil || feed?.reattaches(node) == true)
             textMoved = true
             node.rowDisclosure(hidden: true)
-            if backgroundStyle == .emphasized { node.rowEmphasisChanged(paintsSelection) }
+            if backgroundStyle == .emphasized || inked { node.rowEmphasisChanged(backgroundStyle == .emphasized && paintsSelection) }
         }
         place()
     }
@@ -127,7 +168,12 @@ final class TableRowCell: NSTableCellView {
     /// The row where layout has it, in this cell's space.
     func place() {
         guard let row, let feed, row.superview === self, let origin = feed.documentOrigin(of: self) else { return }
-        let wanted = kernel.offsetBy(dx: -origin.x, dy: -origin.y)
+        var wanted = feed.documentFrame(kernel, of: row).offsetBy(dx: -origin.x, dy: -origin.y)
+        if feed.sections, let slot = feed.row(at: feed.table.row(for: self)), slot.node === row {
+            // AppKit inserts space before a group and can pin its header.
+            // Each cell carries the inset layout gave its row within that slot.
+            wanted.origin.y = slot.kernel.minY - slot.top - frame.minY
+        }
         if row.frame != wanted { row.frame = wanted; textMoved = true }
         guard textMoved else { return }
         textMoved = false
@@ -138,15 +184,27 @@ final class TableRowCell: NSTableCellView {
     }
     /// Give the row back to the list's document, where the presenter has
     /// its siblings; a row that was destroyed in the cell simply goes.
+    /// While the feed syncs, the row only leaves the cell: the sync's fill
+    /// puts it in its item's cell (a row rebound to another item, LLP 1078,
+    /// or one whose item moved goes from cell to cell), or in the document
+    /// when the table has no cell for it.
     func sendHome() {
-        defer { row = nil }
+        springLoadingHighlight = .none
+        defer { row = nil; sectionParent = nil }
         guard let row, row.superview === self else { return }
-        guard let feed, let home = feed.home, feed.holds(row) else { row.removeFromSuperview(); return }
-        home.addSubview(row)
+        guard let feed, let home = sectionParent?.container ?? feed.home,
+              feed.holds(row) || sectionParent != nil && feed.live(row) else { row.removeFromSuperview(); return }
+        let inked = backgroundStyle == .emphasized
+        if feed.holds(row) && feed.detaches(row) {
+            row.removeFromSuperview()
+        } else {
+            home.addSubview(row)
+            feed.moved(home: true)
+            row.rowDisclosure(hidden: false)
+            if sectionParent != nil { row.hideGroupedSeparator(false) }
+        }
         row.frame = kernel
-        feed.moved()
-        row.rowDisclosure(hidden: false)
-        if backgroundStyle == .emphasized { row.rowEmphasisChanged(false) }
+        if inked { row.rowEmphasisChanged(false) }
     }
 
     func separatorAppearanceChanged(_ node: NodeView) {
@@ -269,15 +327,17 @@ final class RunnerTableView: NSTableView {
 }
 
 /// One list's rows in a table.
-final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+package final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// A mounted row: its item's index, the runner's view for it and that
     /// view's authored root, where layout has it in the document, and the
     /// table's row for it there (`top`, `height`: layout's box, with half
     /// of any room layout left between it and a mounted neighbour).
-    struct Row {
+    package struct Row {
         let index: Int
-        let node: NodeView
+        package let node: NodeView
         let root: UInt32
+        var sectionKey: String?
+        var offsetInSection = 0
         var kernel = NSRect.zero
         var top: CGFloat = 0, height: CGFloat = 0
     }
@@ -287,12 +347,26 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private weak var presenter: Presenter?
     private weak var list: NodeView?
     /// The mounted rows, by index.
-    private(set) var rows: [Row] = []
+    private(set) package var rows: [Row] = []
     private var count = 0
     /// The children of a list the runner does not window, as its last
     /// `children` op named them: each with a box in the flow is a row, and
     /// the feed mounts them all (`TableHost.owns`).
-    var children: [NodeView]? { didSet { dirty = true } }
+    package var children: [NodeView]? { didSet { dirty = true } }
+    let sections: Bool
+    var windowedSections: WindowedTableSections? {
+        didSet {
+            if oldValue?.shape !== windowedSections?.shape { groupShapeChanged = true }
+        }
+    }
+    private var groupShapeChanged = false
+    private var spacingBefore: [UInt32: CGFloat] = [:]
+    private var selectedOffset = 0
+    private func isGroup(_ row: Int) -> Bool { windowedSections?.isHeader(row) ?? groupRows.contains(row) }
+    private var sectionChildren: [UInt32: [NodeView]] = [:]
+    private var parents: [UInt32: NodeView] = [:]
+    private var shells: [NodeView] = []
+    private var groupRows = IndexSet()
     /// How tall the table has a row that is not mounted: the commonest
     /// height among the mounted rows when the table was last loaded, or the
     /// runner's own estimate (its extent shared among its items) while none
@@ -314,9 +388,9 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// changed none of it.
     private var stamp: [UInt64] = []
     var dirty = true
-    /// The selected row's item while its row is mounted: its key in a list
-    /// the runner windows, its view in any other. The selection follows the
-    /// item when rows before it come and go.
+    /// The selected item's key in a list the runner windows, its view in
+    /// any other. The selection follows the item when rows before it come
+    /// and go.
     private(set) var selectedKey: String?
     private var selectedNode: UInt32?
     /// A row selected before the runner had made it (a key that jumps to
@@ -326,13 +400,17 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private var syncing = false, aligning = false
     /// Rows the runner made that the feed took to mount, rows moved into a
     /// cell or the document, and the table's rows told of a new height,
-    /// since the feed began (the tests, the measures).
+    /// since the feed began (the tests, the measures); of the moves, those
+    /// from one cell to another (an item moved, or a row rebound to another,
+    /// LLP 1078) and those into the document.
     var arrivals = 0
-    private(set) var moves = 0, noted = 0
+    private(set) var moves = 0, noted = 0, crossed = 0, homed = 0
     private static let column = NSUserInterfaceItemIdentifier("exact.row")
 
-    init(_ list: NodeView, presenter: Presenter, style: NSTableView.Style) {
+    init(_ list: NodeView, presenter: Presenter, style: NSTableView.Style, sections: Bool = false, windowed: WindowedTableSections? = nil) {
         self.id = list.id
+        self.sections = sections
+        self.windowedSections = windowed
         self.list = list
         self.presenter = presenter
         super.init()
@@ -358,22 +436,33 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         table.doubleAction = #selector(doubleClicked)
         table.feed = self
         // A list the runner does not window: its children are in its document, in order.
-        if presenter.collections.entries[id] == nil {
-            children = list.container.subviews.compactMap { view in (view as? NodeView).flatMap { presenter.views[$0.id] === $0 ? $0 : nil } }
+        if !presenter.collections.owns(id) {
+            children = list.childNodes.filter { presenter.views[$0.id] === $0 }
         }
         sync()
     }
 
     /// The list's mounted children in their order, wherever each is (a
     /// cell, the document): the Tab loop walks them (KeyViewLoopMac.swift).
-    var mounted: [NodeView] { children?.filter { presenter?.views[$0.id] === $0 } ?? rows.map(\.node) }
+    var mounted: [NodeView] { sections ? rows.map(\.node) : children?.filter { presenter?.views[$0.id] === $0 } ?? rows.map(\.node) }
     /// Where the presenter keeps the list's rows: its document, or the
     /// list itself when it is no scroller of its own.
     var home: NSView? { list.map { $0.scroll?.documentView ?? $0.container } }
+    var sectionDocumentHeight: CGFloat? { sections && windowedSections == nil ? table.frame.maxY : nil }
     /// What the list shows of that: its port.
     private var port: NSRect { list?.scroll?.contentView.bounds ?? home?.bounds ?? .zero }
-    func holds(_ node: NodeView) -> Bool { presenter?.views[node.id] === node && held.contains(node.id) }
-    fileprivate func moved() { moves += 1 }
+    fileprivate func live(_ node: NodeView) -> Bool { presenter?.views[node.id] === node }
+    func holds(_ node: NodeView) -> Bool { live(node) && held.contains(node.id) }
+    fileprivate func moved(across: Bool = false, home: Bool = false) { moves += 1; if across { crossed += 1 }; if home { homed += 1 } }
+    /// Rows a cell let go during this sync, for its fill to place (`TableRowCell.sendHome`).
+    private var detached = Set<ObjectIdentifier>()
+    fileprivate func detaches(_ node: NodeView) -> Bool {
+        guard syncing else { return false }
+        detached.insert(ObjectIdentifier(node))
+        return true
+    }
+    /// A row a cell let go goes into another: a move from cell to cell.
+    fileprivate func reattaches(_ node: NodeView) -> Bool { detached.remove(ObjectIdentifier(node)) != nil }
     /// The table's row views now (the tests, the measures).
     var rowViews: Int {
         var n = 0
@@ -415,7 +504,7 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
                 if node === pressing || node === row { return false }
                 if node.pressable || node.isButton || node.isSurfaceControl || node.scroll != nil || node.field != nil || node.textArea != nil
                     || ["control", "input", "textarea", "canvas", "native", "video", "iframe"].contains(node.kind)
-                    || !node.handlers.isDisjoint(with: ["pointerdown", "pointerup", "pointermove", "contextmenu", "dblclick"]) { return true }
+                    || !node.handlers.isDisjoint(with: ["pointerdown", "pointerup", "pointercancel", "pointermove", "contextmenu", "dblclick"]) { return true }
             } else if current is NSControl || current is NSText || current is NSScrollView { return true }
             view = current.superview
         }
@@ -448,19 +537,87 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// feed's to mount: one of the rows the runner windows, as it has them
     /// in the batch being applied; any child of a list it does not window.
     func expects(_ node: NodeView) -> Bool {
-        guard let entry = presenter?.collections.entries[id] else { return children != nil }
-        return entry.snapshot.rows.contains { $0.view == node.id }
+        guard let snapshot = presenter?.collections.snapshot(id) else { return children != nil }
+        return snapshot.rows.contains { $0.view == node.id }
     }
     private func kernel(_ node: NodeView) -> NSRect { (node.superview as? TableRowCell)?.kernel ?? node.frame }
+
+    func sectionParent(of node: NodeView) -> NodeView? { parents[node.id] }
+
+    fileprivate func documentFrame(_ frame: NSRect, of node: NodeView) -> NSRect {
+        guard let parent = parents[node.id], let home else { return frame }
+        return home.convert(frame, from: parent.container)
+    }
+
+    func updateSection(_ id: UInt32, children: [NodeView]) {
+        guard sectionChildren[id] != nil else { return }
+        sectionChildren[id] = children
+        dirty = true
+    }
+
+    /// Keep the authored order while AppKit holds a header or body row in a cell.
+    /// A grouped form puts its body in one card. A plain section holds its rows directly.
+    private func sectionRows(_ presenter: Presenter, listChildren: [NodeView]) -> [NodeView] {
+        var next: [NodeView] = [], nextParents: [UInt32: NodeView] = [:]
+        var parts: [UInt32: [NodeView]] = [:], nextShells: [NodeView] = []
+        func children(of node: NodeView) -> [NodeView] {
+            let children = sectionChildren[node.id] ?? node.childNodes
+            parts[node.id] = children
+            return children.filter { presenter.views[$0.id] === $0 }
+        }
+        func append(_ node: NodeView, in parent: NodeView) {
+            nextParents[node.id] = parent
+            next.append(node)
+        }
+        for section in listChildren {
+            guard section.props["semanticTag"] == "section" else { next.append(section); continue }
+            nextShells.append(section)
+            let parts = children(of: section)
+            guard !section.hiddenByHost, section.style["display"]?.string != "none" else { continue }
+            for part in parts {
+                switch part.props["semanticTag"] {
+                case "footer": continue
+                case "header": append(part, in: section)
+                default:
+                    if list?.props["listStyle"] != nil {
+                        if !part.isHidden { for row in children(of: part) { append(row, in: part) } }
+                    } else { append(part, in: section) }
+                }
+            }
+        }
+        for shell in shells where parts[shell.id] == nil { shell.sectionInTable = false }
+        for shell in nextShells { shell.sectionInTable = true }
+        shells = nextShells
+        sectionChildren = parts
+        parents = nextParents
+        return next
+    }
 
     /// The items and the mounted rows as the runner has them (a list it
     /// windows), or as the list's children are (any other: every child with
     /// a box in the flow is a row, and all of them are mounted).
     private func read(_ presenter: Presenter) -> (count: Int, rows: [Row], stamp: [UInt64]) {
         var next: [Row] = []
-        if let snapshot = presenter.collections.entries[id]?.snapshot {
+        if let snapshot = presenter.collections.snapshot(id) {
             // A table made before the runner said it windows the list.
             if children != nil { children = nil }
+            if let projection = windowedSections {
+                let sections = snapshot.rows.compactMap { presenter.views[$0.root] }
+                _ = sectionRows(presenter, listChildren: sections)
+                let wrappers = Dictionary(uniqueKeysWithValues: snapshot.rows.map { ($0.index, $0.view) })
+                var shape = Hasher()
+                for item in projection.mounted {
+                    guard let wrapperID = wrappers[item.section], let wrapper = presenter.views[wrapperID] else { continue }
+                    let first = projection.firstRow(of: item.section)
+                    for (offset, view) in item.cells.enumerated() {
+                        guard let node = presenter.views[view] else { continue }
+                        let frame = documentFrame(kernel(node), of: node)
+                        next.append(Row(index: first + offset, node: node, root: view, sectionKey: wrapper.props["listItemKey"], offsetInSection: offset, kernel: frame))
+                        shape.combine(view); shape.combine(first + offset); shape.combine(frame)
+                    }
+                }
+                return (projection.count, next, [snapshot.revision, UInt64(bitPattern: Int64(shape.finalize()))])
+            }
             next.reserveCapacity(snapshot.rows.count)
             var ordered = true
             for row in snapshot.rows where row.index >= 0 && row.index < snapshot.count {
@@ -469,7 +626,12 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
                 next.append(Row(index: row.index, node: node, root: row.root, kernel: kernel(node)))
             }
             if !ordered { next.sort { $0.index < $1.index } }
-            return (snapshot.count, next, [snapshot.revision, UInt64(snapshot.count), UInt64(snapshot.rows.count), snapshot.extent.bitPattern])
+            // Which row is at which index, not the snapshot's revision: a list's report that moved no row (a
+            // measurement's answer, most of a fling's batches) leaves the table as it is. A selection held by
+            // its item's key is looked up again at every revision: the item may have moved among unmounted rows.
+            var rowsAt = Hasher()
+            for row in next { rowsAt.combine(row.node.id); rowsAt.combine(row.index) }
+            return (snapshot.count, next, [selectedKey == nil ? 0 : snapshot.revision, UInt64(bitPattern: Int64(rowsAt.finalize())), UInt64(snapshot.count), snapshot.extent.bitPattern])
         }
         // A child is a row when it has a box in the list's flow. One with
         // none (`display: none`) is no row, and neither is a positioned
@@ -479,7 +641,9 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         // some for a positioned box and for a scroller in the flow (a row
         // that swipes). So a ranked child is a row where it stands in the
         // flow: after the row before it and before the next plain box.
-        let boxes = (children ?? []).filter { presenter.views[$0.id] === $0 && !$0.isHidden }.map { ($0, kernel($0)) }.filter { $0.1.height > 0 }
+        let listChildren = children ?? []
+        let candidates = sections ? sectionRows(presenter, listChildren: listChildren) : listChildren
+        let boxes = candidates.filter { presenter.views[$0.id] === $0 && !$0.isHidden }.map { ($0, documentFrame(kernel($0), of: $0)) }.filter { $0.1.height > 0 }
         var before = [CGFloat](repeating: .greatestFiniteMagnitude, count: boxes.count + 1)
         for i in boxes.indices.reversed() { before[i] = boxes[i].0.rank == 0 ? boxes[i].1.minY : before[i + 1] }
         var end = list?.contentBox().minY ?? 0
@@ -488,23 +652,35 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
             next.append(Row(index: next.count, node: node, root: node.id, kernel: frame))
             end = frame.maxY
         }
+        if sections {
+            var shape = Hasher()
+            for row in next { shape.combine(row.node.id); shape.combine(row.kernel) }
+            return (next.count, next, [UInt64(bitPattern: Int64(shape.finalize()))])
+        }
         return (next.count, next, [UInt64(next.count)])
     }
 
     /// After a batch's ops and before the list's offset is corrected: the
     /// table's row count and heights from layout, the table where layout
     /// has the rows, and each mounted row in the cell the table has for it.
-    func sync() {
+    /// `separators`: the batch may have changed a row's provenance, which
+    /// changes no row count, frame or placement: the separators are read
+    /// again even on that path.
+    func sync(separators: Bool = true) {
         guard let presenter, let list, presenter.views[id] === list, home != nil else { return }
-        // Provenance may change without a new row count, frame or collection
-        // revision. Refresh the row and its predecessor even on that path.
-        defer { syncSeparators() }
+        var separators = separators
+        defer { if separators { syncSeparators() } }
+        // The list's name is the table's, for VoiceOver: "Notes, table". A
+        // batch can rename it without moving a row.
+        let name = list.authoredLabel
+        if table.accessibilityLabel() != name { table.setAccessibilityLabel(name) }
         let pixel = 1 / (table.pixelScale ?? 1)
         let port = self.port
         // A batch that changed no row, no frame of one and nothing of the port's width leaves the table as it is.
         var (items, next, now) = read(presenter)
         now += [Double(port.width).bitPattern, Double(pixel).bitPattern]
-        guard dirty || now != stamp || table.superview !== home else { return }
+        guard dirty || groupShapeChanged || now != stamp || table.superview !== home else { return }
+        separators = true
         stamp = now
         dirty = false
 
@@ -513,9 +689,13 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         // pixels, so a list with room between its rows still tiles.
         for i in next.indices {
             var top = next[i].kernel.minY, end = next[i].kernel.maxY
-            if i > 0, next[i - 1].index == next[i].index - 1 { top = next[i - 1].top + next[i - 1].height }
+            if i > 0, next[i - 1].index == next[i].index - 1 {
+                let room = max(0, top - next[i - 1].kernel.maxY)
+                top = next[i - 1].top + next[i - 1].height + min(room, spacingBefore[next[i].node.id] ?? 0)
+            }
             if i + 1 < next.count, next[i + 1].index == next[i].index + 1 {
-                let room = next[i + 1].kernel.minY - end
+                let distance = next[i + 1].kernel.minY - end
+                let room = distance - min(max(0, distance), spacingBefore[next[i + 1].node.id] ?? 0)
                 end += room > 0 ? (room / 2 / pixel).rounded(.down) * pixel : room
             }
             next[i].top = top
@@ -523,9 +703,6 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         }
         rows = next
         held = Set(next.map(\.node.id))
-        // The list's name is the table's, for VoiceOver: "Notes, table".
-        let name = list.authoredLabel
-        if table.accessibilityLabel() != name { table.setAccessibilityLabel(name) }
 
         /// The commonest height among the mounted rows, and how many have it.
         func common() -> (height: CGFloat, rows: Int)? {
@@ -533,11 +710,16 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
             for row in next { seen[row.height, default: 0] += 1 }
             return seen.max { $0.value < $1.value || ($0.value == $1.value && $0.key > $1.key) }.map { ($0.key, $0.value) }
         }
-        var recount = items != count
+        let groups = sections && windowedSections == nil ? IndexSet(next.compactMap { row in
+            row.node.props["semanticTag"] == "header" && parents[row.node.id]?.props["semanticTag"] == "section" ? row.index : nil
+        }) : IndexSet()
+        var recount = items != count || groupRows != groups || groupShapeChanged
+        groupShapeChanged = false
+        groupRows = groups
         if recount {
             // The items changed: every row is asked again.
             count = items
-            let extent = CGFloat(presenter.collections.entries[id]?.snapshot.extent ?? 0)
+            let extent = CGFloat(presenter.collections.snapshot(id)?.extent ?? 0)
             estimate = common()?.height ?? max(Self.least, (extent / CGFloat(max(1, items)) / pixel).rounded() * pixel)
         } else if differed >= 16, differed > agreed {
             // Most rows that came were not the estimate. Where most mounted
@@ -553,10 +735,14 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var disappeared = false
         let selected: Int?
         if let key = selectedKey {
-            if let mounted = next.first(where: { $0.node.props["listItemKey"] == key })?.index {
+            if let mounted = next.first(where: { ($0.sectionKey ?? $0.node.props["listItemKey"]) == key && $0.offsetInSection == selectedOffset })?.index {
                 selected = mounted
             } else if let lookup = presenter.onListIndex {
-                selected = lookup(id, key)
+                selected = lookup(id, key).flatMap { index in
+                    guard let projection = windowedSections else { return index }
+                    let first = projection.firstRow(of: index), row = first + selectedOffset
+                    return row < projection.firstRow(of: index + 1) && !projection.isHeader(row) ? row : nil
+                }
                 if selected == nil {
                     selectedKey = nil
                     disappeared = true
@@ -566,6 +752,10 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
             }
         } else {
             selected = selectedNode.flatMap { node in next.first { $0.node.id == node }?.index }
+            if let node = selectedNode, selected == nil {
+                if presenter.views[node] == nil { selectedNode = nil }
+                disappeared = true
+            }
         }
 
         syncing = true
@@ -610,6 +800,7 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         // AppKit's layout may have guessed the far rows again and moved the near ones with them.
         align(port, anchor)
         fill()
+        if windowedSections != nil { reportSectionSpacing(presenter) }
         // After the batch, never inside it: moving the port tells the runner.
         if let row = reveal, self.row(at: row) != nil {
             reveal = nil
@@ -618,6 +809,22 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
                 self.show(row: row)
             }
         }
+    }
+
+    /// AppKit puts space outside group rows. The runner measures each mounted
+    /// section with that space so its scroll extent follows the native cells.
+    private func reportSectionSpacing(_ presenter: Presenter) {
+        var before: [UInt32: CGFloat] = [:], claims: [UInt32: HostCover] = [:]
+        for row in rows {
+            let rect = table.rect(ofRow: row.index)
+            let previous = row.index > 0 ? table.rect(ofRow: row.index - 1).maxY : table.bounds.minY
+            let top = max(0, rect.minY - previous)
+            let bottom = row.index == count - 1 ? max(0, table.bounds.maxY - rect.maxY) : 0
+            if top > 0 { before[row.node.id] = top }
+            if top > 0 || bottom > 0 { claims[row.node.id] = .rowSpacing(top: top, bottom: bottom) }
+        }
+        spacingBefore = before
+        presenter.covers.report("table row spacing \(id)", claims)
     }
 
     /// AppKit animates a table's rows to a new height or count inside
@@ -658,11 +865,14 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         }
         let y: CGFloat
         // Its view's place where it has one: AppKit rounds that to a pixel.
-        if let anchor, anchor < rows.count {
+        if sections, windowedSections == nil, let first = rows.first {
+            y = first.top - table.rect(ofRow: first.index).minY
+        } else if let anchor, anchor < rows.count {
             let row = rows[anchor]
             y = row.top - (table.rowView(atRow: row.index, makeIfNecessary: false)?.frame.minY ?? table.rect(ofRow: row.index).minY)
         } else { y = list.contentBox().minY - (table.numberOfRows > 0 ? table.rect(ofRow: 0).minY : 0) }
         if table.frame.origin != NSPoint(x: 0, y: y) { table.setFrameOrigin(NSPoint(x: 0, y: y)) }
+        if sections && windowedSections == nil { list.fitScroll() }
     }
     fileprivate func tableLaidOut() {
         guard !syncing, !aligning else { return }
@@ -686,7 +896,7 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     }
     /// The port moved the least that shows `row` whole; the list's first
     /// row with the padding before it, its last with the padding after.
-    func show(row: Int) {
+    package func show(row: Int) {
         guard row >= 0, row < count else { return }
         guard let scroll = list?.scroll, let home else { table.scrollToVisible(table.rect(ofRow: row)); return }
         let clip = scroll.contentView, port = clip.bounds
@@ -706,9 +916,13 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// it; the table's place for such a row is AppKit's guess from the
     /// estimate, and the table is no longer than its rows' estimates.
     private func span(ofRow row: Int) -> ClosedRange<CGFloat> {
+        if sections && windowedSections == nil {
+            let rect = table.rect(ofRow: row).offsetBy(dx: 0, dy: table.frame.minY)
+            return rect.minY...rect.maxY
+        }
         if let mounted = self.row(at: row) { return mounted.top...(mounted.top + mounted.height) }
         let content = list?.contentBox().minY ?? 0
-        let extent = content + CGFloat(presenter?.collections.entries[id]?.snapshot.extent ?? 0)
+        let extent = content + CGFloat(presenter?.collections.snapshot(id)?.extent ?? 0)
         var before: Row?, after: Row?
         for mounted in rows { if mounted.index < row { before = mounted } else { after = mounted; break } }
         let from = before.map { $0.top + $0.height } ?? content, first = (before?.index ?? -1) + 1
@@ -722,30 +936,45 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// nothing; a mounted row the table has no cell for is in the document,
     /// and so is a child that is no row (`children`).
     private func fill() {
+        defer { detached.removeAll() }
+        // Every cell takes its row before any lets one go: a row the runner
+        // rebound to another item (LLP 1078) goes from its old cell straight
+        // to its new one, not through the document.
+        var emptied: [TableRowCell] = []
         table.enumerateAvailableRowViews { view, index in
             guard let cell = view.view(atColumn: 0) as? TableRowCell else { return }
-            if let row = self.row(at: index) { cell.adopt(row.node) } else { cell.sendHome() }
+            if let row = self.row(at: index) { cell.adopt(row.node) } else { emptied.append(cell) }
         }
+        for cell in emptied { cell.sendHome() }
         guard let home else { return }
         var kept = false
         func keep(_ node: NodeView) {
-            guard !(node.superview is TableRowCell), node.superview !== home else { return }
+            let destination = parents[node.id]?.container ?? home
+            guard !(node.superview is TableRowCell), node.superview !== destination else { return }
             node.prepareToMount()
-            home.addSubview(node)
-            moves += 1
+            destination.addSubview(node)
+            moves += 1; homed += 1
+            if detached.remove(ObjectIdentifier(node)) != nil { node.rowDisclosure(hidden: false) }
             kept = true
         }
         let all = children?.filter { presenter?.views[$0.id] === $0 } ?? rows.map(\.node)
         all.forEach(keep)
+        if sections { for row in rows { keep(row.node) } }
         // In the document they are in their order, as the presenter keeps its own.
         if kept { presenter?.orderChildren(all, in: home) }
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { count }
+    package func numberOfRows(in tableView: NSTableView) -> Int { count }
+    package func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { isGroup(row) }
     private func separates(at index: Int) -> Bool {
         guard index >= 0, index < count else { return false }
         // An estimated, unmounted row has no authored intent to read yet.
         guard let row = row(at: index) else { return index + 1 < count }
+        if sections {
+            guard !isGroup(index), let next = self.row(at: index + 1), !isGroup(next.index),
+                  parents[row.node.id] === parents[next.node.id] else { return false }
+            return presenter?.tables.separates(row.node, before: next.node) ?? false
+        }
         return presenter?.tables.separates(row.node, in: id) ?? false
     }
     private func separatorAppearanceSource(at index: Int) -> NodeView? {
@@ -759,7 +988,7 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
             view.separates = self.separates(at: index)
         }
     }
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+    package func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         let identifier = NSUserInterfaceItemIdentifier("exact.row.separator")
         let view = tableView.makeView(withIdentifier: identifier, owner: self) as? TableSeparatorRowView ?? TableSeparatorRowView()
         view.identifier = identifier
@@ -767,19 +996,19 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         view.separates = separates(at: row)
         return view
     }
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { self.row(at: row)?.height ?? estimate }
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    package func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { self.row(at: row)?.height ?? estimate }
+    package func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: Self.column, owner: nil) as? TableRowCell ?? TableRowCell(feed: self)
         cell.identifier = Self.column
         if let mounted = self.row(at: row) { cell.adopt(mounted.node) } else { cell.sendHome() }
         return cell
     }
-    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+    package func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
         (rowView.view(atColumn: 0) as? TableRowCell)?.place()
     }
     /// The table let a row's view go: the runner's row, if it is still
     /// mounted, stays in the document.
-    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+    package func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
         (rowView as? TableSeparatorRowView)?.appearanceSource = nil
         (rowView.view(atColumn: 0) as? TableRowCell)?.sendHome()
     }
@@ -787,31 +1016,33 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Selection and the row's press
 
     /// The node a row's click presses: its authored root's `rowPress`.
-    func pressing(_ row: Row) -> NodeView? { presenter?.views[row.root]?.rowPress }
+    func pressing(_ row: Row) -> NodeView? { isGroup(row.index) ? nil : presenter?.views[row.root]?.rowPress }
     /// A row is selected, by a click or a key, when it presses and is not
     /// disabled. Any other row is a row of text, as in SwiftUI's list with
     /// no selection. A row that is not mounted may be reached by a key (the
     /// list's last row): what it is shows when the runner has made it.
     private func selectable(_ row: Row) -> Bool { pressing(row).map { !$0.disabled && !$0.inert } ?? false }
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { self.row(at: row).map(selectable) ?? true }
+    package func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { !isGroup(row) && (self.row(at: row).map(selectable) ?? true) }
     /// A mounted row's text, for the table's type-select. A row that is not
     /// mounted has none here: the runner has its item, not the host.
-    func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
-        self.row(at: row).map(\.node.accessibleName).flatMap { $0.isEmpty ? nil : $0 }
+    package func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
+        self.row(at: row).map(\.node.drawnName).flatMap { $0.isEmpty ? nil : $0 }
     }
     private func remember(_ row: Row?) {
-        selectedKey = row?.node.props["listItemKey"]
+        selectedOffset = row?.offsetInSection ?? 0
+        selectedKey = row?.sectionKey ?? row?.node.props["listItemKey"]
         selectedNode = selectedKey == nil ? row?.node.id : nil
     }
-    /// Whether a row's press is known to show another screen of the app:
-    /// its root is a link to one of the app's routes. A row whose `press`
-    /// is an action is not known to (the action may push, or delete): the
-    /// compiler knows which writes the router and no host is told yet.
+    /// Whether a row's press shows another screen of the app as a link
+    /// does: its root is a root-relative link, which the keyboard presses
+    /// as it selects the row. A row whose `press` is an action is pressed
+    /// by the mouse alone.
     private func navigates(_ row: Row) -> Bool {
         guard let url = pressing(row)?.defaultLink else { return false }
         return url.hasPrefix("/") && !url.hasPrefix("//")
     }
-    func tableViewSelectionDidChange(_ notification: Notification) {
+    package func tableViewSelectionDidChange(_ notification: Notification) {
+        // Re-entry: a selection change while `syncing` is the host's own (`selectRowIndexes`), not the person's
         guard !syncing else { return }
         let row = table.selectedRow, mounted = self.row(at: row)
         remember(mounted)
@@ -823,22 +1054,25 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         if let mounted, table.keying, navigates(mounted) { pressRow(row) }
         // The person took the selection off its row (a Command-click): a
         // split's pane then shows nothing (LLP 1115.002 D4, SplitMac.swift).
-        if row < 0 { presenter?.navigation.split.deselected(id) }
+        if row < 0 { presenter?.navigation.stackSplit.deselected(id) }
     }
-    /// The split's word on the selection (SplitMac.swift): the row whose
-    /// press shows the detail beside the list is the selected one, and with
+    /// The split's word on the selection (SplitMac.swift): the owning row,
+    /// else the current row for a detail no row owns, is selected, and with
     /// no detail none is. A row that is not mounted leaves what is selected.
     /// True when the table shows it.
-    @discardableResult func show(selected press: UInt32?) -> Bool {
-        let index = press.flatMap { id in rows.first { pressing($0)?.id == id }?.index }
+    @discardableResult package func show(selected press: UInt32?) -> Bool {
+        let index = press.flatMap { id in
+            let node = presenter?.views[id]
+            return rows.first { pressing($0)?.id == id || node?.isDescendant(of: $0.node) == true }?.index
+        }
         guard press == nil || index != nil else { return false }
         let want = index.map { IndexSet(integer: $0) } ?? IndexSet()
+        remember(index.flatMap { row(at: $0) })
         guard table.selectedRowIndexes != want else { return true }
         let was = syncing
         syncing = true
         defer { syncing = was }
         table.selectRowIndexes(want, byExtendingSelection: false)
-        remember(index.flatMap { row(at: $0) })
         return true
     }
     /// A click on a row, when the mouse comes up in it: the table's action.
@@ -909,35 +1143,43 @@ final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     func pressRow(_ row: Int) -> Bool {
         guard let pressing = self.row(at: row).flatMap(pressing), !pressing.disabled, !pressing.inert else { return false }
         // The list of a split (SplitMac.swift): a route this press brings is this row's detail.
-        let split = presenter?.navigation.split
-        if split?.shown?.table == id { split?.pressing = pressing.id }
-        defer { split?.pressing = nil }
-        presenter?.press(pressing.id)
+        presenter?.press(pressing.id, splitList: presenter?.navigation.stackSplit.table == id ? id : nil)
         return true
     }
 
     /// The table leaves the list: every row back in the document.
     func remove() {
+        if windowedSections != nil { presenter?.covers.report("table row spacing \(id)", [:]) }
         table.enumerateAvailableRowViews { view, _ in (view.view(atColumn: 0) as? TableRowCell)?.sendHome() }
-        if let home { for row in rows where row.node.superview == nil && holds(row.node) { home.addSubview(row.node) } }
+        if let home { for row in rows where row.node.superview == nil && holds(row.node) { (parents[row.node.id]?.container ?? home).addSubview(row.node) } }
+        for (id, children) in sectionChildren {
+            if let parent = presenter?.views[id] { presenter?.orderChildren(children, in: parent.container) }
+        }
+        for shell in shells { shell.sectionInTable = false }
         table.dataSource = nil
         table.delegate = nil
         table.removeFromSuperview()
+        if sections { list?.fitScroll() }
     }
 }
 
 extension NodeView {
+    /// The runner measures this wrapper, but its contents receive clicks in AppKit's cells.
+    var isProjectedSectionWrapper: Bool {
+        props["listItemKey"] != nil && childNodes.first?.sectionInTable == true
+    }
+
     /// The node a click on this row presses, this being a list's row's
     /// authored root: itself, when it has a press (a `press`, or a link's
     /// `href`). Else, where it is a swipe container (`swipeContent`, the row
     /// the list-rows recipe writes: a snap scroller holding the row and its
     /// swipe action), the content it names, when that has one. Nil for a
     /// row of text.
-    var rowPress: NodeView? {
+    package var rowPress: NodeView? {
         if pressable { return self }
         guard let name = props["swipeContent"], !name.isEmpty else { return nil }
         func find(_ view: NSView) -> NodeView? {
-            for case let node as NodeView in (view as? NodeView)?.container.subviews ?? view.subviews {
+            for node in (view as? NodeView)?.childNodes ?? NodeView.committed(view.subviews) {
                 if node.props["id"] == name { return node.pressable ? node : nil }
                 if let found = find(node) { return found }
             }
@@ -945,5 +1187,13 @@ extension NodeView {
         }
         return find(self)
     }
+}
+
+extension Presenter {
+    /// What is under `point`, in the viewport's superview, asked as the hover
+    /// path asks (`TableRowCell.whatIsThere`).
+    package func viewUnder(_ point: NSPoint) -> NSView? { TableRowCell.whatIsThere { viewport.hitTest(point) } }
+    /// A press a native table holds ends unanswered: its window resigned key.
+    package func cancelTablePress() { tables.cancelPress() }
 }
 #endif

@@ -3,9 +3,9 @@
 //! A page whose plan reads `exactViewport()` is rendered at the reader's
 //! viewport: the browser's client hints when it sends them
 //! (`Sec-CH-Viewport-Width` and `-Height`, the `Sec-CH-Prefers-*` facts),
-//! else the class its user agent names — a phone's `pageViewport`, a
-//! desktop's [`DESKTOP`]. A plan that reads no viewport renders as before,
-//! and its pages say nothing of hints.
+//! else the class its user agent names — a phone's `pageViewport` and touch
+//! screen, a desktop's [`DESKTOP`]. A plan that reads no viewport renders as
+//! before, and its pages say nothing of hints.
 //!
 //! A kept page is kept per **class**: two viewports are one class when
 //! every comparison the plan makes on each fact it reads comes out the same
@@ -20,9 +20,9 @@ use exact_runner::Viewport;
 /// window, the most common desktop width class's lower edge.
 pub(crate) const DESKTOP: (f64, f64) = (1280.0, 800.0);
 
-/// The facts a request's hints can carry, with the client hint for each
-/// (none: the browser has no hint for it).
-const HINTED: [(&str, Option<&str>); 6] = [
+/// The facts a request can say, with the client hint for each (none: the
+/// browser has no hint for it; the device class says `pointer` and `hover`).
+const HINTED: [(&str, Option<&str>); 8] = [
     ("width", Some("Sec-CH-Viewport-Width")),
     ("height", Some("Sec-CH-Viewport-Height")),
     (
@@ -35,6 +35,8 @@ const HINTED: [(&str, Option<&str>); 6] = [
     ),
     ("prefersContrast", None),
     ("prefersColorScheme", Some("Sec-CH-Prefers-Color-Scheme")),
+    ("pointer", None),
+    ("hover", None),
 ];
 
 /// What of the viewport a plan reads ([`PlanReads`]), as a server renders,
@@ -51,15 +53,24 @@ impl Reads {
         }
     }
 
+    pub(crate) fn of_code(plan: &exact_plan::Plan) -> Reads {
+        Reads {
+            plan: PlanReads::of_code(plan),
+        }
+    }
+
     /// Whether the plan reads a fact a request can say (one of [`HINTED`]):
     /// only then is a page rendered at the request's viewport.
     pub(crate) fn any(&self) -> bool {
         HINTED.iter().any(|(fact, _)| self.plan.reads(fact))
     }
 
-    /// Whether it reads the size, which a browser without hints is guessed at.
-    fn size(&self) -> bool {
-        self.plan.reads("width") || self.plan.reads("height")
+    /// Whether it reads what the device class decides: the size of a
+    /// browser that sends no hint for it, and the primary input.
+    fn device(&self) -> bool {
+        ["width", "height", "pointer", "hover"]
+            .iter()
+            .any(|fact| self.plan.reads(fact))
     }
 
     /// The header lines a page adds: `Accept-CH` naming the hints for the
@@ -72,7 +83,7 @@ impl Reads {
             .filter_map(|(_, hint)| *hint)
             .collect();
         let mut vary = hints.clone();
-        if self.size() {
+        if self.device() {
             vary.extend(["Sec-CH-UA-Mobile", "User-Agent"]);
         }
         let mut out = String::new();
@@ -163,7 +174,10 @@ impl Hints {
 
     /// The viewport to render at: the hints, else the class the user agent
     /// names — `page` (the manifest's `pageViewport`) for a phone or a
-    /// client that says nothing, [`DESKTOP`] for a desktop browser.
+    /// client that says nothing, [`DESKTOP`] for a desktop browser. A
+    /// phone's primary input is its touch screen, `pointer: coarse` and
+    /// `hover: none` (Media Queries 4 §7), as its runtime reads them; any
+    /// other client's is `page`'s.
     pub(crate) fn viewport(&self, page: Viewport) -> Viewport {
         let desktop = self.mobile == Some(false);
         let (width, height) = if desktop {
@@ -176,11 +190,16 @@ impl Hints {
             height: self.height.unwrap_or(height),
             preferences: page.preferences,
             fold: page.fold,
+            ..page
         };
         let p = &mut viewport.preferences;
         p.dark = self.dark.unwrap_or(p.dark);
         p.reduced_motion = self.reduced_motion.unwrap_or(p.reduced_motion);
         p.reduced_transparency = self.reduced_transparency.unwrap_or(p.reduced_transparency);
+        if self.mobile == Some(true) {
+            p.pointer = exact_runner::Pointer::Coarse;
+            p.hover = exact_runner::Hover::None;
+        }
         viewport
     }
 }
@@ -194,6 +213,123 @@ mod tests {
     }
 
     const GRID: &str = "shape Viewport\n  width: number\ncomponent A\n  resource viewport = exactViewport() as shape Viewport\n  derive narrow = viewport.width <= 700\n  view\n    column flex-direction=(narrow ? \"column\" : \"row\")\n      text \"a\"\n";
+
+    #[test]
+    fn child_props_preserve_viewport_media_activation_and_cache_classes() {
+        struct Nothing;
+        impl exact_runner::DataSource for Nothing {
+            fn query(
+                &mut self,
+                name: &str,
+                _: &[exact_plan::Value],
+            ) -> Result<exact_plan::Value, exact_runner::DataError> {
+                Err(exact_runner::DataError::UnknownSource(name.into()))
+            }
+        }
+        let source = |child: bool| {
+            let body = if child {
+                "    Child(width=viewport.width)\ncomponent Child\n  props\n    width: number\n  view\n    text (width >= 640 ? \"wide\" : \"narrow\")\n"
+            } else {
+                "    text (viewport.width >= 640 ? \"wide\" : \"narrow\")\n"
+            };
+            format!("shape Viewport\n  width: number\ncomponent App\n  resource viewport = exactViewport() as shape Viewport\n  view\n{body}")
+        };
+        let child = source(true);
+        let sources = [
+            source(false),
+            child.clone(),
+            child.replace("width >= 640", "640 <= width"),
+            child.replace(
+                "  view\n    text (width >= 640",
+                "  derive wide = width >= 640\n  view\n    text (wide",
+            ),
+            child.replace(
+                "  view\n    text (width >= 640",
+                "  derive passed = width\n  view\n    text (passed >= 640",
+            ),
+        ];
+        let plans = sources.map(|source| contract::compile(&source).unwrap());
+        for plan in &plans[1..] {
+            assert!(plan.derives.iter().any(|r| r.unsettled));
+        }
+        let observations = plans.each_ref().map(|plan| {
+            let reads = exact_runner::viewport_reads::Reads::of(plan);
+            let media = reads.media();
+            let keys =
+                [639.0, 640.0, 800.0, 900.0].map(|width| reads.key(&Viewport::sized(width, 900.0)));
+            let rendered = [639.0, 640.0, 800.0, 900.0].map(|width| {
+                let page = crate::render_with_at(
+                    plan,
+                    &|| Nothing,
+                    Viewport::sized(width, 900.0),
+                    "/",
+                    &exact_web::document::Site {
+                        name: "",
+                        origin: None,
+                    },
+                    crate::DEADLINE,
+                    crate::Ids::Any,
+                    crate::Projection::Kernel,
+                    0.0,
+                    &Default::default(),
+                )
+                .unwrap();
+                (page.activate, page.wake, page.document.root)
+            });
+            eprintln!(
+                "media={media:?}, keys={keys:?}, activation={:?}",
+                rendered.each_ref().map(|page| page.0)
+            );
+            (media, keys, rendered)
+        });
+        for observed in &observations[1..] {
+            assert_eq!(&observations[0], observed);
+        }
+        let (media, keys, rendered) = &observations[0];
+        assert_eq!(media.as_ref().unwrap()[0].query, "(width >= 640px)");
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(keys[1], keys[2]);
+        assert_eq!(keys[2], keys[3]);
+        for (activate, _, _) in rendered {
+            assert_eq!(*activate, exact_plan::ActivatePolicy::Interaction);
+        }
+        assert!(rendered[0].2.contains(">narrow<"));
+        assert!(rendered[1].2.contains(">wide<"));
+    }
+
+    #[test]
+    fn shared_viewport_operands_retain_unrestricted_uses() {
+        for expression in [
+            "width",
+            "width / 2",
+            "`${width >= 640} ${width}`",
+            "(flag ? width : 0) >= 640",
+            "width >= (flag ? 640 : 900)",
+        ] {
+            let source = |child| {
+                let body = if child {
+                    format!("    Child(width=viewport.width, flag=flag)\ncomponent Child\n  props\n    width: number\n    flag: bool\n  view\n    text `${{{expression}}}`\n")
+                } else {
+                    format!(
+                        "    text `${{{}}}`\n",
+                        expression.replace("width", "viewport.width")
+                    )
+                };
+                format!("shape Viewport\n  width: number\ncomponent App\n  state flag = true\n  resource viewport = exactViewport() as shape Viewport\n  view\n{body}")
+            };
+            let reads = [false, true].map(|child| {
+                let plan = contract::compile(&source(child)).unwrap();
+                exact_runner::viewport_reads::Reads::of(&plan)
+            });
+            assert_eq!(reads[0], reads[1], "{expression}");
+            assert!(reads[1].media().is_none(), "{expression}");
+            assert_ne!(
+                reads[1].key(&Viewport::sized(800.0, 900.0)),
+                reads[1].key(&Viewport::sized(900.0, 900.0)),
+                "{expression}"
+            );
+        }
+    }
 
     #[test]
     fn a_width_compared_with_constants_is_one_class_per_side() {
@@ -261,5 +397,38 @@ mod tests {
         // A client that says nothing, or nonsense, gets the page viewport.
         assert_eq!(at(&[("Sec-CH-Viewport-Width", "abc")]), page);
         assert_eq!(at(&[]), page);
+        // A phone's primary input is a touch screen; any other client's is the page viewport's.
+        let input = |v: Viewport| (v.preferences.pointer, v.preferences.hover);
+        let touch = (exact_runner::Pointer::Coarse, exact_runner::Hover::None);
+        assert_eq!(input(phone), touch);
+        assert_eq!(input(emulated), touch);
+        assert_eq!(input(at(&[("Sec-CH-UA-Mobile", "?1")])), touch);
+        for other in [desktop, safari, hinted] {
+            assert_eq!(input(other), input(page));
+        }
+    }
+
+    #[test]
+    fn a_pointer_read_varies_by_the_device_and_a_preference_read_does_not() {
+        let page = Viewport::default();
+        let phone = Hints::parse(&[("Sec-CH-UA-Mobile", "?1")]);
+        let desktop = Hints::parse(&[("Sec-CH-UA-Mobile", "?0")]);
+        let none = Hints::parse(&[]);
+        for fact in ["pointer == \"coarse\"", "hover == \"none\""] {
+            let name = fact.split(' ').next().unwrap();
+            let r = reads(&format!("shape Viewport\n  {name}: string\ncomponent A\n  resource viewport = exactViewport() as shape Viewport\n  derive touch = viewport.{fact}\n  view\n    text (touch ? \"touch\" : \"mouse\")\n"));
+            assert!(r.any(), "{fact}");
+            // No client hint carries either fact: the device class does.
+            assert_eq!(r.headers(), "Vary: Sec-CH-UA-Mobile, User-Agent\r\n");
+            assert_ne!(r.class(&phone, page), r.class(&desktop, page), "{fact}");
+            assert_eq!(r.class(&none, page), r.class(&desktop, page), "{fact}");
+        }
+        // A plan that reads neither the size nor the input keeps one page for every device.
+        let scheme = reads("shape Viewport\n  prefersColorScheme: string\ncomponent A\n  resource viewport = exactViewport() as shape Viewport\n  view\n    text viewport.prefersColorScheme\n");
+        assert_eq!(
+            scheme.headers(),
+            "Accept-CH: Sec-CH-Prefers-Color-Scheme\r\nVary: Sec-CH-Prefers-Color-Scheme\r\n"
+        );
+        assert_eq!(scheme.class(&phone, page), scheme.class(&desktop, page));
     }
 }

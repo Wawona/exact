@@ -1,13 +1,15 @@
 //! A rendered document as a page (LLP 1048.000 D3, D6, D7): the one place a
 //! page is composed, for the build's `dist/` and the server alike.
+use crate::serve::deferred::{self, Checkpoints};
 use crate::Rendered;
+use exact_web::document::HeroImage;
 
 /// The capture script (LLP 1048.000 D6, 1048.001 D5): host code, inline in
 /// every document's head, that records presses — a click, or Enter or Space
 /// on an element that hears `press` and isn't a native control — against
 /// their elements from first parse, until the boot glue takes them over and
-/// replays them once after adoption. Once the page has painted (its first
-/// paint entry), a page that doesn't activate on interaction hands its wasm's
+/// replays them once after adoption. It restores a saved scheme before paint.
+/// After its first paint entry, a page that doesn't activate on interaction hands its wasm's
 /// download, which the head's preload began, to the glue (`exact.runtime`).
 /// A navigation that leaves the document stops that download, and removes the
 /// preload, which would otherwise keep it going: the next document needs the
@@ -15,7 +17,11 @@ use crate::Rendered;
 /// server's CSP admits it by hash; `scripts/boot.mjs` pins that hash and its
 /// size.
 pub fn capture() -> &'static str {
-    include_str!("../../web/capture.js").trim_end()
+    concat!(
+        include_str!("../../web/scheme.js"),
+        include_str!("../../web/capture.js")
+    )
+    .trim_end()
 }
 
 /// The built shell with the renderer's `<head>` and the capture script in
@@ -26,10 +32,40 @@ pub fn capture() -> &'static str {
 /// built); an interaction page's are removed: it fetches nothing before a
 /// handler's intent. Refuses a shell that no longer has those places.
 pub fn page(shell: &str, rendered: &Rendered) -> Result<String, String> {
-    if shell.contains(JS_ENTRY) {
-        return page_js(shell, rendered);
+    page_at(shell, rendered, None)
+}
+
+pub(crate) fn page_at(
+    shell: &str,
+    rendered: &Rendered,
+    checkpoints: Option<&Checkpoints>,
+) -> Result<String, String> {
+    if is_js(shell) {
+        return Ok(page_with(shell, &Js::of(shell)?, rendered, checkpoints));
     }
-    let mut html = shell.to_string();
+    // The rendered head combines the shell's scheme bootstrap with its capture script.
+    let scheme_head = format!(
+        "<script data-exact-scheme>{}</script>\n",
+        include_str!("../../web/scheme.js").trim_end()
+    );
+    let scheme_meta = if rendered.chooses_scheme {
+        shell
+            .lines()
+            .find(|line| line.starts_with("<meta name=\"exact-scheme\""))
+            .unwrap_or("<meta name=\"exact-scheme\" content=\"exact.state.#scheme\">")
+    } else {
+        ""
+    };
+    let mut html = shell.replace(&scheme_head, "");
+    if let Some(meta) = shell
+        .lines()
+        .find(|line| line.starts_with("<meta name=\"exact-scheme\""))
+    {
+        html = html.replace(&format!("{meta}\n"), "");
+    }
+    for line in shell.lines().filter(|line| line.contains(LAUNCH)) {
+        html = html.replace(&format!("{line}\n"), "");
+    }
     // From `start` through the first `end` after it.
     let cut = |html: &mut String, start: &str, end: &str, with: &str| -> Result<(), String> {
         let lacks = || format!("the shell has no `{start}`…`{end}`");
@@ -38,7 +74,7 @@ pub fn page(shell: &str, rendered: &Rendered) -> Result<String, String> {
         html.replace_range(at..stop, with);
         Ok(())
     };
-    let lang = lang_attr(shell, &rendered.document.lang);
+    let lang = lang_attr(&rendered.document.lang);
     cut(
         &mut html,
         "<html",
@@ -55,7 +91,16 @@ pub fn page(shell: &str, rendered: &Rendered) -> Result<String, String> {
         &mut html,
         "<title>",
         "</title>\n",
-        &format!("{}\n<script>{}</script>\n", rendered.head, capture()),
+        &format!(
+            "{}\n{}<script>{}</script>\n",
+            rendered.head,
+            if scheme_meta.is_empty() {
+                String::new()
+            } else {
+                format!("{scheme_meta}\n")
+            },
+            capture()
+        ),
     )?;
     cut(&mut html, "<!-- Fetched in parallel", "-->\n", "")?;
     let interaction = rendered.activate == exact_plan::ActivatePolicy::Interaction;
@@ -87,35 +132,107 @@ pub fn page(shell: &str, rendered: &Rendered) -> Result<String, String> {
     } else {
         glue
     };
+    let (src, body) = deferred::checkpoint(&rendered.checkpoint, rendered.activate, checkpoints);
     let checkpoint = format!(
-        "<script type=\"application/vnd.exact.checkpoint\" data-digest=\"{}\" data-activate=\"{}\"{build}>{}</script>\n{entry}",
-        rendered.digest, rendered.activate.name(), rendered.checkpoint
+        "<script type=\"application/vnd.exact.checkpoint\" data-digest=\"{}\" data-activate=\"{}\"{build}{src}>{body}</script>\n{entry}",
+        rendered.digest, rendered.activate.name()
     );
     cut(&mut html, glue, glue, &checkpoint)?;
-    let viewports = html.matches("<meta name=\"viewport\"").count();
+    // Counted outside script elements ([`blanked`]) and before the shell's
+    // sheet, the first after the render's head (which may hold a sheet of
+    // its own): after it, `host.web.head`'s entries are the app's.
+    let seen = blanked(&html);
+    let head_end = seen
+        .find(&rendered.head)
+        .map_or(0, |at| at + rendered.head.len());
+    let own = &seen[..seen[head_end..]
+        .find("<style>")
+        .map_or(seen.len(), |at| at + head_end)];
+    let viewports = own.matches("<meta name=\"viewport\"").count();
     let preloads = ["app.wasm", "navigation.js", "glue.js"]
         .iter()
-        .filter(|file| html.contains(&format!("preload\" href=\"./{file}")))
+        .filter(|file| own.contains(&format!("preload\" href=\"./{file}")))
         .count();
     let expected = if interaction { 0 } else { 2 };
     if viewports != 1 || preloads != expected || !html.contains(&rendered.head) {
         return Err("the shell no longer has the places a document goes".into());
     }
+    if rendered.head.contains("data-exact-theme=\"head\"") {
+        html = disable_manifest_theme_colors(&html);
+    }
     Ok(html)
 }
 
-/// The JavaScript runtime's entry in its shell (`host/web-js/build.mjs`).
-const JS_ENTRY: &str = "<script type=\"module\" src=\"./app.js\"></script>";
+/// Temporarily disable shell manifest `<meta name="theme-color">` tags while an
+/// active `head themeColor=` override is emitted in prerendered HTML, preserving
+/// each tag's original `media` in `data-exact-media` for runtime restoration.
+fn disable_manifest_theme_colors(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut at = 0;
+    while let Some(rel) = html[at..].find("<meta name=\"theme-color\"") {
+        let start = at + rel;
+        let Some(end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        out.push_str(&html[at..start]);
+        let tag = &html[start..end];
+        if tag.contains("data-exact-theme=") {
+            out.push_str(tag);
+        } else if let Some(m_start) = tag.find(" media=\"") {
+            let val_start = m_start + " media=\"".len();
+            if let Some(m_end_rel) = tag[val_start..].find('"') {
+                let media = &tag[val_start..val_start + m_end_rel];
+                let after = val_start + m_end_rel + 1;
+                out.push_str(&tag[..m_start]);
+                out.push_str(&tag[after..tag.len() - 1]);
+                out.push_str(" data-exact-media=\"");
+                out.push_str(media);
+                out.push_str("\" media=\"not all\">");
+            } else {
+                out.push_str(tag);
+            }
+        } else {
+            out.push_str(&tag[..tag.len() - 1]);
+            out.push_str(" data-exact-media=\"\" media=\"not all\">");
+        }
+        at = end;
+    }
+    out.push_str(&html[at..]);
+    out
+}
 
 /// The JavaScript runtime's capture script (LLP 1048.001 D5, as
 /// `capture()`): presses and edits before activation, replayed after
-/// adoption. It also starts the runtime, by the page's policy
-/// ([`activate_js`]): an `eager` page's after its first paint, once the
-/// document is parsed; an `idle` page's when the browser is idle after
-/// `load`; an `interaction` page's at the first press or edit, as every
-/// page's at a press that comes first.
+/// adoption, and each key that may be a rendered shortcut's
+/// (`button[aria-keyshortcuts]`), which the input piece gives to the
+/// shortcut rule as it starts. It also starts the runtime, by the page's
+/// policy ([`activate_js`]): an `eager` page's after its first paint, once
+/// the document is parsed; an `idle` page's when the browser is idle after
+/// `load`; an `interaction` page's at the first press, edit or such key, or
+/// at once where the device keeps a secret (LLP 1048.003 D5); every page's
+/// at a press or such a key that comes first; that of a page served at a
+/// path that is not its own (`data-path` on its checkpoint, LLP 1048.000
+/// D6) as an `eager` page's, whatever its policy; and, in a development build,
+/// whose head says it admits agent mode (`<meta name="exact-agent">`, LLP
+/// 1069.007 D2), every page's once the document is parsed where the query
+/// asks for agent mode (`agent` alone or `agent=1`). If the load fails, the
+/// capture script drops the queued presses and keys, keeps the edits, and
+/// retries at the reader's next press, edit or such key. Once the browser is
+/// idle after first paint, the script loads the page module named in the head
+/// (`<meta name="exact-native">`, LLP 1067 D5) and calls its `connect` on
+/// every page not under the agent.
+/// First paint is the browser's first paint entry
+/// ([Paint Timing](https://w3c.github.io/paint-timing/)) or, if it comes
+/// first, 250 ms after the second frame that follows `load`: a browser
+/// records no entry for a page that draws nothing, and WebKit none until a
+/// page draws text or an image.
 pub fn capture_js() -> &'static str {
-    include_str!("../../web-js/capture.js").trim_end()
+    concat!(
+        include_str!("../../web/scheme.js"),
+        include_str!("../../web-js/capture.js")
+    )
+    .trim_end()
 }
 
 /// `<html data-scrolldocument>` when an element is the page's scroller
@@ -154,26 +271,31 @@ pub(crate) fn activate_js(activate: exact_plan::ActivatePolicy) -> &'static str 
 pub(crate) fn preloads_early(plan: &exact_plan::Plan, location: &str) -> bool {
     match exact_web::document::route_at(plan, location).map(|route| route.activate) {
         Some(exact_plan::ActivatePolicy::Interaction) => false,
-        None | Some(exact_plan::ActivatePolicy::Inferred) => crate::inference(plan).never_waits(),
+        None | Some(exact_plan::ActivatePolicy::Inferred) => {
+            crate::inference(plan, true).never_waits()
+        }
         Some(_) => true,
     }
 }
 
-/// [`page`] over the JavaScript runtime's shell (exact2's JS web target,
-/// LLP 1071): [`head_js`], then [`body_js`] — the page a server streams in
-/// those two parts is these bytes.
-fn page_js(shell: &str, rendered: &Rendered) -> Result<String, String> {
-    Ok(page_with(shell, &Js::of(shell)?, rendered))
-}
-
-/// [`page_js`] over a shell already read, with the build's analyzed sheet
+/// [`page`] over a shell already read, with the build's analyzed sheet
 /// when [`Js::with_rules`] gave it.
-pub(crate) fn page_with(shell: &str, js: &Js, rendered: &Rendered) -> String {
+pub(crate) fn page_with(
+    shell: &str,
+    js: &Js,
+    rendered: &Rendered,
+    checkpoints: Option<&Checkpoints>,
+) -> String {
     let preload = activate_js(rendered.activate) != "interaction";
     let document = &rendered.document;
     let scroll = document.scroll_document;
-    head_js(shell, js, &document.lang, &document.dir, preload, scroll)
-        + &body_js(shell, js, rendered, false, scroll)
+    let head = head_js(shell, js, &document.lang, &document.dir, preload, scroll);
+    let head = if rendered.head.contains("data-exact-theme=\"head\"") {
+        disable_manifest_theme_colors(&head)
+    } else {
+        head
+    };
+    head + &body_js(shell, js, rendered, false, scroll, checkpoints)
 }
 
 /// [`page`] with the build's analyzed sheet (`.gen/page-style.json`), so
@@ -183,11 +305,10 @@ pub fn page_with_rules(shell: &str, rules: &str, rendered: &Rendered) -> Result<
     if !is_js(shell) {
         return page(shell, rendered);
     }
-    Ok(page_with(
-        shell,
-        &Js::of(shell)?.with_rules(rules),
-        rendered,
-    ))
+    let js = Js::of(shell)?
+        .with_rules(rules)
+        .map_err(|e| format!("the analyzed sheet: {e}"))?;
+    Ok(page_with(shell, &js, rendered, None))
 }
 
 /// What a JavaScript shell's pages are composed from, read once: a server
@@ -225,18 +346,56 @@ impl Js {
         })
     }
 
-    /// With the build's analyzed sheet (`.gen/page-style.json`); unchanged
-    /// when it does not parse or the shell has no sheet.
-    pub(crate) fn with_rules(mut self, json: &str) -> Js {
-        self.rules = self.sheet.and(crate::page_style::parse(json));
-        self
+    /// With the build's analyzed sheet (`.gen/page-style.json`), or why it
+    /// does not parse; unchanged when the shell has no sheet.
+    pub(crate) fn with_rules(mut self, json: &str) -> Result<Js, serde_json::Error> {
+        let rules = crate::page_style::parse(json)?;
+        self.rules = self.sheet.and(Some(rules));
+        Ok(self)
     }
 }
 
 /// Whether `shell` is the JavaScript runtime's, whose pages a server can
 /// send in two parts ([`head_js`], [`body_js`]).
 pub(crate) fn is_js(shell: &str) -> bool {
-    shell.contains(JS_ENTRY)
+    js_entry(shell).is_some()
+}
+
+/// The body of an `--inline` shell's `<script type="module" data-entry="…">`,
+/// or `None` when the shell loads an external entry or holds none.
+pub(crate) fn inline_js_entry(shell: &str) -> Option<&str> {
+    let (entry, url) = js_entry(shell)?;
+    shell[entry.start..].strip_prefix("<script type=\"module\" data-entry=\"")?;
+    let body_start = url.end + "\">".len();
+    let body_end = entry.end - "</script>".len();
+    Some(&shell[body_start..body_end])
+}
+
+/// The JavaScript runtime's entry after the shell's root, outside script
+/// text ([`blanked`]), as the build marks it: `<script type="module"
+/// data-entry src="…"></script>`, or `<script type="module" data-entry="…">`
+/// in an `--inline` shell, which holds the bundle. Returns the entry's
+/// range, where a page puts its checkpoint, and its URL's range: the
+/// checkpoint names that URL for the capture script to load (LLP 1153.004
+/// D4).
+fn js_entry(shell: &str) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+    const OPEN: &str = "<script type=\"module\" data-entry";
+    let (_, root_end) = shell_root(shell)?;
+    let seen = &blanked(shell)[root_end..];
+    let at = seen.find(OPEN)?;
+    let rest = &seen[at + OPEN.len()..];
+    let value = rest
+        .strip_prefix(" src=\"")
+        .or_else(|| rest.strip_prefix("=\""))?;
+    let url = value.find('"')?;
+    let text = value[url..].strip_prefix("\">")?;
+    let close = text.find("</script>")?;
+    if !text[..close].trim().is_empty() {
+        return None;
+    }
+    let url_at = root_end + at + OPEN.len() + (rest.len() - value.len());
+    let end = url_at + url + "\">".len() + close + "</script>".len();
+    Some((root_end + at..end, url_at..url_at + url))
 }
 
 /// The shell's places, in its order: `<html…>`, `<title>` through the
@@ -248,7 +407,8 @@ struct Places {
     root: usize,
     root_open: usize,
     root_end: usize,
-    entry: usize,
+    entry: std::ops::Range<usize>,
+    entry_url: std::ops::Range<usize>,
 }
 
 fn places(shell: &str) -> Result<Places, String> {
@@ -263,8 +423,8 @@ fn places(shell: &str) -> Result<Places, String> {
     let stop = shell[meta..].find(">\n").ok_or_else(|| lacks("viewport"))? + meta + 2;
     let (root, root_end) =
         shell_root(shell).ok_or_else(|| lacks("<div id=\"exact-root\"></div>"))?;
-    let entry = shell.find(JS_ENTRY).ok_or_else(|| lacks(JS_ENTRY))?;
-    if !(end <= title && stop <= root.start && root_end <= entry) {
+    let (entry, entry_url) = js_entry(shell).ok_or_else(|| lacks("<script type=\"module\">"))?;
+    if !(end <= title && stop <= root.start && root_end <= entry.start) {
         return Err("the JavaScript shell's places are out of order".into());
     }
     Ok(Places {
@@ -274,43 +434,45 @@ fn places(shell: &str) -> Result<Places, String> {
         root_open: root.end,
         root_end,
         entry,
+        entry_url,
     })
 }
 
-/// The shell's `modulepreload` lines between the viewport meta and the root.
+/// The shell's `modulepreload` lines between the viewport meta and its
+/// sheet. After the sheet, `host.web.head`'s entries are the app's.
 fn preloads(shell: &str, places: &Places) -> Vec<(usize, usize)> {
+    let shell = &blanked(shell);
     let mut found = Vec::new();
-    let mut from = places.title.1;
-    while let Some(at) = shell[from..places.root].find(MODULE_PRELOAD) {
-        let at = at + from;
-        let Some(stop) = shell[at..places.root].find(">\n") else {
-            break;
-        };
-        found.push((at, at + stop + 2));
-        from = at + stop + 2;
+    let start_at = places.title.1;
+    let end = shell[start_at..places.root]
+        .find("<style>")
+        .map_or(places.root, |at| at + start_at);
+    for needle in [MODULE_PRELOAD, LAUNCH_PRELOAD] {
+        let mut from = start_at;
+        while let Some(at) = shell[from..end].find(needle) {
+            let at = at + from;
+            let Some(stop) = shell[at..end].find(">\n") else {
+                break;
+            };
+            let span = (at, at + stop + 2);
+            if needle == MODULE_PRELOAD || shell[span.0..span.1].contains(LAUNCH) {
+                found.push(span);
+            }
+            from = span.1;
+        }
     }
+    found.sort_unstable_by_key(|&(start, _)| start);
     found
 }
 
-/// A rendered page's `<html lang>` value, escaped: the language of the
-/// strings table the render resolved, or, for a plan with no table (`lang`
-/// is empty), the one the shell carries, which the build wrote from the
-/// manifest's `lang` (LLP 1115.000 D4.6).
-fn lang_attr(shell: &str, lang: &str) -> String {
-    if !lang.is_empty() {
-        return lang
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;");
-    }
-    // As the build wrote it, escaped already.
-    let tag = shell
-        .find("<html")
-        .and_then(|at| shell[at..].find('>').map(|end| &shell[at..at + end]));
-    tag.and_then(|tag| tag.split(" lang=\"").nth(1))
-        .and_then(|value| value.split('"').next())
-        .unwrap_or("")
-        .to_string()
+/// A rendered page's `<html lang>` value, escaped: supplied by the plan
+/// (the resolved strings table, else `Plan::manifest_lang()`, defaulting
+/// to `"en"`; LLP 1069.000 D2, LLP 1115.000 D4.6).
+fn lang_attr(lang: &str) -> String {
+    let lang = if lang.is_empty() { "en" } else { lang };
+    lang.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
 }
 
 /// One of the shell's `modulepreload` lines (`<link …>\n`), marked
@@ -319,6 +481,12 @@ fn lang_attr(shell: &str, lang: &str) -> String {
 /// compete with the page for the link. The shell a `client` route is sent
 /// keeps it at the default priority: that page cannot paint until it runs.
 fn push_low(out: &mut String, line: &str) {
+    // The TypeScript seam's line, which only the shell keeps: a page starts
+    // from its checkpoint and loads the seam at its first ask (LLP 1047.003
+    // D6).
+    if line.contains(ASKS) || line.contains(LAUNCH) {
+        return;
+    }
     let tag = line.trim_end_matches('\n').trim_end_matches('>');
     out.push_str(tag);
     out.push_str(" fetchpriority=\"low\">\n");
@@ -341,7 +509,7 @@ pub(crate) fn head_js(
     scroll: bool,
 ) -> String {
     let at = &js.at;
-    let lang = lang_attr(shell, lang);
+    let lang = lang_attr(lang);
     let mut out = String::with_capacity(at.root + 1024);
     out.push_str(&shell[..at.html.0]);
     let _ = std::fmt::Write::write_fmt(
@@ -351,7 +519,13 @@ pub(crate) fn head_js(
             scroll_attr(scroll)
         ),
     );
-    out.push_str(&shell[at.html.1..at.title.0]);
+    out.push_str(&shell[at.html.1..at.title.0].replace(
+        &format!(
+            "<script data-exact-scheme>{}</script>\n",
+            include_str!("../../web/scheme.js").trim_end()
+        ),
+        "",
+    ));
     out.push_str("<script>");
     out.push_str(capture_js());
     out.push_str("</script>\n");
@@ -388,114 +562,78 @@ pub(crate) fn body_js(
     rendered: &Rendered,
     late: bool,
     marked: bool,
+    checkpoints: Option<&Checkpoints>,
+) -> String {
+    body_after_boot_js(shell, js, rendered, late, marked, None, checkpoints)
+}
+
+pub(crate) fn body_after_boot_js(
+    shell: &str,
+    js: &Js,
+    rendered: &Rendered,
+    late: bool,
+    marked: bool,
+    boot: Option<&crate::direct::Boot>,
+    checkpoints: Option<&Checkpoints>,
 ) -> String {
     let document = &rendered.document;
+    let mut html = std::borrow::Cow::Borrowed(document.root.as_str());
+    if let Some(at) = document
+        .hero_image
+        .as_ref()
+        .and_then(|image| image.priority_at)
+    {
+        html.to_mut().insert_str(at, HeroImage::PRIORITY);
+    }
     let mut root = String::with_capacity(document.root.len());
     if rendered.runtime_form {
-        root.push_str(&document.root);
+        root.push_str(&html);
     } else {
-        for_runtime(&mut root, &document.root, &js.classes);
+        for_runtime(&mut root, &html, &js.classes);
     }
     // The tokens `render.mjs` reads: the document, then the shell from its root.
     let style = js.rules.as_ref().map(|rules| {
         let have = crate::page_style::tokens(&(root.clone() + &shell[js.at.root..]));
         crate::page_style::select(rules, &have)
     });
-    let hero = hero_image(&mut root);
-    let mut out = body_open_js(
-        shell,
-        js,
-        &rendered.head,
-        document.scroll_document,
-        late,
-        marked,
-        style.as_deref().map_or(Sheet::Whole, Sheet::Own),
+    let mut out = boot.map_or_else(
+        || {
+            body_open_js(
+                shell,
+                js,
+                &rendered.head,
+                document.scroll_document,
+                late,
+                marked,
+                style.as_deref().map_or(Sheet::Whole, Sheet::Own),
+            )
+        },
+        |boot| boot.open(shell, js, document, late),
     );
-    // Before the root's open tag, which `body_open_js` ends with.
-    if let Some(link) = hero {
-        out.insert_str(out.len() - (js.at.root_open - js.at.root), &link);
-    }
+    preload_image(&mut out, shell, document.hero_image.as_ref());
     out.reserve(root.len() + rendered.checkpoint.len() + shell.len() - js.at.root);
     out.push_str(&root);
-    out.push_str(&body_close_js(
+    let close = body_close_js(
         shell,
         js,
         &rendered.digest,
         rendered.activate,
         &rendered.wake,
-        &rendered.checkpoint,
+        (&rendered.state.location, &rendered.checkpoint),
+        checkpoints,
+    );
+    out.push_str(&crate::direct::close_after_boot(
+        close,
+        boot.map(|boot| boot.to(&document.controls)),
     ));
     out
 }
 
-/// A page's first shown image, when it loads with the page (no `for`
-/// repeats it, LLP 1048.007 D5), is likely its largest paint: it is fetched
-/// at high priority and preloaded ahead of the document, as `render.mjs`
-/// `heroImage` does. A route the stack covers is `inert` and hidden, and
-/// what it holds is not the page's. Writes the priority into `root`;
-/// returns the preload.
-fn hero_image(root: &mut String) -> Option<String> {
-    const VOID: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
-        "track", "wbr",
-    ];
-    let mut covered: Vec<bool> = Vec::new();
-    let mut from = 0;
-    while let Some(at) = root[from..].find('<').map(|i| from + i) {
-        let end = at + root[at..].find('>')?;
-        from = end;
-        let inner = &root[at + 1..end];
-        let (close, inner) = match inner.strip_prefix('/') {
-            Some(rest) => (true, rest),
-            None => (false, inner),
-        };
-        let name_len = inner
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-            .unwrap_or(inner.len());
-        if name_len == 0 || !inner.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            continue;
-        }
-        let name = inner[..name_len].to_ascii_lowercase();
-        let attrs = &inner[name_len..];
-        if close {
-            covered.pop();
-            continue;
-        }
-        if name == "img" {
-            let Some(src) = attrs
-                .split_once(" src=\"")
-                .and_then(|(_, rest)| rest.split_once('"'))
-                .map(|(src, _)| src)
-            else {
-                continue;
-            };
-            if covered.contains(&true) || src.starts_with("data:") {
-                continue;
-            }
-            if attrs.contains(" loading=\"lazy\"") {
-                return None;
-            }
-            let link = format!("<link rel=\"preload\" as=\"image\" href=\"{src}\">");
-            root.insert_str(at + 4, " fetchpriority=\"high\"");
-            return Some(link);
-        }
-        if VOID.contains(&name.as_str()) || attrs.ends_with('/') {
-            continue;
-        }
-        // A style's or a script's text is not markup.
-        if name == "style" || name == "script" {
-            if let Some(i) = root[from..].find(&format!("</{name}")) {
-                from += i;
-            }
-        }
-        let inert = attrs
-            .match_indices(" inert")
-            .any(|(i, m)| matches!(attrs[i + m.len()..].chars().next(), None | Some(' ' | '=')));
-        covered.push(
-            inert || attrs.contains("visibility:hidden") || attrs.contains("visibility: hidden"),
-        );
+/// Insert the hero's preload before the root's opening tag.
+pub(crate) fn preload_image(open: &mut String, shell: &str, hero: Option<&HeroImage>) {
+    if let Some(link) = hero.and_then(HeroImage::preload) {
+        open.insert_str(open.len() - root_open(shell).len(), &link);
     }
-    None
 }
 
 /// Which sheet a page's rest carries when the build analyzed the shell's
@@ -555,19 +693,30 @@ pub(crate) fn body_open_js(
 }
 
 /// [`body_js`] from the root's `</div>`: the rest of the shell, with the
-/// checkpoint in the entry's place.
+/// checkpoint in the entry's place. Its element names the page's path
+/// (`data-path`: the checkpoint's `location` as the runtime compares it
+/// with the browser's, [`canonical_location`](exact_web::document::canonical_location)
+/// without its query), which the capture script reads.
 pub(crate) fn body_close_js(
     shell: &str,
     js: &Js,
     digest: &str,
     activate: exact_plan::ActivatePolicy,
     wake: &str,
-    checkpoint: &str,
+    (location, checkpoint): (&str, &str),
+    checkpoints: Option<&Checkpoints>,
 ) -> String {
+    let (src, checkpoint) = deferred::checkpoint(checkpoint, activate, checkpoints);
+    let canonical = exact_web::document::canonical_location(location);
+    let path = escape_attr(
+        canonical
+            .split_once('?')
+            .map_or(&canonical, |(path, _)| path),
+    );
     let at = &js.at;
     let mut out = String::with_capacity(shell.len() - at.root + checkpoint.len() + 256);
     out.push_str("</div>");
-    out.push_str(&shell[at.root_end..at.entry]);
+    out.push_str(&shell[at.root_end..at.entry.start]);
     let wake = if wake.is_empty() {
         String::new()
     } else {
@@ -582,21 +731,24 @@ pub(crate) fn body_close_js(
     let _ = std::fmt::Write::write_fmt(
         &mut out,
         format_args!(
-            "<script type=\"application/vnd.exact.checkpoint\" data-digest=\"{}\" data-activate=\"{}\"{}>{}</script>",
+            "<script type=\"application/vnd.exact.checkpoint\" data-digest=\"{}\" data-activate=\"{}\" data-path=\"{path}\" data-entry=\"{}\"{}{src}>{}</script>",
             digest,
             activate_js(activate),
+            &shell[at.entry_url.clone()],
             wake,
             checkpoint
         ),
     );
-    out.push_str(&shell[at.entry + JS_ENTRY.len()..]);
+    out.push_str(&shell[at.entry.end..]);
     out
 }
 
 /// A JavaScript document's inline style as the runtime has it, for the
 /// kernel-free writer ([`runtime_style`] over the shell's classes).
-pub(crate) fn runtime_style_of(js: &Js) -> impl Fn(&str, &mut String) -> bool + '_ {
-    move |css: &str, out: &mut String| runtime_style(&js.classes, css, out)
+pub(crate) fn runtime_style_of(js: &Js) -> impl Fn(Option<&str>, &str, &mut String) -> bool + '_ {
+    move |class: Option<&str>, css: &str, out: &mut String| {
+        runtime_style(&js.classes, class, css, out)
+    }
 }
 
 /// The head's fields without the plan's fonts, for a shell that declares
@@ -626,11 +778,93 @@ fn without_fonts(head: &str) -> String {
     out
 }
 
+/// `html` with each script element's text blanked, byte for byte, so the
+/// shell's places (its root, entry, preloads and viewport) are found only
+/// in its own markup: a script's text, an `--inline` bundle's or a
+/// `host.web.head` entry's, may spell any of them. A script element starts
+/// where HTML's tokenizer starts one (HTML, 13.2.5 "Tokenization"): a
+/// `<script` start tag in markup, not inside a comment, a quoted attribute
+/// value, or the text of an element HTML reads as raw text or RCDATA
+/// (`style`, `title`, `textarea`, …), which may hold that spelling. Its text
+/// runs from the start tag's `>` to the first `</script` followed by
+/// whitespace, `/` or `>` ("Script data state" and the end tag states after
+/// it): an entry's text holds no `<!--` (`scripts/web-head.mjs`), so the
+/// escaped states that could pass over that end tag are never entered. As
+/// `render.mjs` `blanked`.
+fn blanked(html: &str) -> String {
+    const RAW_TEXT: [&str; 8] = [
+        "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript",
+    ];
+    let lower = html.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let ends_name = |at: usize| {
+        matches!(
+            b.get(at),
+            Some(b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'/' | b'>')
+        )
+    };
+    let mut out = html.as_bytes().to_vec();
+    let mut at = 0;
+    while let Some(open) = lower[at..].find('<').map(|i| i + at) {
+        if lower[open..].starts_with("<!--") {
+            at = lower[open + 4..]
+                .find("-->")
+                .map_or(b.len(), |i| open + 4 + i + 3);
+            continue;
+        }
+        let name_end = (open + 1..b.len())
+            .find(|&i| ends_name(i))
+            .unwrap_or(b.len());
+        let name = &lower[open + 1..name_end];
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+            at = open + 1;
+            continue;
+        }
+        // The start tag's `>`, past its quoted attribute values.
+        let mut end = name_end;
+        let mut quote = None;
+        while end < b.len() {
+            match (quote, b[end]) {
+                (None, b'>') => break,
+                (None, q @ (b'"' | b'\'')) => quote = Some(q),
+                (Some(q), c) if c == q => quote = None,
+                _ => {}
+            }
+            end += 1;
+        }
+        at = (end + 1).min(b.len());
+        if name != "script" && !RAW_TEXT.contains(&name) {
+            continue;
+        }
+        // Its text, to the first end tag of its name followed by
+        // whitespace, `/` or `>`.
+        let tag = format!("</{name}");
+        let mut from = at;
+        let close = loop {
+            match lower[from..].find(&tag).map(|i| i + from) {
+                Some(close) if ends_name(close + tag.len()) => break Some(close),
+                Some(close) => from = close + tag.len(),
+                None => break None,
+            }
+        };
+        let Some(close) = close else { break };
+        if name == "script" {
+            out[at..close].fill(b' ');
+        }
+        at = close;
+    }
+    // Whole characters were blanked: a script's text starts after an ASCII
+    // `>` and ends before an ASCII `<`.
+    String::from_utf8(out).expect("blanking keeps UTF-8")
+}
+
 /// The document's element in the shell, `<div id="exact-root"></div>`,
 /// with what the build writes on it (`data-audio-session`, LLP 1096 D7):
-/// its opening tag's range and where its `</div>` ends.
+/// its opening tag's range and where its `</div>` ends. The one outside
+/// every script element ([`blanked`]).
 fn shell_root(shell: &str) -> Option<(std::ops::Range<usize>, usize)> {
     const OPEN: &str = "<div id=\"exact-root\"";
+    let shell = &blanked(shell);
     let at = shell.find(OPEN)?;
     let rest = &shell[at + OPEN.len()..];
     let attrs = match rest.strip_prefix(" data-audio-session=\"") {
@@ -659,21 +893,16 @@ pub(crate) fn root_open(shell: &str) -> &str {
 }
 
 /// The shell stylesheet's static classes (`host/web-js/build.mjs`: `.c<n>{…}`
-/// inside `#exact-root#exact-root{…}`): by their CSS text, and, for a class
-/// no other rule of the shell names (no `:hover`, no media variant), its
-/// declarations, which an element's inline style may contain with more.
-pub(crate) struct Classes {
-    exact: std::collections::HashMap<String, String>,
-    plain: Vec<(String, Vec<String>)>,
-}
+/// inside `#exact-root#exact-root{…}`), each by its name with its
+/// declarations. Which class an element has is the build's to say (the node
+/// table, `exact_web::document::NodeTables::mark`); these say what that
+/// class already carries of the element's style.
+pub(crate) struct Classes(std::collections::HashMap<String, Vec<String>>);
 
 fn classes(shell: &str) -> Classes {
-    let mut found = Classes {
-        exact: std::collections::HashMap::new(),
-        plain: Vec::new(),
-    };
+    let mut found = std::collections::HashMap::new();
     let Some(start) = shell.find("#exact-root#exact-root{") else {
-        return found;
+        return Classes(found);
     };
     let mut rest = &shell[start + "#exact-root#exact-root{".len()..];
     while let Some(tail) = rest.strip_prefix(".c") {
@@ -686,30 +915,13 @@ fn classes(shell: &str) -> Classes {
             break;
         }
         // `c<n>`, from the `.c<n>{` at the head of `rest`.
-        let class = &rest[1..2 + open];
-        found
-            .exact
-            .entry(css.to_string())
-            .or_insert_with(|| class.to_string());
-        let named = shell
-            .match_indices(&rest[..2 + open])
-            .filter(|(at, dot)| {
-                !shell.as_bytes()[at + dot.len()..]
-                    .first()
-                    .is_some_and(u8::is_ascii_digit)
-            })
-            .count();
-        if named == 1 {
-            found.plain.push((
-                class.to_string(),
-                declarations(css).map(str::to_string).collect(),
-            ));
-        }
+        found.insert(
+            rest[1..2 + open].to_string(),
+            declarations(css).map(str::to_string).collect(),
+        );
         rest = &tail[open + close + 1..];
     }
-    // The class with the most declarations first: the fewest left inline.
-    found.plain.sort_by_key(|(_, d)| std::cmp::Reverse(d.len()));
-    found
+    Classes(found)
 }
 
 /// A style's declarations, as the document and the stylesheet write them
@@ -718,33 +930,15 @@ fn declarations(css: &str) -> impl Iterator<Item = &str> {
     css.split(';').filter(|d| !d.is_empty())
 }
 
-/// An inline style as the class that carries most of it and the rest
-/// (a dynamic style row's element: its static class and its live rows), or
-/// `None` when no plain class's declarations are all in it.
-fn split_style<'a>(classes: &'a Classes, css: &str) -> Option<(&'a str, String)> {
-    let inline: Vec<&str> = declarations(css).collect();
-    let (class, of) = classes.plain.iter().find(|(_, d)| {
-        !d.is_empty() && d.len() < inline.len() && d.iter().all(|x| inline.contains(&x.as_str()))
-    })?;
-    let mut rest = String::new();
-    for d in inline.iter().filter(|x| !of.iter().any(|o| o == *x)) {
-        rest.push_str(d);
-        rest.push(';');
-    }
-    Some((class, rest))
-}
-
 /// The render host's document as the JavaScript runtime adopts it: an
-/// element whose inline style is one of the stylesheet's static classes
-/// carries that class instead (the runtime gives it that class at
-/// adoption, and drops the inline style), and no element carries the view
-/// ids only the wasm runtime reads — a link keeps an empty `data-view`, as
-/// the runtime's own links have, which the shell's link rules select. Adoption walks tags, so neither changes
-/// what it claims; the page paints the same before and after (the class's
-/// CSS is the style's, at a specificity above every rule of the shell's
-/// but `!important` ones, as an inline style's is). On RealWorld's `/` the
-/// two took about 1.4 KB off the page (brotli, as sent); it paints
-/// pixel-for-pixel as before, with and without JavaScript.
+/// element with one of the stylesheet's static classes keeps inline only
+/// the rows that class does not carry (the runtime's bound rows), and no
+/// element carries the view ids only the wasm runtime reads — a link keeps
+/// an empty `data-view`, as the runtime's own links have, which the shell's
+/// link rules select. Adoption walks tags, so neither changes what it
+/// claims; the page paints the same before and after (the class's CSS is
+/// the style's, at a specificity above every rule of the shell's but
+/// `!important` ones, as an inline style's is).
 fn for_runtime(out: &mut String, root: &str, classes: &Classes) {
     out.reserve(root.len());
     let mut rest = root;
@@ -811,7 +1005,8 @@ fn start_tag<'t>(
             attrs.push((name, None));
         }
     }
-    let has_class = attrs.iter().any(|(name, _)| *name == "class");
+    let class = attrs.iter().find(|(name, _)| *name == "class");
+    let class = class.and_then(|(_, value)| *value);
     out.push('<');
     out.push_str(&body[..name_end]);
     for &(name, value) in attrs.iter() {
@@ -823,7 +1018,7 @@ fn start_tag<'t>(
                 continue;
             }
             ("data-view", _) => continue,
-            ("style", Some(css)) if !has_class && runtime_style(classes, &unescape(css), out) => {
+            ("style", Some(css)) if runtime_style(classes, class, &unescape(css), out) => {
                 continue;
             }
             _ => {}
@@ -841,29 +1036,30 @@ fn start_tag<'t>(
 }
 
 /// An element's inline style (`css`, its text) as the runtime has it
-/// (`for_runtime`): its static class when the style is one, else the
-/// class carrying most of it and only the live rows inline (a dynamic style
-/// row's element, as the runtime writes it after adoption), written to
-/// `out` as the attributes; `false`, writing nothing, when no class
-/// carries it. The kernel-free writer shares it (LLP 1048.004).
-pub(crate) fn runtime_style(classes: &Classes, css: &str, out: &mut String) -> bool {
-    if let Some(class) = classes.exact.get(css) {
-        out.push_str(" class=\"");
-        out.push_str(class);
+/// (`for_runtime`) beside its `class`: the rows that class does not carry,
+/// written to `out` as the `style` attribute, or nothing when it carries
+/// them all; `false`, writing nothing, when `class` is no class of the
+/// stylesheet's. The kernel-free writer shares it (LLP 1048.004).
+pub(crate) fn runtime_style(
+    classes: &Classes,
+    class: Option<&str>,
+    css: &str,
+    out: &mut String,
+) -> bool {
+    let Some(carried) = class.and_then(|class| classes.0.get(class)) else {
+        return false;
+    };
+    let mut rest = String::new();
+    for d in declarations(css).filter(|d| !carried.iter().any(|c| c == d)) {
+        rest.push_str(d);
+        rest.push(';');
+    }
+    if !rest.is_empty() {
+        out.push_str(" style=\"");
+        out.push_str(&escape_attr(&rest));
         out.push('"');
-        return true;
     }
-    match split_style(classes, css) {
-        Some((class, rest)) => {
-            out.push_str(" class=\"");
-            out.push_str(class);
-            out.push_str("\" style=\"");
-            out.push_str(&escape_attr(&rest));
-            out.push('"');
-            true
-        }
-        None => false,
-    }
+    true
 }
 
 /// An attribute value as the document writes it (`unescape`'s inverse).
@@ -890,18 +1086,156 @@ fn unescape(value: &str) -> std::borrow::Cow<'_, str> {
         .into()
 }
 
+/// One script element among `host.web.head`'s entries (LLP 1048.000 D3):
+/// its `src` and `type` attributes, read, and its text as the shell holds it.
+pub(crate) struct HeadScript {
+    pub src: Option<String>,
+    pub kind: Option<String>,
+    pub text: String,
+}
+
+/// The shell's `host.web.head` scripts: those between the end of its sheet,
+/// after which the entries are the app's, and its root. Each start tag is as
+/// `scripts/web-head.mjs` writes it: a bare attribute, or a value in double
+/// quotes with `"`, `<`, `>` and `&` escaped.
+pub(crate) fn head_scripts(shell: &str) -> Vec<HeadScript> {
+    let seen = blanked(shell);
+    let Some(from) = seen
+        .find("<style>")
+        .and_then(|at| seen[at..].find("</style>").map(|end| at + end))
+    else {
+        return Vec::new();
+    };
+    let to = seen[from..]
+        .find("<div id=\"exact-root\"")
+        .map_or(seen.len(), |at| at + from);
+    let mut scripts = Vec::new();
+    let mut at = from;
+    while let Some(open) = seen[at..to].find("<script").map(|found| found + at) {
+        let Some(close) = tag_end(&seen[open..to]).map(|found| found + open) else {
+            break;
+        };
+        let Some(end) = seen[close..to].find("</script").map(|found| found + close) else {
+            break;
+        };
+        let (mut src, mut kind) = (None, None);
+        let mut rest = &shell[open + "<script".len()..close];
+        while let Some(start) = rest.find(|c: char| !c.is_ascii_whitespace()) {
+            rest = &rest[start..];
+            let stop = rest
+                .find(|c: char| c == '=' || c.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            let name = rest[..stop].to_ascii_lowercase();
+            rest = &rest[stop..];
+            let value = rest.strip_prefix("=\"").and_then(|value| {
+                let q = value.find('"')?;
+                rest = &value[q + 1..];
+                Some(unescape(&value[..q]).into_owned())
+            });
+            match name.as_str() {
+                "src" => src = value,
+                "type" => kind = value,
+                _ => {}
+            }
+        }
+        scripts.push(HeadScript {
+            src,
+            kind,
+            text: shell[close + 1..end].to_string(),
+        });
+        at = end;
+    }
+    scripts
+}
+
+/// Where a start tag ends: its first `>` outside a quoted attribute value.
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    tag.bytes().position(|b| match quote {
+        Some(q) => {
+            if b == q {
+                quote = None;
+            }
+            false
+        }
+        None if b == b'"' || b == b'\'' => {
+            quote = Some(b);
+            false
+        }
+        None => b == b'>',
+    })
+}
+
 /// A `modulepreload` in the JavaScript shell's head (`host/web-js/build.mjs`).
 const MODULE_PRELOAD: &str = "<link rel=\"modulepreload\" href=\"";
+/// The mark on a preload that is the shell's alone: the TypeScript seam's
+/// (LLP 1047.003 D6), and symbols.js's where a plan binds an image's source
+/// (`host/web-js/image-source.js`).
+pub(crate) const ASKS: &str = " data-exact-asks>";
+/// A launch splash image preload (`host.web.launchImage`, `host/web/look.mjs`):
+/// kept only on the client shell, stripped on pre-rendered pages.
+const LAUNCH_PRELOAD: &str = "<link rel=\"preload\" as=\"image\" ";
+pub(crate) const LAUNCH: &str = " data-exact-launch>";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_js_pages_checkpoint_names_its_document_path() {
+        let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+        let js = Js::of(shell).unwrap();
+        for (location, path) in [
+            ("/", "/"),
+            ("/site/docs", "/site/docs"),
+            ("/site//docs/?q=guide", "/site/docs"),
+            ("/books/a&b|c", "/books/a&amp;b%7Cc"),
+        ] {
+            let checkpoint = serde_json::json!({ "location": location }).to_string();
+            let html = body_close_js(
+                shell,
+                &js,
+                "0",
+                exact_plan::ActivatePolicy::Interaction,
+                "",
+                (location, &checkpoint),
+                None,
+            );
+            assert!(html.contains(&format!(" data-path=\"{path}\" ")), "{html}");
+        }
+    }
+
     /// A streamed page's head went before its render found the page's
     /// scroller: the rest marks `<html>` with the one script the CSP admits.
     #[test]
+    fn launch_image_preloads_are_stripped_from_rendered_js_pages() {
+        let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>App</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"preload\" as=\"image\" href=\"./launch-abc123.png\" media=\"(prefers-color-scheme: light)\" data-exact-launch>\n<link rel=\"preload\" as=\"image\" href=\"./launch-def456.png\" media=\"(prefers-color-scheme: dark)\" data-exact-launch>\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}html:has(#exact-root:empty)::before{content:\"\"}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+        let js = Js::of(shell).unwrap();
+        for preload in [true, false] {
+            let head = head_js(shell, &js, "en", "ltr", preload, false);
+            assert!(
+                !head.contains("data-exact-launch"),
+                "preload={preload}: {head}"
+            );
+            assert!(
+                !head.contains("launch-abc123.png"),
+                "preload={preload}: {head}"
+            );
+            assert!(
+                !head.contains("launch-def456.png"),
+                "preload={preload}: {head}"
+            );
+            assert_eq!(
+                head.contains("modulepreload"),
+                preload,
+                "preload={preload}: {head}"
+            );
+        }
+    }
+
+    #[test]
     fn a_streamed_page_marks_its_scroller_after_the_head() {
-        let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" src=\"./app.js\"></script>\n";
+        let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
         let mut rendered = Rendered {
             document: exact_web::document::Document {
                 lang: "en".into(),
@@ -910,8 +1244,11 @@ mod tests {
                 viewport_fit: None,
                 interactive_widget: None,
                 head: Default::default(),
+                route_title: None,
                 keyframes: String::new(),
                 scroll_document: true,
+                hero_image: None,
+                controls: Vec::new(),
             },
             head: String::new(),
             checkpoint: "{}".into(),
@@ -921,31 +1258,186 @@ mod tests {
             activate: exact_plan::ActivatePolicy::Inferred,
             wake: String::new(),
             runtime_form: false,
+            chooses_scheme: false,
+            drew: false,
         };
         let js = Js::of(shell).unwrap();
         let head = head_js(shell, &js, "en", "ltr", true, false);
         assert!(head.contains("<html lang=\"en\" dir=\"ltr\">"), "{head}");
         let mark = format!("<script>{}</script>", scroll_document_js());
-        let rest = body_js(shell, &js, &rendered, false, false);
+        let rest = body_js(shell, &js, &rendered, false, false, None);
         assert!(rest.find(&mark).unwrap() < rest.find("<div id=\"exact-root\">").unwrap());
-        assert!(!body_js(shell, &js, &rendered, false, true).contains(&mark));
+        assert!(!body_js(shell, &js, &rendered, false, true, None).contains(&mark));
         rendered.document.scroll_document = false;
-        assert!(!body_js(shell, &js, &rendered, false, false).contains(&mark));
+        assert!(!body_js(shell, &js, &rendered, false, false, None).contains(&mark));
     }
 
-    /// LLP 1115.000 D4.6: a rendered page keeps the manifest's `lang`, which
-    /// the build wrote on the shell, when its plan has no strings table to
-    /// name a language (`lang` empty); a resolved table's language still wins.
+    /// LLP 1048.000 D3: the app's `host.web.head`, which the build writes
+    /// after the shell's sheet, is in every page's head once, whether the
+    /// page carries the whole sheet or only its own rules, and whatever
+    /// its entries' text says: a script's text that spells the root, the
+    /// entry or a preload line is not taken for the shell's own.
     #[test]
-    fn a_rendered_page_keeps_the_shells_lang_when_the_plan_names_none() {
-        let shell = "<!doctype html>\n<html lang=\"pt-BR\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Olá</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style></style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" src=\"./app.js\"></script>\n";
+    fn a_page_keeps_the_apps_head_entries_after_the_sheet() {
+        let entries = concat!(
+            "<script async src=\"https://a.example/t.js\"></script>\n<script>x('<style>p{}</style>')</script>\n",
+            "<script>const r = '<div id=\"exact-root\"></div>', p = `<link rel=\"modulepreload\" href=\"./x.js\">\n`;</script>\n",
+        );
+        let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{{margin:0}}</style>\n{entries}<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n");
+        for rules in [None, Some("[]")] {
+            let js = Js::of(&shell).unwrap();
+            let js = match rules {
+                Some(rules) => js.with_rules(rules).unwrap(),
+                None => js,
+            };
+            for preload in [true, false] {
+                let head = head_js(&shell, &js, "en", "ltr", preload, false);
+                assert_eq!(head.matches(entries).count(), 1, "{head}");
+                assert_eq!(head.contains("p{margin:0}"), rules.is_none(), "{head}");
+            }
+        }
+    }
+
+    /// The shell's root, entry and preloads are the ones outside every
+    /// script element: a script before the root (a `host.web.head` entry),
+    /// one after it, an `--inline` shell's bundle in the entry's place, or
+    /// all of them may spell the root, whole or only its opening tag, and
+    /// the page's document and checkpoint still go in the shell's own.
+    #[test]
+    fn the_shells_places_are_outside_its_scripts() {
+        let head = "<script>const r = '<div id=\"exact-root\"></div>';</script>\n";
+        let after = "<script>const a = '<div id=\"exact-root\"';</script>\n";
+        let external = "<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+        let inline = "<script type=\"module\" data-entry=\"./app.js\">const b = '<div id=\"exact-root\"></div>', c = '<div id=\"exact-root\"';</script>\n";
+        for (head, after, entry) in [
+            (head, "", external),
+            ("", after, external),
+            (head, after, external),
+            ("", "", inline),
+            (head, after, inline),
+        ] {
+            let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{{margin:0}}</style>\n{head}<div id=\"exact-root\"></div>\n{after}{entry}");
+            assert!(is_js(&shell), "{shell}");
+            let js = Js::of(&shell).unwrap();
+            let rendered = Rendered {
+                document: exact_web::document::Document {
+                    lang: "en".into(),
+                    dir: "ltr".into(),
+                    root: "<p>PAGE</p>".into(),
+                    viewport_fit: None,
+                    interactive_widget: None,
+                    head: Default::default(),
+                    route_title: None,
+                    keyframes: String::new(),
+                    scroll_document: false,
+                    hero_image: None,
+                    controls: Vec::new(),
+                },
+                head: String::new(),
+                checkpoint: "{}".into(),
+                digest: "0".into(),
+                state: Default::default(),
+                settled: crate::Settled::Complete,
+                activate: exact_plan::ActivatePolicy::Inferred,
+                wake: String::new(),
+                runtime_form: false,
+                chooses_scheme: false,
+                drew: false,
+            };
+            let page = head_js(&shell, &js, "en", "ltr", false, false)
+                + &body_js(&shell, &js, &rendered, false, false, None);
+            for script in [head, after].into_iter().filter(|s| !s.is_empty()) {
+                assert_eq!(page.matches(script).count(), 1, "{page}");
+            }
+            // The entry's place holds the checkpoint, which names the entry
+            // for the capture script to load.
+            assert!(!page.contains(entry), "{page}");
+            assert!(page.contains(" data-entry=\"./app.js\""), "{page}");
+            let root = page
+                .find("<div id=\"exact-root\"><p>PAGE</p></div>")
+                .expect(&page);
+            let checkpoint = "<script type=\"application/vnd.exact.checkpoint\"";
+            assert_eq!(page.matches(checkpoint).count(), 1, "{page}");
+            assert!(root < page.find(checkpoint).unwrap(), "{page}");
+            assert!(head.is_empty() || page.find(head).unwrap() < root, "{page}");
+        }
+    }
+
+    /// What only spells a script tag is not one: a title, a sheet, a
+    /// comment or an attribute value holding `<script` (an app named
+    /// "Learn <script> tags", a head entry's `meta`) leaves the shell's
+    /// root and entry where they are, and the shell a JavaScript one.
+    #[test]
+    fn a_script_tag_in_a_title_sheet_comment_or_attribute_is_not_one() {
+        for title in ["Learn <script> tags", "Learn &lt;script> tags"] {
+            let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>{title}</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<!-- <script> -->\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p::after{{content:\"<script>\"}}</style>\n<meta name=\"x\" content=\"<script>\" data-y='<script>'>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n");
+            assert!(is_js(&shell), "{shell}");
+            let js = Js::of(&shell).unwrap();
+            assert_eq!(
+                &shell[js.at.root..js.at.root_end],
+                "<div id=\"exact-root\"></div>"
+            );
+            assert_eq!(
+                &shell[js.at.entry.clone()],
+                "<script type=\"module\" data-entry src=\"./app.js\"></script>"
+            );
+            assert_eq!(preloads(&shell, &js.at).len(), 1, "{shell}");
+        }
+    }
+
+    /// An element keeps inline only what its class does not carry: nothing for a static node, its bound rows
+    /// otherwise. A style with no class, or with a class the sheet lacks, stays whole: no class is guessed from it.
+    #[test]
+    fn a_classed_elements_style_is_what_its_class_lacks() {
+        let shell = "<style>#exact-root#exact-root{.c1{overflow:hidden;}.c4{color:red;padding:8px;}}</style>";
+        let root = concat!(
+            "<div class=\"c1\" style=\"overflow:hidden;\"></div>",
+            "<div style=\"color:blue;padding:8px;\" class=\"c4\"></div>",
+            "<div style=\"overflow:hidden;\"></div>",
+            "<div class=\"mine\" style=\"overflow:hidden;\"></div>",
+        );
+        let mut out = String::new();
+        for_runtime(&mut out, root, &classes(shell));
+        assert_eq!(
+            out,
+            concat!(
+                "<div class=\"c1\"></div>",
+                "<div style=\"color:blue;\" class=\"c4\"></div>",
+                "<div style=\"overflow:hidden;\"></div>",
+                "<div class=\"mine\" style=\"overflow:hidden;\"></div>",
+            )
+        );
+    }
+
+    /// LLP 1047.003 D6: the shell's preload of the TypeScript seam is the
+    /// shell's alone; a page's head keeps the entry's, at low priority.
+    #[test]
+    fn a_page_head_leaves_out_the_seams_preload() {
+        let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Site</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<link rel=\"modulepreload\" href=\"./ts-data.js\" data-exact-asks>\n<style></style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
         let js = Js::of(shell).unwrap();
+        let head = head_js(shell, &js, "en", "ltr", true, false);
+        assert!(
+            head.contains("<link rel=\"modulepreload\" href=\"./app.js\" fetchpriority=\"low\">\n"),
+            "{head}"
+        );
+        assert!(!head.contains("ts-data.js"), "{head}");
+    }
+
+    /// LLP 1069.000 D2, LLP 1115.000 D4.6: a rendered page's `<html lang>`
+    /// comes from the plan (resolved table, else `Plan::manifest_lang()`,
+    /// defaulting to `"en"`), never from the shell's `<html lang>`.
+    #[test]
+    fn a_rendered_page_uses_the_plans_lang_over_the_shells() {
+        let shell = "<!doctype html>\n<html lang=\"pt-BR\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Olá</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style></style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+        let js = Js::of(shell).unwrap();
+        let head = head_js(shell, &js, "en", "ltr", true, false);
+        assert!(head.contains("<html lang=\"en\" dir=\"ltr\">"), "{head}");
         let head = head_js(shell, &js, "", "ltr", true, false);
-        assert!(head.contains("<html lang=\"pt-BR\" dir=\"ltr\">"), "{head}");
+        assert!(head.contains("<html lang=\"en\" dir=\"ltr\">"), "{head}");
         let head = head_js(shell, &js, "fr", "ltr", true, false);
         assert!(head.contains("<html lang=\"fr\" dir=\"ltr\">"), "{head}");
-        assert_eq!(lang_attr("<html lang=\"pt-BR\">", ""), "pt-BR");
-        assert_eq!(lang_attr("<html>", ""), "");
-        assert_eq!(lang_attr("<html lang=\"en\">", "a\"b"), "a&quot;b");
+        assert_eq!(lang_attr(""), "en");
+        assert_eq!(lang_attr("pt-BR"), "pt-BR");
+        assert_eq!(lang_attr("a\"b"), "a&quot;b");
     }
 }

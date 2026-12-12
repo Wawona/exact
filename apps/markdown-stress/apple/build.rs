@@ -22,14 +22,21 @@ fn main() {
     let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let target = std::env::var("TARGET").unwrap_or_default();
     let platform = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("ios" | "tvos" | "watchos") => "ios",
+        Ok("ios" | "tvos" | "visionos" | "watchos") => "ios",
         _ => "macos",
     };
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let source = markdown_stress_data::MarkdownStress::default();
     let grants = source.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        platform,
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(markdown_stress_data::NativeMarkdownStress::default()),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     let host = if compat.inputs["store"]["L"] == "0" {
         "exact_apple"
     } else {
@@ -50,7 +57,8 @@ fn main() {
             contract::rust_entry(
                 "markdown_stress_data::NativeMarkdownStress",
                 "markdown_stress_data::NativeMarkdownStress::default()",
-                compat.inputs["rustMode"].as_str().unwrap()
+                compat.inputs["rustMode"].as_str().unwrap(),
+                &compat.inputs,
             )
             .unwrap(),
             linked

@@ -59,11 +59,23 @@ pub(crate) struct MeasurementToken {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeightSource {
+    /// Initial list estimate; never measured for this key.
+    Estimate,
+    /// Restored from departed-key recall; unconfirmed in this incarnation,
+    /// so it yields the report anchor if changed, yet survives re-eviction.
+    Recalled,
+    /// Measured in this incarnation (or seeded across plan replacement).
+    Measured,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RowHeight {
     height: f64,
     generation: u64,
     measured_epoch: Option<u64>,
+    source: HeightSource,
 }
 
 /// A short-lived anchor around a mutation, sharing an immutable order snapshot.
@@ -71,11 +83,18 @@ struct RowHeight {
 /// at the same within-row offset. If no old key survives, restore to the start.
 /// The JS target ports this anchor (`host/web-js/list.js` `SizeIndex`
 /// `anchor`, `anchorAt`, `restoreAnchor`): a change here is made there too.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Anchor {
     order: Rc<[Rc<str>]>,
     row: Option<usize>,
+    fixed: Option<usize>,
+    /// How far the port's top was into the row or fixed region; for an
+    /// anchor at the port's bottom, how far the port's bottom was past the
+    /// row's end.
     within: f64,
+    /// Held by the last visible row's end and the port's bottom
+    /// ([`SizeIndex::capture_bottom_anchor`]) rather than the first's top.
+    pub(super) bottom: bool,
     follows_end: bool,
     /// How far past the end the port was (a rubber band under a finger or a
     /// fling): kept past the end, an end it follows included, so a
@@ -85,6 +104,34 @@ pub(crate) struct Anchor {
     /// port is kept there, past the end too (a rubber band on a list shorter
     /// than its port).
     raw: f64,
+}
+
+impl Anchor {
+    pub(super) fn beyond(&self) -> f64 {
+        self.beyond
+    }
+
+    /// Only the mounted neighbors travel to the next plan (LLP 1029.000.002 D5).
+    pub(super) fn keep_window(&mut self, mut positions: Vec<usize>) {
+        if let Some(row) = self.row {
+            let i = positions.binary_search(&row).unwrap_or_else(|i| {
+                positions.insert(i, row);
+                i
+            });
+            self.row = Some(i);
+        }
+        self.order = positions
+            .into_iter()
+            .map(|i| self.order[i].clone())
+            .collect();
+    }
+
+    pub(super) fn fixed_position(&self) -> Option<usize> {
+        self.fixed
+    }
+    pub(super) fn within(&self) -> f64 {
+        self.within
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,12 +145,14 @@ pub(crate) struct Window {
     pub(crate) segments: Vec<Range<usize>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SizeIndex {
     order: Rc<[Rc<str>]>,
     positions: HashMap<Rc<str>, usize>,
     rows: Vec<RowHeight>,
     tree: SumTree,
+    /// Always-mounted lead and trail items, outside the data-key namespace.
+    fixed: [f64; 2],
     estimate: f64,
     epoch: u64,
     next_generation: u64,
@@ -113,6 +162,10 @@ pub(crate) struct SizeIndex {
     /// And before its first row: the range starts this far before the
     /// rows' start, so a short list's end can be there.
     leading: f64,
+    /// A row list's `gap`, which each row's height counts after it: the
+    /// rows end that much before their heights' sum (`sizing.rs`).
+    gap: f64,
+    recalled: super::recalled::RecalledHeights,
     #[cfg(test)]
     rebuilds: usize,
     #[cfg(test)]
@@ -137,11 +190,14 @@ impl SizeIndex {
             positions: HashMap::new(),
             rows: Vec::new(),
             tree: SumTree::new(&[])?,
+            fixed: [0.0; 2],
             estimate,
             epoch: 1,
             next_generation: 0,
             trailing: 0.0,
             leading: 0.0,
+            gap: 0.0,
+            recalled: super::recalled::RecalledHeights::default(),
             #[cfg(test)]
             rebuilds: 0,
             #[cfg(test)]
@@ -181,20 +237,48 @@ impl SizeIndex {
         let mut rows = Vec::with_capacity(keys.len());
         let mut generation = self.next_generation;
         let fresh = self.positions.is_empty();
-        for key in keys.iter() {
+        let has_recalled = !self.recalled.is_empty();
+        let mut survivors = 0usize;
+        let mut restored = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
             let row = if let Some(&old) = self.positions.get(key).filter(|_| !fresh) {
+                survivors += 1;
                 self.rows[old]
             } else {
                 generation = next_generation(generation)?;
-                RowHeight {
-                    height: self.estimate,
-                    generation,
-                    measured_epoch: None,
+                if let Some(body) = has_recalled.then(|| self.recalled.get(key)).flatten() {
+                    restored.push(i);
+                    RowHeight {
+                        height: body + self.gap,
+                        generation,
+                        measured_epoch: None,
+                        source: HeightSource::Recalled,
+                    }
+                } else {
+                    RowHeight {
+                        height: self.estimate,
+                        generation,
+                        measured_epoch: None,
+                        source: HeightSource::Estimate,
+                    }
                 }
             };
             rows.push(row);
         }
         let tree = SumTree::new(&rows)?;
+        for i in restored {
+            self.recalled.remove(&keys[i]);
+        }
+        if survivors < self.rows.len() {
+            for (old, key) in self.order.iter().enumerate() {
+                if !positions.contains_key(key) {
+                    let row = self.rows[old];
+                    if row.source != HeightSource::Estimate && row.height > self.gap {
+                        self.recalled.put(Rc::clone(key), row.height - self.gap);
+                    }
+                }
+            }
+        }
         self.order = Rc::from(keys);
         self.positions = positions;
         self.rows = rows;
@@ -227,6 +311,8 @@ impl SizeIndex {
         let mut fresh = std::collections::BTreeSet::new();
         // Middle keys new to the index, which `positions` must gain.
         let mut added = Vec::new();
+        let mut restored = Vec::new();
+        let has_recalled = !self.recalled.is_empty();
         let mut generation = self.next_generation;
         let mut rows = Vec::with_capacity(self.len() - (end - start) + middle.len());
         rows.extend_from_slice(&self.rows[..start]);
@@ -261,16 +347,40 @@ impl SizeIndex {
                 None => {
                     added.push(i);
                     generation = next_generation(generation)?;
-                    RowHeight {
-                        height: self.estimate,
-                        generation,
-                        measured_epoch: None,
+                    if let Some(body) = has_recalled.then(|| self.recalled.get(key)).flatten() {
+                        restored.push(i);
+                        RowHeight {
+                            height: body + self.gap,
+                            generation,
+                            measured_epoch: None,
+                            source: HeightSource::Recalled,
+                        }
+                    } else {
+                        RowHeight {
+                            height: self.estimate,
+                            generation,
+                            measured_epoch: None,
+                            source: HeightSource::Estimate,
+                        }
                     }
                 }
             });
         }
         rows.extend_from_slice(&self.rows[end..]);
-        let tree = SumTree::new(&rows)?;
+        self.tree.replace(&rows, &self.rows)?;
+        for i in restored {
+            self.recalled.remove(&middle[i].0);
+        }
+        for (rel, dst) in moved.iter().enumerate() {
+            if dst.is_none() {
+                let old = start + rel;
+                let row = self.rows[old];
+                if row.source != HeightSource::Estimate && row.height > self.gap {
+                    self.recalled
+                        .put(Rc::clone(&self.order[old]), row.height - self.gap);
+                }
+            }
+        }
         let after = start + middle.len();
         self.positions.retain(|_, position| {
             if *position >= end {
@@ -292,7 +402,6 @@ impl SizeIndex {
         order.extend_from_slice(&self.order[end..]);
         self.order = Rc::from(order);
         self.rows = rows;
-        self.tree = tree;
         self.next_generation = generation;
         Ok(())
     }
@@ -301,7 +410,7 @@ impl SizeIndex {
     #[cfg(test)]
     pub(crate) fn fingerprint(&self) -> String {
         format!(
-            "{:?} {:?} {:?} {} {} {:?} {:?}",
+            "{:?} {:?} {:?} {} {} {:?} {:?} {:?}",
             self.order,
             self.positions
                 .iter()
@@ -310,7 +419,8 @@ impl SizeIndex {
             self.next_generation,
             self.epoch,
             self.tree.sums,
-            self.tree.measured
+            self.tree.measured,
+            self.recalled.ordered_entries()
         )
     }
 
@@ -335,13 +445,98 @@ impl SizeIndex {
         self.rows.get(index).map(|row| row.height)
     }
 
-    /// Height of rows `[0, end)`, including `end == len()`; O(log N).
-    pub(crate) fn prefix(&self, end: usize) -> Option<f64> {
-        (end <= self.len()).then(|| self.tree.prefix(end))
+    /// Whether the row's height has not been measured in this incarnation
+    /// (either the list estimate or a height recalled after leaving the source).
+    pub(crate) fn estimated(&self, index: usize) -> bool {
+        self.rows
+            .get(index)
+            .is_some_and(|row| row.source != HeightSource::Measured)
     }
 
+    /// The lead plus the height of rows `[0, end)`, including `end == len()`; O(log N).
+    pub(crate) fn prefix(&self, end: usize) -> Option<f64> {
+        (end <= self.len()).then(|| self.fixed[0] + self.tree.prefix(end))
+    }
+
+    /// Where the rows end: their heights' sum, less the gap the last one
+    /// counts after it.
     pub(crate) fn total_height(&self) -> f64 {
-        self.tree.total()
+        self.fixed[0] + self.data_extent() + self.fixed[1]
+    }
+
+    pub(crate) fn data_extent(&self) -> f64 {
+        (self.tree.total() - if self.rows.is_empty() { 0.0 } else { self.gap }).max(0.0)
+    }
+
+    pub(crate) fn first_in_port(&self, offset: f64, viewport: f64) -> Option<usize> {
+        let band = self.band(offset, (offset + viewport).min(self.total_height()));
+        (band.start < band.end).then_some(band.start)
+    }
+
+    pub(crate) fn fixed_anchor(&self, side: usize, within: f64) -> Anchor {
+        Anchor {
+            order: Rc::clone(&self.order),
+            row: None,
+            fixed: Some(side),
+            within,
+            bottom: false,
+            follows_end: false,
+            beyond: 0.0,
+            raw: 0.0,
+        }
+    }
+
+    pub(crate) fn fixed_size(&self, side: usize) -> f64 {
+        self.fixed[side]
+    }
+
+    pub(crate) fn measure_fixed(&mut self, side: usize, size: f64) -> Result<(), IndexError> {
+        let size = valid_height(size)?;
+        let extent = self.fixed[1 - side] + self.data_extent() + size;
+        if !extent.is_finite() || extent > f64::from(f32::MAX) {
+            return Err(IndexError::ExtentOverflow);
+        }
+        self.fixed[side] = size;
+        Ok(())
+    }
+
+    /// The gap each row's height counts after it.
+    pub(crate) fn item_gap(&self) -> f64 {
+        self.gap
+    }
+
+    /// A new estimate (`estimate`, the gap after a row included) and gap:
+    /// every row in `kept` and every row with a measured or recalled size
+    /// keeps its size, moved by the change of gap (except one of no extent,
+    /// which is not displayed and has no gap around it); only unmeasured
+    /// estimated rows take the new estimate. Recalled heights are preserved
+    /// across estimate changes and cleared only on width/typography
+    /// invalidation (`clear_recalled`). O(N).
+    pub(crate) fn resize(
+        &mut self,
+        estimate: f64,
+        gap: f64,
+        kept: &[usize],
+    ) -> Result<(), IndexError> {
+        let estimate = valid_height(estimate)?;
+        let gap = valid_height(gap)?;
+        let mut rows = self.rows.clone();
+        for (i, row) in rows.iter_mut().enumerate() {
+            if kept.binary_search(&i).is_ok() || row.source != HeightSource::Estimate {
+                if row.height > 0.0 {
+                    row.height = (row.height - self.gap + gap).max(gap);
+                }
+            } else {
+                row.height = estimate;
+                row.measured_epoch = None;
+                row.source = HeightSource::Estimate;
+            }
+        }
+        self.tree = SumTree::new(&rows)?;
+        self.rows = rows;
+        self.estimate = estimate;
+        self.gap = gap;
+        Ok(())
     }
 
     /// Sufficient bound only: caller bounds every candidate leaf and padding by H.
@@ -369,26 +564,22 @@ impl SizeIndex {
         self.total_height() + self.trailing
     }
 
-    /// The padding after the last row, as the list's layout resolved it.
+    /// The padding after the last row, as the list's layout resolved it:
+    /// signed, a negative content inset (LLP 1123 D14) ending the range short
+    /// of the rows' end.
     pub(crate) fn set_trailing(&mut self, trailing: f64) {
-        self.trailing = if trailing.is_finite() {
-            trailing.max(0.0)
-        } else {
-            0.0
-        };
+        self.trailing = if trailing.is_finite() { trailing } else { 0.0 };
     }
 
     pub(crate) fn trailing(&self) -> f64 {
         self.trailing
     }
 
-    /// The padding before the first row, as the list's style resolved it.
+    /// The padding before the first row, as the list's style resolved it:
+    /// signed, a negative content inset (LLP 1123 D14) starting the range past
+    /// the first row's start.
     pub(crate) fn set_leading(&mut self, leading: f64) {
-        self.leading = if leading.is_finite() {
-            leading.max(0.0)
-        } else {
-            0.0
-        };
+        self.leading = if leading.is_finite() { leading } else { 0.0 };
     }
 
     pub(crate) fn leading(&self) -> f64 {
@@ -399,7 +590,9 @@ impl SizeIndex {
     /// are skipped in O(log N). At/past total height there is no containing row.
     pub(crate) fn row_at(&self, offset: f64) -> Result<Option<usize>, IndexError> {
         valid_geometry(offset)?;
-        Ok(self.tree.find(offset, false))
+        Ok((offset >= self.fixed[0])
+            .then(|| self.tree.find(offset - self.fixed[0], false))
+            .flatten())
     }
 
     pub(crate) fn measurement_token(&self, key: &str) -> Option<MeasurementToken> {
@@ -505,6 +698,44 @@ impl SizeIndex {
             size
         }
     }
+    /// Drop departed-key height recall on cross-size or typography invalidation
+    /// (ordinary non-in-place data updates call `invalidate_all` alone and keep it).
+    pub(crate) fn clear_recalled(&mut self) {
+        self.recalled.clear();
+    }
+
+    /// A previous plan's measured size estimates a surviving row until the new
+    /// layout measures it. A zero estimate would keep changed content offscreen.
+    pub(super) fn seed_height(&mut self, key: &str, size: f64) -> Result<(), IndexError> {
+        if let Some(i) = self.position(key).filter(|_| size > 0.0) {
+            self.tree.set(i, size)?;
+            self.rows[i].height = size;
+            self.rows[i].source = HeightSource::Measured;
+        }
+        Ok(())
+    }
+
+    /// Update an unmeasured row's height to its positive provisional laid-out
+    /// size without marking it measured or upgrading `source` (LLP 1010 §6.5).
+    pub(super) fn set_provisional_height_at(
+        &mut self,
+        i: usize,
+        height: f64,
+    ) -> Result<bool, IndexError> {
+        let height = valid_height(height)?;
+        if height <= 0.0
+            || self.rows.get(i).is_none_or(|row| {
+                row.measured_epoch == Some(self.epoch)
+                    || (row.height - height).abs() <= MEASURE_NOISE
+            })
+        {
+            return Ok(false);
+        }
+        self.tree.set(i, height)?;
+        self.rows[i].height = height;
+        Ok(true)
+    }
+
     pub(crate) fn set_measured_height(
         &mut self,
         key: &str,
@@ -537,6 +768,7 @@ impl SizeIndex {
         self.tree.set(i, height)?;
         self.rows[i].height = height;
         self.rows[i].measured_epoch = Some(self.epoch);
+        self.rows[i].source = HeightSource::Measured;
         self.tree.set_epoch(i, self.epoch);
         Ok(true)
     }
@@ -593,6 +825,11 @@ impl SizeIndex {
         })
     }
 
+    /// The keys in order, shared: what an update replaces is still readable.
+    pub(crate) fn order(&self) -> Rc<[Rc<str>]> {
+        Rc::clone(&self.order)
+    }
+
     /// O(log N), no key copy. `follow_end` opts into following only if the clamped
     /// offset is at the end of a nonzero scrollport within host rounding tolerance.
     /// Otherwise preserve the first visible key's top relative to the scrollport
@@ -606,18 +843,20 @@ impl SizeIndex {
         viewport: f64,
         follow_end: bool,
     ) -> Result<Anchor, IndexError> {
-        self.capture_anchor_excluding(raw, viewport, follow_end, None)
+        self.capture_anchor_excluding(raw, viewport, follow_end, &[])
     }
 
-    /// A committed reorder anchors another visible row. If the source fills
-    /// the port, keep the offset instead. `within` is signed: a successor
-    /// below the port's top must stay below it after the move.
+    /// A committed reorder anchors a visible row none of its drops moved, and
+    /// a report one it does not measure for the first time
+    /// (`capture_report_anchor`). If those fill the port, the anchor has no
+    /// row and keeps the offset. `within` is signed: a successor below the
+    /// port's top must stay below it after the move.
     pub(crate) fn capture_anchor_excluding(
         &self,
         raw: f64,
         viewport: f64,
         follow_end: bool,
-        excluded: Option<&str>,
+        excluded: &[&str],
     ) -> Result<Anchor, IndexError> {
         let offset = self.clamp_offset(raw, viewport)?;
         // The end is judged where the port is, padding before the rows
@@ -626,28 +865,173 @@ impl SizeIndex {
         let at = raw.min(max).max(-self.leading);
         let follows_end = follow_end && viewport > 0.0 && max - at < END_SLACK;
         // An end it follows wins: a short transcript is at both edges.
-        let mut row = if offset <= 0.0 && !follows_end {
+        let fixed = if offset > 0.0 && offset < self.fixed[0] {
+            Some(0)
+        } else if self.fixed[1] > 0.0 && offset >= self.fixed[0] + self.data_extent() {
+            Some(1)
+        } else {
+            None
+        };
+        let mut row = if fixed.is_some() || (offset <= 0.0 && !follows_end) {
             None
         } else {
-            self.tree.find(offset, false)
+            self.tree.find(offset - self.fixed[0], false)
         };
-        let mut within = row.map_or(0.0, |i| (offset - self.tree.prefix(i)).max(0.0));
-        if !follows_end && row.is_some_and(|i| self.key(i) == excluded) {
-            let next = self.tree.prefix(row.unwrap() + 1);
+        let mut within = fixed.map_or_else(
+            || row.map_or(0.0, |i| (offset - self.prefix(i).unwrap()).max(0.0)),
+            |side| {
+                offset
+                    - if side == 0 {
+                        0.0
+                    } else {
+                        self.fixed[0] + self.data_extent()
+                    }
+            },
+        );
+        // A set: a report can list every row the port shows
+        let excluded: std::collections::HashSet<&str> = excluded.iter().copied().collect();
+        while !follows_end && row.is_some_and(|i| self.key(i).is_some_and(|k| excluded.contains(k)))
+        {
             row = self
-                .tree
-                .find(next, false)
-                .filter(|&i| self.tree.prefix(i) < offset + viewport);
-            within = row.map_or(offset, |i| offset - self.tree.prefix(i));
+                .next_shown(row.unwrap())
+                .filter(|&i| self.prefix(i).unwrap() < offset + viewport);
+            within = row.map_or(offset, |i| offset - self.prefix(i).unwrap());
         }
         Ok(Anchor {
             order: Rc::clone(&self.order),
             row,
+            fixed,
             within,
+            bottom: false,
             follows_end,
             beyond: (raw - max).max(0.0),
             raw,
         })
+    }
+
+    /// The first row after row `i` with a size of its own: the height tree's
+    /// lookup from `i`'s end in the tree's own terms, which is that row's
+    /// bottom to the bit and passes the hidden rows after it, and past a row
+    /// that is only its gap (a zero-width card).
+    fn next_shown(&self, mut i: usize) -> Option<usize> {
+        loop {
+            let next = self.tree.find(
+                self.tree
+                    .prefix(i.checked_add(1).filter(|&e| e <= self.len())?),
+                false,
+            )?;
+            if self.height(next)? - self.gap > 0.0 {
+                return Some(next);
+            }
+            i = next;
+        }
+    }
+
+    /// A report's anchor (`capture_anchor`), unless its row is among
+    /// `first_measured`, the rows the report measures for the first time:
+    /// that row's place was the estimate's, and its first height would move
+    /// the rows the reader sees below it, whose place was measured (a page
+    /// that landed above a reader at the top, the port's top in its last
+    /// row). Then the next row the port shows that the report does not
+    /// measure for the first time holds the place, as a committed drop's
+    /// anchor skips the rows it moved; with none, the row itself. A row
+    /// measured before keeps the place however its height changes, as it does
+    /// on an update, so a row that grows at its end does not scroll out from
+    /// under its reader.
+    pub(crate) fn capture_report_anchor(
+        &self,
+        raw: f64,
+        viewport: f64,
+        follow_end: bool,
+        first_measured: &[&str],
+    ) -> Result<Anchor, IndexError> {
+        let anchor = self.capture_anchor(raw, viewport, follow_end)?;
+        let estimated =
+            (anchor.row.and_then(|i| self.key(i))).is_some_and(|key| first_measured.contains(&key));
+        if estimated {
+            let past = self.capture_anchor_excluding(raw, viewport, follow_end, first_measured)?;
+            if past.row.is_some() {
+                return Ok(past);
+            }
+        }
+        Ok(anchor)
+    }
+
+    /// @ref LLP 1168.000 D1.2 — the anchor of a list that opens at its end
+    /// when an update puts rows before its window: the last row the port
+    /// shows, by key, and the distance from that row's end to the port's
+    /// bottom. It is taken at a zero offset too, where the first visible row
+    /// would anchor nothing, so a page that lands above a reader at the top
+    /// of the loaded window leaves them where they were reading; a leading
+    /// row or a separator that moves with the page cannot take them along.
+    /// A port below the rows (in the padding after them) holds the last row
+    /// with a height.
+    /// An end it follows wins, as in [`Self::capture_anchor`].
+    pub(crate) fn capture_bottom_anchor(
+        &self,
+        raw: f64,
+        viewport: f64,
+        follow_end: bool,
+    ) -> Result<Anchor, IndexError> {
+        let anchor = self.capture_anchor(raw, viewport, follow_end)?;
+        if anchor.follows_end {
+            return Ok(anchor);
+        }
+        // The port's bottom where the port is, in the padding before the
+        // rows too (`capture_anchor` has refused a bad offset or port).
+        let bottom = raw.min(self.max_offset(viewport)).max(-self.leading) + viewport;
+        // In the rows' coordinates; a bottom inside fixed content keeps the
+        // top anchor, which holds a fixed region by its own identity.
+        let data = bottom - self.fixed[0];
+        if self.fixed != [0.0; 2] && !(0.0..=self.data_extent()).contains(&data) {
+            return Ok(anchor);
+        }
+        // Below the rows, the last row with a height: a zero-height tail
+        // shows nothing to keep.
+        let row = (self.tree.find(data, true)).or_else(|| self.tree.find(self.tree.total(), true));
+        let within = row.map_or(0.0, |i| data - self.tree.prefix(i + 1));
+        Ok(Anchor {
+            row,
+            fixed: None,
+            within,
+            bottom: row.is_some(),
+            ..anchor
+        })
+    }
+
+    /// The anchors a committed reorder chooses from: the first visible row's,
+    /// then, while that row is one of `dropped`, the next visible row's. An
+    /// update anchors the first whose row it did not move by a drop.
+    pub(crate) fn capture_drop_anchors(
+        &self,
+        raw: f64,
+        viewport: f64,
+        follow_end: bool,
+        dropped: &[&str],
+    ) -> Result<Vec<Anchor>, IndexError> {
+        let mut skipped = Vec::new();
+        let mut anchors = Vec::new();
+        loop {
+            let anchor = self.capture_anchor_excluding(raw, viewport, follow_end, &skipped)?;
+            // An anchor that follows the end holds no row to skip.
+            let key = Self::anchor_key(&anchor).filter(|_| !anchor.follows_end);
+            let key = key.and_then(|k| dropped.iter().copied().find(|d| *d == k));
+            anchors.push(anchor);
+            match key {
+                Some(k) => skipped.push(k),
+                None => return Ok(anchors),
+            }
+        }
+    }
+
+    /// The position, in the order it was taken on, of the row an anchor holds.
+    pub(crate) fn anchor_row(anchor: &Anchor) -> Option<usize> {
+        anchor.row
+    }
+
+    /// The key of the row an anchor holds.
+    pub(crate) fn anchor_key(anchor: &Anchor) -> Option<&str> {
+        anchor.row.map(|i| anchor.order[i].as_ref())
     }
 
     /// A drop moved a surviving key past an old neighbour. Insertions and
@@ -684,7 +1068,9 @@ impl SizeIndex {
         Some(Anchor {
             order: Rc::clone(&self.order),
             row: Some(self.position(key)?),
+            fixed: None,
             within,
+            bottom: false,
             follows_end: false,
             beyond: 0.0,
             raw: 0.0,
@@ -701,7 +1087,7 @@ impl SizeIndex {
     pub(crate) fn kept_row(&self, anchor: &Anchor, viewport: f64) -> bool {
         !anchor.follows_end
             && self
-                .anchor_position(anchor)
+                .anchor_position(anchor, viewport)
                 .is_some_and(|offset| (-self.leading..=self.max_offset(viewport)).contains(&offset))
     }
 
@@ -709,16 +1095,33 @@ impl SizeIndex {
     /// only after structural edits (which already permit an index rebuild).
     /// Drop/recapture the anchor after applying the correction; retaining many old
     /// anchors would retain their old O(N) key snapshots too.
-    fn anchor_position(&self, anchor: &Anchor) -> Option<f64> {
+    fn anchor_position(&self, anchor: &Anchor, viewport: f64) -> Option<f64> {
+        if let Some(side) = anchor.fixed {
+            return Some(
+                anchor.within
+                    + if side == 0 {
+                        0.0
+                    } else {
+                        self.fixed[0] + self.data_extent()
+                    },
+            );
+        }
+        let row = self.surviving_row(anchor)?;
+        Some(if anchor.bottom {
+            self.prefix(row + 1)? + anchor.within - viewport
+        } else {
+            self.prefix(row)? + anchor.within
+        })
+    }
+
+    pub(super) fn surviving_row(&self, anchor: &Anchor) -> Option<usize> {
         let old = anchor.row?;
-        self.position(&anchor.order[old])
-            .or_else(|| {
-                anchor.order[old + 1..]
-                    .iter()
-                    .chain(anchor.order[..old].iter().rev())
-                    .find_map(|key| self.position(key))
-            })
-            .map(|i| self.tree.prefix(i) + anchor.within)
+        self.position(&anchor.order[old]).or_else(|| {
+            anchor.order[old + 1..]
+                .iter()
+                .chain(anchor.order[..old].iter().rev())
+                .find_map(|key| self.position(key))
+        })
     }
 
     /// Ported to the JS target as `host/web-js/list.js` `restoreAnchor`.
@@ -728,18 +1131,22 @@ impl SizeIndex {
         if anchor.follows_end {
             return Ok(max + anchor.beyond);
         }
-        if anchor.row.is_none() {
+        if anchor.row.is_none() && anchor.fixed.is_none() {
             if anchor.beyond > 0.0 {
                 return Ok(anchor.raw);
             }
             return self.clamp_offset(anchor.raw, viewport);
         }
-        Ok(self.anchor_position(anchor).map_or(0.0, |offset| {
-            offset.max(-self.leading).min(max) + anchor.beyond
-        }))
+        Ok(self
+            .anchor_position(anchor, viewport)
+            .map_or(0.0, |offset| {
+                offset.max(-self.leading).min(max) + anchor.beyond
+            }))
     }
 
     fn band(&self, start: f64, end: f64) -> Range<usize> {
+        let start = (start - self.fixed[0]).max(0.0);
+        let end = (end - self.fixed[0]).max(0.0).min(self.data_extent());
         let first = self.tree.find(start, false).unwrap_or(self.len());
         if start >= end {
             return first..first;
@@ -748,16 +1155,16 @@ impl SizeIndex {
         first..last
     }
 
-    /// The farthest a port of `viewport` scrolls: the rows and the padding
-    /// after them, less the port (offsets count from the first row's start).
-    /// A list shorter than that ends in the padding before its first row,
+    /// The farthest a port of `viewport` scrolls: lead, data, trail and the
+    /// padding after the trail, less the port. Offsets count from the content
+    /// origin before the lead. A shorter list ends in the padding before it,
     /// down to `scrollTop` 0 (LLP 1010 §6.9).
     pub(crate) fn max_offset(&self, viewport: f64) -> f64 {
         (self.total_height() + self.trailing - viewport).max(-self.leading)
     }
 
-    /// A port in the padding before the first row (a negative offset, LLP
-    /// 1010 §6.9) is at the rows' start.
+    /// A port in the leading padding (a negative offset, LLP 1010 §6.9)
+    /// clamps to the content origin before the lead.
     fn clamp_offset(&self, offset: f64, viewport: f64) -> Result<f64, IndexError> {
         if !offset.is_finite() {
             return Err(IndexError::InvalidGeometry);
@@ -791,7 +1198,7 @@ fn valid_geometry(value: f64) -> Result<(), IndexError> {
 
 /// A sum tree avoids subtractive Fenwick updates leaving negative residue after
 /// many measurements. Only O(log N) ancestors are recomputed from their children.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SumTree {
     sums: Vec<f64>,
     measured: Vec<u64>,
@@ -845,37 +1252,64 @@ impl HeightPreview<'_> {
 }
 
 impl SumTree {
-    fn new(rows: &[RowHeight]) -> Result<Self, IndexError> {
-        let base = rows
-            .len()
-            .max(1)
+    fn capacity(len: usize) -> Result<usize, IndexError> {
+        len.max(1)
             .checked_next_power_of_two()
-            .ok_or(IndexError::CapacityOverflow)?;
-        let capacity = base.checked_mul(2).ok_or(IndexError::CapacityOverflow)?;
-        let mut sums = vec![0.0; capacity];
-        let mut measured = vec![u64::MAX; capacity];
-        let mut zeros = 0;
-        for (i, row) in rows.iter().enumerate() {
-            sums[base + i] = row.height;
-            measured[base + i] = row.measured_epoch.unwrap_or(0);
-            zeros += usize::from(row.height == 0.0);
-        }
-        for node in (1..base).rev() {
-            sums[node] = sums[node * 2] + sums[node * 2 + 1];
-            measured[node] = measured[node * 2].min(measured[node * 2 + 1]);
-        }
-        if !sums[1].is_finite() {
-            return Err(IndexError::ExtentOverflow);
-        }
-        Ok(Self {
-            sums,
-            measured,
-            base,
-            len: rows.len(),
-            zeros,
+            .and_then(|base| base.checked_mul(2))
+            .filter(|&capacity| capacity <= isize::MAX as usize / std::mem::size_of::<f64>())
+            .ok_or(IndexError::CapacityOverflow)
+    }
+
+    fn new(rows: &[RowHeight]) -> Result<Self, IndexError> {
+        let capacity = Self::capacity(rows.len())?;
+        let mut tree = Self {
+            sums: vec![0.0; capacity],
+            measured: vec![u64::MAX; capacity],
+            base: capacity / 2,
+            len: 0,
+            zeros: 0,
             #[cfg(test)]
             visits: std::cell::Cell::new(0),
-        })
+        };
+        tree.fill(rows);
+        if !tree.total().is_finite() {
+            return Err(IndexError::ExtentOverflow);
+        }
+        Ok(tree)
+    }
+
+    /// `previous` is the current row snapshot, retained until the splice commits.
+    fn replace(&mut self, rows: &[RowHeight], previous: &[RowHeight]) -> Result<(), IndexError> {
+        let capacity = Self::capacity(rows.len())?;
+        if capacity != self.sums.len() {
+            *self = Self::new(rows)?;
+            return Ok(());
+        }
+        self.fill(rows);
+        if !self.total().is_finite() {
+            self.fill(previous);
+            return Err(IndexError::ExtentOverflow);
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, rows: &[RowHeight]) {
+        let base = self.base;
+        if rows.len() < self.len {
+            self.sums[base + rows.len()..base + self.len].fill(0.0);
+            self.measured[base + rows.len()..base + self.len].fill(u64::MAX);
+        }
+        self.zeros = 0;
+        for (i, row) in rows.iter().enumerate() {
+            self.sums[base + i] = row.height;
+            self.measured[base + i] = row.measured_epoch.unwrap_or(0);
+            self.zeros += usize::from(row.height == 0.0);
+        }
+        for node in (1..base).rev() {
+            self.sums[node] = self.sums[node * 2] + self.sums[node * 2 + 1];
+            self.measured[node] = self.measured[node * 2].min(self.measured[node * 2 + 1]);
+        }
+        self.len = rows.len();
     }
 
     fn total(&self) -> f64 {
@@ -1021,6 +1455,9 @@ impl SumTree {
     }
 }
 
+#[cfg(test)]
+#[path = "index_report_tests.rs"]
+mod report_tests;
 #[cfg(test)]
 #[path = "index_tests.rs"]
 mod tests;

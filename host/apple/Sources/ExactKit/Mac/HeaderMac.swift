@@ -46,16 +46,20 @@ import AppKit
 
 /// What the window's bar shows of a route's header.
 struct WindowHeader {
-    let route: NodeView, header: NodeView, heading: NodeView
+    /// Its heading: none for a header of buttons alone, whose window keeps
+    /// the title it has without one.
+    let route: NodeView, header: NodeView, heading: NodeView?
     /// The heading's text: the window's title, under an authored document
     /// title (the head's) and over the app's name.
-    let title: String
+    package let title: String
     /// The header's buttons before its heading, which lead the bar after
     /// Back as navigational items, and those after it, its trailing items.
     let leading: [NodeView], trailing: [NodeView]
     /// The stack's Back control in the header, where the bar's own Back
     /// stands for it: no item of its own.
     let backs: [NodeView]
+    /// The header's buttons `visibility` hides whole: no items, and the agent's tap on one is refused.
+    let unseen: [NodeView]
     var buttons: [NodeView] { leading + trailing }
     /// The header's tablist of text tabs and those tabs: the bar's centred
     /// segmented group, each segment pressing its tab.
@@ -85,39 +89,73 @@ struct WindowHeader {
     /// this route. `shown`: whether a node is shown as authored.
     static func read(route: NodeView, back: String?, pushed: Bool, shown: (NodeView) -> Bool) -> Read {
         guard let rule = HeaderRule(route: route, back: back, backIsPlatforms: pushed, projected: true) else { return .none }
-        let children = { (node: NodeView) in node.container.subviews.compactMap { $0 as? NodeView } }
+        // @ref LLP 1094.002 D5 — a header in which any visible node, the `<header>` itself, a
+        // readout, a button or a tab in `rule.segments` included, declares a drag event handler or
+        // `springload` stays painted in `contentView`: toolbar items lie outside it, and neither
+        // `NSToolbarItem` nor `NSToolbarItemGroup` is an `NSDraggingDestination` or an
+        // `NSSpringLoadingDestination`. This walk visits every visible node, where
+        // `refusal(in:kept:)` below skips the children of the parts the bar projects.
+        func dragOrSpringloadRefusal(in node: NodeView) -> String? {
+            if !node.cssVisibilityHidden {
+                if !node.handlers.isDisjoint(with: FileDrag.events) {
+                    return "its subtree holds #\(node.id) with drag/drop handlers, which a toolbar cannot receive"
+                }
+                if node.props["springload"] != nil {
+                    return "its subtree holds #\(node.id) with `springload`, which a toolbar cannot spring-load"
+                }
+            }
+            for child in node.childNodes where child.style["display"]?.string != "none" && !child.hiddenWhole {
+                if let why = dragOrSpringloadRefusal(in: child) { return why }
+            }
+            return nil
+        }
+        if !rule.header.hiddenWhole, let why = dragOrSpringloadRefusal(in: rule.header) { return .kept(why) }
+        let children = { (node: NodeView) in node.childNodes }
         let items = Set(rule.items.map(ObjectIdentifier.init))
+        let unseen = Set(rule.unseen.map(ObjectIdentifier.init))
         let backs = rule.items.filter { item in !rule.leading.contains { $0 === item } && !rule.trailing.contains { $0 === item } }
         var passedHeading = false
         var subtitle: NodeView?
         // Everything the header shows has a place in the bar, or none of it goes.
-        func refusal(in node: NodeView) -> String? {
+        func refusal(in node: NodeView, kept: Bool) -> String? {
             for child in children(node) where child.style["display"]?.string != "none" {
+                let id = ObjectIdentifier(child)
+                let isUnseen = unseen.contains(id)
+                let writesNone = child.wrote("appearance") && child.style["appearance"]?.string == "none"
                 if child === rule.heading { passedHeading = true; continue }
-                if passedHeading, subtitle == nil, child.isParagraph, !items.contains(ObjectIdentifier(child)),
+                // A search input the author draws is theirs to draw: the bar's field is AppKit's. One kept in the
+                // page, or a tablist kept there, is no part of the rule's (`fact::AUTHORED`), and the header paints whole.
+                if child.kind == "input", child.props["type"] == "search" {
+                    if writesNone || (child === rule.search && !child.lendsFieldToBar) {
+                        return "its search field (#\(child.id)) is drawn by the app (`appearance: none`), and a toolbar's is AppKit's own"
+                    }
+                    if kept { return "its search field (#\(child.id)) is inside a box that writes `appearance: none`, and the window's bar shows a header whole or not at all" }
+                    if child === rule.search { continue }
+                }
+                if child.props["accessibilityRole"] == "tablist" {
+                    if writesNone { return "tablist #\(child.id) writes `appearance: none`, and the window's bar shows a header whole or not at all" }
+                    if kept { return "tablist #\(child.id) is inside a box that writes `appearance: none`, and the window's bar shows a header whole or not at all" }
+                }
+                if passedHeading, subtitle == nil, child.isParagraph, !isUnseen, !items.contains(id),
                    !rule.readouts.contains(where: { $0 === child }) { subtitle = child; continue }
                 if child === rule.tap { return "its heading is inside a pressable (#\(child.id)), and a window's title is not pressed" }
                 if rule.readouts.contains(where: { $0 === child }) {
                     if MacBarFace(child, readout: true) == nil { return "its readout #\(child.id) has no text, symbol or sized dot face" }
                     continue
                 }
-                if child === rule.search {
-                    // A search input the author draws is theirs to draw: the bar's field is AppKit's.
-                    if !child.lendsFieldToBar { return "its search field (#\(child.id)) is drawn by the app (`appearance: none`), and a toolbar's is AppKit's own" }
-                    continue
-                }
                 if child === rule.segments {
                     if titleTabs(of: child) == nil { return "its tablist (#\(child.id)) is not two or more tabs that each show a title alone, which is all a toolbar's segments show" }
                     continue
                 }
-                if items.contains(ObjectIdentifier(child)) {
+                if isUnseen || items.contains(id) {
                     // The stack's Back control: the bar's own Back is its face.
                     if backs.contains(where: { $0 === child }) { continue }
                     // One its author keeps (LLP 1075.003 §9.10): the window's
                     // bar shows a header whole or not at all, so it all paints.
-                    if child.wrote("appearance"), child.style["appearance"]?.string == "none" {
+                    if writesNone {
                         return "button #\(child.id) writes `appearance: none`, and the window's bar shows a header whole or not at all"
                     }
+                    if isUnseen { continue }
                     // Native popovers anchor to the toolbar item. Authored
                     // fallback placement still needs the button's page box.
                     if child.presenter?.invocation(of: child)?.opensPopover == true, !opensFromTheBar(child) {
@@ -130,13 +168,16 @@ struct WindowHeader {
                 guard child.kind == "view", child.props["popover"] == nil, child.props["semanticTag"] != "dialog" else {
                     return "it holds #\(child.id) (\(child.isParagraph ? "text that is not its heading" : child.props["popover"] != nil ? "a popover" : child.kind)), which a toolbar has no place for"
                 }
-                if let inner = refusal(in: child) { return inner }
+                if let inner = refusal(in: child, kept: kept || writesNone) { return inner }
             }
             return nil
         }
-        if let why = refusal(in: rule.header) { return .kept(why) }
-        var read = WindowHeader(route: route, header: rule.header, heading: rule.heading, title: rule.heading.accessibleText,
-                                leading: rule.leading.filter(shown), trailing: rule.trailing.filter(shown), backs: backs)
+        if let why = refusal(in: rule.header, kept: false) { return .kept(why) }
+        // The toolbar's items are the buttons and the readouts (LLP 1141.004 D1); the subtitle is
+        // no item of its own.
+        let barred = { (node: NodeView) in shown(node) && (items.contains(ObjectIdentifier(node)) || rule.readouts.contains { $0 === node }) }
+        var read = WindowHeader(route: route, header: rule.header, heading: rule.heading, title: rule.heading?.drawnContent ?? "",
+                                leading: rule.leading.filter(barred), trailing: rule.trailing.filter(barred), backs: backs, unseen: rule.unseen)
         read.subtitle = subtitle
         if let list = rule.segments, shown(list), let tabs = titleTabs(of: list) { (read.segments, read.tabs) = (list, tabs) }
         if let input = rule.search, shown(input) { read.search = input }
@@ -147,11 +188,11 @@ struct WindowHeader {
     /// two or more and nothing else, each a pressable tab that shows its
     /// title alone. AppKit's toolbar group is made of titles.
     static func titleTabs(of list: NodeView) -> [NodeView]? {
-        let children = { (node: NodeView) in node.container.subviews.compactMap { $0 as? NodeView } }
+        let children = { (node: NodeView) in node.childNodes }
         func textOnly(_ node: NodeView) -> Bool { node.kind == "text" && children(node).allSatisfy(textOnly) }
         let tabs = children(list).filter { $0.style["display"]?.string != "none" }
         let titled = { (tab: NodeView) -> Bool in
-            guard tab.isButton, tab.props["accessibilityRole"] == "tab", tab.handlers.contains("press"), !tab.accessibleText.isEmpty else { return false }
+            guard tab.isButton, tab.props["accessibilityRole"] == "tab", tab.handlers.contains("press"), !tab.drawnContent.isEmpty else { return false }
             return tab.isNativeButton ? tab.face?.symbol == nil : children(tab).allSatisfy(textOnly)
         }
         return tabs.count >= 2 && tabs.allSatisfy(titled) ? tabs : nil
@@ -173,7 +214,7 @@ struct WindowHeader {
     static func showable(_ button: NodeView) -> Bool {
         if BadgeFace(button) != nil || MacBarFace(button) != nil { return true }
         if button.isNativeButton { return button.face?.raster != true }
-        let children = { (node: NodeView) in node.container.subviews.compactMap { $0 as? NodeView } }
+        let children = { (node: NodeView) in node.childNodes }
         let content = children(button)
         func textOnly(_ node: NodeView) -> Bool { node.kind == "text" && children(node).allSatisfy(textOnly) }
         let images = content.filter { $0.kind == "image" && children($0).isEmpty }
@@ -185,7 +226,7 @@ struct WindowHeader {
 /// `NSToolbarItemGroup` of titles, which is a segmented control while there
 /// is room and AppKit's pop-up of the same choices when there is not. A
 /// segment chosen presses its authored tab, and the group then shows the
-/// tab the app says is selected, which is the app's to decide.
+/// tab the app says is selected. The toolbar group exposes no selected-segment tint.
 final class HeaderSegments: NSObject {
     private unowned let presenter: Presenter
     private(set) var item: NSToolbarItemGroup?
@@ -206,7 +247,7 @@ final class HeaderSegments: NSObject {
             return nil
         }
         for tab in header.tabs { tab.rejectNativeActiveProperties(on: "NSToolbarItemGroup segment") }
-        let ids = header.tabs.map(\.id), names = header.tabs.map(\.accessibleText)
+        let ids = header.tabs.map(\.id), names = header.tabs.map(\.drawnContent)
         if item == nil || tablist != list.id || ids != tabs || names != titles {
             generation += 1
             let group = NSToolbarItemGroup(itemIdentifier: .init("exact.segments.\(list.id).\(generation)"), titles: names,
@@ -302,33 +343,4 @@ final class HeaderSearch {
     }
 }
 
-extension NavigationHost {
-    /// The route whose header the window's bar shows, with its navigation
-    /// root: the route the root shows, or under a modal route the route it
-    /// stands over (`NavigationRules.segments`); and whether that route is
-    /// pushed, so the bar's Back is its way back. Read from what the last
-    /// batch showed (`selection`).
-    var headerRoute: (root: NodeView, route: NodeView, pushed: Bool)? {
-        // A stack that splits: one of its two routes owns the window.
-        if let routes = splitHeaderRoutes { return (routes.root, routes.owner, routes.owner !== split.shown?.list) }
-        guard let selection, let root = presenter.views[selection.root], selection.stack.indices.contains(selection.at) else { return nil }
-        let stack = selection.stack[...selection.at].compactMap { presenter.views[$0] }
-        guard stack.count == selection.at + 1,
-              let base = NavigationRules.segments(presentations: stack.map { $0.props["navigationPresentation"] }).first,
-              let route = stack[base].last else { return nil }
-        return (root, route, base.count > 1)
-    }
-
-    /// @ref LLP 1115.002 D4, §5 Q10 — the two headers of a window that shows
-    /// a list beside its detail. One route owns the window: its heading is
-    /// the window's title and its whole header is the bar's. The other is
-    /// beside it: its heading stays the first line of its pane, and its
-    /// buttons are the bar's over its own column, after the separator that
-    /// follows the divider. Which is which is `SplitHost.listOwnsWindow`.
-    var splitHeaderRoutes: (root: NodeView, owner: NodeView, beside: NodeView?)? {
-        guard split.active, let shown = split.shown else { return nil }
-        guard let detail = shown.detail else { return (shown.root, shown.list, nil) }
-        return split.listOwnsWindow ? (shown.root, shown.list, detail) : (shown.root, detail, shown.list)
-    }
-}
 #endif

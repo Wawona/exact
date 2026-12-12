@@ -2,30 +2,121 @@
 //! owns: an arm's or a row's, declared where it is built, and a late root
 //! slot's (LLP 1017 P4c).
 
-use super::{type_code, type_json, Em};
+use super::{surface_type_json, type_code, type_json, Em};
 use crate::code::{self, Frame, Scope};
 use exact_plan::{Plan, RegionKind};
 use std::fmt::Write as _;
 
 impl Em<'_> {
+    pub(super) fn declare_derives(
+        &mut self,
+        top: &Scope,
+        site_attrs: bool,
+    ) -> Result<String, String> {
+        let plan = self.plan;
+        let mut body = String::new();
+        for (i, r) in plan.derives.iter().enumerate() {
+            if r.unsettled {
+                continue;
+            }
+            let f = code::function(
+                plan,
+                plan.code(r.body),
+                &code::evaluation(top, format!("derive {:?}", plan.str(r.name)), false),
+                0,
+                &mut self.uses,
+            )
+            .map_err(|e| format!("derive {}: {e}", plan.str(r.name)))?;
+            let memo = self.uses.rt("memo");
+            let _ = write!(
+                body,
+                "const d_{i}={memo}({f},{}{});",
+                serde_json::to_string(&type_code(plan, r.ty)).unwrap(),
+                if site_attrs {
+                    format!(",{}", serde_json::to_string(plan.str(r.name)).unwrap())
+                } else {
+                    String::new()
+                }
+            );
+        }
+        body.push_str(&self.unsettled(None, &mut top.clone())?);
+        Ok(body)
+    }
+
+    fn unsettled(&mut self, owner: Option<u32>, scope: &mut Scope) -> Result<String, String> {
+        let rows: Vec<_> = self
+            .plan
+            .derives
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.unsettled && row.owner.map(|a| a.0) == owner)
+            .collect();
+        if rows.is_empty() {
+            return Ok(String::new());
+        }
+        if owner.is_some() {
+            let arm_depth = self.mount_templates.scope_depth + 1;
+            let names = std::rc::Rc::make_mut(&mut scope.local_derives);
+            for (ordinal, &(i, _)) in rows.iter().enumerate() {
+                if scope.capture {
+                    names.insert(i, (format!("_{ordinal}"), arm_depth));
+                } else {
+                    names.insert(i, (format!("d_{i}"), 0));
+                }
+            }
+        }
+        let mut inner = scope.clone();
+        inner.unsettled = true;
+        inner.evaluation = None;
+        inner.capture = true;
+        let mut templates = super::templates::Templates::computations(
+            self.mount_templates.scope_depth + 1,
+            "$budget",
+        );
+        let read = self.uses.budget("$atRead");
+        let mut out = String::new();
+        for (i, row) in rows {
+            let f = code::function(
+                self.plan,
+                self.plan.code(row.body),
+                &inner,
+                0,
+                &mut self.uses,
+            )?;
+            let name = match scope.local_derives.get(&i) {
+                Some((suffix, depth)) if *depth > 0 => code::binder_decl(*depth, "d_L", suffix),
+                Some((name, _)) => name.clone(),
+                None => format!("d_{i}"),
+            };
+            // Resolve captures when the value is read. Its resource or another
+            // getter may be declared after this one in the same scope.
+            let body = f.strip_prefix("($budget)=>").expect("at-read function");
+            let expr = templates.expression(body.into());
+            let getter = format!("$budget=>{expr}");
+            write!(out, "const {name}={read}({getter});").unwrap();
+        }
+        let (declarations, getters) = templates.render(out, scope.capture, "$read");
+        Ok(declarations + &getters)
+    }
+
     pub(super) fn region(&mut self, r: u32, parent: &str, scope: &Scope) -> Result<(), String> {
         let plan = self.plan;
         let row = &plan.regions[r as usize];
-        let subject = self
-            .f(row.subject, scope)
-            .map_err(|x| format!("region {r}: {x}"))?;
-        let subject = self.status_subject(r, parent, subject);
-        let arms: Vec<u32> = row.arms.iter().map(|a| a.0).collect();
         match row.kind {
             RegionKind::When | RegionKind::Match => {
-                let bound = (row.kind == RegionKind::Match).then(|| format!("b{r}"));
+                let subject = self.subject(r, scope, Some(parent))?;
+                let arm_scope_depth = self.mount_templates.scope_depth + 1;
+                let bound = (row.kind == RegionKind::Match).then(|| "b".to_string());
+                let bound_param = (row.kind == RegionKind::Match)
+                    .then(|| code::binder_decl(arm_scope_depth, "b", ""));
                 let mut inner = scope.clone();
                 inner.frames.push(Frame {
                     bound: bound.clone(),
+                    depth: arm_scope_depth,
                     ..Frame::default()
                 });
                 let mut bodies = Vec::new();
-                for (k, arm) in arms.iter().enumerate() {
+                for (k, arm) in row.arms.iter().map(|a| a.0).enumerate() {
                     let saved = std::mem::take(&mut self.out);
                     // `match`'s none arm holds no binding.
                     let mut sc = if k == 0 {
@@ -35,6 +126,7 @@ impl Em<'_> {
                         s.frames.push(Frame::default());
                         s
                     };
+                    sc.capture = true;
                     // The arm's own slots, started from their initializers
                     // each time it shows, dropped when it hides (LLP 1017 P4c).
                     // A tab panel's one arm (LLP 1075.003 §9.14): the dev
@@ -44,15 +136,36 @@ impl Em<'_> {
                             .parent
                             .is_some_and(|p| self.panels.binary_search(&p).is_ok());
                     let carry = panel.then(|| format!("{parent}.getAttribute(\"id\")"));
-                    let decl = self.owned(*arm, &format!("$a{arm}"), &mut sc, carry.as_deref())?;
+                    let seg = sc.operand(format!("\"/{r}:{k}\""));
+                    let path = self.instance_path(&mut sc, seg, arm);
+                    self.out.push_str(&path);
+                    let decl = self.owned(arm, &format!("$a{arm}"), &mut sc, carry.as_deref())?;
                     self.out.push_str(&decl);
-                    self.children(self.sites.of_arm(*arm), "p", &sc)?;
+                    let outer_names = self.next_local_element;
+                    self.next_local_element = Some(0);
+                    let binds = !path.is_empty() || !decl.is_empty() || (k == 0 && bound.is_some());
+                    if binds {
+                        // This arm's bindings (getters, row state, match payload, path) are lexical
+                        // operands so mounts shared outside the arm receive them from the caller.
+                        self.mount_templates.scope_depth += 1;
+                        let children = self.children(self.sites.of_arm(arm), "p", &sc);
+                        self.mount_templates.scope_depth -= 1;
+                        children?;
+                    } else {
+                        self.children(self.sites.of_arm(arm), "p", &sc)?;
+                    }
+                    self.next_local_element = outer_names;
                     let built = std::mem::replace(&mut self.out, saved);
-                    let params = match (&bound, k) {
-                        (Some(b), 0) => format!("(p,{b})"),
+                    let params = match (&bound_param, k) {
+                        (Some(b), 0) => format!("p,{b}"),
                         _ => "p".into(),
                     };
-                    bodies.push(format!("{params}=>{{{built}}}"));
+                    bodies.push(self.mount_templates.mount(
+                        &params,
+                        built,
+                        None,
+                        Some(region_site(plan, r)),
+                    ));
                 }
                 while bodies.len() < 2 {
                     bodies.push("0".into());
@@ -62,9 +175,10 @@ impl Em<'_> {
                 } else {
                     "match"
                 });
+                let sh = self.shared_when_arg(row.arms, scope);
                 let _ = write!(
                     self.out,
-                    "{f}({parent},{subject},{},{});",
+                    "{f}({parent},{subject},{},{}{sh});",
                     bodies[0], bodies[1]
                 );
             }
@@ -73,21 +187,41 @@ impl Em<'_> {
         Ok(())
     }
 
-    fn status_subject(&mut self, region: u32, parent: &str, subject: String) -> String {
-        let Some(owners) = self.answers.status_region(region) else {
-            return subject;
+    pub fn subject(&mut self, r: u32, outer: &Scope, el: Option<&str>) -> Result<String, String> {
+        let row = &self.plan.regions[r as usize];
+        let kind = match row.kind {
+            RegionKind::Each => "each",
+            RegionKind::When => "when",
+            RegionKind::Match => "match",
         };
-        let owners = super::answers::status_owners(owners);
+        let scope = self.site_evaluation(
+            outer,
+            region_site(self.plan, r),
+            format!("{kind} subject"),
+            true,
+        );
+        let subject = if el.is_some() {
+            self.mount_function(row.subject, &scope)
+        } else {
+            self.f(row.subject, &scope)
+        }
+        .map_err(|x| format!("region {r}: {x}"))?;
+        let (Some(parent), Some(owners)) = (el, self.answers.status_region(r)) else {
+            return Ok(subject);
+        };
+        let owners = super::answers::status_owners(owners, &scope);
         let guard = self.uses.rt("statusSubject");
-        format!("(globalThis.__exactRender?{guard}({parent},{subject},{owners}):{subject})")
+        Ok(format!(
+            "(globalThis.__exactRender?{guard}({parent},{subject},{owners}):{subject})"
+        ))
     }
 
     /// The declaration of arm `arm`'s own slots, as `name` (the enclosing
-    /// instances' slots spread in), each a signal started from its
-    /// initializer in `scope`, which then reads them through `name`; empty
-    /// when it owns none. `carry`, the dev loop's for a tab panel's arm: an
+    /// instances' slots spread in), initialized in declaration order so a
+    /// later slot can read an earlier one through `name`; empty when it
+    /// owns none. `carry`, the dev loop's for a tab panel's arm: an
     /// expression naming the panel, by which each is carried across a reload.
-    fn owned(
+    pub(super) fn owned(
         &mut self,
         arm: u32,
         name: &str,
@@ -95,36 +229,161 @@ impl Em<'_> {
         carry: Option<&str>,
     ) -> Result<String, String> {
         let plan = self.plan;
-        let mut own = Vec::new();
+        let arm_depth = self.mount_templates.scope_depth + 1;
+        let local_name = scope
+            .capture
+            .then(|| code::binder_decl(arm_depth, "$a", ""));
+        let name = local_name.as_deref().unwrap_or(name);
+        // A child's resources this arm's instances own (LLP 1035.005.004 D1).
+        let requests: Vec<usize> = (plan.resources.iter().enumerate())
+            .filter(|(_, r)| r.owner.is_some_and(|a| a.0 == arm))
+            .map(|(i, _)| i)
+            .collect();
+        // And its mutations (D6).
+        let sends: Vec<usize> = (plan.mutations.iter().enumerate())
+            .filter(|(_, m)| m.owner.is_some_and(|a| a.0 == arm))
+            .map(|(i, _)| i)
+            .collect();
+        let tasks: Vec<usize> = plan
+            .timers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.owner.is_some_and(|a| a.0 == arm))
+            .map(|(i, _)| i)
+            .collect();
+        if self.answers.slots(arm).is_empty()
+            && requests.is_empty()
+            && sends.is_empty()
+            && tasks.is_empty()
+        {
+            return self.unsettled(Some(arm), scope);
+        }
+        let mut decl = match &scope.rows {
+            Some(outer) => format!("const {name}={{...{outer}}};"),
+            None => format!("const {name}={{}};"),
+        };
+        scope.rows = Some(if scope.capture {
+            code::binder_ref(arm_depth, "$a", "")
+        } else {
+            name.to_string()
+        });
+        scope.owned_arms.insert(arm);
+        scope
+            .row_slots
+            .extend(self.answers.slots(arm).iter().copied());
+        decl.push_str(&self.unsettled(Some(arm), scope)?);
         for &k in self.answers.slots(arm) {
             scope.row_slots.insert(k);
             let slot = &plan.slots[k];
-            let init = code::expression(plan, plan.code(slot.init), scope, &mut self.uses)
-                .map_err(|x| format!("child state {}: {x}", plan.str(slot.name)))?;
+            let init = code::expression(
+                plan,
+                plan.code(slot.init),
+                &self.site_evaluation(
+                    scope,
+                    region_site(plan, plan.arms[arm as usize].region.0),
+                    format!("state {:?} initializer", plan.str(slot.name)),
+                    true,
+                ),
+                &mut self.uses,
+            )
+            .map_err(|x| format!("child state {}: {x}", plan.str(slot.name)))?;
             // Typed as a root slot is: its initializer and every write
             // conform, or the runner refuses (SlotType).
             let ty = serde_json::to_string(&type_code(plan, slot.ty)).unwrap();
             if let Some(panel) = carry {
                 let quoted = serde_json::to_string(plan.str(slot.name)).unwrap();
                 let declared = type_json(plan, slot.ty);
-                own.push(format!(
-                    "{k}:$devSig({quoted}+\"@\"+{panel},{init},{ty},{declared})"
-                ));
+                let k = scope.operand(k.to_string());
+                let _ = write!(
+                    decl,
+                    "{name}[{k}]=$devSig({quoted}+\"@\"+{panel},{init},{ty},{declared});"
+                );
                 continue;
             }
             let sig = self.uses.rt("sig");
-            let name = string_name(plan, slot);
-            own.push(format!("{k}:{sig}({init},{ty}{name})"));
+            let slot_name = string_name(plan, slot, scope);
+            let k = scope.operand(k.to_string());
+            let _ = write!(decl, "{name}[{k}]={sig}({init},{ty}{slot_name});");
         }
-        if own.is_empty() {
-            return Ok(String::new());
+        // Asked after the instance's state is initialized (D2).
+        let path = scope.path.clone().unwrap_or_else(|| "\"\"".into());
+        for i in requests {
+            decl.push_str(&super::resources::owned(
+                plan,
+                i,
+                name,
+                &path,
+                scope,
+                &mut self.uses,
+            )?);
         }
-        let decl = match &scope.rows {
-            Some(outer) => format!("const {name}={{...{outer},{}}};", own.join(",")),
-            None => format!("const {name}={{{}}};", own.join(",")),
-        };
-        scope.rows = Some(name.to_string());
+        // Made after its requests, which its sends refresh.
+        for i in sends {
+            decl.push_str(&super::mutations::owned(
+                plan,
+                i,
+                name,
+                scope,
+                &mut self.uses,
+            )?);
+        }
+        for i in tasks {
+            decl.push_str(&super::timers::task(plan, i, scope, &mut self.uses)?);
+        }
         Ok(decl)
+    }
+
+    /// Extend the path only where a descendant resource or task reads it.
+    fn instance_path(&mut self, scope: &mut Scope, segment: String, arm: u32) -> String {
+        if !self.path_arms[arm as usize] {
+            return String::new();
+        }
+        let outer = scope.path.clone().unwrap_or_else(|| "\"\"".into());
+        let arm_depth = self.mount_templates.scope_depth + 1;
+        let name = if scope.capture {
+            code::binder_decl(arm_depth, "$q", "")
+        } else {
+            format!("$q{arm}")
+        };
+        scope.path = Some(if scope.capture {
+            code::binder_ref(arm_depth, "$q", "")
+        } else {
+            name.clone()
+        });
+        format!("const {name}={outer}+{segment};")
+    }
+
+    pub(super) fn each_key(&mut self, r: u32, inner: &Scope) -> Result<(String, bool), String> {
+        let plan = self.plan;
+        let row_depth = self.mount_templates.scope_depth + 1;
+        debug_assert!(inner.capture);
+        let before = self.uses.metered;
+        let mut scope = inner.clone();
+        scope.evaluation = None;
+        let key = self
+            .f(plan.regions[r as usize].key, &scope)
+            .map_err(|x| format!("region {r} key: {x}"))?;
+        let expanded = self.mount_templates.expand_inline(&key);
+        let idx = row_depth - self.mount_templates.declaration_depth() - 1;
+        let pure = crate::reads::pure_key(&expanded, &format!("i{idx}"), &format!("x{idx}"));
+        let key = code::called_expression(code::evaluated(
+            key,
+            &self.site_evaluation(inner, region_site(plan, r), "each key".into(), true),
+            before,
+            &mut self.uses,
+        ));
+        let item = code::binder_decl(row_depth, "i", "");
+        let index = code::binder_decl(row_depth, "x", "");
+        Ok((format!("({item},{index})=>{key}"), pure))
+    }
+
+    pub(super) fn each_frame(&self) -> Frame {
+        Frame {
+            item: Some("i".into()),
+            index: Some("x".into()),
+            bound: None,
+            depth: self.mount_templates.scope_depth + 1,
+        }
     }
 
     /// A `for`, or a virtualized list's rows when `list` carries the
@@ -137,54 +396,88 @@ impl Em<'_> {
         list: Option<String>,
     ) -> Result<(), String> {
         let plan = self.plan;
-        let row = &plan.regions[r as usize];
-        let subject = self
-            .f(row.subject, scope)
-            .map_err(|x| format!("region {r}: {x}"))?;
-        let subject = self.status_subject(r, parent, subject);
-        let arms: Vec<u32> = row.arms.iter().map(|a| a.0).collect();
-        let (item, index) = (format!("i{r}"), format!("x{r}"));
+        let subject = self.subject(r, scope, Some(parent))?;
+        let arm = plan.regions[r as usize].arms.start;
         let mut inner = scope.clone();
-        inner.frames.push(Frame {
-            item: Some(item.clone()),
-            index: Some(index.clone()),
-            bound: None,
-        });
-        let key = code::expression(plan, plan.code(row.key), &inner, &mut self.uses)
-            .map_err(|x| format!("region {r} key: {x}"))?;
+        inner.capture = true;
+        inner.frames.push(self.each_frame());
+        let (key, pure) = self.each_key(r, &inner)?;
+        let row_depth = self.mount_templates.scope_depth + 1;
+        let item = code::binder_decl(row_depth, "i", "");
+        let index = code::binder_decl(row_depth, "x", "");
         // The row's own slots, started from their initializers when
         // the row is created and kept with its key (LLP 1017 P4c).
-        let rows_decl = self.owned(arms[0], &format!("$r{r}"), &mut inner, None)?;
+        // The row's identity (`$k`, rows.js `rowKey`) names its instances.
+        let path = if self.path_arms[arm as usize] && list.is_none() {
+            let row_path = self.uses.rt("rowPath");
+            let seg = inner.operand(format!("\"/{r}=\""));
+            self.instance_path(&mut inner, format!("{seg}+{row_path}($k)"), arm)
+        } else {
+            String::new()
+        };
+        let row_key = if path.is_empty() { "" } else { ",$k" };
+        let rows_decl = self.owned(arm, &format!("$r{r}"), &mut inner, None)?;
         let saved = std::mem::take(&mut self.out);
+        let outer_names = self.next_local_element;
+        if list.is_none() {
+            self.next_local_element = Some(0);
+        }
+        self.out.push_str(&path);
         self.out.push_str(&rows_decl);
-        self.children(self.sites.of_arm(arms[0]), "p", &inner)?;
+        self.mount_templates.scope_depth += 1;
+        let children = self.children(self.sites.of_arm(arm), "p", &inner);
+        self.mount_templates.scope_depth -= 1;
+        children?;
+        self.next_local_element = outer_names;
         let built = std::mem::replace(&mut self.out, saved);
         match list {
             Some(opts) => {
                 let inputs = self.row_inputs(r, scope)?;
+                self.mount_templates.scope_depth += 1;
+                let text = self.logical_children(self.sites.of_arm(arm), &inner, false);
+                let reveal = self.logical_children(self.sites.of_arm(arm), &inner, true);
+                self.mount_templates.scope_depth -= 1;
+                let text = text?;
+                let reveal = reveal?;
+                let probe = if reveal == "[]" {
+                    String::new()
+                } else {
+                    let body = crate::hoist::mark(&format!(
+                        "{rows_decl}for(const find of {reveal}){{const hit=find?.($id,$inspect);if(hit)return hit;}}"
+                    ));
+                    format!(",reveal:({item},{index},$id,$inspect)=>{{{body}}}")
+                };
+                let sh = self
+                    .shared_arm_js(arm, scope)
+                    .map(|sh| format!(",sh:{sh}"))
+                    .unwrap_or_default();
                 let _ = write!(
                     self.out,
-                    "$vl({parent},{subject},({item},{index})=>{key},(p,{item},{index})=>{{{built}}},{{...{opts},{inputs}}});"
+                    "$vl({parent},{subject},{key},(p,{item},{index})=>{{{}}},{{...{opts},{inputs}{sh}{probe},text:({item},{index})=>{{{}}}}});",
+                    crate::hoist::mark(&built),
+                    crate::hoist::mark(&format!("{rows_decl}return {text};"))
                 );
             }
             None => {
                 let each = self.uses.rt("each");
-                let pure = if crate::reads::pure_key(&key, &item, &index) {
-                    ",1"
-                } else {
-                    ""
-                };
+                let sh = self.shared_arm_js(arm, scope);
+                let pure_bit = if pure { 1 } else { 0 };
                 // A development build names the region, for inspect mode's
                 // instance paths (rt.js `Eaches`, LLP 1122 T2b).
-                let pure = match (self.dev_reload, pure) {
-                    (true, "") => format!(",0,{r}"),
-                    (true, p) => format!("{p},{r}"),
-                    (false, p) => p.to_string(),
+                let extra = match (self.dev_reload, sh) {
+                    (true, Some(sh)) => {
+                        format!(",{pure_bit},{},{sh}", scope.operand(r.to_string()))
+                    }
+                    (true, None) => format!(",{pure_bit},{}", scope.operand(r.to_string())),
+                    (false, Some(sh)) => format!(",{pure_bit},void 0,{sh}"),
+                    (false, None) if pure => ",1".into(),
+                    (false, None) => String::new(),
                 };
-                let _ = write!(
-                    self.out,
-                    "{each}({parent},{subject},({item},{index})=>{key},(p,{item},{index})=>{{{built}}}{pure});"
-                );
+                let params = format!("p,{item},{index}{row_key}");
+                let row =
+                    self.mount_templates
+                        .mount(&params, built, None, Some(region_site(plan, r)));
+                let _ = write!(self.out, "{each}({parent},{subject},{key},{row}{extra});");
             }
         }
         Ok(())
@@ -201,40 +494,100 @@ pub(super) fn root_slot(
     body: &mut String,
 ) -> Result<(), String> {
     let r = &plan.slots[i];
-    let init = code::expression(plan, plan.code(r.init), top, uses)
-        .map_err(|e| format!("slot {}: {e}", plan.str(r.name)))?;
+    let init = code::expression(
+        plan,
+        plan.code(r.init),
+        &code::evaluation(
+            top,
+            format!("state {:?} initializer", plan.str(r.name)),
+            false,
+        ),
+        uses,
+    )
+    .map_err(|e| format!("slot {}: {e}", plan.str(r.name)))?;
     let ty = serde_json::to_string(&type_code(plan, r.ty)).unwrap();
-    // A persisted slot starts from the store's value where it fits, and is
-    // kept after each commit (LLP 1116 D5, persist.js).
+    // A persisted slot starts from the store's value where it fits; a key absent at
+    // launch stays absent until a standing commit leaves the slot at another storable
+    // value (LLP 1116 D5, persist.js). Its type names an enum's members, so a stored
+    // member the app no longer declares does not fit, as the runner's `conforms` has it.
     let quoted = serde_json::to_string(plan.str(r.name)).unwrap();
-    let init = if r.persist {
-        format!("$stored({quoted},{init},{})", type_json(plan, r.ty))
+    let scope = if r.persist == exact_plan::PersistScope::Window {
+        ",true"
+    } else {
+        ""
+    };
+    let init = if r.is_persisted() {
+        format!(
+            "$stored({quoted},{init},{}{scope})",
+            surface_type_json(plan, r.ty)
+        )
     } else {
         init
     };
+    // A late slot's value is its initializer's as the boot starts (rt.js `late`)
+    let init = if r.late { format!("()=>{init}") } else { init };
     if dev_reload {
+        let make = if r.late { "$devLate" } else { "$devSig" };
+        let declared = type_json(plan, r.ty);
+        let _ = write!(body, "const s_{i}={make}({quoted},{init},{ty},{declared});");
+    } else {
+        let make = uses.rt(if r.late { "late" } else { "sig" });
+        let name = string_name(plan, r, top);
+        let _ = write!(body, "const s_{i}={make}({init},{ty}{name});");
+    }
+    if r.is_persisted() {
         let _ = write!(
             body,
-            "const s_{i}=$devSig({quoted},{init},{ty},{});",
-            type_json(plan, r.ty)
+            "$keep(s_{i},{quoted},{}{scope});",
+            surface_type_json(plan, r.ty)
         );
-    } else {
-        let sig = uses.rt("sig");
-        let name = string_name(plan, r);
-        let _ = write!(body, "const s_{i}={sig}({init},{ty}{name});");
-    }
-    if r.persist {
-        let _ = write!(body, "$keep(s_{i},{quoted},{});", type_json(plan, r.ty));
     }
     Ok(())
 }
 
 /// A string slot's name, as `sig`'s third argument: a write past MAX_STRING
 /// is refused naming it (the runner's StringTooLong, LLP 1090 D6).
-fn string_name(plan: &Plan, slot: &exact_plan::SlotsRow) -> String {
+fn string_name(plan: &Plan, slot: &exact_plan::SlotsRow, scope: &Scope) -> String {
     if type_code(plan, slot.ty) == "s" {
-        format!(",{}", serde_json::to_string(plan.str(slot.name)).unwrap())
+        format!(
+            ",{}",
+            scope.operand(serde_json::to_string(slot.declared_name(plan)).unwrap())
+        )
     } else {
         String::new()
+    }
+}
+
+fn region_site(plan: &Plan, mut region: u32) -> u32 {
+    loop {
+        let row = &plan.regions[region as usize];
+        if let Some(parent) = row.parent {
+            return parent.0;
+        }
+        let Some(arm) = row.arm else {
+            return 0;
+        };
+        region = plan.arms[arm.0 as usize].region.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A persisted enum slot gives persist.js its members, so a stored member the
+    /// app no longer declares is refused at boot and from another tab, as the
+    /// runner's `conforms` refuses it (runner/src/runner/persist.rs).
+    #[test]
+    fn a_persisted_enum_slot_names_its_members_to_the_store() {
+        let plan = contract::compile(
+            "component App\n  state mode: enum<\"light\", \"dark\"> = \"light\" persist\n  state modes: enum<\"light\", \"dark\">[] = [] persist\n  view\n    text mode\n",
+        )
+        .unwrap();
+        let js = crate::emit::emit(&plan, false, false).unwrap().js;
+        assert!(
+            js.contains(r#"$stored("mode","light",["e",["light","dark"]])"#),
+            "{js}"
+        );
+        assert!(js.contains(r#",["[",["e",["light","dark"]]]);"#), "{js}");
+        assert!(js.contains(r#""mode",["e",["light","dark"]]);"#), "{js}");
     }
 }

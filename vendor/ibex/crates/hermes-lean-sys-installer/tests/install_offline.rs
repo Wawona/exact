@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-const RELEASE_TAG: &str = "hermes-vanilla-d412d3bd8512-v4";
+const RELEASE_TAG: &str = "hermes-vanilla-d412d3bd8512-v7";
 const HERMES_SOURCE_COMMIT: &str = "d412d3bd851278712c20cca25d094e32641a0465";
 
 #[test]
@@ -470,7 +470,7 @@ serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
-ureq = { version = "=3.4.0", default-features = false, features = ["rustls"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 "#,
     )
     .expect("fixture manifest");
@@ -556,4 +556,19 @@ fn output_text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+#[path = "../../../../../contract/cli/tests/it/nonblocking_output.rs"]
+mod nonblocking_output;
+
+#[test]
+fn help_succeeds_on_a_full_nonblocking_stdout_pipe() {
+    nonblocking_output::assert_nonblocking_matches_blocking(
+        || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hermes-lean-sys-installer"));
+            cmd.arg("--help");
+            cmd
+        },
+        nonblocking_output::Stream::Stdout,
+    );
 }

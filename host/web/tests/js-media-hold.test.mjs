@@ -2,13 +2,16 @@
 // element with no source, or one that stalls or fails, releases `inflight`; an `emptied` releases only once the
 // source is gone (a changed source's load begins with one). An opening seek still holds until it finishes. The
 // DOM and the glue's install are stand-ins.
-import { test, expect } from 'bun:test';
-import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { afterAll, test, expect } from 'bun:test';
+import { copyFileSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { localImports } from '../../web-js/glue.mjs';
 
 const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-media-hold-'));
-copyFileSync(resolve(new URL('../../web-js/media.js', import.meta.url).pathname), resolve(dir, 'media.js'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+writeFileSync(resolve(dir, 'media.js'), localImports(readFileSync(new URL('../../web-js/media.js', import.meta.url), 'utf8')));
+copyFileSync(new URL('../load-once.js', import.meta.url), resolve(dir, 'load-once.js'));
 writeFileSync(resolve(dir, 'rt.js'), 'export const { onEnd, inflight, journal, data, clock } = globalThis.rtStandIn;\n');
 writeFileSync(resolve(dir, 'navigation.js'), 'export const liveById = id => document.getElementById(id);\n'); // host/web/navigation.js in a build
 // The glue's own hold (`mediaHold`), its install a stand-in.

@@ -17,7 +17,7 @@ enum FrameHealthReport {
     static let columns = ["sequence", "capture", "generation", "age_us", "flags", "target_offset_us", "period_us", "requested_period_us",
         "gap_us", "callback_us", "before_gap_us", "before_callback_us", "after_offset_us", "after_gap_us", "after_callback_us",
         "owner_queued_offset_us", "owner_began_offset_us", "owner_finished_offset_us", "main_landed_offset_us",
-        "apply_began_offset_us", "apply_finished_offset_us", "work_target_offset_us", "operations"]
+        "apply_began_offset_us", "apply_finished_offset_us", "work_target_offset_us", "operations", "frame_start_offset_us"]
     /// The screen's frames have no frame times and none of Exact's owner or apply boundaries, so their rows leave out
     /// those columns, which they would fill with zeros and nulls, and give each late frame's work split instead
     /// (`FrameHealth.split`)
@@ -28,7 +28,10 @@ enum FrameHealthReport {
     fileprivate static var encoding = false
     fileprivate static var nextAgentReport: Double = 0
 
-    static func snapshot(health: FrameHealth, session: ExactSession?, now: Double = CACurrentMediaTime()) -> [String: Any] {
+    /// The report of `health`'s frames. `beside` is the source whose report the card's Share gives beside this one, where
+    /// the card measures the screen.
+    static func snapshot(health: FrameHealth, session: ExactSession?, now: Double = CACurrentMediaTime(),
+                         beside: FrameHealth? = nil) -> [String: Any] {
         health.expireCapture(at: now)
         let snapshot = health.snapshot(), history = health.historyStatus(), timestamp = FrameHealth.nanoseconds(now)
         var expired = 0
@@ -68,7 +71,7 @@ enum FrameHealthReport {
                 hasWork ? stored(work.began_us) : NSNull(),
                 hasWork ? stored(work.finished_us) : NSNull(),
                 hasWork ? stored(work.target_us) : NSNull(),
-                hasWork ? work.operations as Any : NSNull()]
+                hasWork ? work.operations as Any : NSNull(), stored(event.frame_start_us)]
             if health.screenFrames {
                 // Its work split, where the screen measured it
                 let split = health.splits.last { $0.at == event.at_ns }
@@ -117,28 +120,34 @@ enum FrameHealthReport {
                 "expiredAtRead": expired, "overwrittenSinceClear": String(history.overwritten),
                 "eventsSinceClear": String(history.total), "automaticDiskBytes": 0, "maximumReportBytes": maximumBytes,
                 "omittedForBudget": 0, "selection": "newest"],
-            "coreSinceReload": coreSinceReload(snapshot, screen: health.screenFrames),
+            "coreSinceReload": coreSinceReload(health, snapshot),
             // The screen's frames have no frame times, which a passive observer cannot tell from idle time
             "unobserved": (health.screenFrames ? ["frame times"] : []) + ["presentation", "GPU execution", "CPU-versus-descheduled time",
                 "other main-thread work", "native-only animations", "uncaptured owner work", "app input latency"],
             "columns": health.screenFrames ? screenColumns : columns,
             "hitches": rows]
-        if let root = session?.frameHealth {
-            let others = [root, root.nativeHealth].compactMap { $0 }.filter { $0 !== health }
+        let root = session?.frameHealth
+        if root != nil || beside != nil {
+            var others: [FrameHealth] = []
+            for other in [root, root?.nativeHealth, beside].compactMap({ $0 }) where other !== health && !others.contains(where: { $0 === other }) {
+                others.append(other)
+            }
             packet["otherSources"] = others.map { ["source": $0.source, "retainedEvents": $0.historyStatus().retained] as [String: Any] }
-            packet["selection"] = "one-source; request app or scroll explicitly for another source"
+            // An agent can ask for another source; a production bake takes no agent, and its card's Share gives the other
+            packet["selection"] = beside.map { "one-source; the card's Share gives \($0.source)'s report beside it" }
+                ?? "one-source; request app or scroll explicitly for another source"
         }
         if var time = packet["time"] as? [String: Any] { time["clamped"] = clamped; packet["time"] = time }
         return packet
     }
 
-    static func encode(_ packet: [String: Any]) -> Data {
+    static func encode(_ packet: [String: Any], extra: [String: Any] = [:]) -> Data {
         // Reserve the carrier's newline. Explanations live in the versioned schema documentation.
         let budget = maximumBytes - 1
-        let failure = Data("{\"format\":\"exact.frame-health/2\",\"available\":false,\"error\":\"report-size-or-encoding-budget\"}".utf8)
+        let failure = refusal("report-size-or-encoding-budget", extra: extra)
         guard let rows = packet["hitches"] as? [[Any]], rows.count <= 16,
               var retention = packet["retention"] as? [String: Any] else { return failure }
-        var packet = packet
+        var packet = packet.merging(extra) { _, new in new }
         // Encode each row once to choose a suffix; one byte reserves a change in omitted-count digits.
         packet["hitches"] = [[Any]]()
         retention["omittedForBudget"] = rows.count
@@ -161,36 +170,56 @@ enum FrameHealthReport {
         return encoded
     }
 
-    /// The counts since the collector's last reset. The screen's frames have no frame times, so their intervals, active
-    /// time, period and missed frames are null, and their lateness, by UIKit's deadlines, holds on the simulator too.
-    private static func coreSinceReload(_ snapshot: ExactFrameHealthSnapshot, screen: Bool) -> [String: Any] {
+    /// The counts since the collector's last reset, and the bounds of its frame times' and work's median, p99 and maximum.
+    /// The screen's frames have no frame times, so their intervals, active time, period and missed frames are null, and
+    /// their lateness, by UIKit's deadlines, holds on the simulator too.
+    private static func coreSinceReload(_ health: FrameHealth, _ snapshot: ExactFrameHealthSnapshot) -> [String: Any] {
+        let screen = health.screenFrames
         let timed = { (value: Any) -> Any in screen ? NSNull() : value }
+        let sample = FrameHealthMetrics.read(health)
         return ["callbacks": String(snapshot.callbacks), "heldCallbacks": String(snapshot.held),
             "frameIntervals": timed(String(snapshot.intervals)), "activeNs": timed(String(snapshot.active_ns)),
             "maximumFrameIntervalNs": timed(String(snapshot.max_interval_ns)), "scheduledPeriodNs": timed(snapshot.period_ns),
             "missedFrames": timed(String(snapshot.missed_frames)),
             "lateFrames": screen || FrameHealthAssessment.deadlinesObserved ? String(snapshot.late) as Any : NSNull(),
+            "frameTimeBoundsNs": timed(FrameHealthMetrics.bounds(sample.intervals, count: sample.snapshot.intervals,
+                overflows: sample.snapshot.histogram_overflows)),
+            "workBoundsNs": FrameHealthMetrics.bounds(sample.work, count: sample.snapshot.worked, overflows: sample.snapshot.histogram_overflows),
             "detailMayHaveBeenOff": true]
     }
 
-    /// Copy bounded evidence on the main thread, then encode it on a utility worker, one export at a time so that no
-    /// encoding backlog builds.
-    static func prepare(health: FrameHealth, session: ExactSession?, now: Double = CACurrentMediaTime(), completion: @escaping (Data) -> Void) {
-        guard !health.reportInFlight, !encoding else {
-            completion(Data("{\"format\":\"exact.frame-health/2\",\"available\":false,\"error\":\"report-busy\",\"retryAfterMs\":1000}".utf8))
+    static func prepare(health: FrameHealth, session: ExactSession?, now: Double = CACurrentMediaTime(), beside: FrameHealth? = nil,
+                        extra: [String: Any] = [:], completion: @escaping (Data) -> Void) {
+        prepare([(health, beside)], session: session, now: now, extra: extra) { completion($0[0].report) }
+    }
+
+    /// The reports of `sources`, in order, each naming the source given beside it. Copy bounded evidence on the main
+    /// thread, then encode it on a utility worker, one export at a time so that no encoding backlog builds; while one is
+    /// in flight, every report of the batch is refused.
+    static func prepare(_ sources: [(health: FrameHealth, beside: FrameHealth?)], session: ExactSession?,
+                        now: Double = CACurrentMediaTime(), extra: [String: Any] = [:],
+                        completion: @escaping ([(source: String, report: Data)]) -> Void) {
+        guard !encoding, !sources.contains(where: { $0.health.reportInFlight }) else {
+            completion(sources.map { ($0.health.source, refusal("report-busy", retryAfterMs: 1000, extra: extra)) })
             return
         }
-        health.reportInFlight = true
         encoding = true
-        let packet = snapshot(health: health, session: session, now: now)
+        for source in sources { source.health.reportInFlight = true }
+        let packets = sources.map { ($0.health.source, snapshot(health: $0.health, session: session, now: now, beside: $0.beside)) }
         DispatchQueue.global(qos: .utility).async {
-            let data = encode(packet)
-            DispatchQueue.main.async { [weak health] in
-                health?.reportInFlight = false
+            let reports = packets.map { (source: $0.0, report: encode($0.1, extra: extra)) }
+            DispatchQueue.main.async {
+                for source in sources { source.health.reportInFlight = false }
                 encoding = false
-                completion(data)
+                completion(reports)
             }
         }
+    }
+
+    static func refusal(_ error: String, retryAfterMs: Int? = nil, extra: [String: Any]) -> Data {
+        var reply: [String: Any] = ["format": format, "available": false, "error": error]
+        if let retryAfterMs { reply["retryAfterMs"] = retryAfterMs }
+        return try! JSONSerialization.data(withJSONObject: reply.merging(extra) { _, new in new }, options: [.sortedKeys])
     }
 
     private static func limited(_ text: String, _ count: Int) -> String { String(decoding: text.utf8.prefix(count), as: UTF8.self) }
@@ -199,18 +228,18 @@ enum FrameHealthReport {
 
 extension FrameHealth {
     /// Admit at most one agent report every 15 seconds; each report is at most 4000 bytes.
-    func agentReport(session: ExactSession?, source: FrameHealth? = nil, now: Double = CACurrentMediaTime(), completion: @escaping (Data) -> Void) {
+    func agentReport(session: ExactSession?, source: FrameHealth? = nil, now: Double = CACurrentMediaTime(), extra: [String: Any] = [:], completion: @escaping (Data) -> Void) {
         guard now >= FrameHealthReport.nextAgentReport else {
             let delay = Int(ceil((FrameHealthReport.nextAgentReport - now) * 1000))
-            completion(Data("{\"format\":\"exact.frame-health/2\",\"available\":false,\"error\":\"report-rate-limit\",\"retryAfterMs\":\(delay)}".utf8))
+            completion(FrameHealthReport.refusal("report-rate-limit", retryAfterMs: delay, extra: extra))
             return
         }
         let selected = source ?? reportSource
         guard !selected.reportInFlight, !FrameHealthReport.encoding else {
-            FrameHealthReport.prepare(health: selected, session: session, now: now, completion: completion)
+            FrameHealthReport.prepare(health: selected, session: session, now: now, extra: extra, completion: completion)
             return
         }
         FrameHealthReport.nextAgentReport = now + 15
-        FrameHealthReport.prepare(health: selected, session: session, now: now, completion: completion)
+        FrameHealthReport.prepare(health: selected, session: session, now: now, extra: extra, completion: completion)
     }
 }

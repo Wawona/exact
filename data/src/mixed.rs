@@ -4,6 +4,9 @@
 //! `secret.keep` name with a worker child takes its turns one at a time,
 //! each against the store as committed at dispatch.
 
+mod replacement;
+mod turns;
+
 use crate::envelope;
 use exact_plan::{Plan, Value};
 use exact_runner::{
@@ -17,6 +20,8 @@ type Retain<R> = fn(&R) -> Result<R, DataError>;
 
 /// A call an ordered member recorded, to run at dispatch.
 enum Recorded {
+    /// The worker already recorded its resume while parsing a timer yield.
+    WorkerTurn { key: Key, child: u64 },
     Answer {
         rust: bool,
         target: Option<Target>,
@@ -24,6 +29,8 @@ enum Recorded {
         args: Vec<Value>,
     },
     Resume {
+        continuation: Option<u64>,
+        fetch: Option<u64>,
         rust: bool,
         target: Option<Target>,
         source: String,
@@ -36,8 +43,8 @@ enum Recorded {
 /// outcome for the request its turn yielded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    Turn,
-    Yielded,
+    Turn(u64),
+    Yielded(Option<u64>),
 }
 
 /// A call's stages are keyed by the runner's target when it named one,
@@ -55,6 +62,7 @@ fn key(rust: bool, target: Option<Target>, source: &str, args: &[Value]) -> Key 
 
 fn recorded_key(recorded: &Recorded) -> Key {
     match recorded {
+        Recorded::WorkerTurn { key, .. } => key.clone(),
         Recorded::Answer {
             rust,
             target,
@@ -81,12 +89,20 @@ struct Set {
     running: Option<Running>,
 }
 
-/// A set's reserved turn: the token this composer handed out for it, its
-/// call's key, and the child's own token once the child hands one out.
-struct Running {
-    token: u64,
-    key: Key,
-    child: Option<u64>,
+/// A set's reserved turn or kept-reply delivery: the outer continuation
+/// token this composer handed out for it, and the child's own token once
+/// handed out.
+enum Running {
+    Turn {
+        token: u64,
+        key: Key,
+        child: Option<u64>,
+    },
+    Delivery {
+        kept: u64,
+        token: u64,
+        child: Option<u64>,
+    },
 }
 
 /// Two data executors with disjoint, declared source names and one app identity.
@@ -95,12 +111,15 @@ struct Running {
 pub struct Mixed<J, R> {
     javascript: J,
     rust: R,
+    generations: [Option<exact_runner::ModuleInstance>; 2],
     sources: BTreeMap<String, bool>,
+    javascript_reached: bool,
     app_id: String,
     grants: String,
     revision: String,
     retain_rust: Option<Retain<R>>,
-    continuations: BTreeMap<u64, (bool, u64)>,
+    // The last bit keeps a tool reply's child token through dispatch.
+    continuations: BTreeMap<u64, (bool, u64, bool)>,
     next_continuation: u64,
     /// The ordered sets a worker child makes (none when both children are
     /// on `main`), and which set each child belongs to.
@@ -111,8 +130,15 @@ pub struct Mixed<J, R> {
     delivery_waiters: HashSet<u64>,
     delivery_phases: BTreeMap<u64, bool>,
     delivery_routes: BTreeMap<u64, u64>,
-    stages: HashMap<Key, VecDeque<Stage>>,
+    stages: HashMap<(Key, Option<u64>), VecDeque<Stage>>,
+    turn_obs: HashMap<u64, (bool, usize, usize)>,
+    delivery_obs: HashMap<u64, (usize, usize)>,
+    abandoned_draws: usize,
+    abandoned_clocks: usize,
+    abandoned_clock: [bool; 2],
+    abandoned_entropy: [bool; 2],
     logs: Vec<String>,
+    more: HashMap<Target, Vec<Request>>,
     /// The sources whose overlay a worker owns, said once each.
     told_overlay: BTreeSet<String>,
 }
@@ -229,10 +255,14 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
                 }
             }
         }
+        let generations = [&javascript as &dyn DataSource, &rust as &dyn DataSource]
+            .map(|s| s.module_identity("").map(|m| m.instance()));
         Ok(Self {
+            generations,
             javascript,
             rust,
             sources,
+            javascript_reached: true,
             app_id,
             grants,
             revision,
@@ -247,16 +277,51 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
             delivery_phases: BTreeMap::new(),
             delivery_routes: BTreeMap::new(),
             stages: HashMap::new(),
+            turn_obs: HashMap::new(),
+            delivery_obs: HashMap::new(),
+            abandoned_draws: 0,
+            abandoned_clocks: 0,
+            abandoned_clock: [false; 2],
+            abandoned_entropy: [false; 2],
             logs: Vec::new(),
+            more: HashMap::new(),
             told_overlay: BTreeSet::new(),
         })
     }
 
     fn owner(&self, source: &str) -> Result<bool, DataError> {
+        if source == exact_runner::SCRIPT_MESSAGE {
+            // The union of the two modules' grants cannot admit delivery to either child.
+            for (rust, grants) in [
+                (false, self.javascript.grants()),
+                (true, self.rust.grants()),
+            ] {
+                if grants
+                    .lines()
+                    .any(|line| line.trim() == "browser.automation")
+                {
+                    return Ok(rust);
+                }
+            }
+            return Err(unavailable("script.message requires browser.automation"));
+        }
         self.sources
             .get(source)
             .copied()
             .ok_or_else(|| DataError::UnknownSource(source.into()))
+    }
+
+    fn canvas_source(&mut self, surface: &str) -> &mut dyn DataSource {
+        if self
+            .javascript
+            .canvas_surfaces()
+            .iter()
+            .any(|(name, _)| name == surface)
+        {
+            &mut self.javascript
+        } else {
+            &mut self.rust
+        }
     }
 
     fn token(&mut self) -> Result<u64, DataError> {
@@ -283,7 +348,12 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
         }
     }
 
-    fn route_answer(&mut self, rust: bool, mut answer: Answer) -> Result<Answer, DataError> {
+    fn route_answer(
+        &mut self,
+        rust: bool,
+        mut answer: Answer,
+        tool: bool,
+    ) -> Result<Answer, DataError> {
         if let Answer::Later(request) = &mut answer {
             let grants = if rust {
                 self.rust.grants()
@@ -301,8 +371,37 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
             }
             if let Some(child) = request.continuation {
                 let token = self.token()?;
-                self.continuations.insert(token, (rust, child));
+                self.continuations.insert(token, (rust, child, tool));
                 request.continuation = Some(token);
+            }
+        }
+        Ok(answer)
+    }
+
+    fn route_set(
+        &mut self,
+        rust: bool,
+        target: Option<Target>,
+        answer: Answer,
+        tool: bool,
+    ) -> Result<Answer, DataError> {
+        let answer = self.route_answer(rust, answer, tool)?;
+        if let (Some(target), Answer::Later(_)) = (target, &answer) {
+            let requests = if rust {
+                self.rust.more_for(target)
+            } else {
+                self.javascript.more_for(target)
+            };
+            let mut more = Vec::new();
+            for request in requests {
+                if let Answer::Later(request) =
+                    self.route_answer(rust, Answer::Later(request), tool)?
+                {
+                    more.push(request);
+                }
+            }
+            if !more.is_empty() {
+                self.more.insert(target, more);
             }
         }
         Ok(answer)
@@ -311,10 +410,21 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
     /// Record an ordered member's call; it runs at dispatch, one turn at a
     /// time per set, against the store as committed then.
     fn record(&mut self, set: usize, k: Key, recorded: Recorded) -> Result<Answer, DataError> {
+        let instance = self.generations[k.0 as usize].clone();
         let token = self.token()?;
+        let fetch = match &recorded {
+            Recorded::Resume { fetch, .. } => *fetch,
+            _ => None,
+        };
         self.recorded.insert(token, (set, recorded));
-        self.stages.entry(k).or_default().push_back(Stage::Turn);
-        Ok(Answer::Later(Request::continuation(token)))
+        self.stages
+            .entry((k, fetch))
+            .or_default()
+            .push_back(Stage::Turn(token));
+        let mut request = Request::continuation::<crate::host_work::OrderedTurn>(token);
+        request.fetch = fetch;
+        request.module = instance;
+        Ok(Answer::Later(request))
     }
 
     /// Start a recorded turn: a worker child records and dispatches its own
@@ -325,10 +435,11 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
             return Dispatch::Missing;
         };
         let rust = match &recorded {
+            Recorded::WorkerTurn { key, .. } => key.0,
             Recorded::Answer { rust, .. } | Recorded::Resume { rust, .. } => *rust,
         };
         self.sets[set].busy = true;
-        self.sets[set].running = Some(Running {
+        self.sets[set].running = Some(Running::Turn {
             token,
             key: recorded_key(&recorded),
             child: None,
@@ -337,6 +448,9 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
         if self.child_placement(rust) == Placement::Worker {
             let mut scratch = Store::new(&grants, []);
             let answer = match recorded {
+                Recorded::WorkerTurn { child, .. } => Ok(Answer::Later(Request::continuation::<
+                    crate::host_work::WorkerTurn,
+                >(child))),
                 Recorded::Answer {
                     target,
                     source,
@@ -348,8 +462,22 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
                     source,
                     args,
                     outcome,
+                    fetch,
+                    continuation,
                     ..
-                } => self.child_parse(rust, target, &mut scratch, &source, &args, outcome),
+                } => self
+                    .child_parse_fetch(
+                        rust,
+                        target,
+                        (fetch, continuation),
+                        &mut scratch,
+                        &source,
+                        &args,
+                        outcome,
+                    )
+                    .and_then(|answer| {
+                        answer.ok_or_else(|| unavailable("a worker turn was expected"))
+                    }),
             };
             return match answer {
                 // A long poll on a member's own work (LLP 1016.000 D8): no request a host could run, so the
@@ -372,8 +500,8 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
                 }
                 Ok(Answer::Later(request)) if request.continuation.is_some() => {
                     let child = request.continuation.expect("checked");
-                    if let Some(running) = self.sets[set].running.as_mut() {
-                        running.child = Some(child);
+                    if let Some(Running::Turn { child: c, .. }) = self.sets[set].running.as_mut() {
+                        *c = Some(child);
                     }
                     let dispatch = if rust {
                         self.rust.dispatch(child, store)
@@ -396,179 +524,39 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
             };
         }
         let mut local = Store::new(&grants, envelope::snapshot(store, &grants));
+        local.set_clock_ms(store.clock_ms());
+        local.set_epoch_at_zero(store.epoch_at_zero());
         let result = match recorded {
+            Recorded::WorkerTurn { .. } => unreachable!("a worker turn belongs to a worker"),
             Recorded::Answer {
                 target,
                 source,
                 args,
                 ..
-            } => self.child_answer(rust, target, &mut local, &source, &args),
+            } => self
+                .child_answer(rust, target, &mut local, &source, &args)
+                .map(Some),
             Recorded::Resume {
                 target,
                 source,
                 args,
                 outcome,
+                fetch,
+                continuation,
                 ..
-            } => self.child_parse(rust, target, &mut local, &source, &args, outcome),
+            } => self.child_parse_fetch(
+                rust,
+                target,
+                (fetch, continuation),
+                &mut local,
+                &source,
+                &args,
+                outcome,
+            ),
         };
-        let outcome = envelope::encode(result, &mut local, Vec::new());
+        self.record_turn_obs(token, rust, &local);
+        let outcome = envelope::encode_optional(result, vec![], &mut local, Vec::new());
         Dispatch::Run(Work::Now(Box::new(move || outcome)))
-    }
-
-    fn start_delivery(&mut self, token: u64, store: &Store) -> Dispatch {
-        let set = self.set_of[0].expect("an ordered delivery");
-        if self.sets[set].busy {
-            self.delivery_waiters.insert(token);
-            return Dispatch::Held;
-        }
-        let Some((kept, outcome)) = self.deliveries.remove(&token) else {
-            return Dispatch::Missing;
-        };
-        self.delivery_waiters.remove(&token);
-        self.sets[set].busy = true;
-        let grants = self.javascript.grants();
-        let mut local = Store::new(grants, envelope::snapshot(store, grants));
-        let result = self
-            .javascript
-            .module_delivery(&mut local, kept, outcome)
-            .map(|request| request.map_or(Answer::Now(Value::Unit), Answer::Later));
-        let outcome = envelope::encode(result, &mut local, vec![]);
-        Dispatch::Run(Work::Now(Box::new(move || outcome)))
-    }
-
-    fn route_delivery(&mut self, request: Option<Request>) -> Result<Option<Request>, DataError> {
-        let Some(mut request) = request else {
-            return Ok(None);
-        };
-        let child = request
-            .continuation
-            .ok_or_else(|| unavailable("a module delivery must yield a continuation"))?;
-        let token = self.token()?;
-        self.delivery_routes.insert(token, child);
-        request.continuation = Some(token);
-        request.grants = Some(self.javascript.grants().into());
-        Ok(Some(request))
-    }
-
-    fn child_answer(
-        &mut self,
-        rust: bool,
-        target: Option<Target>,
-        store: &mut Store,
-        source: &str,
-        args: &[Value],
-    ) -> Result<Answer, DataError> {
-        if rust {
-            crate::answer(&mut self.rust, target, store, source, args)
-        } else {
-            crate::answer(&mut self.javascript, target, store, source, args)
-        }
-    }
-
-    fn child_parse(
-        &mut self,
-        rust: bool,
-        target: Option<Target>,
-        store: &mut Store,
-        source: &str,
-        args: &[Value],
-        outcome: Outcome,
-    ) -> Result<Answer, DataError> {
-        if rust {
-            crate::parse(&mut self.rust, target, store, source, args, outcome)
-        } else {
-            crate::parse(&mut self.javascript, target, store, source, args, outcome)
-        }
-    }
-
-    fn answer_with(
-        &mut self,
-        target: Option<Target>,
-        store: &mut Store,
-        source: &str,
-        args: &[Value],
-    ) -> Result<Answer, DataError> {
-        let rust = self.owner(source)?;
-        if let Some(set) = self.set_of[rust as usize] {
-            return self.record(
-                set,
-                key(rust, target, source, args),
-                Recorded::Answer {
-                    rust,
-                    target,
-                    source: source.to_string(),
-                    args: args.to_vec(),
-                },
-            );
-        }
-        let grants = self.child_grants(rust);
-        let answer = store.with_grants(&grants, |store| {
-            self.child_answer(rust, target, store, source, args)
-        })?;
-        self.route_answer(rust, answer)
-    }
-
-    fn parse_with(
-        &mut self,
-        target: Option<Target>,
-        store: &mut Store,
-        source: &str,
-        args: &[Value],
-        outcome: Outcome,
-    ) -> Result<Answer, DataError> {
-        let rust = self.owner(source)?;
-        let grants = self.child_grants(rust);
-        if let Some(set) = self.set_of[rust as usize] {
-            let k = key(rust, target, source, args);
-            let stage = self.stages.get_mut(&k).and_then(VecDeque::pop_front);
-            if self.stages.get(&k).is_some_and(VecDeque::is_empty) {
-                self.stages.remove(&k);
-            }
-            return match stage {
-                Some(Stage::Turn) => {
-                    // The reserved turn ended, however it ended.
-                    self.sets[set].busy = false;
-                    self.sets[set].running = None;
-                    let answer = if self.child_placement(rust) == Placement::Worker {
-                        store.with_grants(&grants, |store| {
-                            self.child_parse(rust, target, store, source, args, outcome)
-                        })
-                    } else {
-                        let mut logs = Vec::new();
-                        let answer = store.with_grants(&grants, |store| {
-                            envelope::apply(outcome, store, &mut logs)
-                        });
-                        self.logs.extend(logs);
-                        answer
-                    };
-                    match answer {
-                        Ok(Answer::Later(request)) => {
-                            self.stages.entry(k).or_default().push_back(Stage::Yielded);
-                            self.route_answer(rust, Answer::Later(request))
-                        }
-                        other => other,
-                    }
-                }
-                Some(Stage::Yielded) => self.record(
-                    set,
-                    k,
-                    Recorded::Resume {
-                        rust,
-                        target,
-                        source: source.to_string(),
-                        args: args.to_vec(),
-                        outcome,
-                    },
-                ),
-                None => Err(unavailable(format!(
-                    "`{source}`: a reply for an answer not in flight"
-                ))),
-            };
-        }
-        let answer = store.with_grants(&grants, |store| {
-            self.child_parse(rust, target, store, source, args, outcome)
-        })?;
-        self.route_answer(rust, answer)
     }
 
     /// Envelope lines plus each member's journal (LLP 1012, LLP 1097 D8).
@@ -582,7 +570,19 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
     }
 }
 
-impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
+impl<J: DataSource, R: DataSource> exact_runner::DataSourceWrapper for Mixed<J, R> {
+    fn queued_send_replacer(
+        &mut self,
+        source: Option<&str>,
+    ) -> Option<exact_runner::QueuedSendReplacer> {
+        let name = source?;
+        if self.owner(name).ok()? {
+            self.rust.queued_send_replacer(source)
+        } else {
+            self.javascript.queued_send_replacer(source)
+        }
+    }
+
     fn prepare_snapshot(
         &mut self,
         module: Option<exact_runner::SnapshotModule<'_>>,
@@ -596,23 +596,93 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         self.javascript.take_storage_changed() | self.rust.take_storage_changed()
     }
 
+    fn note_storage_changed(&mut self) {
+        self.javascript.note_storage_changed();
+        self.rust.note_storage_changed();
+    }
+
     fn set_document_owner(&mut self, owner: u64) {
         self.javascript.set_document_owner(owner);
         self.rust.set_document_owner(owner);
+    }
+
+    fn render_web(&mut self) {
+        self.javascript.render_web();
+        self.rust.render_web();
+    }
+
+    fn ambient_taint(&self, source: &str) -> (bool, bool) {
+        self.mixed_ambient_taint(source)
+    }
+
+    fn dropped_reply(&mut self, store: &mut Store, outcome: &Outcome) {
+        self.flush_abandoned(store);
+        self.javascript.dropped_reply(store, outcome);
+        self.rust.dropped_reply(store, outcome);
+    }
+
+    fn abandoned_work_in_flight(&self) -> bool {
+        self.javascript.abandoned_work_in_flight() || self.rust.abandoned_work_in_flight()
     }
 
     fn take_logs(&mut self) -> Vec<String> {
         Mixed::take_logs(self)
     }
 
+    fn parse_tool(
+        &mut self,
+        fetch: Option<u64>,
+        continuation: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Answer, DataError> {
+        let rust = self.owner(source)?;
+        if self.set_of[rust as usize].is_some() {
+            return self
+                .parse_with_request(None, (fetch, continuation), store, source, args, outcome)?
+                .ok_or_else(|| unavailable("the tool still has requests in flight"));
+        }
+        let child = continuation
+            .and_then(|token| self.continuations.remove(&token).map(|(_, child, _)| child));
+        if continuation.is_some() && child.is_none() {
+            return Err(unavailable("the tool continuation is no longer in flight"));
+        }
+        let grants = self.child_grants(rust);
+        let answer = store.with_grants(&grants, |store| {
+            if rust {
+                self.rust
+                    .parse_tool(fetch, child, store, source, args, outcome)
+            } else {
+                self.javascript
+                    .parse_tool(fetch, child, store, source, args, outcome)
+            }
+        })?;
+        self.route_set(rust, None, answer, true)
+    }
+
+    fn module_identity(&self, source: &str) -> Option<exact_runner::ModuleIdentity> {
+        if source.is_empty() || !self.owner(source).ok()? {
+            self.javascript.module_identity(source)
+        } else {
+            self.rust.module_identity(source)
+        }
+    }
+
     fn take_aborted(&mut self) -> Vec<u64> {
         let mut aborted = DataSource::take_aborted(&mut self.javascript);
         aborted.extend(DataSource::take_aborted(&mut self.rust));
+        self.sync_generations();
         aborted
     }
     fn abort_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         DataSource::abort_wake(&mut self.javascript, wake.clone());
         DataSource::abort_wake(&mut self.rust, wake);
+    }
+    fn changes(&mut self, changed: exact_runner::Changed) {
+        DataSource::changes(&mut self.javascript, changed.clone());
+        DataSource::changes(&mut self.rust, changed);
     }
 
     fn placement(&self) -> Placement {
@@ -624,13 +694,16 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
     }
 
     fn preload(&self) -> Result<bool, DataError> {
-        let javascript = self.javascript.preload()?;
+        let javascript = !self.javascript_reached || self.javascript.preload()?;
         let rust = self.rust.preload()?;
         Ok(javascript && rust)
     }
     /// Wakes when either loading half finishes, so a failure in one is seen
     /// while the other still loads.
     fn when_preloaded(&self, wake: Box<dyn FnOnce() + Send>) {
+        if !self.javascript_reached {
+            return self.rust.when_preloaded(wake);
+        }
         match (self.javascript.preload(), self.rust.preload()) {
             (Ok(false), Ok(false)) => {
                 type Wake = Box<dyn FnOnce() + Send>;
@@ -715,6 +788,22 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         }
     }
 
+    fn more_for(&mut self, target: Target) -> Vec<Request> {
+        self.more.remove(&target).unwrap_or_default()
+    }
+
+    fn parse_fetch_for(
+        &mut self,
+        target: Target,
+        fetch: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Option<Answer>, DataError> {
+        self.parse_with_fetch(Some(target), fetch, store, source, args, outcome)
+    }
+
     fn parse_for(
         &mut self,
         target: Target,
@@ -727,16 +816,19 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
     }
 
     fn host_continuation(&self, token: u64) -> bool {
-        self.continuations.get(&token).is_some_and(|(rust, child)| {
-            if *rust {
-                self.rust.host_continuation(*child)
-            } else {
-                self.javascript.host_continuation(*child)
-            }
-        })
+        self.continuations
+            .get(&token)
+            .is_some_and(|(rust, child, _)| {
+                if *rust {
+                    self.rust.host_continuation(*child)
+                } else {
+                    self.javascript.host_continuation(*child)
+                }
+            })
     }
 
     fn dispatch(&mut self, token: u64, store: &Store) -> Dispatch {
+        self.flush_abandoned(store);
         if self.deliveries.contains_key(&token) {
             return self.start_delivery(token, store);
         }
@@ -744,6 +836,9 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
             let dispatch = self.javascript.dispatch(child, store);
             if !matches!(dispatch, Dispatch::Held) {
                 self.delivery_routes.remove(&token);
+            }
+            if matches!(dispatch, Dispatch::Missing) {
+                self.clear_missing_delivery(token);
             }
             return dispatch;
         }
@@ -759,7 +854,7 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
             }
             return self.start(set, token, store);
         }
-        let Some((rust, child)) = self.continuations.get(&token).copied() else {
+        let Some((rust, child, tool)) = self.continuations.get(&token).copied() else {
             return Dispatch::Missing;
         };
         let dispatch = if rust {
@@ -767,13 +862,14 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         } else {
             self.javascript.dispatch(child, store)
         };
-        if !matches!(dispatch, Dispatch::Held) {
+        if !tool && !matches!(dispatch, Dispatch::Held) {
             self.continuations.remove(&token);
         }
         dispatch
     }
 
     fn release(&mut self, store: &Store) -> Vec<(u64, Dispatch)> {
+        self.flush_abandoned(store);
         let mut released = Vec::new();
         let deliveries: Vec<_> = self
             .deliveries
@@ -810,7 +906,12 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                         .find(|(_, c)| **c == child)
                         .map(|(t, _)| *t)
                     {
-                        self.delivery_routes.remove(&outer);
+                        if !matches!(dispatch, Dispatch::Held) {
+                            self.delivery_routes.remove(&outer);
+                        }
+                        if matches!(dispatch, Dispatch::Missing) {
+                            self.clear_missing_delivery(outer);
+                        }
                         released.push((outer, dispatch));
                         continue;
                     }
@@ -818,10 +919,10 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                 let outer = self
                     .continuations
                     .iter()
-                    .find(|(_, (r, c))| *r == rust && *c == child)
+                    .find(|(_, (r, c, _))| *r == rust && *c == child)
                     .map(|(outer, _)| *outer);
                 if let Some(outer) = outer {
-                    if !matches!(dispatch, Dispatch::Held) {
+                    if !self.continuations[&outer].2 && !matches!(dispatch, Dispatch::Held) {
                         self.continuations.remove(&outer);
                     }
                     released.push((outer, dispatch));
@@ -844,9 +945,16 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
     /// once dispatched. Each child hears what is in flight in its own tokens.
     fn forgotten(&mut self, store: &exact_runner::Store, in_flight: &[InFlight<'_>]) {
         let tokens: HashSet<u64> = in_flight.iter().filter_map(|f| f.continuation).collect();
-        self.recorded.retain(|token, _| tokens.contains(token));
-        self.continuations.retain(|token, _| tokens.contains(token));
-        let recorded: HashSet<u64> = self.recorded.keys().copied().collect();
+        self.recorded
+            .retain(|token, (_, call)| recorded_key(call).1.is_none() || tokens.contains(token));
+        self.continuations
+            .retain(|token, (_, _, tool)| *tool || tokens.contains(token));
+        let recorded: HashSet<u64> = self
+            .recorded
+            .iter()
+            .filter(|(_, (_, call))| matches!(call, Recorded::Answer { .. }))
+            .map(|(token, _)| *token)
+            .collect();
         let live: HashMap<Key, Option<u64>> = in_flight
             .iter()
             .filter_map(|f| {
@@ -855,23 +963,23 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
             })
             .collect();
         let newer = |k: &Key| matches!(live.get(k), Some(Some(t)) if recorded.contains(t));
-        self.stages
-            .retain(|k, _| k.1.is_none() || live.contains_key(k));
-        for (k, stages) in self.stages.iter_mut() {
+        self.stages.retain(|(k, fetch), _| {
+            k.1.is_none() || live.contains_key(k) && (!newer(k) || fetch.is_none())
+        });
+        for ((k, _), stages) in self.stages.iter_mut() {
             if k.1.is_some() && newer(k) {
                 stages.clear();
-                stages.push_back(Stage::Turn);
+                stages.push_back(Stage::Turn(live[k].expect("a recorded call")));
             }
         }
         for set in &mut self.sets {
-            set.held.retain(|token| tokens.contains(token));
-            let let_go = set.running.as_ref().is_some_and(|running| {
-                running.key.1.is_some()
-                    && match live.get(&running.key) {
-                        None => true,
-                        Some(Some(t)) => *t != running.token && recorded.contains(t),
-                        Some(None) => false,
-                    }
+            set.held
+                .retain(|token| tokens.contains(token) || self.recorded.contains_key(token));
+            let let_go = matches!(&set.running, Some(Running::Turn { token, key, .. }) if key.1.is_some()
+            && match live.get(key) {
+                None => true,
+                Some(Some(t)) => *t != *token && recorded.contains(t),
+                Some(None) => false,
             });
             if let_go {
                 set.busy = false;
@@ -881,8 +989,10 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         let running: HashMap<u64, Option<u64>> = self
             .sets
             .iter()
-            .filter_map(|set| set.running.as_ref())
-            .map(|running| (running.token, running.child))
+            .filter_map(|set| match &set.running {
+                Some(Running::Turn { token, child, .. }) => Some((*token, *child)),
+                _ => None,
+            })
             .collect();
         for rust in [false, true] {
             let view: Vec<InFlight<'_>> = in_flight
@@ -896,7 +1006,8 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                             self.recorded.get(&t),
                             running.get(&t),
                         ) {
-                            (Some((owner, child)), _, _) => (*owner == rust).then_some(*child),
+                            (Some((owner, child, _)), _, _) => (*owner == rust).then_some(*child),
+                            (_, Some((_, Recorded::WorkerTurn { child, .. })), _) => Some(*child),
                             // A call recorded here that the child hasn't seen:
                             // what the child still holds for its key is stale.
                             (_, Some((_, Recorded::Answer { .. })), _) => return None,
@@ -909,6 +1020,7 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                 .collect();
             let grants = self.child_grants(rust);
             let mut local = store.clone();
+            let (before_draws, before_clocks) = (local.entropy_draws(), local.clock_reads());
             local.with_grants(&grants, |scoped| {
                 if rust {
                     self.rust.forgotten(scoped, &view);
@@ -916,13 +1028,72 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                     self.javascript.forgotten(scoped, &view);
                 }
             });
+            store.observe_entropy_draws(local.entropy_draws().saturating_sub(before_draws));
+            store.observe_clock_reads(local.clock_reads().saturating_sub(before_clocks));
         }
+        self.abandon_unlisted_turns();
+        self.flush_abandoned(store);
     }
 
     fn discard(&mut self, token: u64) {
+        self.take_turn_obs(token, false);
+        if let Some((kept, _)) = self.deliveries.remove(&token) {
+            self.delivery_waiters.remove(&token);
+            self.delivery_phases.remove(&kept);
+            self.take_delivery_obs(kept, false);
+            return;
+        }
+        for set in &mut self.sets {
+            set.held.retain(|t| *t != token);
+            match &set.running {
+                Some(Running::Turn { token: t, .. }) if *t == token => {
+                    let Some(Running::Turn { key, child, .. }) = set.running.take() else {
+                        unreachable!()
+                    };
+                    set.busy = false;
+                    self.stages.retain(|(k, _), _| *k != key);
+                    if let Some(child) = child {
+                        if key.0 {
+                            self.rust.discard(child);
+                        } else {
+                            self.javascript.discard(child);
+                        }
+                    }
+                }
+                Some(Running::Delivery { token: t, .. }) if *t == token => {
+                    let Some(Running::Delivery { kept, child, .. }) = set.running.take() else {
+                        unreachable!()
+                    };
+                    set.busy = false;
+                    self.delivery_phases.remove(&kept);
+                    self.take_delivery_obs(kept, false);
+                    let routed = self.delivery_routes.remove(&token);
+                    if let Some(child) = child.or(routed) {
+                        self.javascript.discard(child);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(child) = self.delivery_routes.remove(&token) {
+            self.javascript.discard(child);
+            return;
+        }
         match self.recorded.remove(&token) {
             Some((_, recorded)) => {
-                let k = recorded_key(&recorded);
+                if let Recorded::WorkerTurn { key, child } = &recorded {
+                    if key.0 {
+                        self.rust.discard(*child);
+                    } else {
+                        self.javascript.discard(*child);
+                    }
+                }
+                let fetch = match &recorded {
+                    Recorded::Resume { fetch, .. } => *fetch,
+                    _ => None,
+                };
+                let k = (recorded_key(&recorded), fetch);
                 if let Some(stages) = self.stages.get_mut(&k) {
                     stages.pop_back();
                     if stages.is_empty() {
@@ -931,7 +1102,7 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                 }
             }
             None => {
-                if let Some((rust, child)) = self.continuations.remove(&token) {
+                if let Some((rust, child, _)) = self.continuations.remove(&token) {
                     if rust {
                         self.rust.discard(child);
                     } else {
@@ -945,6 +1116,17 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
     fn app_id(&self) -> &str {
         &self.app_id
     }
+    fn launch(&self) -> Option<exact_runner::request::Launch> {
+        self.rust.launch()
+    }
+    fn preloads(&self) -> &[exact_runner::request::Preload] {
+        if self.javascript.preloads().is_empty() {
+            self.rust.preloads()
+        } else {
+            self.javascript.preloads()
+        }
+    }
+
     fn grants(&self) -> &str {
         &self.grants
     }
@@ -952,7 +1134,7 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         Some(&self.revision)
     }
     fn ready(&self) -> bool {
-        self.javascript.ready() && self.rust.ready()
+        (!self.javascript_reached || self.javascript.ready()) && self.rust.ready()
     }
 
     /// Both halves' rosters (LLP 1056 D1); a name in both is the bake's
@@ -967,21 +1149,23 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         all
     }
 
+    fn draw_2d(
+        &mut self,
+        surface: &str,
+        args: &[Value],
+        ctx: &exact_runner::exact_canvas::Context2d,
+        frame: &exact_runner::exact_canvas::Frame,
+    ) -> Result<bool, exact_runner::exact_canvas::DrawError> {
+        self.canvas_source(surface)
+            .draw_2d(surface, args, ctx, frame)
+    }
+
     fn draw(
         &mut self,
         request: &exact_runner::DrawRequest<'_>,
         ctx: &exact_runner::exact_canvas::Context2d,
     ) -> exact_runner::Drawn {
-        let javascript = self
-            .javascript
-            .canvas_surfaces()
-            .iter()
-            .any(|(n, _)| n == request.surface);
-        if javascript {
-            self.javascript.draw(request, ctx)
-        } else {
-            self.rust.draw(request, ctx)
-        }
+        self.canvas_source(request.surface).draw(request, ctx)
     }
 
     fn canvases_retired(&mut self, retired: &[(u64, u32)]) {
@@ -1006,6 +1190,16 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
     }
 
     fn bind(&mut self, plan: &Plan) {
+        self.javascript_reached = plan
+            .sources
+            .iter()
+            .any(|row| self.sources.get(plan.str(row.name)) == Some(&false))
+            || plan.surfaces.iter().any(|row| {
+                self.javascript
+                    .canvas_surfaces()
+                    .iter()
+                    .any(|(name, _)| name == plan.str(row.name))
+            });
         self.javascript.bind(plan);
         self.rust.bind(plan);
     }
@@ -1019,12 +1213,16 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
     }
 
     fn activate(&mut self) -> Result<(), DataError> {
-        self.javascript.activate()?;
+        if self.javascript_reached {
+            self.javascript.activate()?;
+        }
         self.rust.activate()
     }
 
     fn activate_for_validation(&mut self) -> Result<(), DataError> {
-        self.javascript.activate_for_validation()?;
+        if self.javascript_reached {
+            self.javascript.activate_for_validation()?;
+        }
         self.rust.activate_for_validation()
     }
 
@@ -1061,6 +1259,10 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
 
     fn background_state(&self) -> Option<exact_runner::BackgroundState> {
         self.javascript.background_state()
+    }
+
+    fn keeps_sent(&self, fetch: u64) -> bool {
+        self.javascript.keeps_sent(fetch)
     }
 
     // Each let-go request goes to the child that asked it, and each child
@@ -1118,9 +1320,15 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
                 let next = self.token()?;
                 self.deliveries.insert(next, (token, outcome));
                 self.delivery_phases.insert(token, false);
-                return Ok(Some(Request::continuation(next)));
+                return Ok(Some(
+                    Request::continuation::<crate::host_work::OrderedTurn>(next),
+                ));
             }
             Some(false) => {
+                self.take_delivery_obs(token, envelope::is_turn(&outcome));
+                if !envelope::is_turn(&outcome) {
+                    self.flush_abandoned(store);
+                }
                 let mut logs = Vec::new();
                 let answer =
                     store.with_grants(&grants, |store| envelope::apply(outcome, store, &mut logs));
@@ -1135,12 +1343,29 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
             }),
         };
         match result {
-            Ok(Some(request)) => {
-                self.delivery_phases.insert(token, true);
-                self.route_delivery(Some(request))
-            }
+            Ok(Some(request)) => match self.route_delivery(Some(request)) {
+                Ok(Some(routed)) => {
+                    let outer = routed.continuation.expect("routed delivery continuation");
+                    let child = self.delivery_routes.get(&outer).copied();
+                    self.delivery_phases.insert(token, true);
+                    self.sets[set].running = Some(Running::Delivery {
+                        kept: token,
+                        token: outer,
+                        child,
+                    });
+                    Ok(Some(routed))
+                }
+                Ok(None) => {
+                    self.clear_delivery(set, token);
+                    Ok(None)
+                }
+                Err(error) => {
+                    self.clear_delivery(set, token);
+                    Err(error)
+                }
+            },
             other => {
-                self.sets[set].busy = false;
+                self.clear_delivery(set, token);
                 other
             }
         }
@@ -1153,12 +1378,15 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         &mut self,
         store: &Store,
         in_flight: InFlight<'_>,
+        fetch: Option<u64>,
     ) -> Option<(u64, Request)> {
         if self.set_of[0].is_some() || self.owner(in_flight.source).ok() != Some(false) {
             return None;
         }
-        let (token, request) = self.javascript.timer_before_reply(store, in_flight)?;
-        match self.route_answer(false, Answer::Later(request)) {
+        let (token, request) = self
+            .javascript
+            .timer_before_reply(store, in_flight, fetch)?;
+        match self.route_answer(false, Answer::Later(request), false) {
             Ok(Answer::Later(request)) => Some((token, request)),
             _ => None,
         }
@@ -1178,11 +1406,26 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         })
     }
 
+    /// The JavaScript member's, under its own grants as its answers' requests
+    /// are (`route_answer`); its replies come back through `module_delivery`,
+    /// which delivers to that member. A Rust member makes none.
+    fn take_reports(&mut self) -> Vec<exact_runner::Report> {
+        let grants = self.javascript.grants().to_string();
+        let mut reports = DataSource::take_reports(&mut self.javascript);
+        for report in &mut reports {
+            report.request.grants = Some(grants.clone());
+        }
+        reports
+    }
+
     fn continuation(&mut self, token: u64) -> Option<Box<dyn FnOnce() -> Outcome + Send>> {
         if token == exact_runner::BACKGROUND {
             return self.javascript.continuation(token);
         }
-        let (rust, child) = self.continuations.remove(&token)?;
+        let (rust, child, tool) = *self.continuations.get(&token)?;
+        if !tool {
+            self.continuations.remove(&token);
+        }
         if rust {
             self.rust.continuation(child)
         } else {
@@ -1250,6 +1493,7 @@ impl<J: DataSource, R: DataSource> DataSource for Mixed<J, R> {
         }
         // Placement is carried, never changed by a replacement (LLP
         // 1027.002 §6): the children's placements decide the sets again.
-        Self::construct(javascript, rust, self.sources.clone(), self.retain_rust)
+        let sources = self.replacement_sources(plan, &metadata)?;
+        Self::construct(javascript, rust, sources, self.retain_rust)
     }
 }

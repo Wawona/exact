@@ -4,17 +4,20 @@
 //!
 //! The session is pushed: its answer watches the topic "session", and the
 //! agent's threads (model streams, tools, timers) change the shared state
-//! and announce the topic through the source's [`Native`] handle; the host
+//! and announce the topic through the source's [`Changed`] handle; the host
 //! wakes and the runner asks again. Nothing starts from a resource's
 //! answer, which bake calls too — only from sends.
 //!
 //! Sources:
-//! - `session(mode)` → `Session` (topic "session"); inline answers a
-//!   prefix until the host prints and retires it, fullscreen answers all.
+//! - `session(mode, update)` → `Session` (topic "session"); inline answers
+//!   a prefix until the host prints and retires it, fullscreen answers all.
+//!   `update` is `exactViewport().update`: under `none` (a run from the
+//!   command line) a tool that needs approval is refused, not awaited.
 //! - `workspace()` → `Workspace` (startup Git metadata, on the host worker)
 //! - `animation(name, tick, cols, rows)` → `Frame`
-//! - `submit(text)`, `approve(id, choice)`, `interrupt()`, `setModel(id)`,
-//!   `setKey(provider, key)`, `retire(id)` → `Ack`
+//! - `submit(text)`, `submitPrompt(text)`, `approve(id, choice)`,
+//!   `interrupt()`, `setModel(id)`, `setKey(provider, key)`, `retire(id)`
+//!   → `Ack`
 //!
 //! @ref LLP 1101 (terminal apps)
 
@@ -39,7 +42,7 @@ mod tools;
 mod value;
 
 use exact_plan::Value;
-use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Request, Response, Store};
+use exact_runner::{Answer, Changed, DataError, DataSource, Outcome, Request, Response, Store};
 use state::{Entry, Shared, State};
 use std::sync::{Arc, OnceLock};
 
@@ -52,8 +55,8 @@ pub use providers::mock::FAST as MOCK_FAST;
 // one. Fullscreen keeps its transcript for scrolling.
 const INLINE_ENTRIES: usize = 32;
 
-/// The harness's data source. Clones share one session, as [`Native`]
-/// handles do: a clone kept outside the runner reaches the same state.
+/// The harness's data source. Clones share one session: a clone kept outside
+/// the runner reaches the same state.
 #[derive(Clone)]
 pub struct Harness {
     shared: Arc<Shared>,
@@ -198,7 +201,7 @@ impl Harness {
             ..Entry::default()
         });
         let probe = (!state.keys.has("OLLAMA_HOST")).then(|| providers::ollama_host(&state.keys));
-        let shared = Shared::new(state, Native::default());
+        let shared = Shared::new(state);
         if options.network {
             refresh_catalog(&shared);
             if let Some(host) = probe {
@@ -243,7 +246,11 @@ impl Harness {
             "session" => {
                 // Before the host publishes its first record, mode is
                 // empty and the Contract view already chooses inline.
-                let state = self.shared.lock();
+                self.shared.mark_read();
+                let mut state = self.shared.lock();
+                // A fact about the host the answer only records: whether
+                // anyone can answer an approval (LLP 1101.003 D8).
+                state.unattended = args.get(1).and_then(Value::as_str) == Some("none");
                 let entries = if matches!(args.first().and_then(Value::as_str), Some("" | "inline"))
                 {
                     // Nothing after the unfinished banner can reach scrollback
@@ -269,6 +276,7 @@ impl Harness {
                 return Ok(value::frame(&title, lines));
             }
             "submit" => commands::submit(&self.shared, text(0)?),
+            "submitPrompt" => commands::submit_prompt(&self.shared, text(0)?),
             "approve" => commands::approve(&self.shared, text(0)?, text(1)?),
             "interrupt" => agent::interrupt(&self.shared),
             "retire" => {
@@ -292,6 +300,9 @@ impl Harness {
     }
 }
 
+/// Its turns run on the host's worker (LLP 1047.001 D12).
+impl exact_runner::HostWork for Harness {}
+
 impl DataSource for Harness {
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
         self.call(source, args)
@@ -309,7 +320,9 @@ impl DataSource for Harness {
         if source == "workspace" && self.shared.lock().branch_loading {
             self.next_request += 1;
             self.branch_requests.push(self.next_request);
-            return Ok(Answer::Later(Request::continuation(self.next_request)));
+            return Ok(Answer::Later(Request::continuation::<Self>(
+                self.next_request,
+            )));
         }
         self.call(source, args).map(Answer::Now)
     }
@@ -350,8 +363,8 @@ impl DataSource for Harness {
         self.call(source, args).map(Answer::Now)
     }
 
-    fn native(&self) -> Option<Native> {
-        Some(self.shared.native.clone())
+    fn changes(&mut self, changed: Changed) {
+        self.shared.set_changed(changed);
     }
 }
 

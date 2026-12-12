@@ -23,7 +23,7 @@ extension NodeView {
     /// start at the content box's edge. A grouped row's field is out by it
     /// already (`layoutField`).
     func nativeEditorRect(in proposed: NSRect) -> NSRect? {
-        guard isNativeTextControl, let rect = kernelContentBox else { return nil }
+        guard pageField == nil, isNativeTextControl, let rect = kernelContentBox else { return nil }
         // Layout's insets less what the drawn box lost to the pixel grid, so
         // the text keeps layout's width (`PixelGridMac.swift`).
         let content = proposed.insetBy(left: rect.minX, top: rect.minY,
@@ -36,7 +36,7 @@ extension NodeView {
     /// content box for its frame; its line is placed as a native one's, and
     /// AppKit's horizontal placement is kept.
     func authoredEditorRect(_ appKit: NSRect, in proposed: NSRect) -> NSRect? {
-        guard !isNativeTextControl, let font = field?.font else { return nil }
+        guard pageField == nil, !isNativeTextControl, let font = field?.font else { return nil }
         let line = cssLine(in: proposed, font: font)
         return NSRect(x: appKit.minX, y: line.minY, width: appKit.width, height: line.height)
     }
@@ -78,9 +78,16 @@ extension NodeView {
         return .plain
     }
     /// A different class on AppKit, so a changed `type` or appearance remakes
-    /// the field in place.
+    /// the field in place, keeping its editing and selection.
     func remakeFieldIfNeeded() {
-        guard let f = field, pageField == nil else { return }
+        guard let f = field else { return }
+        // A field lent to an alert is remade there, in its accessory view
+        // (`AlertHost.relend`); the toolbar's header takes back a field that
+        // is no longer a search field's (HeaderMac.swift).
+        if pageField != nil {
+            if FieldClass(f) != wantedFieldClass.lentToAlert { presenter?.alerts.relend(self) }
+            return
+        }
         let wanted = wantedFieldClass
         guard FieldClass(f) != wanted else { return }
         let n = makeField(wanted)
@@ -88,11 +95,33 @@ extension NodeView {
         n.stringValue = f.stringValue
         n.font = f.font
         n.textColor = f.textColor
-        let focused = window != nil && editingEditor != nil
-        f.removeFromSuperview()
-        addSubview(n)
-        field = n
-        if focused { window?.makeFirstResponder(n) }
+        // A style can remake it (`appearance`), and a style's pass assigns
+        // no props.
+        applyPlaceholder(n)
+        applyFieldProps(n)
+        replaceField(f, with: n) {
+            f.removeFromSuperview()
+            (clipBox ?? self).addSubview(n)
+        }
+    }
+    /// What the field's props say of it besides its value and placeholder.
+    func applyFieldProps(_ f: NSTextField) {
+        f.contentType = Autofill.contentType(props["autocomplete"], fallback: nil) // LLP 1102 §3.6
+        f.isEnabled = !disabled
+        f.isEditable = !disabled && props["editable"] != "false"
+    }
+    /// `n` in `f`'s place, which `install` puts it in, keeping the editing
+    /// and its selection.
+    func replaceField(_ f: NSTextField, with n: NSTextField, install: () -> Void) {
+        let selection = editingEditor.map { presenter?.fieldSelections.current(self) ?? FieldSelection($0.selectedRange()) }
+        keepingEditing(f) {
+            install()
+            field = n
+            if let selection, n.window?.makeFirstResponder(n) == true {
+                if let selections = presenter?.fieldSelections { selections.restore(self, selection) }
+                else { _ = showSelection(selection.range) }
+            }
+        }
     }
     func styleNativeField() {
         remakeFieldIfNeeded()
@@ -140,9 +169,12 @@ extension NodeView {
     }
     /// A plain field's paragraph base direction: CSS `direction`, said either
     /// way as Apple text's is (`TextEngine.setBaseDirection`), so no first
-    /// strong character picks it (LLP 1001 §1).
+    /// strong character picks it (LLP 1001 §1). Where it is unsaid and the
+    /// document's text is natural, AppKit's text system resolves each
+    /// paragraph itself, as an `NSTextField`'s does (LLP 1060.000 D3).
     var fieldBaseDirection: NSWritingDirection {
-        style["direction"]?.string == "rtl" ? .rightToLeft : .leftToRight
+        if TextStyle.isNatural(style) { return .natural }
+        return style["direction"]?.string == "rtl" ? .rightToLeft : .leftToRight
     }
     var fieldAlignment: NSTextAlignment {
         switch style["text_align"]?.string {
@@ -178,11 +210,10 @@ extension NodeView {
         }
         applyTextChecking(editor)
     }
-    func applyFieldContent(_ payload: [String: Any]) {
-        let r = payload["rect"] as? [Double]
-        let box = r.flatMap { $0.count == 4 ? NSRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil }
-        applyKernelContentBox(box, padding: NodeView.sentPadding(payload))
-        let cell = box != nil && payload["cell"] as? Bool == true
+    func applyFieldContent(_ op: BatchOp) {
+        let box = op.contentRect
+        applyKernelContentBox(box, padding: op.contentPadding)
+        let cell = box != nil && op.fieldCell == true
         if cell != fieldInCell {
             fieldInCell = cell
             styleNativeField()
@@ -222,6 +253,9 @@ enum FieldClass {
     init(_ field: NSTextField) { self = field is NSSecureTextField ? .secure : field is NSSearchField ? .search : .plain }
     /// The kernel's `FieldKind` code, which keys `FieldChromeCache`.
     var chromeKind: UInt8 { switch self { case .plain: 0; case .secure: 1; case .search: 2 } }
+    /// The class of the field an alert's accessory view holds for an input
+    /// of this class: a secure field for a password, a plain one otherwise.
+    var lentToAlert: FieldClass { self == .secure ? .secure : .plain }
 }
 
 /// A search field's cell, as `FieldCell` (Accessibility.swift): its text in
@@ -231,19 +265,19 @@ final class SearchFieldCell: NSSearchFieldCell {
     /// The input's node is its field's delegate, in the page and in the
     /// window's toolbar alike (LLP 1115.002 D2): there too it edits in the
     /// session's editor, which tells the node of a composition and of a
-    /// copy, cut or paste. The rectangles below are the page's: a field
-    /// the toolbar hosts has no node above it, and its geometry is AppKit's.
+    /// copy, cut or paste. The rectangles below use the page's content box;
+    /// a lent field keeps AppKit's geometry.
     override func fieldEditor(for controlView: NSView) -> NSTextView? {
         ((controlView as? NSTextField)?.delegate as? NodeView)?.presenter?.fieldEditor ?? super.fieldEditor(for: controlView)
     }
     override func drawingRect(forBounds rect: NSRect) -> NSRect {
-        (controlView?.superview as? NodeView)?.nativeEditorRect(in: rect) ?? super.drawingRect(forBounds: rect)
+        fieldNode?.nativeEditorRect(in: rect) ?? super.drawingRect(forBounds: rect)
     }
     override func titleRect(forBounds rect: NSRect) -> NSRect {
-        (controlView?.superview as? NodeView)?.nativeEditorRect(in: rect) ?? super.titleRect(forBounds: rect)
+        fieldNode?.nativeEditorRect(in: rect) ?? super.titleRect(forBounds: rect)
     }
     override func searchTextRect(forBounds rect: NSRect) -> NSRect {
-        (controlView?.superview as? NodeView)?.nativeEditorRect(in: rect) ?? super.searchTextRect(forBounds: rect)
+        fieldNode?.nativeEditorRect(in: rect) ?? super.searchTextRect(forBounds: rect)
     }
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
         drawingAntialiased(node?.drawsAntialiased == true) { super.drawInterior(withFrame: cellFrame, in: controlView) }
@@ -294,20 +328,26 @@ extension NodeView {
     /// delegate and its editor the session's, AppKit's to draw and place.
     func lendFieldToAlert() -> NSTextField? {
         guard pageField == nil, let page = field else { return nil }
-        let lent: NSTextField = page is NSSecureTextField ? SecureField(frame: .zero) : Field(frame: .zero)
-        lent.delegate = self
-        lent.formatter = TextInputFormatter(self)
-        lent.stringValue = page.stringValue
-        lent.isEnabled = page.isEnabled
-        lent.isEditable = page.isEditable
-        lent.contentType = page.contentType // `autocomplete` (LLP 1102 §3.6)
-        lent.cell?.isScrollable = true
-        lent.cell?.wraps = false
-        lent.cell?.usesSingleLineMode = true
+        let lent = makeAlertField(like: page)
         pageField = page
         field = lent
         syncFieldSide()
         syncBarField()
+        return lent
+    }
+    /// A field for an alert's accessory view, of the class this input's
+    /// type wants there, holding what `field` holds.
+    func makeAlertField(like field: NSTextField) -> NSTextField {
+        let lent: NSTextField = wantedFieldClass.lentToAlert == .secure ? SecureField(frame: .zero) : Field(frame: .zero)
+        lent.delegate = self
+        lent.formatter = TextInputFormatter(self)
+        lent.stringValue = field.stringValue
+        lent.isEnabled = field.isEnabled
+        lent.isEditable = field.isEditable
+        lent.contentType = field.contentType // `autocomplete` (LLP 1102 §3.6)
+        lent.cell?.isScrollable = true
+        lent.cell?.wraps = false
+        lent.cell?.usesSingleLineMode = true
         return lent
     }
     /// The page has its field again, holding what the toolbar's or the

@@ -10,7 +10,7 @@ import Foundation
 #if os(macOS)
 import AppKit
 typealias Pasteboard = NSPasteboard
-#elseif os(iOS)
+#elseif os(iOS) || os(visionOS)
 import UIKit
 typealias Pasteboard = UIPasteboard
 #else
@@ -21,9 +21,9 @@ final class Pasteboard {}
 
 extension NodeView {
     /// A paste heard here: `text`, else the pasteboard's, and `board`'s files.
-    func sendPaste(text: String?, board: Pasteboard?) {
+    func sendPaste(text: String?, board: Pasteboard?, files: [String]? = nil) {
         guard let presenter else { return }
-        let files = board.map { Self.pastedFiles($0, in: presenter.session) } ?? []
+        let files = files ?? board.map { Self.pastedFiles($0, in: presenter.session) } ?? []
         let text = text ?? board.flatMap(Self.plainText) ?? ""
         if files.isEmpty { presenter.clipboard(id, 34, text); return }
         presenter.clipboard(id, 57, "\(files.count)\n" + files.joined(separator: "\n") + "\n" + text)
@@ -32,7 +32,7 @@ extension NodeView {
     static func plainText(_ board: Pasteboard) -> String? {
         #if os(macOS)
         board.string(forType: .string)
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         board.string
         #else
         nil
@@ -61,9 +61,9 @@ extension NodeView {
         let tiff = board.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
         return ([], tiff)
         #elseif os(iOS)
-        let urls = (board.urls ?? []).filter(\.isFileURL)
+        // Check metadata before reading so a text paste reads neither URLs nor images.
+        let urls = board.hasURLs ? (board.urls ?? []).filter(\.isFileURL) : []
         if !urls.isEmpty { return (urls, nil) }
-        // `hasImages` asks without reading, so a text paste decodes nothing.
         return ([], board.hasImages ? board.image?.pngData() : nil)
         #else
         return ([], nil)
@@ -96,16 +96,18 @@ extension NodeView {
     }
 }
 
-/// The folders a session's pasted images were written to: removed when its
-/// handles go (`forgetDocuments`), which is when nothing can read them.
-enum PastedImages {
+/// The folders a session's pasted images and dropped promised files were
+/// written to: removed when its handles go (`forgetDocuments`), which is
+/// when nothing can read them.
+package enum PastedImages {
     nonisolated(unsafe) private static var folders: [ObjectIdentifier: [URL]] = [:]
-    static func held(_ folder: URL, by session: ExactSession) { folders[ObjectIdentifier(session), default: []].append(folder) }
+    package static func held(_ folder: URL, by session: ExactSession) { folders[ObjectIdentifier(session), default: []].append(folder) }
     static func forget(_ session: ExactSession) {
         for folder in folders.removeValue(forKey: ObjectIdentifier(session)) ?? [] { try? FileManager.default.removeItem(at: folder) }
     }
 }
 
+#if EXACT_AGENT
 extension Agent {
     /// The driver's paste of files (`type <id> paste --file <path…>`, or
     /// `--image <path>`: an image's data with no file) on a pasteboard of its
@@ -126,7 +128,7 @@ extension Agent {
         }
         board.writeObjects(items)
         return body(board)
-        #elseif os(iOS)
+        #elseif os(iOS) || os(visionOS)
         let board = UIPasteboard.withUniqueName()
         defer { UIPasteboard.remove(withName: board.name) }
         if !files.isEmpty { board.urls = files } else if let image { board.image = UIImage(data: image) }
@@ -136,3 +138,4 @@ extension Agent {
         #endif
     }
 }
+#endif

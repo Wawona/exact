@@ -5,14 +5,18 @@
 
 // Submodules
 mod cache;
+#[cfg(feature = "taffy_tree")]
+mod size_counts;
+#[cfg(feature = "taffy_tree")]
+pub use size_counts::SizeCacheCounts;
 mod layout;
 mod node;
 pub mod traits;
 
-pub use cache::{Cache, ClearState};
+pub use cache::{Cache, ClearState, SizeCachePolicy};
 pub use layout::{
-    Baselines, CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RequestedAxis, RunMode, SizingMode,
-    StaticAlignment, StaticPosition,
+    Baselines, CollapsibleMarginSet, Layout, LayoutInput, LayoutOutput, RequestedAxis, RunMode,
+    ScrollableOverflow, SizingMode, StaticAlignment, StaticPosition,
 };
 pub use node::NodeId;
 pub(crate) use traits::LayoutPartialTreeExt;
@@ -27,6 +31,10 @@ pub use traits::LayoutGridContainer;
 #[cfg(feature = "block_layout")]
 pub use traits::LayoutBlockContainer;
 
+#[cfg(all(feature = "taffy_tree", feature = "grid"))]
+mod grid_link;
+#[cfg(all(feature = "taffy_tree", feature = "grid"))]
+pub use grid_link::link_grid;
 #[cfg(feature = "taffy_tree")]
 mod memo;
 #[cfg(feature = "taffy_tree")]

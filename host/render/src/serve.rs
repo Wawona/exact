@@ -3,9 +3,11 @@
 //!
 //! A route declared `render=build`, `cached` or `request`, and any location
 //! the router sends to its not-found route, is rendered with a new
-//! runner and module realm (D10), then composed over the
-//! built shell ([`crate::page`]). A `client` route gets the shell. Files
-//! under `dist/` are served as they are; `/.exact/health` answers `ok`.
+//! runner and module realm (D10), then composed over the built shell
+//! ([`crate::page`]), a JavaScript build's with the rules of its analyzed
+//! sheet the page selects (LLP 1048.007 D4). A `client` route gets the
+//! shell. Files in the public part of `dist/` are served as they are;
+//! `/.exact/health` answers `ok`.
 //! Renders run on a fixed set of workers behind a bounded queue: a request
 //! that finds the queue full is a 503 at once. A failed render, or one that
 //! panics, is a 500 and the server keeps serving. Each render prints one
@@ -14,8 +16,8 @@
 //! lifetime, bounded to 64 locations and 32 MiB. Other routes render fresh.
 
 use crate::encode::{self, Accepts, Variants};
-use crate::files::{asset_shaped, named_build, percent_decode, static_file, AUTH_CALLBACK};
-use crate::{page, render_as, Ids, Rendered};
+use crate::files::{asset_shaped, percent_decode};
+use crate::{page, render_with_faults_at, Ids, Projection, Rendered};
 use exact_plan::{Plan, RenderPolicy};
 use exact_runner::DataSource;
 use exact_web::document::{canonical_location, route_at, Site};
@@ -27,6 +29,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[path = "serve_faults.rs"]
+mod faults;
+#[path = "serve_files.rs"]
+mod files;
+
+#[path = "deferred.rs"]
+pub(crate) mod deferred;
+use deferred::{hex, Checkpoints};
 
 /// The largest page the server sends (D10's bound on output bytes).
 pub(crate) const MAX_PAGE: usize = 16 << 20;
@@ -55,8 +66,8 @@ pub struct Serve {
     /// A rendered route's shared-cache lifetime (`s-maxage`), until routes
     /// declare their own.
     pub lifetime: Duration,
-    /// Where the builds of `app.wasm` it has served are kept, so a browser
-    /// holding one gets the next as a delta against it (LLP 1047.000 §9).
+    /// Retained builds for versioned URLs and delta dictionaries
+    /// (LLP 1047.000 §9, LLP 1048.000 D10).
     pub generations: Option<PathBuf>,
 }
 
@@ -99,8 +110,10 @@ impl Stopper {
 
 struct Shared {
     serve: Serve,
-    plan: Plan,
+    plan: exact_runner::Program,
+    delivery: exact_runner::delivery::Delivery,
     shell: String,
+    /// A page's CSP header lines, none when the app sends none (D11).
     csp: String,
     /// The header lines a page adds beside its CSP: its `Permissions-Policy`
     /// (LLP 1069.008 D6), and the client hints it asks for and varies by
@@ -109,17 +122,26 @@ struct Shared {
     /// What of the viewport the plan reads (LLP 1048.006).
     reads: crate::viewport::Reads,
     pages: Mutex<VecDeque<CachedPage>>,
+    checkpoints: Checkpoints,
+    best: Arc<crate::best::Compressor>,
     variants: Variants,
     generations: Option<crate::generations::Generations>,
     /// The entry's `modulepreload`s, for a 103 ([`crate::stream::hint`]).
     hints: Vec<String>,
+    /// The paths of the build's files named by their content (LLP 1153.004
+    /// D6), which a client keeps for good.
+    content: std::collections::HashSet<String>,
     /// The shell is the JavaScript runtime's.
     js: bool,
-    /// Its places, read once, and its early head ([`page::head_js`]) with the
-    /// entry's preloads and without, when the plan alone decides the pages'
-    /// `lang` and `dir` (no locale slot, or one table at most): a page may
-    /// then go in two parts.
-    early: Option<(page::Js, [String; 2])>,
+    /// Build-time `data-exact-media` and media asset hash tables (JS builds).
+    tables: exact_web::document::NodeTables,
+    /// What a JavaScript shell's pages are composed from, with the build's
+    /// analyzed sheet; none for another shell, or when no route renders.
+    composed: Option<page::Js>,
+    /// Its early head ([`page::head_js`]) with the entry's preloads and
+    /// without, when the plan alone decides the pages' `lang` and `dir` (no
+    /// locale slot, or one table at most): a page may then go in two parts.
+    early: Option<[String; 2]>,
 }
 
 struct CachedPage {
@@ -164,14 +186,32 @@ impl Server {
     /// Bind `127.0.0.1:<port>` over `serve.dist`, with `plan` (the one the
     /// dist's wasm carries) and `grants` (the app's, for the pages' CSP).
     pub fn bind(serve: Serve, plan: Plan, grants: &str) -> std::io::Result<Server> {
+        Self::bind_named(serve, plan, grants, "the plan served")
+    }
+
+    /// [`Server::bind`], where `rendered` is how a refused node table's error
+    /// names `plan`: the path it was read from.
+    pub fn bind_named(
+        serve: Serve,
+        plan: Plan,
+        grants: &str,
+        rendered: &str,
+    ) -> std::io::Result<Server> {
         let shell = ["shell.html", "index.html"]
             .iter()
             .find_map(|name| std::fs::read_to_string(serve.dist.join(name)).ok())
             .ok_or_else(|| std::io::Error::other("the dist has no shell"))?;
+        let delivery = crate::delivery::beside(&serve.dist.join("app.plan"))?;
         let listener = TcpListener::bind(("127.0.0.1", serve.port))?;
-        let csp = csp(grants, &serve.dist);
+        let csp = csp::headers(grants, &serve.dist, &shell, serve.origin.as_deref())
+            .map_err(std::io::Error::other)?;
         let permissions = exact_runner::device::permissions_policy(grants);
-        let reads = crate::viewport::Reads::of(&plan);
+        let js = page::is_js(&shell);
+        let reads = if js {
+            crate::viewport::Reads::of_code(&plan)
+        } else {
+            crate::viewport::Reads::of(&plan)
+        };
         let mut page_headers = reads.headers();
         if !permissions.is_empty() && !invalid_header(&permissions) {
             page_headers.insert_str(0, &format!("Permissions-Policy: {permissions}\r\n"));
@@ -180,7 +220,6 @@ impl Server {
         // seconds); pay it here, not in the first request.
         drop(crate::Executor::start(grants));
         let variants = Variants::default();
-        variants.warm(encode::files(&serve.dist));
         let generations = match &serve.generations {
             Some(dir) => Some(crate::generations::Generations::open(
                 dir,
@@ -188,43 +227,60 @@ impl Server {
             )?),
             None => None,
         };
+        let mut files = encode::files(&serve.dist);
+        if let Some(generations) = &generations {
+            files.extend(generations.files());
+        }
+        variants.warm(files);
         let lang = (plan.locale.is_none() || plan.locales.len() <= 1).then(|| {
-            plan.locales.first().map_or((String::new(), "ltr"), |row| {
-                (
-                    plan.str(row.name).to_string(),
-                    if row.rtl { "rtl" } else { "ltr" },
-                )
-            })
+            plan.locales
+                .first()
+                .map_or((plan.manifest_lang(), "ltr"), |row| {
+                    (plan.str(row.name), if row.rtl { "rtl" } else { "ltr" })
+                })
         });
         let hints = crate::stream::preload_paths(&shell);
-        let js = page::is_js(&shell);
-        // The build's analyzed sheet (LLP 1048.007 D4).
-        let rules = std::fs::read_to_string(serve.dist.join(".gen/page-style.json")).ok();
-        let early = lang.filter(|_| js).and_then(|(lang, dir)| {
-            let at = page::Js::of(&shell).ok()?;
-            let at = match &rules {
-                Some(rules) => at.with_rules(rules),
-                None => at,
-            };
-            let heads =
-                [true, false].map(|preload| page::head_js(&shell, &at, &lang, dir, preload, false));
-            Some((at, heads))
+        // @ref LLP 1048.007 D4 — a rendered page carries its own rules of the build's analyzed sheet, whatever the
+        // plan's locales; a site that renders a page and lacks the sheet or the node tables does not start.
+        let renders = |r: &exact_plan::RoutesRow| r.notfound || r.render != RenderPolicy::Client;
+        let (composed, tables) = if js && plan.routes.iter().any(renders) {
+            let (at, tables) = crate::files::js_site(&serve.dist, &shell)
+                .and_then(|site| {
+                    crate::files::same_plan(&serve.dist, &site.1, &plan, rendered).map(|()| site)
+                })
+                .map_err(std::io::Error::other)?;
+            (Some(at), tables)
+        } else {
+            Default::default()
+        };
+        let early = lang.zip(composed.as_ref()).map(|((lang, dir), at)| {
+            [true, false].map(|preload| page::head_js(&shell, at, lang, dir, preload, false))
         });
+        let content = crate::files::content_files(&serve.dist)
+            .into_values()
+            .map(|to| format!("/{to}"))
+            .collect();
         Ok(Server {
             listener,
             stop: Arc::new(AtomicBool::new(false)),
             shared: Shared {
                 serve,
-                plan,
+                plan: plan.into(),
+                delivery,
                 shell,
                 csp,
                 page_headers,
                 reads,
                 pages: Mutex::new(VecDeque::new()),
+                checkpoints: Checkpoints::default(),
+                best: Arc::default(),
                 variants,
                 generations,
                 hints,
+                content,
                 js,
+                tables,
+                composed,
                 early,
             },
         })
@@ -251,14 +307,17 @@ impl Server {
         // Closing a connection waits on its peer: one thread does that for
         // every connection, and no worker or accept loop does (crate::linger).
         let closing = crate::linger::Linger::start()?;
+        let http_cache = exact_executor::SharedHttpCache::new();
         for _ in 0..shared.serve.renders.max(1) {
             let (shared, waiting, stop) = (shared.clone(), waiting.clone(), self.stop.clone());
             let closer = closing.closer();
+            let http_cache = http_cache.clone();
             std::thread::spawn(move || {
+                crate::executor::set_http_cache(http_cache);
                 let (state, ready) = &*waiting;
                 let mut answered = None;
                 // Its first render's realm, before any request.
-                crate::make_realm(data);
+                crate::make_realm(data, &shared.plan);
                 loop {
                     // Free for the next request, and the last one's
                     // connection handed off to close, under one lock: a
@@ -302,7 +361,7 @@ impl Server {
                         // now, and the next one made while nothing waits.
                         crate::retire_renders();
                         if state.lock().unwrap().0.is_empty() {
-                            crate::make_realm(data);
+                            crate::make_realm(data, &shared.plan);
                         }
                         if !keep || !crate::stream::idle(&stream, state, &stop) {
                             break Some(stream);
@@ -400,6 +459,7 @@ struct Request {
     keep: bool,
     /// What it says of its reader's viewport (LLP 1048.006).
     hints: crate::viewport::Hints,
+    faults: Option<String>,
 }
 
 #[derive(Clone)]
@@ -429,7 +489,8 @@ impl Response {
         self
     }
 
-    /// `page_headers`: the header lines a page carries beside its CSP.
+    /// `csp`: a page's CSP header lines (`csp::headers`); `page_headers`: the
+    /// others it carries.
     fn write(
         &self,
         stream: &mut impl Write,
@@ -441,7 +502,7 @@ impl Response {
         let connection = if keep { "keep-alive" } else { "close" };
         // Header values can contain app data; refuse the entire response before
         // writing anything, including on the 304 path.
-        if self.headers.iter().any(|(_, value)| invalid_header(value)) || invalid_header(csp) {
+        if self.headers.iter().any(|(_, value)| invalid_header(value)) {
             Response::text(500, "invalid response header\n").write(stream, head, "", "", keep);
             return;
         }
@@ -458,13 +519,25 @@ impl Response {
             _ => "",
         };
         let mut out = format!("HTTP/1.1 {} {reason}\r\n", self.status);
+        let page = self
+            .headers
+            .iter()
+            .any(|(name, value)| *name == "Content-Type" && value.starts_with("text/html"));
         // A 304 carries what updates the copy the client holds (RFC 9110
         // §15.4.5), nothing of the representation's own: its CSP, surrogate
-        // keys and length are the stored response's already.
+        // keys and length are the stored response's already. Its `Vary` is
+        // every one its 200 sends, a page's viewport `Vary` among them.
         if self.status == 304 {
             for (name, value) in &self.headers {
                 if matches!(*name, "ETag" | "Cache-Control" | "Vary" | "Expires" | "Age") {
                     let _ = write!(out, "{name}: {value}\r\n");
+                }
+            }
+            if page {
+                for line in page_headers.split_inclusive("\r\n") {
+                    if line.starts_with("Vary:") {
+                        out.push_str(line);
+                    }
                 }
             }
             let _ = write!(out, "Connection: {connection}\r\n\r\n");
@@ -478,12 +551,8 @@ impl Response {
         // A page's policy. On a script's response a CSP would govern only a
         // worker made from it, and a module worker evaluates the module text
         // it verified against the receipt (LLP 1027.002 D2).
-        let page = self
-            .headers
-            .iter()
-            .any(|(name, value)| *name == "Content-Type" && value.starts_with("text/html"));
         if page {
-            let _ = write!(out, "Content-Security-Policy: {csp}\r\n");
+            out.push_str(csp);
             // A page's own code never reaches a device the app was not
             // granted: the same promise the CSP makes for `connect-src`.
             out.push_str(page_headers);
@@ -625,6 +694,7 @@ fn indexed<D: DataSource + 'static>(
             navigate: false,
             keep: false,
             hints: Default::default(),
+            faults: None,
         };
         let response = respond(&request, shared, data, None);
         let noindex = response.headers.iter().any(|(name, value)| {
@@ -669,7 +739,7 @@ fn read_request(stream: &mut TcpStream, within: Duration) -> Result<Request, ()>
         }
         let _ = stream.set_read_timeout(Some(left));
         let n = stream.read(&mut chunk).map_err(|_| ())?;
-        if n == 0 || bytes.len() + n > 16 << 10 {
+        if n == 0 || bytes.len() + n > 128 << 10 {
             return Err(());
         }
         bytes.extend_from_slice(&chunk[..n]);
@@ -696,6 +766,15 @@ fn read_request(stream: &mut TcpStream, within: Duration) -> Result<Request, ()>
         .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
         .collect();
+    let faults = headers
+        .iter()
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("x-exact-faults"));
+    // A 64 KiB table expands in base64; ordinary request fields retain their 16 KiB bound.
+    if end.saturating_sub(faults.map_or(0, |(name, value)| name.len() + value.len() + 3)) > 16 << 10
+    {
+        return Err(());
+    }
+    let faults = faults.map(|(_, value)| value.trim().to_string());
     let if_none_match = headers
         .iter()
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("if-none-match"))
@@ -740,6 +819,7 @@ fn read_request(stream: &mut TcpStream, within: Duration) -> Result<Request, ()>
     });
     let keep = version == "HTTP/1.1" && !close && !pipelined && matches!(method, "GET" | "HEAD");
     Ok(Request {
+        faults,
         keep,
         hints: crate::viewport::Hints::parse(&headers),
         method: method.to_string(),
@@ -774,10 +854,20 @@ fn respond<D: DataSource + 'static>(
     if path == "/.exact/health" {
         return Response::text(200, "ok\n").header("Cache-Control", "no-store");
     }
-    if path == "/sitemap.xml" {
-        return sitemap(shared, data);
+    if let Some(response) = deferred::response(path, &shared.checkpoints) {
+        return response;
     }
-    if path == "/robots.txt" {
+    // An authored route at a crawler file's path is the app's page, not the generated file.
+    let crawler = matches!(path, "/robots.txt" | "/sitemap.xml")
+        && !shared
+            .plan
+            .routes
+            .iter()
+            .any(|r| !r.notfound && canonical_location(shared.plan.str(r.pattern)) == path);
+    if crawler && path == "/sitemap.xml" {
+        return sitemap::sitemap(shared, data);
+    }
+    if crawler && path == "/robots.txt" {
         // Neutral until hosting decides a crawler policy (LLP 1048 §9.9).
         let sitemap = shared
             .serve
@@ -792,71 +882,8 @@ fn respond<D: DataSource + 'static>(
             format!("public, max-age=0, s-maxage={lifetime}"),
         );
     }
-    if let Some((file, kind)) = static_file(&shared.serve.dist, path) {
-        if std::fs::metadata(&file).is_ok_and(|meta| meta.len() > MAX_PAGE as u64) {
-            return stream_file(&file, kind, request)
-                .unwrap_or_else(|| Response::text(404, "not found\n"));
-        }
-        let compressible = encode::compressible(kind);
-        let Some(served) = shared.variants.serve(&file, request.accepts, compressible) else {
-            return Response::text(404, "not found\n");
-        };
-        let tag = served
-            .etag
-            .trim_matches('"')
-            .split('-')
-            .next()
-            .unwrap_or("");
-        let named = path == "/app.wasm" && named_build(&request.target, tag);
-        let delta = shared
-            .generations
-            .as_ref()
-            .filter(|generations| named && generations.tag == tag)
-            .zip(request.dictionary.as_deref())
-            .filter(|_| !request.cdn && request.accepts.dcb())
-            .and_then(|(generations, hash)| generations.delta(hash));
-        let etag = match delta {
-            Some(_) => format!("\"{tag}-dcb\""),
-            None => served.etag.clone(),
-        };
-        // Other files aren't content-addressed yet (D10): revalidated, by
-        // their ETags.
-        let auth = path.starts_with(AUTH_CALLBACK);
-        let cache = match (named, auth) {
-            (true, _) => "public, max-age=31536000, immutable",
-            (false, true) => "no-store",
-            (false, false) => "no-cache",
-        };
-        let mut headers = vec![
-            ("Content-Type", kind.into()),
-            ("Cache-Control", cache.into()),
-            ("ETag", etag.clone()),
-        ];
-        if auth {
-            headers.push(("Referrer-Policy", "no-referrer".into()));
-        }
-        if named && !request.cdn {
-            // The next build is sent against this one (crate::generations).
-            headers.push(("Use-As-Dictionary", "match=\"/app.wasm\"".into()));
-        }
-        match delta {
-            Some(_) => headers.push(("Vary", "Accept-Encoding, Available-Dictionary".into())),
-            None if compressible => headers.push(("Vary", "Accept-Encoding".into())),
-            None => {}
-        }
-        match (delta, served.encoding) {
-            (Some(_), _) => headers.push(("Content-Encoding", "dcb".into())),
-            (None, Some(encoding)) => headers.push(("Content-Encoding", encoding.name().into())),
-            (None, None) => {}
-        }
-        let fresh = encode::none_match(request.if_none_match.as_deref(), &etag);
-        return Response {
-            status: if fresh { 304 } else { 200 },
-            headers,
-            body: delta.map_or_else(|| served.body.to_vec(), <[u8]>::to_vec),
-            file: None,
-            streamed: false,
-        };
+    if let Some(response) = files::response(request, shared, path) {
+        return response;
     }
     // One URL per page: any other spelling redirects to the canonical one.
     let canonical = canonical_location(&request.target);
@@ -885,7 +912,11 @@ fn respond<D: DataSource + 'static>(
             streamed: false,
         };
     }
-    if policy != Some(RenderPolicy::Cached) || shared.serve.lifetime.is_zero() || request.no_store {
+    if policy != Some(RenderPolicy::Cached)
+        || shared.serve.lifetime.is_zero()
+        || request.no_store
+        || faults::driven(request, shared)
+    {
         return document(request, policy, notfound, shared, data, early);
     }
     // A dictionary the browser holds and names itself (D11). A CDN's request
@@ -953,12 +984,18 @@ fn render_kept<D: DataSource + 'static>(
         accepts: request.accepts,
         cdn: request.cdn,
         dictionary: None,
-        navigate: request.navigate,
+        navigate: request.navigate && request.if_none_match.is_none(),
         keep: request.keep,
         hints: request.hints,
+        faults: request.faults.clone(),
     };
     let mut response = document(&unconditional, policy, notfound, shared, data, early);
-    if response.status != 200 || response.body.len() > MAX_CACHE_BYTES {
+    // Keep no page sent `no-store`, such as one whose render drew randomness
+    let unkept = response
+        .headers
+        .iter()
+        .any(|(name, value)| *name == "Cache-Control" && value == "no-store");
+    if response.status != 200 || response.body.len() > MAX_CACHE_BYTES || unkept {
         if response.status == 200 && identity(&response, request) {
             response.status = 304;
         }
@@ -978,10 +1015,7 @@ fn render_kept<D: DataSource + 'static>(
         // This response goes out compressed as it is sent; later hits get the
         // best, made here once, off every request's path.
         let best = Arc::new(OnceLock::new());
-        let (made, body) = (Arc::clone(&best), response.body.clone());
-        let _ = std::thread::Builder::new()
-            .name("exact-render-best".into())
-            .spawn(move || made.set(encode::Best::of(&body)));
+        shared.best.make(&best, response.body.clone());
         let dictionary = wanted.and_then(|wanted| {
             (wanted == hash).then(|| response.body.clone()).or_else(|| {
                 pages
@@ -1161,6 +1195,14 @@ fn stream_file(path: &Path, kind: &str, request: &Request) -> Option<Response> {
     })
 }
 
+/// Whether a query asks for agent mode: its first `agent`, as
+/// `URLSearchParams.get` reads it, is empty or `1` (LLP 1069.007 D2).
+fn asks_agent(query: &str) -> bool {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "agent")
+        .is_some_and(|(_, value)| value.is_empty() || value == "1")
+}
+
 fn document<D: DataSource + 'static>(
     request: &Request,
     policy: Option<RenderPolicy>,
@@ -1169,6 +1211,10 @@ fn document<D: DataSource + 'static>(
     data: fn() -> D,
     early: Option<&mut TcpStream>,
 ) -> Response {
+    let faults = match faults::launch(request, shared) {
+        Ok(table) => table,
+        Err(reply) => return reply,
+    };
     let serve = &shared.serve;
     let started = Instant::now();
     // The reader's viewport, when the plan reads one (LLP 1048.006).
@@ -1178,20 +1224,24 @@ fn document<D: DataSource + 'static>(
         origin: serve.origin.as_deref(),
     };
     let location = request.target.as_str();
+    let checkpoints = (faults.is_none()
+        && matches!(policy, Some(RenderPolicy::Request | RenderPolicy::Cached)))
+    .then_some(&shared.checkpoints);
     // @ref LLP 1071 D6 — the early flush (crate::stream): a browser's
     // navigation gets the page's head now; its rest follows the render.
     let js = shared.js && !notfound && request.method == "GET";
     let preload = crate::page::preloads_early(&shared.plan, location);
-    let mut early = early.filter(|_| js);
+    let mut early = early.filter(|_| js && faults.is_none());
     if let Some(out) = early.as_deref_mut().filter(|_| request.cdn && preload) {
         crate::stream::hint(out, &shared.hints);
     }
     let head = shared
         .early
         .as_ref()
+        .zip(shared.composed.as_ref())
         .filter(|_| request.navigate && !request.cdn && request.if_none_match.is_none())
         .zip(early)
-        .map(|((at, heads), out)| (at, heads[usize::from(!preload)].clone(), out));
+        .map(|((heads, at), out)| (at, heads[usize::from(!preload)].clone(), out));
     let mut flush = head.map(|(at, head, out)| {
         if preload {
             crate::stream::hint(out, &shared.hints);
@@ -1216,49 +1266,68 @@ fn document<D: DataSource + 'static>(
     // runner's instance tree and sent as it is written (LLP 1048.004).
     let mut streamed_body = false;
     let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut projection = Projection::Auto;
         if let Some((out, head, at)) = flush.as_mut() {
             let mut send = |bytes: &[u8]| out.send(bytes);
             let late = |activate: exact_plan::ActivatePolicy| {
                 !preload && crate::page::activate_js(activate) != "interaction"
             };
-            if let Some((rendered, body)) = crate::direct::render_js(
+            if let Some(page) = crate::direct::render_js(
                 &shared.plan,
                 &data,
                 viewport,
                 location,
                 &site,
                 serve.deadline,
+                &shared.delivery,
                 &shared.shell,
                 at,
                 late,
                 MAX_PAGE.saturating_sub(head.len()),
+                checkpoints,
+                Some(&shared.tables),
                 &mut send,
             )? {
                 streamed_body = true;
-                return Ok((rendered, head.clone() + &body));
+                return Ok((page.rendered, head.clone() + &page.body));
             }
+            // The direct writer requires a kernel; do not settle without one again.
+            projection = Projection::Kernel;
         }
         // A JavaScript page drops the document's view ids (page::for_runtime).
         let ids = if shared.js { Ids::Any } else { Ids::Runtime };
-        render_as(
+        render_with_faults_at(
             &shared.plan,
-            data,
+            &data,
             viewport,
             location,
             &site,
             serve.deadline,
             ids,
+            projection,
+            crate::render_time(),
+            &shared.delivery,
+            faults.as_ref(),
+            shared.js.then_some(&shared.tables),
         )
         .and_then(|rendered| {
             let html = match &flush {
                 Some((_, head, at)) => {
                     let late =
                         !preload && crate::page::activate_js(rendered.activate) != "interaction";
-                    head.clone() + &crate::page::body_js(&shared.shell, at, &rendered, late, false)
+                    head.clone()
+                        + &crate::page::body_js(
+                            &shared.shell,
+                            at,
+                            &rendered,
+                            late,
+                            false,
+                            checkpoints,
+                        )
                 }
-                None => match &shared.early {
-                    Some((at, _)) => crate::page::page_with(&shared.shell, at, &rendered),
-                    None => page(&shared.shell, &rendered)?,
+                None => match &shared.composed {
+                    Some(at) => crate::page::page_with(&shared.shell, at, &rendered, checkpoints),
+                    None => page::page_at(&shared.shell, &rendered, checkpoints)?,
                 },
             };
             if html.len() > MAX_PAGE {
@@ -1327,6 +1396,11 @@ fn document<D: DataSource + 'static>(
             response.headers.push(("Cache-Control", "no-store".into()));
             response.headers.push(("Retry-After", "1".into()));
         }
+        // A page whose render drew randomness is the reader's alone, whatever
+        // its status, as a draw is the device's (LLP 1069.005 D2)
+        _ if rendered.drew || faults.is_some() => {
+            response.headers.push(("Cache-Control", "no-store".into()));
+        }
         404 | 410 => {
             response
                 .headers
@@ -1348,8 +1422,10 @@ fn document<D: DataSource + 'static>(
     // sent, so what follows reaches only the origin's cache, which keeps a
     // flushed 200 of a cached route. A page nothing keeps skips it (the
     // page's SHA-256 was ~3% of RealWorld's CPU per page).
-    let kept =
-        policy == Some(RenderPolicy::Cached) && !serve.lifetime.is_zero() && !request.no_store;
+    let kept = policy == Some(RenderPolicy::Cached)
+        && !serve.lifetime.is_zero()
+        && !request.no_store
+        && !rendered.drew;
     if streamed && !kept {
         return response;
     }
@@ -1373,74 +1449,6 @@ fn document<D: DataSource + 'static>(
 const UNAVAILABLE_AFTER_HEAD: &str =
     "<title>Unavailable</title>\n<p>This page couldn't be rendered.</p>\n";
 
-/// The sitemap (LLP 1048.000 D2): every rendered route's location — a
-/// parameterized one's as its `pages=` source lists them now, a route
-/// without one left out — absolute against the configured origin. Without
-/// an origin there is none.
-fn sitemap<D: DataSource + 'static>(shared: &Shared, data: fn() -> D) -> Response {
-    let Some(origin) = shared.serve.origin.as_deref() else {
-        return Response::text(404, "no origin, no sitemap\n");
-    };
-    let plan = &shared.plan;
-    let mut locations = Vec::new();
-    for row in plan
-        .routes
-        .iter()
-        .filter(|r| r.render != RenderPolicy::Client && !r.notfound)
-    {
-        let pattern = plan.str(row.pattern);
-        if !pattern.split('/').any(|s| s.starts_with(':')) {
-            locations.push(pattern.to_string());
-            continue;
-        }
-        let listed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::pages(plan, data(), row, shared.serve.deadline)
-        }))
-        .unwrap_or_else(|_| Err("the pages source panicked".into()));
-        match listed {
-            Ok(found) => locations.extend(found),
-            Err(error) => {
-                crate::log(format_args!("sitemap 503 error={error:?}"));
-                return Response::text(503, "the sitemap's pages didn't answer\n")
-                    .header("Cache-Control", "no-store")
-                    .header("Retry-After", "1");
-            }
-        }
-    }
-    let locations = indexed(shared, data, locations);
-    let xml = |t: &str| {
-        t.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let origin = origin.trim_end_matches('/');
-    let mut body = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
-    );
-    for location in &locations {
-        let _ = writeln!(
-            body,
-            "  <url><loc>{}</loc></url>",
-            xml(&format!("{origin}{location}"))
-        );
-    }
-    body.push_str("</urlset>\n");
-    let lifetime = shared.serve.lifetime.as_secs();
-    Response {
-        status: 200,
-        headers: vec![
-            ("Content-Type", "application/xml; charset=utf-8".into()),
-            (
-                "Cache-Control",
-                format!("public, max-age=0, s-maxage={lifetime}"),
-            ),
-        ],
-        body: body.into_bytes(),
-        file: None,
-        streamed: false,
-    }
-}
-
 /// The surrogate keys (D11): each answer's source, and its source with a
 /// digest of its arguments — `post` purges every post page, `post:<hex>`
 /// the pages that showed that one.
@@ -1457,20 +1465,14 @@ fn keys(rendered: &Rendered) -> Vec<String> {
     keys
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .fold(String::with_capacity(64), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
-}
-
 #[path = "csp.rs"]
 mod csp;
+#[cfg(test)]
 use csp::csp;
 
 #[cfg(test)]
 #[path = "serve_tests.rs"]
 mod tests;
+
+#[path = "sitemap.rs"]
+mod sitemap;

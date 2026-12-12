@@ -1,12 +1,35 @@
-//! A candidate may commit only while its carried source is still current.
+//! A candidate may commit only while its carried state and launch geometry are current.
 use super::*;
 impl<D: DataSource> Bridge<D> {
+    /// Whether the live runner holds a module replacement back
+    /// (`Runner::holds_replacement`). After a failed activation its waiting
+    /// sends would wait for the session, and a replacement is what can
+    /// recover it: only requests in flight hold then.
+    pub(super) fn replacement_blocked(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| {
+            let runner = host.runner();
+            if host.activation_failed {
+                runner.has_pending()
+            } else {
+                runner.holds_replacement()
+            }
+        })
+    }
+
+    /// What holds a module replacement back answers `requests`: ask again.
+    /// A dev generation lets it go (`let_go`) after its window (LLP 1007 §6).
+    pub(super) fn refuse_pending(&mut self) -> u32 {
+        self.prepared = None;
+        let refusal = self.refusal(
+            "Rust/module replacement waits for pending requests and waiting sends; retry after they settle",
+        );
+        self.output = format!("{{\"requests\":true,{}", &refusal[1..]).into_bytes();
+        self.output.len() as u32
+    }
+
     pub(super) fn preparation_refusal(&mut self) -> Option<u32> {
         let candidate = self.prepared.as_ref()?;
-        if candidate.module
-            && !candidate.let_go
-            && self.host.as_ref().is_some_and(|h| h.runner().has_pending())
-        {
+        if candidate.module && !candidate.let_go && self.replacement_blocked() {
             return Some(self.refuse_pending());
         }
         let current = self.host.as_ref().map(Host::carry);
@@ -15,7 +38,7 @@ impl<D: DataSource> Bridge<D> {
             (None, None) => true,
             _ => false,
         };
-        if !matches {
+        if !matches || candidate.geometry != self.launch_layout.geometry {
             self.discard_plan();
             return Some(self.emit("{\"ops\":[],\"pending\":true}".into()));
         }
@@ -40,28 +63,70 @@ fn same_carried(a: &exact_runner::Carried, b: &exact_runner::Carried) -> bool {
         Carried,
     };
     let Carried {
+        generation,
+        last_view_id,
+        views,
+        lists,
+        epoch,
+        fresh_state,
         router,
         data_revision,
+        picked_count,
+        shared_tokens,
+        shared_claims,
+        shared_visits,
+        shared_ids,
+        shared_file_tokens,
         keeps_answers,
         slots,
         panels,
         resources,
+        waiting,
+        streams,
+        watched,
         store_readers,
+        clock_readers,
+        epoch_at_zero,
+        keepers,
+        read_contents,
         now_ms,
         store,
         forgot_waiting,
-        faults,
+        // The commit shares the live fault table (`Runner::share_faults`), so
+        // a fault a long poll takes meanwhile does not hold the commit back.
+        faults: _,
         modes,
         uploads,
     } = a;
-    router == &b.router
+    generation == &b.generation
+        && last_view_id == &b.last_view_id
+        && views == &b.views
+        && lists == &b.lists
+        && epoch == &b.epoch
+        && fresh_state == &b.fresh_state
+        && router == &b.router
         && data_revision == &b.data_revision
+        && picked_count == &b.picked_count
+        && shared_claims == &b.shared_claims
+        && shared_visits == &b.shared_visits
+        && shared_ids == &b.shared_ids
+        && shared_file_tokens == &b.shared_file_tokens
+        && shared_tokens.len() == b.shared_tokens.len()
+        && shared_tokens
+            .iter()
+            .zip(&b.shared_tokens)
+            .all(|((an, av), (bn, bv))| an == bn && equivalent(av, bv))
         && keeps_answers == &b.keeps_answers
+        && streams == &b.streams
+        && watched == &b.watched
         && store_readers == &b.store_readers
+        && clock_readers == &b.clock_readers
+        && epoch_at_zero.to_bits() == b.epoch_at_zero.to_bits()
+        && keepers == &b.keepers
+        && read_contents == &b.read_contents
         && now_ms.to_bits() == b.now_ms.to_bits()
         && store == &b.store
         && forgot_waiting == &b.forgot_waiting
-        && faults == &b.faults
         && modes == &b.modes
         && slots.len() == b.slots.len()
         && slots
@@ -80,6 +145,12 @@ fn same_carried(a: &exact_runner::Carried, b: &exact_runner::Carried) -> bool {
             .all(|((an, asrc, aa, av), (bn, bsrc, ba, bv))| {
                 an == bn && asrc == bsrc && equivalent_all(aa, ba) && equivalent(av, bv)
             })
+        && waiting.len() == b.waiting.len()
+        && waiting.iter().zip(&b.waiting).all(
+            |((an, asrc, aa, ad, asl), (bn, bsrc, ba, bd, bsl))| {
+                an == bn && asrc == bsrc && equivalent_all(aa, ba) && ad == bd && asl == bsl
+            },
+        )
         && uploads.len() == b.uploads.len()
         && uploads.iter().zip(&b.uploads).all(|(a, b)| {
             use exact_runner::UploadEnd::{Answered, Failed, Sent};

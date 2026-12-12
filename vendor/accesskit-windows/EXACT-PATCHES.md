@@ -5,7 +5,8 @@
 - Archive SHA-256: `498668b90da9995302a0055aaecad4756932333da2ddef6baee1c00844c430fc`
 - VCS revision: `f3026222559c7f5f46d8f25cb7404de68eb149f0`,
   `adapters/windows`, from the archive's `.cargo_vcs_info.json`.
-- Licenses: Apache-2.0 or MIT; the upstream licenses remain in this copy.
+- Licenses: Apache-2.0 or MIT. The archive has no license files; this copy
+  adds `LICENSE-APACHE` and `LICENSE-MIT` from the repository at that revision.
 - Selection: the root `[patch.crates-io]`; no feature or dependency change.
   Neither `game/` nor `snapback4/` depends on this crate.
 - Packaging omissions: `.cargo_vcs_info.json`, `CHANGELOG.md`, `Cargo.lock`
@@ -64,3 +65,32 @@ Remove this vendor override when a pinned published release supplies that
 behavior and these four tests, the upstream suite and Shelf's native UIA
 journey pass. On a version bump, reapply each numbered hunk by behavior and
 rerun those tests; the upstream suite alone does not cover the patch.
+
+8. **`adapter.rs`, menu lifetime events.** A Menu added to or removed from
+   the exposed tree raises UIA MenuOpened or MenuClosed. Visibility and role
+   changes do the same. An explicitly hidden menu stays closed even if the
+   host still has keyboard focus. Activation from a placeholder announces
+   the menus before their focused item. A status popup serves the complete
+   menu on its first request. If UIA clients are already listening when
+   the popup opens, it initializes the adapter early and raises MenuOpened
+   after the HWND is shown. The native client test observes popup focus and
+   invokes Exit while listening for MenuClosed through HWND destruction.
+
+9. **`node/scroll.rs`, UI Automation ScrollPattern.** Scrollable containers
+   expose their position and visible percentage on each axis. Small and large
+   increments request an item or a page. Setting a percentage requests an
+   absolute offset. Both axes are validated before dispatch. The implementation
+   adapts [AccessKit pull request 816](https://github.com/AccessKit/accesskit/pull/816)
+   to 0.35.2 and handles finite ranges wider than the largest finite float.
+   `node.rs` registers the pattern beside ScrollItem, using the registration
+   macros in `node/patterns.rs`. `tests::simple::scroll_an_overflowing_pane_through_uia`
+   exercises the public UI Automation client against a window and checks the
+   actions delivered to the application.
+
+10. **`text.rs`, UI Automation text ranges.** At a line boundary,
+    `ScrollIntoView(false)` aligns the last included text run with the bottom
+    of the field. A collapsed range keeps its insertion position.
+11. **`text.rs`, UI Automation range bounds.** `GetBoundingRectangles`
+    clips each text run to its scrolling ancestors and returns the visible
+    portion of each selected line in screen coordinates. A collapsed range
+    returns no rectangles.

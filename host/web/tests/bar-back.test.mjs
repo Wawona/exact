@@ -1,3 +1,4 @@
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // LLP 1116.000 D4, in Chrome, Firefox and WebKit: a pushed route's bar draws the system Back for the root's
 // `navigationBack` control, where iOS draws UIKit's (NavigationBarIOS.swift `projectBack`): the arrow alone for a
 // control with no words, else its words, the control pressed through it. A control that is an item of the bar iOS makes
@@ -9,17 +10,19 @@
 // no Back, and so does a control whose author wrote `appearance: none`, which stays where it is (iOS's `authoredBack`). The Back is
 // a web app's: an arrow at the bar's font and "Back", or the control's words, in the bar's ink. The page is the shell, the neutral look and the navigation glue, which both runtimes run, over nodes as
 // either writes them: an author's rows inline (the wasm runtime) or in a class (the JS target).
-import { test, expect } from 'bun:test';
+import { expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { open } from '../../../scripts/agent.mjs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
-import { need } from '../../../scripts/coverage.mjs';
+import { drivable, engineTests, need } from '../../../scripts/coverage.mjs';
 import { withLook } from '../look.mjs';
 import { serveBuildTree } from '../serve.mjs';
+
+const engineTest = await engineTests();
 
 const ROOT = resolve(import.meta.dir, '../../..');
 // A stack of two routes whose pushed one holds `control` in its header or its content (`place`), its header holding
@@ -69,7 +72,7 @@ const content = `<style>#exact-root#exact-root { & .sized { width: 44px; height:
   ${stack('sheet', symbol(), 'header', 'navigationPresentation="modal"')}
   <main navigationKey="1" navigationBack="back" style="display:block"><div navigationKey="1" id="root"><header>${symbol()}${heading('Settings')}</header></div></main>`;
 
-for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a pushed route's bar draws the system Back for its Back control`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a pushed route's bar draws the system Back for its Back control`, async () => {
   const html = withLook(readFileSync(resolve(ROOT, 'host/web/index.html'), 'utf8'))
     .replace('<div id="exact-root"></div>', () => `<style>#symbol > header::part(back) { color: rgb(255, 0, 0); }</style><div id="exact-root">${content}</div>`)
     .replace('<script type="module" src="./glue.js"></script>', () => `<script type="module">${readFileSync(resolve(ROOT, 'host/web/navigation.js'), 'utf8')}
@@ -155,11 +158,14 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a pushe
       ['long', true, 'Back', 'All my conversations', null, false], ['keys', true, '', 'Back', 'Meta+[', false],
       ['disabled', false, null, null, null, false], ['dimmed', false, null, null, null, false],
       ['dimmed-link', false, null, null, null, true], ['content', true, '', 'Back', null, true],
-      ['bare', false, null, null, null, true], ['bare-content', false, null, null, null, true], ['headless', false, null, null, null, true],
+      ['bare', false, null, null, null, true], ['bare-content', false, null, null, null, true], ['headless', true, '', 'Back', null, false],
       ['two', false, null, null, null, true], ['row', false, null, null, null, true], ['titled-tap', true, '', 'Back', null, false],
       ['authored', false, null, null, null, true], ['own-back', false, null, null, null, true], ['pressing', true, '', 'Back', null, false], ['commanded', true, '', 'Back', null, false],
       ['popover-first', true, '', 'Back', null, false], ['foreign', false, null, null, null, true], ['sheet', false, null, null, null, true], ['root', false, null, null, null, true],
     ]);
+    // A Back that shows words marks its header, a word beside the bar's title (neutral.css); a symbol alone does not.
+    expect(await page.evaluate(() => [...document.querySelectorAll('[navigationkey] > header[data-exact-back-word]')].map((header) => header.parentElement.id)).then((ids) => ids.sort()))
+      .toEqual(['alone', 'long', 'titled', 'wraps']);
     // A control the header no longer holds is shown again.
     await page.evaluate(() => { const route = document.getElementById('moved'); route.append(route.querySelector('#back')); project(); });
     expect(await bars(['moved'])).toEqual([['moved', true, '', 'Back', null, true]]);
@@ -207,9 +213,9 @@ for (const engine of ['chromium', 'firefox', 'webkit']) test(`${engine}: a pushe
 }, 30000);
 
 // Exercise the shared input helpers with the browser's real shadow trees, inert ancestry and scroll boxes.
-async function withBackPage(engine, run) {
+async function withBackPage(engine, run, body = stack('detail', symbol()), viewport = { width: 400, height: 600 }) {
   const html = withLook(readFileSync(resolve(ROOT, 'host/web/index.html'), 'utf8'))
-    .replace('<div id="exact-root"></div>', () => `<div id="exact-root"><div id="wrapper">${stack('detail', symbol())}</div></div>`)
+    .replace('<div id="exact-root"></div>', () => `<div id="exact-root"><div id="wrapper">${body}</div></div>`)
     .replace('<script type="module" src="./glue.js"></script>', () => `<script type="module">
       import { navigation, inertAncestor } from '/navigation.js';
       import { reveal, viewBox } from '/agent-input.js';
@@ -221,20 +227,47 @@ async function withBackPage(engine, run) {
     const path = new URL(request.url).pathname;
     if (path === '/') return new Response(html, { headers: { 'content-type': 'text/html' } });
     const file = Bun.file(resolve(ROOT, 'host/web', '.' + path));
-    return await file.exists() ? new Response(file) : new Response(null, { status: 404 });
+    return await file.exists() ? new Response(readFileSync(file.name), { headers: { 'content-type': file.type } }) : new Response(null, { status: 404 });
   } });
   let suite;
   try {
     suite = await suiteBrowser(engine);
-    const page = await suite.newPage({ viewport: { width: 400, height: 600 } });
+    const page = await suite.newPage({ viewport });
     await page.goto(server.url.href);
     await page.waitForFunction(() => window.ready);
     await run(page);
   } finally { await suite?.close(); server.stop(true); }
 }
 
+// A split's first detail has no Back (LLP 1116.004 D1), so its control's chord goes to a shown button with the same
+// chord; on a phone the detail is pushed and the chord presses its Back once.
+const splitBack = `<main navigationKey="2" navigationBack="back" style="width:100%;height:100vh;position:relative">
+  <div navigationKey="1" navigationSplit="split" style="position:absolute;inset:0"><header><h1>People</h1></header>
+    <div data-exact-list role="list"><button id="row" data-exact-on="press" data-exact-router-press="true">Ada</button></div></div>
+  <div navigationKey="2" id="detail" style="position:absolute;inset:0"><header style="display:flex;align-items:center">${symbol('aria-keyshortcuts="Alt+B"')}${heading('Ada')}</header>
+    <button id="command" aria-keyshortcuts="Alt+B">Command</button></div>
+</main>`;
+
 for (const engine of ['chromium', 'firefox', 'webkit']) {
-  test(`${engine}: Back under inert ancestry leaves scrolling unchanged`, () => withBackPage(engine, async page => {
+  engineTest[engine](`${engine}: a split's first detail leaves its Back control's chord to a shown command`, () => withBackPage(engine, async page => {
+    await page.evaluate(async () => {
+      const { createInputHandlers } = await import('/input-glue.js');
+      const root = document.getElementById('exact-root'), detail = document.getElementById('detail');
+      window.pressed = [];
+      detail.querySelector('#back').onclick = () => pressed.push('back');
+      detail.querySelector('#command').onclick = () => pressed.push('command');
+      createInputHandlers({ root, views: new Map(), retiredViews: new WeakSet(), ready: () => true, inertAncestor, dispatch() {} });
+    });
+    const state = () => page.evaluate(() => [document.querySelector('#detail #back').getAttribute('data-exact-bar-back'), window.pressed.splice(0)]);
+    expect(await state()).toEqual(['suppressed', []]);
+    await page.keyboard.press('Alt+b');
+    expect(await state()).toEqual(['suppressed', ['command']]);
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.evaluate(() => project());
+    await page.keyboard.press('Alt+b');
+    expect(await state()).toEqual(['', ['back']]);
+  }, splitBack, { width: 1280, height: 800 }), 30000);
+  engineTest[engine](`${engine}: Back under inert ancestry leaves scrolling unchanged`, () => withBackPage(engine, async page => {
     const results = await page.evaluate(() => {
       const wrapper = document.getElementById('wrapper'), control = document.querySelector('#detail #back');
       wrapper.style.marginTop = '2000px';
@@ -256,7 +289,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     });
     expect(results).toEqual([[true, true, false, 0], [true, true, false, 0], [false, true, false, 0], [false, true, false, 0]]);
   }), 30000);
-  test(`${engine}: Back on a covered route retains its visible box`, () => withBackPage(engine, async page => {
+  engineTest[engine](`${engine}: Back on a covered route retains its visible box`, () => withBackPage(engine, async page => {
     const results = await page.evaluate(() => {
       const route = document.getElementById('detail'), nav = route.parentElement, control = route.querySelector('#back');
       nav.insertAdjacentHTML('beforeend', '<div navigationKey="3" navigationPresentation="modal"><header><h2>Sheet</h2></header></div>');
@@ -277,7 +310,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     expect(results).toEqual([[true, true, true, true, true, true], [false, true, false, true, true, true]]);
   }), 30000);
 
-  test(`${engine}: a retained modal skips the covered route Back shortcut`, () => withBackPage(engine, async page => {
+  engineTest[engine](`${engine}: a retained modal skips the covered route Back shortcut`, () => withBackPage(engine, async page => {
     const facts = await page.evaluate(async () => {
       const { createInputHandlers, backButton } = await import('/input-glue.js');
       const root = document.getElementById('exact-root'), route = document.getElementById('detail'), nav = route.parentElement;
@@ -460,7 +493,7 @@ for (const [runtime, webDist] of Object.entries({ wasm: process.env.EXACT_WEB_DI
         await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
         options = { url: `http://127.0.0.1:${server.address().port}/` };
       }
-      for (const browser of ['chrome', 'firefox', 'webkit']) {
+      for (const browser of await drivable(['chrome', 'firefox', 'webkit'])) {
         const s = await open({ host: 'web', browser, ...options });
         try {
           await s.tap('open');

@@ -15,8 +15,9 @@
 //!   "app": { "id": "com.exact.caltrain", "name": "Caltrain" },
 //!   "plan": { "url": "./app.plan", "sha256": "<hex>", "bytes": 12580,
 //!             "formatVersion": 4, "kernelSchema": "<u64 hex>" },
-//!   "assets": [ { "name": "mark.png", "url": "./assets/mark.png",
-//!                 "sha256": "<hex>", "bytes": 4211 } ],
+//!   "assets": { "url": "./assets.json", "sha256": "<hex>", "bytes": 1530,
+//!               "count": 8 },
+//!   "cohortReceipt": { "url": "../../blobs/<hex>", "sha256": "<hex>", "bytes": 78620 },
 //!   "stream": { "app": "com.exact.caltrain", "channel": "release",
 //!               "compatibilityId": "<hex>", "seq": 41 },
 //!   "release": "2026-09-03T18:04:11Z-7f1c",
@@ -27,11 +28,28 @@
 //!
 //! `stream` is required here and nowhere else: a bundle in an update store
 //! always belongs to a cohort's stream, which is what makes a head unreplayable
-//! onto another channel (LLP 1030 D3a). `sunset` and `signature` are optional;
-//! every other member of an unknown name is ignored.
+//! onto another channel (LLP 1030 D3a). `cohortReceipt`, `sunset`, and
+//! `signature` are optional. Unknown fields are ignored.
+//!
+//! The asset cards live in a separate file, the **asset index**, which the
+//! envelope names by digest as it names the plan, so the envelope stays a
+//! small pointer card whatever the asset count. The index is
+//! `{"assets":[{"name":…,"url":…,"sha256":…,"bytes":…}],"plans":{…}}`, at
+//! most [`MAX_ASSET_INDEX_BYTES`](crate::MAX_ASSET_INDEX_BYTES), with the
+//! optional `plans` of LLP 1126 D2. Its card URLs resolve against the index's
+//! own URL, as a stylesheet's do, so the index is the same bytes wherever a
+//! generation is served from. `count` is the number of cards, so a refusal can
+//! name it before the index is fetched. A bundle with no assets omits `assets`.
+//! The signature covers the index's digest, and so every asset card.
+//! The cohort receipt card names the receipt or, with `"chunked": true`,
+//! a manifest with an ordered `chunks` array of file cards. Each chunk URL
+//! resolves against the manifest. The store verifies every file by digest.
 
-use ed25519_dalek::{Signature as Ed25519Signature, VerifyingKey};
+pub use crate::signing::Signature;
+use crate::signing::{parse_signature, verify_envelope, SignatureMode, TrustRoot};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::net::Ipv6Addr;
 // Both packages are publish=false and consumed by workspace path; vendoring
 // Exact requires the workspace tree. Share this leaf rule without linking the
 // plan VM into the update store or adding a crate for a filename predicate.
@@ -80,16 +98,27 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// id, the `seq`, and every file digest: a head cannot be replayed onto another
 /// stream, and a bundle's files cannot be swapped under it.
 pub fn canonical_bytes(envelope_json: &str) -> Result<Vec<u8>, String> {
-    let value: serde_json::Value = serde_json::from_str(envelope_json)
+    let value = crate::document::read(envelope_json.as_bytes())
         .map_err(|e| format!("the envelope is not JSON: {e}"))?;
     let object = value
         .as_object()
         .ok_or_else(|| "the envelope is not a JSON object".to_string())?;
+    canonical_head(object).map(String::into_bytes)
+}
+
+pub(crate) fn canonical_head(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String, String> {
     let mut without = object.clone();
     without.remove("signature");
+    canonical_value(&serde_json::Value::Object(without))
+}
+
+/// Encode a JSON value in the envelope's canonical representation.
+pub fn canonical_value(value: &serde_json::Value) -> Result<String, String> {
     let mut out = String::new();
-    canonical(&serde_json::Value::Object(without), &mut out)?;
-    Ok(out.into_bytes())
+    canonical(value, &mut out)?;
+    Ok(out)
 }
 
 /// One value, canonically: sorted keys, no whitespace, integers only.
@@ -163,6 +192,61 @@ pub struct FileCard {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CohortReceipt {
+    pub(crate) card: FileCard,
+    pub(crate) chunked: bool,
+}
+
+impl CohortReceipt {
+    fn parse(value: &serde_json::Value) -> Result<Self, String> {
+        let object = value
+            .as_object()
+            .ok_or("the cohort receipt is not a file card")?;
+        let chunked = match object.get("chunked") {
+            None => false,
+            Some(serde_json::Value::Bool(true)) => true,
+            _ => return Err("the cohort receipt has an invalid chunked flag".into()),
+        };
+        let card = Self::bounded_card("cohort receipt", object)?;
+        Ok(Self { card, chunked })
+    }
+
+    fn bounded_card(
+        name: &str,
+        object: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<FileCard, String> {
+        let card = file_card(name, object)?;
+        if card.bytes > crate::MAX_FILE_BYTES as u64 {
+            return Err(format!(
+                "{name} is {} bytes; the most is {}",
+                card.bytes,
+                crate::MAX_FILE_BYTES
+            ));
+        }
+        Ok(card)
+    }
+
+    pub(crate) fn chunks(raw: &[u8]) -> Result<Vec<FileCard>, String> {
+        let value: serde_json::Value = serde_json::from_slice(raw)
+            .map_err(|e| format!("the cohort receipt manifest is not JSON: {e}"))?;
+        let chunks = value
+            .get("chunks")
+            .and_then(|v| v.as_array())
+            .filter(|list| !list.is_empty())
+            .ok_or("the cohort receipt manifest has no chunks")?;
+        chunks
+            .iter()
+            .map(|value| {
+                let object = value
+                    .as_object()
+                    .ok_or("a cohort receipt chunk is not a file card")?;
+                Self::bounded_card("cohort receipt chunk", object)
+            })
+            .collect()
+    }
+}
+
 /// The stream this envelope heads (LLP 1030 D3a): `(app, channel,
 /// compatibility id)`, with its own monotonic `seq`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,17 +261,18 @@ pub struct StreamCard {
     pub seq: u64,
 }
 
-/// The signature over the canonical bytes (LLP 1026 D11).
+/// The envelope's card for its asset index.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Signature {
-    /// Which embedded key signed it.
-    pub key_id: String,
-    /// The 64 raw Ed25519 bytes, decoded from the head's base64.
-    pub bytes: [u8; 64],
+pub struct AssetIndex {
+    /// The index file; its `name` is `assets.json`.
+    pub card: FileCard,
+    /// How many asset cards the index holds.
+    pub count: u64,
 }
 
 /// A parsed envelope: the head of a stream, or the `exact.json` of an entry in
-/// the store.
+/// the store. Its asset roster is known once [`Envelope::read_index`] has
+/// read the index it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
     /// The bytes as they arrived — what the entry stores for later signature
@@ -203,15 +288,21 @@ pub struct Envelope {
     pub app_name: Option<String>,
     /// The plan card. Its `name` is `app.plan`.
     pub plan: FileCard,
-    /// Snapshot entry kinds indexed into the authenticated asset roster (LLP 1126 D2).
+    /// Snapshot entry kinds indexed into the authenticated asset roster (LLP
+    /// 1126 D2), as the asset index lists them: empty until it is read.
     pub plans: std::collections::BTreeMap<String, FileCard>,
     /// The format version the plan header carries, when stated (LLP 1023 D2).
     pub format_version: Option<u64>,
     /// The kernel schema digest, when stated: a client may refuse before
     /// downloading, though the compatibility id already covers it.
     pub kernel_schema: Option<String>,
-    /// Every asset, by name and digest (LLP 1026 D11).
-    pub assets: Vec<FileCard>,
+    /// The asset index, when the bundle has assets.
+    pub index: Option<AssetIndex>,
+    /// The publisher's frozen cohort receipt, when named by a file card.
+    pub(crate) cohort_receipt: Option<CohortReceipt>,
+    /// Every asset, by name and digest (LLP 1026 D11): `None` until the
+    /// index is read.
+    assets: Option<Vec<FileCard>>,
     /// The stream (LLP 1030 D3a).
     pub stream: StreamCard,
     /// The release id: one deploy across every stream it touched.
@@ -227,29 +318,48 @@ impl Envelope {
     ///
     /// Refuses: a body over [`MAX_ENVELOPE_BYTES`], anything that is not UTF-8
     /// JSON, an `exact` major this crate does not know, a missing or malformed
-    /// `app.id`, `plan`, or `stream`, an asset name that is not a safe relative
-    /// path, and a non-integer number anywhere (the canonical-bytes rule).
+    /// `app.id`, `plan`, or `stream`, an asset index over
+    /// [`MAX_ASSET_INDEX_BYTES`], and a non-integer number in the signed body.
+    /// The index itself is read by [`Envelope::read_index`].
     ///
     /// [`MAX_ENVELOPE_BYTES`]: crate::MAX_ENVELOPE_BYTES
+    /// [`MAX_ASSET_INDEX_BYTES`]: crate::MAX_ASSET_INDEX_BYTES
     pub fn parse(raw: &[u8]) -> Result<Envelope, String> {
-        if raw.len() > crate::MAX_ENVELOPE_BYTES {
+        Self::parse_with_mode(raw, SignatureMode::Ed25519, raw.len())
+    }
+
+    /// Parse an envelope selecting the signature parser from `keys` (LLP 1026 D11).
+    pub fn parse_for(raw: &[u8], keys: &TrustRoot) -> Result<Envelope, String> {
+        Self::parse_with_mode(raw, keys.signature_mode(), raw.len())
+    }
+
+    /// [`Envelope::parse_for`] for the envelope a publisher record carries, as the record wrote
+    /// it. The record may indent it, so its bound is the served head's: its length written compactly.
+    pub fn parse_carried(raw: &[u8], keys: &TrustRoot) -> Result<Envelope, String> {
+        let compact = crate::document::read(raw).map_or(0, |value| value.to_string().len());
+        Self::parse_with_mode(raw, keys.signature_mode(), compact)
+    }
+
+    /// Parse a stored entry's envelope of either algorithm kind during store GC.
+    pub(crate) fn parse_stored(raw: &[u8]) -> Result<Envelope, String> {
+        Self::parse_with_mode(raw, SignatureMode::Any, raw.len())
+    }
+
+    fn parse_with_mode(raw: &[u8], mode: SignatureMode, length: usize) -> Result<Envelope, String> {
+        if length > crate::MAX_ENVELOPE_BYTES {
             return Err(format!(
-                "the envelope is {} bytes; the most is {}",
-                raw.len(),
+                "the envelope is {length} bytes; the most is {}",
                 crate::MAX_ENVELOPE_BYTES
             ));
         }
         let text =
             std::str::from_utf8(raw).map_err(|e| format!("the envelope is not UTF-8: {e}"))?;
-        // Canonicalizing here is the parse's own check that the head can be
-        // signed and verified at all: it refuses a non-integer number before
-        // anything downstream depends on the bytes.
-        let canonical = canonical_bytes(text)?;
-        let value: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| format!("the envelope is not JSON: {e}"))?;
+        let value = crate::document::read(text.as_bytes())
+            .map_err(|e| format!("the envelope is not JSON: {e}"))?;
         let root = value
             .as_object()
             .ok_or_else(|| "the envelope is not a JSON object".to_string())?;
+        let canonical = canonical_head(root)?;
         let major = root
             .get("exact")
             .and_then(|v| v.as_u64())
@@ -301,45 +411,31 @@ impl Envelope {
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| "the stream names no seq".to_string())?,
         };
-        let mut assets = Vec::new();
-        if let Some(list) = root.get("assets") {
-            let list = list
-                .as_array()
-                .ok_or_else(|| "the envelope's assets are not a list".to_string())?;
-            for item in list {
-                let object = item
+        let index = match root.get("assets") {
+            None => None,
+            Some(value) => {
+                let object = value
                     .as_object()
-                    .ok_or_else(|| "an asset is not an object".to_string())?;
-                let name = object
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "an asset has no name".to_string())?;
-                assets.push(file_card(name, object)?);
-            }
-            check_asset_names(assets.iter().map(|a| a.name.as_str()))?;
-        }
-        let mut plans = std::collections::BTreeMap::new();
-        if let Some(value) = root.get("plans") {
-            let map = value
-                .as_object()
-                .ok_or("the envelope's plans must be a map")?;
-            for (kind, value) in map {
-                if !entry_identifier(kind) {
-                    return Err(format!("invalid snapshot entry kind {kind:?}"));
-                }
-                let name = format!("plans/{kind}.plan");
-                let card = file_card(
-                    &name,
-                    value.as_object().ok_or("an entry plan must be a card")?,
-                )?;
-                if !assets.iter().any(|a| a == &card) {
+                    .ok_or("the envelope's assets are not an index card")?;
+                let card = file_card("assets.json", object)?;
+                let count = object
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("assets.json has no card count")?;
+                if card.bytes > crate::MAX_ASSET_INDEX_BYTES as u64 {
                     return Err(format!(
-                        "entry plan {kind} must match its authenticated asset card {name}"
+                        "the asset index is {} bytes for {count} assets; the most is {}",
+                        card.bytes,
+                        crate::MAX_ASSET_INDEX_BYTES
                     ));
                 }
-                plans.insert(kind.clone(), card);
+                Some(AssetIndex { card, count })
             }
-        }
+        };
+        let cohort_receipt = root
+            .get("cohortReceipt")
+            .map(CohortReceipt::parse)
+            .transpose()?;
         let sunset = match root.get("sunset") {
             None => None,
             Some(v) => {
@@ -359,44 +455,22 @@ impl Envelope {
                 })
             }
         };
-        let signature = match root.get("signature") {
-            None => None,
-            Some(v) => {
-                let object = v
-                    .as_object()
-                    .ok_or_else(|| "the signature is not an object".to_string())?;
-                let key_id = object
-                    .get("keyId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "the signature names no key id".to_string())?
-                    .to_string();
-                let encoded = object
-                    .get("ed25519")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "the signature carries no ed25519 member".to_string())?;
-                let decoded = base64_decode(encoded)?;
-                let bytes: [u8; 64] = decoded.as_slice().try_into().map_err(|_| {
-                    format!(
-                        "the signature is {} bytes; an Ed25519 signature is 64",
-                        decoded.len()
-                    )
-                })?;
-                Some(Signature { key_id, bytes })
-            }
-        };
+        let signature = parse_signature(root, mode)?;
         Ok(Envelope {
             raw: raw.to_vec(),
-            digest: sha256_hex(&canonical),
+            digest: sha256_hex(canonical.as_bytes()),
             app_id,
             app_name: app.get("name").and_then(|v| v.as_str()).map(str::to_string),
             plan,
-            plans,
+            plans: std::collections::BTreeMap::new(),
             format_version: plan_object.get("formatVersion").and_then(|v| v.as_u64()),
             kernel_schema: plan_object
                 .get("kernelSchema")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            assets,
+            assets: index.is_none().then(Vec::new),
+            index,
+            cohort_receipt,
             stream,
             release: root
                 .get("release")
@@ -407,35 +481,151 @@ impl Envelope {
         })
     }
 
-    /// Verify the head against the binary's embedded keys (LLP 1026 D11).
-    ///
-    /// Empty keys fail closed. Only the store's explicit development policy
-    /// may admit unsigned heads; absence of trust roots never enables it.
-    pub fn verify(&self, keys: &[(String, [u8; 32])]) -> Result<(), String> {
-        if keys.is_empty() {
-            return Err("this binary carries no verification keys".into());
+    /// Every asset, by name and digest, once the index is read; refused while
+    /// it is not, so no reader takes an unread roster for an empty one.
+    pub fn assets(&self) -> Result<&[FileCard], String> {
+        self.assets
+            .as_deref()
+            .ok_or_else(|| "the envelope's asset index has not been read".into())
+    }
+
+    /// The URL the asset cards resolve against: the index's, itself resolved
+    /// against the envelope's URL `head_url`.
+    pub fn asset_base(&self, head_url: &str) -> Result<String, String> {
+        match &self.index {
+            Some(index) => resolve_url(head_url, &index.card.url),
+            None => Ok(head_url.to_string()),
         }
-        let signature = self
-            .signature
+    }
+
+    pub(crate) fn validate_card_urls(&self, head_url: &str) -> Result<(), String> {
+        resolve_url(head_url, &self.plan.url)?;
+        if let Some(receipt) = &self.cohort_receipt {
+            resolve_url(head_url, &receipt.card.url)?;
+        }
+        let base = self.asset_base(head_url)?;
+        for card in self.assets()? {
+            resolve_url(&base, &card.url)?;
+        }
+        Ok(())
+    }
+
+    /// Read the asset index this envelope names, as fetched or as stored:
+    /// refused unless it is the card's exact bytes and holds `count` cards
+    /// with portable, distinct names, and an entry plan's card only as it
+    /// holds that plan's asset card.
+    pub fn read_index(&mut self, raw: &[u8]) -> Result<(), String> {
+        let index = self
+            .index
             .as_ref()
-            .ok_or_else(|| "the head is unsigned and this binary carries keys".to_string())?;
-        let key = keys
-            .iter()
-            .find(|(id, _)| *id == signature.key_id)
-            .ok_or_else(|| {
-                format!(
-                    "the head is signed by {}, which this binary does not carry",
-                    signature.key_id
-                )
-            })?;
-        let verifying = VerifyingKey::from_bytes(&key.1)
-            .map_err(|e| format!("the embedded key {} is not a key: {e}", key.0))?;
-        let text = std::str::from_utf8(&self.raw)
-            .map_err(|e| format!("the envelope is not UTF-8: {e}"))?;
-        let canonical = canonical_bytes(text)?;
-        verifying
-            .verify_strict(&canonical, &Ed25519Signature::from_bytes(&signature.bytes))
-            .map_err(|_| format!("the head's signature by {} does not verify", key.0))
+            .ok_or("the envelope names no asset index")?;
+        if raw.len() as u64 != index.card.bytes {
+            return Err(format!(
+                "the asset index is {} bytes; the envelope declared {}",
+                raw.len(),
+                index.card.bytes
+            ));
+        }
+        let digest = sha256_hex(raw);
+        if digest != index.card.sha256 {
+            return Err(format!(
+                "the asset index hashes to {digest}; the envelope declared {}",
+                index.card.sha256
+            ));
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(raw).map_err(|e| format!("the asset index is not JSON: {e}"))?;
+        let list = value
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .ok_or("the asset index holds no list of assets")?;
+        if list.len() as u64 != index.count {
+            return Err(format!(
+                "the asset index holds {} assets; the envelope declared {}",
+                list.len(),
+                index.count
+            ));
+        }
+        let mut assets = Vec::with_capacity(list.len());
+        for item in list {
+            let object = item
+                .as_object()
+                .ok_or_else(|| "an asset is not an object".to_string())?;
+            let name = object
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "an asset has no name".to_string())?;
+            assets.push(file_card(name, object)?);
+        }
+        check_asset_names(assets.iter().map(|a| a.name.as_str()))?;
+        let mut plans = std::collections::BTreeMap::new();
+        if let Some(value) = value.get("plans") {
+            let map = value
+                .as_object()
+                .ok_or("the asset index's plans must be a map")?;
+            for (kind, value) in map {
+                if !entry_identifier(kind) {
+                    return Err(format!("invalid snapshot entry kind {kind:?}"));
+                }
+                let name = format!("plans/{kind}.plan");
+                let card = file_card(
+                    &name,
+                    value.as_object().ok_or("an entry plan must be a card")?,
+                )?;
+                if !assets.iter().any(|a| a == &card) {
+                    return Err(format!(
+                        "entry plan {kind} must match its authenticated asset card {name}"
+                    ));
+                }
+                plans.insert(kind.clone(), card);
+            }
+        }
+        self.assets = Some(assets);
+        self.plans = plans;
+        Ok(())
+    }
+
+    /// Check that the envelope names the binary's update stream (LLP 1030 D3a).
+    pub fn validate_stream(
+        &self,
+        app: &str,
+        channel: &str,
+        compatibility_id: &str,
+    ) -> Result<(), String> {
+        if self.app_id != app {
+            return Err(format!(
+                "the head is for {}; this binary is {app}",
+                self.app_id
+            ));
+        }
+        if let Some(declared) = &self.stream.app {
+            if declared != app {
+                return Err(format!(
+                    "the head's stream is for {declared}; this binary is {app}"
+                ));
+            }
+        }
+        if self.stream.compatibility_id != compatibility_id {
+            return Err(format!(
+                "the head is for cohort {}; this binary is {compatibility_id}",
+                self.stream.compatibility_id
+            ));
+        }
+        if self.stream.channel != channel {
+            return Err(format!(
+                "the head is for channel {}; this binary is {channel}",
+                self.stream.channel
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify the head against the binary's embedded trust root (LLP 1026 D11).
+    ///
+    /// An empty root fails closed. Only the store's explicit development policy
+    /// may admit unsigned heads; absence of trust roots never enables it.
+    pub fn verify(&self, keys: &TrustRoot) -> Result<(), String> {
+        verify_envelope(&self.raw, self.signature.as_ref(), keys)
     }
 }
 
@@ -553,11 +743,24 @@ pub fn check_asset_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result
 /// port: every file card is same-origin in v1. Credentials are refused rather
 /// than copied into a request.
 pub fn resolve_url(base: &str, url: &str) -> Result<String, String> {
-    if base.contains('\\') || url.contains('\\') {
+    // The URL Standard strips a leading C0 control or space and drops a tab
+    // or newline anywhere, so ` https://elsewhere/` is another origin there.
+    if [base, url]
+        .iter()
+        .any(|s| s.contains('\\') || s.bytes().any(|b| b <= b' '))
+    {
         return Err(format!("the url {url} is not an http or https URL"));
     }
     let base = parse_http_url(base, "the envelope url")?;
-    if url.contains("://") || url.starts_with("//") {
+    // RFC 3986 §3.1: a scheme is a letter, then letters, digits, `+`, `-`
+    // or `.`, up to the first `:`. A colon after a `/`, `?` or `#` is part of
+    // a relative reference's path, query or fragment.
+    let scheme = url.split_once(':').map(|(scheme, _)| scheme).filter(|s| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    if (scheme.is_some() && url.contains("://")) || url.starts_with("//") {
         let absolute = if url.starts_with("//") {
             format!("{}:{url}", base.scheme)
         } else {
@@ -570,54 +773,64 @@ pub fn resolve_url(base: &str, url: &str) -> Result<String, String> {
                 base.scheme, base.authority
             ));
         }
-        return Ok(resolved.without_fragment());
+        let (path, query) = resolved.path_and_query();
+        return Ok(resolved.serialize(&remove_dot_segments(path, url)?, query));
     }
-    if url.contains(':') && !url.starts_with('/') {
+    if scheme.is_some() {
         // `mailto:`, `data:`, `file:` — anything with a scheme and no origin.
         return Err(format!("the url {url} is not http or https"));
     }
-    let (reference, fragment) = url.split_once('#').unwrap_or((url, ""));
-    let (reference_path, query) = reference.split_once('?').unwrap_or((reference, ""));
-    let (base_path, _) = base.path.split_once('?').unwrap_or((base.path, ""));
-    let joined = if let Some(absolute) = reference_path.strip_prefix('/') {
-        format!("/{absolute}")
-    } else if reference_path.is_empty() {
-        base_path.to_string()
+    // RFC 3986 §5.2.2 for a reference with no scheme or authority. A
+    // fragment identifies no bytes and is never sent.
+    let reference = url.split_once('#').map_or(url, |(reference, _)| reference);
+    let (reference_path, reference_query) = match reference.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (reference, None),
+    };
+    let (base_path, base_query) = base.path_and_query();
+    let (path, query) = if reference_path.is_empty() {
+        (base_path.to_string(), reference_query.or(base_query))
+    } else if reference_path.starts_with('/') {
+        (reference_path.to_string(), reference_query)
     } else {
         let directory = &base_path[..=base_path.rfind('/').unwrap_or(0)];
-        format!("{directory}{reference_path}")
+        (format!("{directory}{reference_path}"), reference_query)
     };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in joined.split('/') {
-        match segment {
-            "" | "." => {}
+    Ok(base.serialize(&remove_dot_segments(&path, url)?, query))
+}
+
+/// RFC 3986 §5.2.4 on an absolute path, keeping empty segments and a final
+/// slash as a browser does; a `..` above the root is refused, not clamped.
+fn remove_dot_segments(path: &str, url: &str) -> Result<String, String> {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    let segments: Vec<&str> = relative.split('/').collect();
+    let mut out: Vec<&str> = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        let last = i + 1 == segments.len();
+        match *segment {
+            "." => {}
             ".." => {
-                if segments.pop().is_none() {
+                if out.pop().is_none() {
                     return Err(format!("the url {url} climbs above the origin"));
                 }
             }
-            other => segments.push(other),
+            other => {
+                out.push(other);
+                continue;
+            }
+        }
+        if last {
+            out.push("");
         }
     }
-    let mut out = format!(
-        "{}://{}/{}",
-        base.scheme,
-        base.authority,
-        segments.join("/")
-    );
-    if reference.contains('?') {
-        out.push('?');
-        out.push_str(query);
-    }
-    let _ = fragment; // Fragments identify no bytes and are never sent.
-    Ok(out)
+    Ok(format!("/{}", out.join("/")))
 }
 
 /// The pieces needed to compare HTTP origins without accepting credentials or
 /// confusing an explicit default port with another origin.
 struct HttpUrl<'a> {
     scheme: &'a str,
-    authority: &'a str,
+    authority: Cow<'a, str>,
     host: String,
     port: u16,
     path: &'a str,
@@ -628,12 +841,20 @@ impl HttpUrl<'_> {
         (self.scheme, self.host.as_str(), self.port)
     }
 
-    fn without_fragment(&self) -> String {
-        let path = self
-            .path
-            .split_once('#')
-            .map_or(self.path, |(path, _)| path);
-        format!("{}://{}{}", self.scheme, self.authority, path)
+    /// The path, `/` when the URL has none, and the query, without the
+    /// fragment.
+    fn path_and_query(&self) -> (&str, Option<&str>) {
+        let before = self.path.split_once('#').map_or(self.path, |(p, _)| p);
+        let (path, query) = match before.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (before, None),
+        };
+        (if path.is_empty() { "/" } else { path }, query)
+    }
+
+    fn serialize(&self, path: &str, query: Option<&str>) -> String {
+        let query = query.map_or(String::new(), |query| format!("?{query}"));
+        format!("{}://{}{path}{query}", self.scheme, self.authority)
     }
 }
 
@@ -651,11 +872,14 @@ fn parse_http_url<'a>(text: &'a str, what: &str) -> Result<HttpUrl<'a>, String> 
             "{what} {text} has an invalid or credentialed authority"
         ));
     }
+    let mut request_authority = Cow::Borrowed(authority);
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let close = bracketed
             .find(']')
             .ok_or_else(|| format!("{what} {text} has an invalid IPv6 host"))?;
-        let host = format!("[{}]", &bracketed[..close]);
+        let address = bracketed[..close]
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("{what} {text} has an invalid IPv6 host"))?;
         let suffix = &bracketed[close + 1..];
         let port = if suffix.is_empty() {
             default_port(scheme)
@@ -668,20 +892,41 @@ fn parse_http_url<'a>(text: &'a str, what: &str) -> Result<HttpUrl<'a>, String> 
                 text,
             )?
         };
-        (host.to_ascii_lowercase(), port)
+        (format!("[{address}]"), port)
     } else {
         if authority.matches(':').count() > 1 {
             return Err(format!("{what} {text} has an unbracketed IPv6 host"));
         }
-        match authority.rsplit_once(':') {
-            Some((host, port)) => {
-                if host.is_empty() {
-                    return Err(format!("{what} {text} has no host"));
+        let (raw_host, explicit_port) = authority
+            .rsplit_once(':')
+            .map_or((authority, None), |(host, port)| (host, Some(port)));
+        let port = match explicit_port {
+            Some(port) => parse_port(port, what, text)?,
+            None => default_port(scheme),
+        };
+        let host = match url::Host::parse(raw_host) {
+            Ok(url::Host::Ipv4(address)) => {
+                let normalized = address.to_string();
+                if normalized != raw_host {
+                    // The transport must request the same address the origin check used.
+                    request_authority =
+                        Cow::Owned(format!("{normalized}{}", &authority[raw_host.len()..]));
                 }
-                (host.to_ascii_lowercase(), parse_port(port, what, text)?)
+                normalized
             }
-            None => (authority.to_ascii_lowercase(), default_port(scheme)),
-        }
+            Ok(url::Host::Domain(domain)) => {
+                if !raw_host.eq_ignore_ascii_case(&domain) {
+                    // The transport must request the same ASCII host the origin check used.
+                    request_authority =
+                        Cow::Owned(format!("{domain}{}", &authority[raw_host.len()..]));
+                }
+                domain
+            }
+            Ok(url::Host::Ipv6(_)) | Err(_) => {
+                return Err(format!("{what} {text} has an invalid host"));
+            }
+        };
+        (host, port)
     };
     if host.is_empty() || host.chars().any(char::is_whitespace) {
         return Err(format!("{what} {text} has no valid host"));
@@ -693,7 +938,7 @@ fn parse_http_url<'a>(text: &'a str, what: &str) -> Result<HttpUrl<'a>, String> 
     };
     Ok(HttpUrl {
         scheme,
-        authority,
+        authority: request_authority,
         host,
         port,
         path,
@@ -709,54 +954,11 @@ fn default_port(scheme: &str) -> u16 {
 }
 
 fn parse_port(port: &str, what: &str, text: &str) -> Result<u16, String> {
-    if port.is_empty() {
-        return Err(format!("{what} {text} has an empty port"));
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{what} {text} has an invalid port"));
     }
     port.parse::<u16>()
         .map_err(|_| format!("{what} {text} has an invalid port"))
-}
-
-/// Standard base64 with padding, decoded strictly: the signature is 64 bytes
-/// and a baked verification key 32, and nothing else is encoded, so this is
-/// the whole need and costs no dependency.
-pub(crate) fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
-    fn sextet(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let bytes = text.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err("the signature is not padded base64".into());
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let last = bytes.len() / 4 - 1;
-    for (index, chunk) in bytes.chunks(4).enumerate() {
-        let padding = chunk.iter().filter(|b| **b == b'=').count();
-        if padding > 2 || (padding > 0 && index != last) {
-            return Err("the signature is not padded base64".into());
-        }
-        let mut acc: u32 = 0;
-        for (i, b) in chunk.iter().enumerate() {
-            let value = if *b == b'=' {
-                if i < 4 - padding {
-                    return Err("the signature is not padded base64".into());
-                }
-                0
-            } else {
-                sextet(*b).ok_or_else(|| "the signature is not base64".to_string())?
-            };
-            acc = (acc << 6) | u32::from(value);
-        }
-        let decoded = acc.to_be_bytes();
-        out.extend_from_slice(&decoded[1..4 - padding]);
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -800,6 +1002,122 @@ mod url_tests {
     }
 
     #[test]
+    fn equivalent_ipv6_hosts_share_an_origin() {
+        let compact = "https://[::1]/head";
+        let expanded = "https://[0:0:0:0:0:0:0:1]:443/receipt";
+        assert_eq!(resolve_url(compact, expanded).unwrap(), expanded);
+        assert_eq!(resolve_url(expanded, compact).unwrap(), compact);
+        assert!(resolve_url(compact, "https://[::2]/receipt").is_err());
+        assert!(resolve_url(compact, "https://[::1]:444/receipt").is_err());
+        assert!(resolve_url("https://[::x]/head", "./receipt").is_err());
+    }
+
+    #[test]
+    fn equivalent_ipv4_hosts_share_an_origin() {
+        let canonical = "http://127.0.0.1/receipt";
+        for host in [
+            "127.1",
+            "127.0.0.1.",
+            "0177.0.0.1",
+            "0x7f000001",
+            "2130706433",
+            "127%2e1",
+        ] {
+            let alternate = format!("http://{host}/receipt");
+            assert_eq!(resolve_url(canonical, &alternate).as_deref(), Ok(canonical));
+            assert_eq!(
+                resolve_url(&alternate, "./receipt").as_deref(),
+                Ok(canonical)
+            );
+        }
+        for host in ["127.2", "127.1:81", "127.0.0.256", "0x100000000", "127.08"] {
+            assert!(resolve_url(canonical, &format!("http://{host}/receipt")).is_err());
+        }
+    }
+
+    #[test]
+    fn equivalent_idn_hosts_share_an_ascii_origin() {
+        let ascii = "https://xn--caf-dma.example/receipt";
+        let unicode_head = "https://caf\u{00e9}.example/head";
+        let ascii_head = "https://xn--caf-dma.example/head";
+        for host in [
+            "caf\u{00e9}.example",
+            "CAF\u{00c9}.example",
+            "caf%c3%a9.example",
+            "cafe\u{0301}.example",
+            "caf\u{00e9}\u{3002}example",
+            "xn--caf-dma.example",
+        ] {
+            let candidate = format!("https://{host}/receipt");
+            assert_eq!(
+                resolve_url(unicode_head, &candidate).as_deref(),
+                Ok(ascii),
+                "{candidate} against {unicode_head}"
+            );
+            assert_eq!(
+                resolve_url(ascii_head, &candidate).as_deref(),
+                Ok(ascii),
+                "{candidate} against {ascii_head}"
+            );
+            assert_eq!(
+                resolve_url(&format!("https://{host}/head"), "./receipt").as_deref(),
+                Ok(ascii),
+                "relative against {host}"
+            );
+        }
+        assert_eq!(
+            resolve_url(unicode_head, "https://xn--caf-dma.example:443/receipt").as_deref(),
+            Ok("https://xn--caf-dma.example:443/receipt")
+        );
+        assert_eq!(
+            resolve_url(ascii_head, "//caf\u{00e9}.example/receipt").as_deref(),
+            Ok(ascii)
+        );
+        // Non-transitional UTS #46 matches WHATWG URL (`ß` stays `ß`, not `ss`).
+        assert_eq!(
+            resolve_url(
+                "https://stra\u{00df}e.example/head",
+                "https://xn--strae-oqa.example/receipt"
+            )
+            .as_deref(),
+            Ok("https://xn--strae-oqa.example/receipt")
+        );
+        assert!(resolve_url(
+            "https://stra\u{00df}e.example/head",
+            "https://strasse.example/receipt"
+        )
+        .is_err());
+        // Trailing dots are preserved as distinct origins in WHATWG URL.
+        assert_eq!(
+            resolve_url(
+                "https://caf\u{00e9}.example./head",
+                "https://xn--caf-dma.example./receipt"
+            )
+            .as_deref(),
+            Ok("https://xn--caf-dma.example./receipt")
+        );
+        for refused in [
+            "https://cafe.example/receipt",
+            "https://xn--caf-dma.example./receipt",
+            "https://xn--caf-dma.example:444/receipt",
+            "http://xn--caf-dma.example/receipt",
+            "https://user@caf\u{00e9}.example/receipt",
+            "https://xn--bad-.example/receipt",
+            "https://caf\u{00e9}\u{00a0}.example/receipt",
+            "https://a%2fb.example/receipt",
+            "https://a%3ab.example/receipt",
+            "https://xn--caf-dma.example:/receipt",
+            "https://xn--caf-dma.example:+443/receipt",
+        ] {
+            assert!(
+                resolve_url(unicode_head, refused).is_err(),
+                "unexpectedly admitted: {refused}"
+            );
+        }
+        assert!(resolve_url("https://xn--bad-.example/head", "./receipt").is_err());
+    }
+
+    #[test]
     fn relative_cards_cannot_escape_or_smuggle_a_url() {
         let base = "http://127.0.0.1:8000/a/b/exact.json";
         assert_eq!(
@@ -810,23 +1128,155 @@ mod url_tests {
         assert!(resolve_url(base, r"..\app.plan").is_err());
         assert!(resolve_url("https://user@updates.example/head", "./plan").is_err());
     }
+
+    /// What `new URL(card, base)` gives (Bun 1.4.2), for the references that
+    /// keep a base's query, a trailing slash or an empty segment.
+    #[test]
+    fn references_resolve_as_a_browser_resolves_them() {
+        for (base, card, resolved) in [
+            (
+                "https://o.example?index=1",
+                "asset.bin",
+                "https://o.example/asset.bin",
+            ),
+            (
+                "https://o.example?index=1",
+                "",
+                "https://o.example/?index=1",
+            ),
+            (
+                "https://o.example?index=1",
+                "#f",
+                "https://o.example/?index=1",
+            ),
+            ("https://o.example", "?q=2", "https://o.example/?q=2"),
+            (
+                "https://o.example?index=1",
+                "https://o.example?x",
+                "https://o.example/?x",
+            ),
+            (
+                "https://o.example/a/i.json?v=1",
+                "",
+                "https://o.example/a/i.json?v=1",
+            ),
+            (
+                "https://o.example/a/i.json?v=1",
+                "#f",
+                "https://o.example/a/i.json?v=1",
+            ),
+            (
+                "https://o.example/a/i.json?v=1",
+                "?",
+                "https://o.example/a/i.json?",
+            ),
+            (
+                "https://o.example/a/i.json?v=1",
+                "?w=2#f",
+                "https://o.example/a/i.json?w=2",
+            ),
+            (
+                "https://o.example/a/b/i.json",
+                "../assets/",
+                "https://o.example/a/assets/",
+            ),
+            (
+                "https://o.example/a/i.json",
+                "./a//b.bin",
+                "https://o.example/a/a//b.bin",
+            ),
+            ("https://o.example/a/b/i.json", "..", "https://o.example/a/"),
+            (
+                "https://o.example/a/b/i.json",
+                ".",
+                "https://o.example/a/b/",
+            ),
+            (
+                "https://o.example/a/b/i.json",
+                "c/./d/../e",
+                "https://o.example/a/b/c/e",
+            ),
+            (
+                "https://o.example/a/i.json",
+                "/x/../y?z",
+                "https://o.example/y?z",
+            ),
+            (
+                "https://o.example/a/i.json",
+                "https://o.example/a/../b",
+                "https://o.example/b",
+            ),
+        ] {
+            assert_eq!(
+                resolve_url(base, card).as_deref(),
+                Ok(resolved),
+                "{card} against {base}"
+            );
+        }
+        assert!(resolve_url("https://o.example?index=1", "../asset.bin").is_err());
+        assert!(resolve_url("https://o.example/a/i.json", "mailto:x@o.example").is_err());
+    }
+
+    /// A colon or `://` after the first `/`, `?` or `#` names no scheme
+    /// (RFC 3986 §3.1 and §4.2; `new URL` agrees): the reference is relative.
+    #[test]
+    fn a_colon_past_the_first_segment_is_not_a_scheme() {
+        let base = "https://o.example/a/exact.json";
+        for (card, resolved) in [
+            (
+                "./app.plan?mirror=https://o.example/b",
+                "https://o.example/a/app.plan?mirror=https://o.example/b",
+            ),
+            ("app.plan?t=12:00", "https://o.example/a/app.plan?t=12:00"),
+            ("./a:b.bin", "https://o.example/a/a:b.bin"),
+            ("blobs/x#y:z", "https://o.example/a/blobs/x"),
+        ] {
+            assert_eq!(
+                resolve_url(base, card).as_deref(),
+                Ok(resolved),
+                "{card} against {base}"
+            );
+        }
+        assert!(resolve_url("https://o.example/i.json", "https://o.example/../x").is_err());
+        for card in [
+            " https://elsewhere.example/x",
+            "ht\ttps://elsewhere.example/x",
+            "\n//elsewhere.example/x",
+        ] {
+            assert!(resolve_url(base, card).is_err(), "{card:?}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod entry_tests {
-    use super::Envelope;
-    use serde_json::json;
+    use super::{sha256_hex, Envelope};
+    use serde_json::{json, Value};
+
+    /// An envelope naming `index` (as JSON) by digest, and the index's bytes.
+    fn named(index: &Value) -> (Value, Vec<u8>) {
+        let raw = index.to_string().into_bytes();
+        let count = index["assets"].as_array().map_or(0, Vec::len);
+        let envelope = json!({"exact":1,"app":{"id":"test.app"},
+            "plan":{"url":"./app.plan","sha256":"b".repeat(64),"bytes":256},
+            "stream":{"channel":"prod","compatibilityId":"c".repeat(32),"seq":1},
+            "assets":{"url":"./assets.json","sha256":sha256_hex(&raw),"bytes":raw.len(),"count":count}});
+        (envelope, raw)
+    }
+
+    fn read(index: &Value) -> Result<Envelope, String> {
+        let (envelope, raw) = named(index);
+        let mut envelope = Envelope::parse(envelope.to_string().as_bytes())?;
+        envelope.read_index(&raw)?;
+        Ok(envelope)
+    }
 
     #[test]
     fn snapshot_index_requires_the_same_authenticated_asset_card() {
         let card = json!({"name":"plans/trains.plan","url":"./plans/trains.plan","sha256":"a".repeat(64),"bytes":128});
-        let base = json!({"exact":1,"app":{"id":"test.app"},
-            "plan":{"url":"./app.plan","sha256":"b".repeat(64),"bytes":256},
-            "stream":{"channel":"prod","compatibilityId":"c".repeat(32),"seq":1},
-            "assets":[card.clone()],"plans":{"trains":card}});
-        let parse = |v: &serde_json::Value| Envelope::parse(v.to_string().as_bytes());
-        let envelope = parse(&base).unwrap();
-        assert_eq!(envelope.plans["trains"], envelope.assets[0]);
+        let base = json!({"assets":[card.clone()],"plans":{"trains":card}});
+        let envelope = read(&base).unwrap();
+        assert_eq!(envelope.plans["trains"], envelope.assets().unwrap()[0]);
         for (key, value) in [
             ("sha256", json!("d".repeat(64))),
             ("bytes", json!(129)),
@@ -834,19 +1284,71 @@ mod entry_tests {
         ] {
             let mut bad = base.clone();
             bad["plans"]["trains"][key] = value;
-            assert!(parse(&bad)
-                .unwrap_err()
-                .contains("authenticated asset card"));
+            assert!(read(&bad).unwrap_err().contains("authenticated asset card"));
         }
-        let mut absent = base.clone();
-        absent["assets"] = json!([]);
-        assert!(parse(&absent).is_err());
         let mut bad = base.clone();
         bad["plans"] = json!({"../trains":base["plans"]["trains"].clone()});
-        assert!(parse(&bad).is_err());
+        assert!(read(&bad).is_err());
         let mut ordinary = base;
         ordinary.as_object_mut().unwrap().remove("plans");
-        ordinary["assets"] = json!([]);
-        assert!(parse(&ordinary).unwrap().plans.is_empty());
+        assert!(read(&ordinary).unwrap().plans.is_empty());
+    }
+
+    #[test]
+    fn the_roster_is_the_named_index_or_none() {
+        let asset = |n: usize| json!({"name":format!("assets/t{n}.png"),"url":format!("./assets/t{n}.png"),"sha256":"a".repeat(64),"bytes":n});
+        let index = json!({"assets":(0..600).map(asset).collect::<Vec<_>>()});
+        let (head, raw) = named(&index);
+        let text = head.to_string();
+        assert!(
+            text.len() < 1024,
+            "the envelope does not grow with the assets"
+        );
+        let mut envelope = Envelope::parse(text.as_bytes()).unwrap();
+        assert!(envelope.assets().unwrap_err().contains("has not been read"));
+        let mut other = raw.clone();
+        other[10] ^= 1;
+        assert!(envelope.read_index(&other).unwrap_err().contains("hashes"));
+        assert!(envelope
+            .read_index(&raw[1..])
+            .unwrap_err()
+            .contains("bytes"));
+        envelope.read_index(&raw).unwrap();
+        assert_eq!(envelope.assets().unwrap().len(), 600);
+        assert_eq!(
+            envelope
+                .asset_base("https://o.example/.exact/prod/c/exact.json")
+                .unwrap(),
+            "https://o.example/.exact/prod/c/assets.json"
+        );
+
+        // A count the index does not hold, and an index over its bound.
+        let mut miscounted = head.clone();
+        miscounted["assets"]["count"] = json!(599);
+        let mut envelope = Envelope::parse(miscounted.to_string().as_bytes()).unwrap();
+        assert!(envelope
+            .read_index(&raw)
+            .unwrap_err()
+            .contains("declared 599"));
+        let mut huge = head.clone();
+        huge["assets"]["bytes"] = json!(crate::MAX_ASSET_INDEX_BYTES + 1);
+        let refused = Envelope::parse(huge.to_string().as_bytes()).unwrap_err();
+        assert!(
+            refused.contains("for 600 assets") && refused.contains("the most is 4194304"),
+            "{refused}"
+        );
+        // The old form, a list of cards in the envelope, is refused.
+        let mut listed = head;
+        listed["assets"] = index["assets"].clone();
+        assert!(Envelope::parse(listed.to_string().as_bytes()).is_err());
+        // No assets: no index, and an empty roster.
+        let none = json!({"exact":1,"app":{"id":"test.app"},
+            "plan":{"url":"./app.plan","sha256":"b".repeat(64),"bytes":256},
+            "stream":{"channel":"prod","compatibilityId":"c".repeat(32),"seq":1}});
+        assert!(Envelope::parse(none.to_string().as_bytes())
+            .unwrap()
+            .assets()
+            .unwrap()
+            .is_empty());
     }
 }

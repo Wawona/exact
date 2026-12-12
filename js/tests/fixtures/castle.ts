@@ -101,7 +101,6 @@ async function refusedLater(): Promise<Session> {
 async function refusedWhy(offline: string): Promise<Session> {
   await fetch("https://api.castle.xyz/ping");
   const code = offline ? "E_OFFLINE" : "SLOT_FULL", error = Object.assign(new Error(`${code}: no`), { code, reason: code });
-  // `name` is defined, not assigned: Error.prototype's is read-only here (frozen intrinsics).
   throw offline ? Object.defineProperties(error, { name: { value: "FetchError" }, kind: { value: "Network" } }) : error;
 }
 
@@ -132,13 +131,14 @@ async function saveQuietly(id: string): Promise<Session> {
   return { ok: true, username: id, error: "saved" };
 }
 
-// One controller for every fetch (review r4a 7): a browser realm's fetch
-// watches its signal with a listener it removes when the fetch settles;
-// Hermes's watches through Ibex's own abort hooks and adds none.
+// A reused controller must not retain listeners after a fetch. Browser realms
+// listen on dependent signals; Hermes uses hooks and freezes the intrinsic,
+// so count only listeners on the supplied signal there.
 const reusedController = new AbortController();
 const listening = { added: 0, removed: 0 };
 {
-  const signal = reusedController.signal as any, add = signal.addEventListener, remove = signal.removeEventListener;
+  const signal = (Object.isFrozen(AbortSignal.prototype) ? reusedController.signal : AbortSignal.prototype) as any;
+  const add = signal.addEventListener, remove = signal.removeEventListener;
   signal.addEventListener = function (...args: unknown[]) { listening.added++; return add.apply(this, args); };
   signal.removeEventListener = function (...args: unknown[]) { listening.removed++; return remove.apply(this, args); };
 }
@@ -211,6 +211,8 @@ function answer(source: string, args: unknown[], store: Store): unknown {
     case "remember": return remember(store);
     case "login": return login(text(args, 0), text(args, 1), store);
     case "profile": return profile(store);
+    case "readResponse": return readResponse(text(args, 0));
+    case "readResponseBody": return readResponseBody(text(args, 0));
     case "logout": return logout(store);
     case "stuck": return stuck();
     case "refused": return refused();
@@ -297,9 +299,59 @@ function answer(source: string, args: unknown[], store: Store): unknown {
     // the middle of a buffer, the buffer itself, and a DataView, each once.
     case "upload": {
       const all = new Uint8Array([9, 0, 255, 128, 10, 13, 0, 9]);
-      const body = args[0] === "buffer" ? all.buffer : args[0] === "dataview" ? new DataView(all.buffer, 1, 6) : all.subarray(1, 7);
+      const bodies = {
+        buffer: all.buffer, view: all.subarray(1, 7), dataview: new DataView(all.buffer, 1, 6),
+        wide: new Uint16Array(all.buffer, 2, 2), one: all.subarray(1, 2), two: all.subarray(1, 3),
+        emptyBuffer: new ArrayBuffer(0), emptyView: all.subarray(3, 3), emptyDataView: new DataView(all.buffer, 3, 0),
+      };
+      const body = bodies[text(args, 0) as keyof typeof bodies];
       const sent = fetch("https://api.castle.xyz/blob", { method: "POST", headers: { "content-type": "image/png" }, body });
       all[1] = 7; // a write after the call changes nothing sent
+      return sent.then(r => r.text());
+    }
+    case "largeUpload": {
+      const offset = args[0] === "buffer" ? 0 : 1;
+      const all = new Uint8Array(2_000_000 + offset * 2).fill(0xa5);
+      const bytes = all.subarray(offset, offset + 2_000_000);
+      for (let i = 0; i < 256; i++) bytes[i] = i;
+      const body = args[0] === "buffer" ? all.buffer : args[0] === "dataview" ? new DataView(all.buffer, offset, bytes.length) : bytes;
+      const sent = fetch("https://api.castle.xyz/blob", {
+        method: "POST", body,
+        get cache() { all.fill(0); return "default"; },
+      });
+      all.fill(7);
+      return sent.then(r => r.text());
+    }
+    case "parallelUpload": {
+      const all = new Uint8Array([9, 0, 255, 9]);
+      const send = (body: BodyInit) => fetch("https://api.castle.xyz/blob", { method: "POST", body }).then(r => r.text());
+      const first = send(all.subarray(1, 3));
+      all[1] = 128;
+      const second = send(new DataView(all.buffer, 1, 2));
+      const empty = send(new ArrayBuffer(0));
+      all.fill(0);
+      return Promise.all([first, second, empty]).then(replies => replies.join("/"));
+    }
+    case "typedUpload": {
+      const forms = new URLSearchParams({ code: "a b" });
+      Object.defineProperty(forms, "toString", { value: () => "wrong" });
+      const bodies: Record<string, BodyInit | null | undefined> = {
+        string: "hello", empty: "",
+        form: new URLSearchParams({ grant_type: "authorization_code", code: "a b" }),
+        emptyForm: new URLSearchParams(), formOwnString: forms,
+        view: new Uint8Array([0, 255]), buffer: new Uint8Array([0, 255]).buffer,
+        dataview: new DataView(new Uint8Array([0, 255]).buffer),
+        emptyBytes: new Uint8Array(0), null: null, undefined: undefined,
+      };
+      const headers = args[2] === "record" ? { "CoNtEnT-TyPe": "application/custom" }
+        : args[2] === "pairs" ? [["CONTENT-TYPE", "application/custom"]] as [string, string][]
+        : args[2] === "other" ? new Headers({ "X-Test": "kept" })
+        : args[2] === "headers" ? new Headers({ "Content-Type": "" }) : undefined;
+      const before = JSON.stringify(Array.from(new Headers(headers)));
+      const sent = fetch("https://api.castle.xyz/token", {
+        method: text(args, 1), headers, body: bodies[text(args, 0)],
+      });
+      if (JSON.stringify(Array.from(new Headers(headers))) !== before) throw new Error("fetch changed init.headers");
       return sent.then(r => r.text());
     }
     // Fetch's refusals of a body, before any request: any body on a GET or
@@ -339,6 +391,27 @@ function answer(source: string, args: unknown[], store: Store): unknown {
     case "held": return fetch("https://api.castle.xyz/changes", (args[0] === "stream" || args[0] === "yes-stream"
       ? { exactHeld: args[0] === "stream" ? true : "yes", exactStream: (event: unknown) => event }
       : { exactHeld: args[0] === "true" ? true : args[0] === "false" ? false : args[0] }) as RequestInit).then(r => r.text(), (e: Error) => `refused: ${e.message}`);
+    case "prefetched": return fetch("https://api.castle.xyz/feed", {
+      ...(args[0] === "stream" ? { exactStream: (event: unknown) => event } : {}),
+      ...(args[0] === "file" ? { exactBodyTo: "app:/data/reply" } : {}),
+      ...(args[0] === "independent" ? { exactIndependentHttp: { maxResponseBytes: 1024 } } : {}),
+      get exactPrefetch() {
+        if (args[0] === "throws") throw new Error("prefetch getter");
+        return args[0] === "absent" ? undefined : args[0] === "false" ? false : args[0] === "number" ? 7 : args[0] === "null" ? null : true;
+      },
+    } as RequestInit).then(r => r.text(), (e: Error) => `${e instanceof TypeError ? "TypeError" : "Error"}: ${e.message}`);
+    case "preloaded": return fetch("https://api.castle.xyz/feed", args[0] === "absent" ? {} : {
+      get exactPreload() {
+        if (args[0] === "throws") throw new Error("preload getter");
+        return args[0] === "number" ? 7 : args[0] === "null" ? null : args[0];
+      },
+    } as RequestInit).then(r => r.text(), (e: Error) => `${e instanceof TypeError ? "TypeError" : "Error"}: ${e.message}`);
+    case "cached": return fetch("https://api.castle.xyz/cache", args[0] === "absent" ? {} : {
+      get cache() {
+        if (args[0] === "throws") throw new Error("cache getter");
+        return args[0] === "number" ? 7 : args[0] === "null" ? null : args[0];
+      },
+    } as RequestInit).then(r => r.text(), (e: Error) => `${e instanceof TypeError ? "TypeError" : "Error"}: ${e.message}`);
     case "redirected": return fetch("https://api.castle.xyz/moved", {
       ...(args[0] === "" ? {} : { redirect: args[0] }),
     }).then(r => r.status + " " + (r.headers.get("location") ?? ""));
@@ -355,6 +428,95 @@ function answer(source: string, args: unknown[], store: Store): unknown {
     }
     default: throw new DataError("UnknownSource", source);
   }
+}
+
+async function readResponse(method: string): Promise<string> {
+  const reply = await fetch(API, { method });
+  const json = reply.clone().json().then((value) => ({ value }), (error: Error) => ({ error: error.name }));
+  const buffer = await reply.clone().arrayBuffer();
+  const bytes = await (reply.clone() as Response & { bytes(): Promise<Uint8Array> }).bytes();
+  const blob = await reply.clone().blob();
+  return JSON.stringify({
+    status: reply.status,
+    text: await reply.text(),
+    json: await json,
+    buffer: [...new Uint8Array(buffer)],
+    bytes: [...bytes],
+    blob: [...new Uint8Array(await blob.arrayBuffer())],
+    type: blob.type,
+    used: reply.bodyUsed,
+    again: await reply.text().then((value) => ({ value }), (error: Error) => ({ error: error.name })),
+  });
+}
+
+async function readResponseBody(method: string): Promise<string> {
+  const reply = await fetch(API, { method });
+  const body = reply.body;
+  if (body === null) {
+    return JSON.stringify({
+      status: reply.status,
+      isNull: true,
+      used: reply.bodyUsed,
+    });
+  }
+  const same = body === reply.body;
+  const hasReader = typeof body === "object" && "getReader" in body;
+  const usedBefore = reply.bodyUsed;
+  // Clone AFTER touching .body (tees the original stream and replaces reply.body with branch 0, per WHATWG Fetch).
+  const cloned = reply.clone();
+  const afterTextSource = reply.clone();
+  const reader = reply.body!.getReader();
+  const lockedTextErr = await reply.text().then(() => "ok", (e: Error) => e.name);
+  let lockedCloneErr = "ok";
+  try { reply.clone(); } catch (e) { lockedCloneErr = (e as Error).name; }
+  const chunks: number[] = [];
+  let chunkCount = 0;
+  for (;;) {
+    const step = await reader.read();
+    if (step.done) break;
+    chunkCount += 1;
+    chunks.push(...step.value);
+  }
+  const usedAfter = reply.bodyUsed;
+  const cloneText = await cloned.text();
+  // Reading .body AFTER .text() returns a closed, locked, disturbed stream (matching WHATWG Fetch).
+  const preText = await afterTextSource.text();
+  const dead = afterTextSource.body;
+  const deadSame = dead === afterTextSource.body;
+  const deadLocked = dead !== null && dead.locked;
+  // Also test buffered Response consumed via .text() BEFORE .body is ever touched.
+  const bufferedUsed = new Response(preText);
+  await bufferedUsed.text();
+  const bufferedDead = bufferedUsed.body;
+  const bufferedDeadOk =
+    bufferedDead !== null &&
+    bufferedDead === bufferedUsed.body &&
+    bufferedDead.locked &&
+    bufferedUsed.bodyUsed;
+  // new Response(stream).body returns the original stream; new Response(null).body is null.
+  const custom = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.close(); } });
+  const customSame = new Response(custom).body === custom;
+  const nullBody = new Response(null).body === null;
+  return JSON.stringify({
+    status: reply.status,
+    isNull: false,
+    same,
+    hasReader,
+    usedBefore,
+    lockedTextErr,
+    lockedCloneErr,
+    chunks,
+    chunkCount,
+    usedAfter,
+    cloneText,
+    preText,
+    deadSame,
+    deadLocked,
+    deadUsed: afterTextSource.bodyUsed,
+    bufferedDeadOk,
+    customSame,
+    nullBody,
+  });
 }
 
 (globalThis as any).exact = {

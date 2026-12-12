@@ -47,6 +47,9 @@ char *dup_utf8(NSString *value) {
 @implementation Ibex2SendGate
 @end
 
+typedef void (*Ibex2DrainCallback)(void *ctx, size_t bytes, size_t messages);
+typedef void (*Ibex2DrainDrop)(void *ctx);
+
 @interface Ibex2Socket : NSObject <NSURLSessionWebSocketDelegate>
 @property(nonatomic, strong) NSCondition *condition;
 @property(nonatomic, strong) NSURLSession *session;
@@ -55,12 +58,16 @@ char *dup_utf8(NSString *value) {
 @property(nonatomic, assign) BOOL ended;
 @property(nonatomic, assign) BOOL cancelled;
 @property(nonatomic, assign) BOOL closing;
+@property(nonatomic, assign) BOOL closeCompleted;
 @property(nonatomic, strong) NSString *failure;
 @property(nonatomic, strong) NSString *protocol;
 @property(nonatomic, assign) NSUInteger pendingBytes;
 @property(nonatomic, assign) NSUInteger pendingMessages;
 @property(nonatomic, assign) NSInteger requestedCloseCode;
 @property(nonatomic, strong) NSData *requestedCloseReason;
+@property(nonatomic, assign) Ibex2DrainCallback drainCallback;
+@property(nonatomic, assign) void *drainContext;
+@property(nonatomic, assign) Ibex2DrainDrop drainDrop;
 // A test-only pinned anchor supplied by the Rust unit-test transport. The
 // production entry point always leaves this nil and uses normal system trust.
 @property(nonatomic, strong) NSData *testCertificate;
@@ -75,6 +82,12 @@ char *dup_utf8(NSString *value) {
 @end
 
 @implementation Ibex2Socket
+- (void)dealloc {
+  if (_drainDrop != nullptr && _drainContext != nullptr) {
+    _drainDrop(_drainContext);
+    _drainContext = nullptr;
+  }
+}
 - (void)URLSession:(NSURLSession *)session
           webSocketTask:(NSURLSessionWebSocketTask *)task
     didOpenWithProtocol:(NSString *)protocol {
@@ -90,6 +103,7 @@ char *dup_utf8(NSString *value) {
               reason:(NSData *)reason {
   [self.condition lock];
   self.ended = YES;
+  self.closeCompleted = YES;
   [self.condition broadcast];
   [self.condition unlock];
 }
@@ -373,6 +387,10 @@ int send_message(Ibex2Socket *socket, NSURLSessionWebSocketMessage *message,
     Ibex2Socket *strong = weak;
     if (strong == nil) return;
     await_test_completion(testGate);
+    Ibex2DrainCallback drainCb = nullptr;
+    void *drainCtx = nullptr;
+    size_t drainBytes = 0;
+    size_t drainMessages = 0;
     [strong.condition lock];
     if (error == nil) {
       strong.pendingBytes = strong.pendingBytes >= length
@@ -381,12 +399,17 @@ int send_message(Ibex2Socket *socket, NSURLSessionWebSocketMessage *message,
       strong.pendingMessages = strong.pendingMessages > 0
                                    ? strong.pendingMessages - 1
                                    : 0;
+      drainCb = strong.drainCallback;
+      drainCtx = strong.drainContext;
+      drainBytes = (size_t)strong.pendingBytes;
+      drainMessages = (size_t)strong.pendingMessages;
     } else {
       strong.error = error;
       strong.ended = YES;
     }
     [strong.condition broadcast];
     [strong.condition unlock];
+    if (drainCb != nullptr) drainCb(drainCtx, drainBytes, drainMessages);
   }];
   [socket.condition unlock];
   return 0;
@@ -436,6 +459,17 @@ void ibex2_darwin_ws_close(void *handle, int code,
   [socket.task cancelWithCloseCode:platformCode
                             reason:data];
   [socket.condition unlock];
+}
+
+// The delegate confirms the handshake, rather than mere submission to NSURLSession.
+int ibex2_darwin_ws_wait_close(void *handle, double timeout_seconds) {
+  Ibex2Socket *socket = (__bridge Ibex2Socket *)handle;
+  NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:timeout_seconds];
+  [socket.condition lock];
+  while (!socket.ended && !socket.cancelled && [socket.condition waitUntilDate:limit]) {}
+  BOOL completed = socket.closeCompleted;
+  [socket.condition unlock];
+  return completed ? 1 : 0;
 }
 
 void ibex2_darwin_ws_test_pause_next_send(void *handle) {
@@ -535,6 +569,19 @@ size_t ibex2_darwin_ws_buffered_messages(void *handle) {
   NSUInteger messages = socket.pendingMessages;
   [socket.condition unlock];
   return (size_t)messages;
+}
+
+void ibex2_darwin_ws_set_drain_callback(void *handle, Ibex2DrainCallback cb,
+                                        void *ctx, Ibex2DrainDrop drop_ctx) {
+  Ibex2Socket *socket = (__bridge Ibex2Socket *)handle;
+  [socket.condition lock];
+  Ibex2DrainDrop oldDrop = socket.drainDrop;
+  void *oldCtx = socket.drainContext;
+  socket.drainCallback = cb;
+  socket.drainContext = ctx;
+  socket.drainDrop = drop_ctx;
+  [socket.condition unlock];
+  if (oldDrop != nullptr && oldCtx != nullptr) oldDrop(oldCtx);
 }
 
 // Close the socket (idempotent); a blocked open or read returns aborted.

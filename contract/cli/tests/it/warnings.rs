@@ -2,6 +2,8 @@
 //! the author meant. They fail nothing; each names its repair; and what the
 //! compiler cannot see through is given the benefit of the doubt.
 
+use crate::scratch::Scratch;
+
 /// The ids and lines of the warnings `src` earns, after checking that it
 /// still compiles: a warning never fails a build.
 pub(crate) fn warned(src: &str) -> Vec<(String, u32)> {
@@ -23,46 +25,55 @@ pub(crate) fn warned(src: &str) -> Vec<(String, u32)> {
 fn route(header: &str) -> String {
     let header: String = header.lines().map(|l| format!("          {l}\n")).collect();
     format!(
-        "routes nav\n  home \"/\"\ncomponent App\n  state q = \"\"\n  action go\n    q = \"x\"\n  view\n    main navigationKey=`${{top(nav).id}}` navigationBack=\"back\" width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${{e.id}}` position=\"absolute\" inset=0\n          header display=\"flex\"\n{header}          scroll flex=1\n            text \"body\"\n"
+        "routes nav\n  home \"/\"\ncomponent App\n  state q = \"\"\n  action go\n    q = \"x\"\n  view\n    main navigationKey=`${{top(nav).id}}` width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${{e.id}}` position=\"absolute\" inset=0\n          header display=\"flex\"\n{header}          scroll flex=1\n            text \"body\"\n"
     )
 }
 
 const UNPLACED: &str = "lower-header-unplaced";
 
+/// LLP 1141.004 D5. iOS hides what the heading's box holds beyond the title,
+/// a second search field or tablist, and a button that presses nothing.
+/// The warning names the hidden element and how to show it.
 #[test]
-fn a_header_node_the_ios_bar_drops_is_named_with_its_repair() {
-    // household-list's count beside its subtitle, recipe-finder's icon:
-    // shown on the web, hidden with the header under UIKit's bar.
+fn a_header_node_the_ios_bar_still_hides_is_named_with_its_repair() {
+    // A count beside the heading inside its box: the title takes the first
+    // text after the heading, and hides the rest of the box.
     let src = route(
-        "  text \"List\" role=\"heading\" aria-level=1\n  text \"3 left\"\n  text \"synced\"\n  image \"symbol:heart\"\n  button press=go testId=\"add\"\n    text \"Add\"",
+        "  row\n    text \"List\" role=\"heading\" aria-level=1\n    text \"3 left\"\n    text \"synced\"\n  button press=go testId=\"add\"\n    text \"Add\"",
     );
-    assert_eq!(
-        warned(&src),
-        [(UNPLACED.to_string(), 14), (UNPLACED.to_string(), 15)]
-    );
+    assert_eq!(warned(&src), [(UNPLACED.to_string(), 15)]);
     let (_, warnings) = contract::compile_warned(&src);
+    let says = &warnings[0].message;
     assert!(
-        warnings[0]
-            .message
-            .contains("this text, after the subtitle,")
-            && warnings[1].message.contains("this `image`")
-            && warnings[0]
-                .message
-                .contains("Move it below the `header`, into the route's content"),
-        "{warnings:?}"
+        says.contains("this text, after the subtitle,")
+            && says.contains("Move it below the `header` into the route's content"),
+        "{says}"
     );
-    // Before the heading, a text has no place either; a second search
-    // field or tablist neither.
+    // Nor does a button that presses nothing, in a box or not.
     assert_eq!(
         warned(&route(
-            "  text \"Hi\"\n  text \"List\" role=\"heading\" aria-level=1\n  input type=\"search\" value=q\n  input type=\"search\" value=q"
+            "  text \"List\" role=\"heading\" aria-level=1\n  row\n    button aria-label=\"Idle\"\n      text \"Idle\""
         )),
-        [(UNPLACED.to_string(), 12), (UNPLACED.to_string(), 15)]
+        [(UNPLACED.to_string(), 14)]
     );
-    // A box of things the bar does not place is named once, as a box.
+    // Nor does a link with an empty `href`, which follows nothing.
     assert_eq!(
         warned(&route(
-            "  text \"List\" role=\"heading\" aria-level=1\n  text \"sub\"\n  row\n    text \"a\"\n    text \"b\""
+            "  text \"List\" role=\"heading\" aria-level=1\n  link href=\"\" aria-label=\"Nowhere\"\n    text \"Nowhere\""
+        )),
+        [(UNPLACED.to_string(), 13)]
+    );
+    // Nor does a spinner in the heading's box, read through a link that follows nothing.
+    assert_eq!(
+        warned(&route(
+            "  column\n    link href=\"\"\n      text \"List\" role=\"heading\" aria-level=1\n    progress"
+        )),
+        [(UNPLACED.to_string(), 15)]
+    );
+    // A second search field has no place either.
+    assert_eq!(
+        warned(&route(
+            "  text \"List\" role=\"heading\" aria-level=1\n  input type=\"search\" value=q\n  input type=\"search\" value=q"
         )),
         [(UNPLACED.to_string(), 14)]
     );
@@ -78,15 +89,28 @@ fn what_the_bar_places_or_the_compiler_cannot_see_is_not_warned() {
         "  row\n    box background-color=\"-exact-system-blue\"\n      text \"AL\"\n    text \"Ada\" role=\"heading\" aria-level=1\n    row\n      image \"symbol:sf/bell.slash\"\n      text \"Muted\"",
         // A pressable group around the heading is the title, tapped.
         "  button press=go\n    text \"Ada\" role=\"heading\" aria-level=1\n    text \"online\"",
+        // A link that follows nothing around the heading is walked for it;
+        // a button with an `href` follows it, an item.
+        "  link href=\"\"\n    text \"List\" role=\"heading\" aria-level=1",
+        "  text \"List\" role=\"heading\" aria-level=1\n  button href=\"/history\" aria-label=\"History\"\n    text \"History\"",
+        // A button that follows an `href` around the heading is walked for
+        // it; the spinner beside it is an item.
+        "  button href=\"/history\"\n    text \"List\" role=\"heading\" aria-level=1\n  progress",
         // Readouts (LLP 1075.003 §9.15): a status of a dot and a text after
         // the buttons, a status text before the heading.
         "  text \"Saved\" role=\"status\"\n  text \"Log\" role=\"heading\"\n  button press=go\n    text \"Add\"\n  row role=\"status\" gap=6\n    view width=7 height=7 border-radius=3.5 background-color=\"-exact-system-blue\"\n    text \"Clock\" font-family=\"Menlo\" font-size=12",
+        // Elements outside the heading's box are items of their own (LLP
+        // 1141.004 D1): a text before the heading, a count after the
+        // subtitle, a picture, a row of a spinner and its words.
+        "  text \"Hi\"\n  text \"List\" role=\"heading\" aria-level=1\n  text \"3 left\"\n  text \"synced\"\n  image \"symbol:heart\"\n  row gap=6\n    progress\n    text \"Updating\"\n  button press=go testId=\"add\"\n    text \"Add\"\n  row\n    view flex=1",
         // `if`, `for` and a computed role are given the benefit.
         "  text \"List\" role=\"heading\" aria-level=1\n  text \"sub\"\n  if q != \"\"\n    text q\n  for x in [\"a\"] key=x\n    text x\n  text \"c\" role=(q == \"\" ? \"note\" : \"status\")",
         // Shown on no host, or over the page when opened.
         "  text \"List\" role=\"heading\" aria-level=1\n  text \"sub\"\n  text \"hidden\" display=\"none\"\n  button popovertarget=\"m\"\n    text \"More\"\n  column id=\"m\" popover=\"auto\" role=\"menu\"\n    text \"Sort\"\n    button press=go popovertarget=\"m\" popovertargetaction=\"hide\" role=\"menuitem\"\n      text \"Go\"",
         // A heading under an `if` may be the one: the benefit.
         "  if q != \"\"\n    text q role=\"heading\"\n  text \"sub\"",
+        // A button that shows its alert with `commandfor` alone (#387).
+        "  text \"History\" role=\"heading\" aria-level=2\n  button commandfor=\"clear\" command=\"show-modal\" aria-label=\"Clear History\"\n    image \"symbol:delete\"\n  dialog id=\"clear\" role=\"alertdialog\" aria-label=\"Clear History?\"\n    button press=go commandfor=\"clear\" command=\"close\"\n      text \"Clear\"\n    button commandfor=\"clear\" command=\"close\"\n      text \"Cancel\"",
     ] {
         assert_eq!(warned(&route(header)), [], "{header}");
     }
@@ -139,6 +163,15 @@ fn a_header_with_no_heading_or_two_is_named_as_no_bar() {
         assert_ne!(drawn, none);
         assert_eq!(warned(&drawn), [], "{attr}");
     }
+    // A button that opens a dialog around the only heading is an item: no heading.
+    let opens = route(
+        "  button commandfor=\"about\" command=\"show-modal\"\n    text \"List\" role=\"heading\" aria-level=1\n  progress\n  dialog id=\"about\"\n    text \"About\"",
+    );
+    assert_eq!(
+        warned(&opens).first().map(|w| w.0.as_str()),
+        Some(NO_BAR),
+        "{opens}"
+    );
     let two = route("  text \"A\" role=\"heading\" aria-level=1\n  text \"B\" role=\"heading\" aria-level=2\n  image \"symbol:heart\"");
     assert_eq!(warned(&two), [(NO_BAR.to_string(), 11)]);
     let (_, warnings) = contract::compile_warned(&two);
@@ -151,22 +184,37 @@ fn a_header_with_no_heading_or_two_is_named_as_no_bar() {
     // header is the route's first child while its branch is taken.
     let branched = route("  text \"List\" role=\"heading\" aria-level=1").replace(
         "          header display=\"flex\"\n            text \"List\" role=\"heading\" aria-level=1\n",
-        "          if q == \"\"\n            header\n              text \"Sheet\"\n          else\n            header\n              text \"List\" role=\"heading\" aria-level=1\n              image \"symbol:heart\"\n",
+        "          if q == \"\"\n            header\n              text \"Sheet\"\n          else\n            header\n              text \"List\" role=\"heading\" aria-level=1\n              button aria-label=\"Idle\"\n                text \"Idle\"\n",
     );
     assert_eq!(
         warned(&branched),
         [(NO_BAR.to_string(), 12), (UNPLACED.to_string(), 17)],
         "{branched}"
     );
+    // A route that opens with `match` is read as one that opens with `if`.
+    let matched = route("  text \"List\" role=\"heading\" aria-level=1")
+        .replace(
+            "  state q = \"\"\n",
+            "  state q = \"\"\n  state picked: option<string> = none\n",
+        )
+        .replace(
+            "          header display=\"flex\"\n            text \"List\" role=\"heading\" aria-level=1\n",
+            "          match picked\n            case some(p)\n              header\n                text \"Sheet\"\n            case none\n              header\n                text \"List\" role=\"heading\" aria-level=1\n                button aria-label=\"Idle\"\n                  text \"Idle\"\n",
+        );
+    assert_eq!(
+        warned(&matched),
+        [(NO_BAR.to_string(), 14), (UNPLACED.to_string(), 19)],
+        "{matched}"
+    );
 }
 
 /// A stack whose root names its Back control `back` (or `root` says
 /// otherwise), with a route pushed over Home: `route` is the pushed route's
-/// attributes and `body` its children, their lines at 16 on.
+/// attributes and `body` its children, their lines at 16 on, before its title.
 fn pushed(root: &str, route: &str, body: &str) -> String {
     let body: String = body.lines().map(|l| format!("            {l}\n")).collect();
     format!(
-        "routes nav\n  home \"/\"\n    detail \"/detail\"\ncomponent App\n  action back\n    nav = back(nav)\n  view\n    main navigationKey=`${{top(nav).id}}` {root}\n      for e in stack(nav) key=e.id\n        if e.name == \"home\"\n          column navigationKey=`${{e.id}}`\n            header\n              text \"Home\" role=\"heading\" aria-level=1\n        if e.name == \"detail\"\n          column navigationKey=`${{e.id}}` {route}\n{body}"
+        "routes nav\n  home \"/\"\n    detail \"/detail\"\ncomponent App\n  action back\n    nav = back(nav)\n  view\n    main navigationKey=`${{top(nav).id}}` {root}\n      for e in stack(nav) key=e.id\n        if e.name == \"home\"\n          column navigationKey=`${{e.id}}`\n            header\n              text \"Home\" role=\"heading\" aria-level=1\n        if e.name == \"detail\"\n          column navigationKey=`${{e.id}}` {route}\n{body}            head title=\"Detail\"\n"
     )
 }
 
@@ -277,23 +325,22 @@ fn a_back_control_the_bar_stands_for_or_a_route_with_no_bar_is_not_warned() {
         let src = pushed(NAMED, route, BACK);
         assert_eq!(warned(&src), [(BACK_TWICE.to_string(), 16)], "{src}");
     }
-    // In a first `header` that is no bar, the header's own warning names
-    // the bar that holds the system Back above it; the control is not
-    // named a second time.
-    let no_bar = pushed(
+    // A first `header` of the Back control alone is the bar with no title,
+    // UIKit's Back standing for it (issue #364): nothing to warn of.
+    let alone = pushed(
         NAMED,
         "",
         &format!("header\n  {}", BACK.replace('\n', "\n  ")),
     );
-    assert_eq!(warned(&no_bar), [(NO_BAR.to_string(), 16)], "{no_bar}");
+    assert_eq!(warned(&alone), [], "{alone}");
 }
 
 /// A root tab bar: tabs that name their panels, as polls and chat-rooms
 /// wrote with one tab.
-fn tabs(tabs: &str) -> String {
+pub(crate) fn tabs(tabs: &str) -> String {
     let tabs: String = tabs.lines().map(|l| format!("      {l}\n")).collect();
     format!(
-        "routes nav\n  tab home \"/\"\n  tab more \"/more\"\ncomponent App\n  view\n    main navigationKey=`${{top(nav).id}}` navigationBack=\"back\"\n      for t in nav.tabs key=t.name\n        column role=\"tabpanel\" id=`panel-${{t.name}}`\n          for e in t.stack key=e.id\n            column navigationKey=`${{e.id}}`\n              text e.name\n      row role=\"tablist\"\n{tabs}"
+        "routes nav\n  tab home \"/\"\n  tab more \"/more\"\ncomponent App\n  view\n    main navigationKey=`${{top(nav).id}}`\n      for t in nav.tabs key=t.name\n        column role=\"tabpanel\" id=`panel-${{t.name}}`\n          for e in t.stack key=e.id\n            column navigationKey=`${{e.id}}`\n              text e.name\n      row role=\"tablist\"\n{tabs}"
     )
 }
 
@@ -315,106 +362,10 @@ fn a_tab_bar_of_one_tab_is_named_and_two_are_not() {
     // named) is a segmented control, which one segment does not break.
     let made = tabs("  for t in nav.tabs key=t.name\n    button role=\"tab\" aria-controls=`panel-${t.name}` aria-selected=true\n      text t.name");
     assert_eq!(warned(&made), []);
-    let segments = tabs("  button role=\"tab\" aria-selected=true\n    text \"Home\"");
+    let segments = route(
+        "  text \"Home\" role=\"heading\"\n  row role=\"tablist\"\n    button role=\"tab\" aria-selected=true\n      text \"Home\"",
+    );
     assert_eq!(warned(&segments), []);
-}
-
-/// A stopwatch's actions over a mutation, each `send` on line 18.
-fn stopwatch(state: &str, send: &str) -> String {
-    format!(
-        "shape Time\n  epochAtZero: number\n  anchorAt: number\n  anchorBeat: number\nshape Ack\n  ok: bool\nfn later(t: number): number = t + 10\nfn mark(): number = performanceNow()\ncomponent App\n  resource time = exactTime() as shape Time\n  mutation wrote as shape Ack\n  state start = 0\n  state other = 0\n{state}  action begin\n    start = performanceNow()\n  action save\n    send wrote = keep({send})\n  view\n    button \"save\" press=save\n"
-    )
-}
-
-const PERSISTED: &str = "type-performance-now-persisted";
-
-#[test]
-fn a_launch_relative_time_sent_to_a_source_is_named_with_its_repair() {
-    for send in [
-        "performanceNow()",
-        "start",
-        "start + 1000",
-        "floor(start / 1000)",
-        "later(start)",
-        "mark()",
-        "`${start}`",
-        "(other > 0 ? start : 0)",
-        "max(start, 5)",
-        // Less a constant, a time is still a time.
-        "start - 1000",
-        "performanceNow() - 2 * 1000",
-        "start - max(500, 1000)",
-        // A reading less a span, the origin, or a never-set 0 is still a time.
-        "performanceNow() - (performanceNow() - start)",
-        "performanceNow() - time.epochAtZero",
-        "performanceNow() - other",
-        // The origin added on one branch only: the other is a launch's time.
-        "performanceNow() + (other > 0 ? time.epochAtZero : 0)",
-    ] {
-        assert_eq!(
-            warned(&stopwatch("", send)),
-            [(PERSISTED.to_string(), 17)],
-            "{send}"
-        );
-    }
-    let (_, warnings) = contract::compile_warned(&stopwatch("", "start"));
-    assert!(
-        warnings[0].message.contains("this argument to `keep`")
-            && warnings[0]
-                .message
-                .contains("`time.epochAtZero + performanceNow()`"),
-        "{warnings:?}"
-    );
-    // Through a derive, and a `let` in the action.
-    let derived = stopwatch("  derive since = start\n", "since");
-    assert_eq!(warned(&derived)[0].0, PERSISTED);
-    let local = stopwatch("", "t").replace(
-        "    send wrote = keep(t)",
-        "    let t = performanceNow()\n    send wrote = keep(t)",
-    );
-    assert_eq!(warned(&local), [(PERSISTED.to_string(), 18)]);
-}
-
-#[test]
-fn the_wall_clock_time_and_a_duration_are_not_named() {
-    for send in [
-        "time.epochAtZero + performanceNow()",
-        "performanceNow() + time.epochAtZero",
-        "time.epochAtZero + start",
-        "performanceNow() - start",
-        "(performanceNow() - start) / 1000",
-        "other",
-        "`${start}`.length",
-        "(start > 5).toString()",
-        // A musical position from an anchor a source holds (euxy's beat):
-        // the time since the anchor, scaled and offset.
-        "time.anchorBeat + (performanceNow() - time.anchorAt) * 120 / 60000",
-        "max(0, time.anchorBeat + (performanceNow() - time.anchorAt) * 2 / 60000)",
-    ] {
-        assert_eq!(warned(&stopwatch("", send)), [], "{send}");
-    }
-    // A derive of the origin, added as `epochAtZero` is.
-    let origin = stopwatch("  derive origin = time.epochAtZero\n", "origin + start");
-    assert_eq!(warned(&origin), []);
-}
-
-#[test]
-fn a_launch_relative_time_in_a_persisted_state_is_named() {
-    // stopwatch's start mark, kept by `persist` instead of a source.
-    let src = "shape Time\n  epochAtZero: number\ncomponent App\n  resource time = exactTime() as shape Time\n  state start = 0 persist\n  state wall = 0 persist\n  state lap = 0 persist\n  action begin\n    lap = performanceNow() - start\n    start = performanceNow()\n    wall = time.epochAtZero + performanceNow()\n  view\n    button \"go\" press=begin\n";
-    assert_eq!(warned(src), [(PERSISTED.to_string(), 5)]);
-    // A state kept as a reading less itself: from its initial 0 the first
-    // is a time, the next a span, and so on (a timestamp kept every other run).
-    let toggled = "component App\n  state mark = 0 persist\n  action tick\n    mark = performanceNow() - mark\n  view\n    button \"go\" press=tick\n";
-    assert_eq!(warned(toggled), [(PERSISTED.to_string(), 2)]);
-    // A state that is a launch's time in one action and the origin in
-    // another is sometimes a time: so is a number added to it.
-    let either = "shape Time\n  epochAtZero: number\nshape Ack\n  ok: bool\ncomponent App\n  resource time = exactTime() as shape Time\n  mutation wrote as shape Ack\n  state mark = 0\n  action a\n    mark = performanceNow()\n  action b\n    mark = time.epochAtZero\n  action save\n    send wrote = keep(mark + 1000)\n  view\n    button \"save\" press=save\n";
-    assert_eq!(warned(either), [(PERSISTED.to_string(), 14)]);
-    // A derive of the origin, read before the fixed point resolves it, is
-    // the origin: added to a reading it is the wall-clock time, kept as is.
-    let origin = "shape Time\n  epochAtZero: number\ncomponent App\n  resource time = exactTime() as shape Time\n  state at = 0 persist\n  derive origin = time.epochAtZero\n  action go\n    at = origin + performanceNow()\n  view\n    button \"go\" press=go\n";
-    assert_eq!(warned(origin), []);
 }
 
 const ONE_SCHEME: &str = "lower-colour-one-scheme";
@@ -493,9 +444,9 @@ fn the_accent_pair_roles_and_artwork_are_not_named() {
         "main accent-color=\"light-dark(#0a7f5a, #3cc98f)\"\n  text \"a\"",
         "main accent-color=\"-exact-system-teal\"\n  text \"a\"",
         // Roles, and what is no colour of its own.
-        "text \"a\" color=\"-exact-secondary-label\" background-color=\"-exact-secondary-grouped-background\" border-color=\"-exact-separator\"",
+        "text \"a\" color=\"-exact-secondary-label\" background-color=\"-exact-secondary-grouped-background\" border-color=\"-exact-separator\" border-style=\"solid\"",
         "text \"a\" color=\"CanvasText\" background-color=\"AccentColor\" -exact-tint-color=\"-exact-system-red\"",
-        "text \"a\" color=\"currentColor\" background-color=\"transparent\" border-color=\"rgba(0, 0, 0, 0)\"",
+        "text \"a\" color=\"currentColor\" background-color=\"transparent\" border-color=\"rgba(0, 0, 0, 0)\" border-style=\"solid\"",
         "text \"a\" color=\"-exact-platform-color(ios systemPinkColor, #ff2d55)\"",
         // Artwork: an `svg`'s paint, and a shadow, which darkens in both.
         "svg viewBox=\"0 0 10 10\" width=10 height=10\n  circle cx=5 cy=5 r=4 fill=\"#ff0000\" stroke=\"#000000\"",
@@ -522,6 +473,60 @@ fn every_literal_colour_is_named_past_the_cap_with_one_line_on_why() {
             && warnings[25].message.starts_with("these 25 literal colours")
             && warnings[25].span.line == 6,
         "{warnings:?}"
+    );
+}
+
+#[test]
+fn a_builds_text_says_the_literal_colours_in_one_line_and_json_lists_each() {
+    // LLP 1168.000 D7.2: a chat app said 31 colour lines in every build. The text says one,
+    // the closing line's, with the first three sites; `--json` keeps one diagnostic a site.
+    let view: String = (0..5)
+        .map(|i| format!("  text \"{i}\" color=\"#1234{i:02}\"\n"))
+        .collect();
+    let dir = Scratch::new(format!("exact-one-scheme-{}", std::process::id()));
+    let path = dir.join("app.contract");
+    std::fs::write(&path, screen(&format!("column\n{view}"))).unwrap();
+    let run = |json: bool| {
+        let mut args = vec!["build", path.to_str().unwrap()];
+        if json {
+            args.push("--json");
+        }
+        std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
+            .args(&args)
+            .output()
+            .unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_slice(&run(true).stdout).unwrap();
+    let listed = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["id"] == ONE_SCHEME)
+        .count();
+    let text = String::from_utf8(run(false).stderr).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(listed, 6, "five sites and the closing line: {json}");
+    let said: Vec<&str> = text.lines().filter(|l| l.contains(ONE_SCHEME)).collect();
+    let file = path.display().to_string();
+    assert_eq!(said.len(), 1, "{text}");
+    assert!(
+        said[0].starts_with(&format!("{file}:6:"))
+            && said[0].contains(&format!(
+                "these 5 literal colours ({file}:6, {file}:7, {file}:8, …) stay the same in dark mode"
+            ))
+            && said[0].contains("name a role for each or leave it unsaid")
+            && said[0].contains("one `light-dark(light, dark)` pair on `accent-color`")
+            && said[0].ends_with("`contract build --json` names each."),
+        "{text}"
+    );
+    // One site keeps its own line, whole.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&path, screen("text \"a\" color=\"#123456\"")).unwrap();
+    let text = String::from_utf8(run(false).stderr).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        text.contains("`#123456` on `color` stays the same in dark mode"),
+        "{text}"
     );
 }
 
@@ -768,7 +773,7 @@ fn a_dialog_a_popover_and_a_modal_route_are_not_named() {
         assert_eq!(warned(&buttons(view)), [], "{view}");
     }
     // A route the router presents as a sheet.
-    let sheet = "routes nav\n  home \"/\"\n    add \"/add\"\ncomponent App\n  action back\n    nav = back(nav)\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\" width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"add\" ? \"modal\" : \"push\") role=\"dialog\" position=\"absolute\" inset=0\n          text e.name\n";
+    let sheet = "routes nav\n  home \"/\"\n    add \"/add\"\ncomponent App\n  action back\n    nav = back(nav)\n  view\n    main navigationKey=`${top(nav).id}` width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` navigationPresentation=(e.name == \"add\" ? \"modal\" : \"push\") role=\"dialog\" position=\"absolute\" inset=0\n          text e.name\n";
     assert_eq!(warned(sheet), []);
 }
 
@@ -800,6 +805,39 @@ fn symbols_answer_to_apple_names_and_aliases_and_the_plan_carries_the_role() {
         ("house.fill", "home-fill"),
         ("star.fill", "star-fill"),
         ("sign-out", "sign-out"),
+        // expo/exact#224: a role means what both platforms' symbols of its name mean.
+        ("shopping-bag", "bag"),
+        ("local_mall", "bag"),
+        ("bag.fill", "bag-fill"),
+        ("call", "phone"),
+        ("local-phone", "phone"),
+        ("phone", "phone"),
+        ("iphone", "smartphone"),
+        ("phone_android", "smartphone"),
+        ("doc.plaintext", "article"),
+        ("article", "article"),
+        ("radio", "radio"),
+        // expo/exact#835: a workout's and a timer's symbols, by Apple's names and Material's.
+        ("figure.run", "running"),
+        ("directions_run", "running"),
+        ("figure.walk", "walking"),
+        ("directions_walk", "walking"),
+        ("stopwatch", "stopwatch"),
+        ("timer", "timer"),
+        ("clock.arrow.circlepath", "history"),
+        ("history", "history"),
+        ("straighten", "ruler"),
+        ("gauge.with.dots.needle.67percent", "speed"),
+        ("speedometer", "speed"),
+        ("location.fill", "location-fill"),
+        ("near_me", "location"),
+        ("location.slash.fill", "location-off-fill"),
+        ("location_off", "location-off"),
+        ("near_me_disabled", "location-off"),
+        ("forward.end.fill", "skip-next-fill"),
+        ("skip_next", "skip-next"),
+        ("flag.checkered", "finish"),
+        ("sports_score", "finish"),
     ] {
         let (plan, warnings) = contract::compile_warned(&format!(
             "component App\n  view\n    image \"symbol:{written}\"\n"
@@ -865,7 +903,7 @@ fn symbols_answer_to_apple_names_and_aliases_and_the_plan_carries_the_role() {
         .unwrap_err();
         assert!(error.to_string().contains("not a role"), "{name}: {error}");
     }
-    // `sf/` stays distinct: Apple's name, opaque, no warning (a role's own: tamber_icons).
+    // `sf/` stays distinct: Apple's name, opaque, no warning (a role's own: forma_icons).
     let (plan, warnings) =
         contract::compile_warned("component App\n  view\n    image \"symbol:sf/gearshape.2\"\n");
     let strings = plan.unwrap().strings;
@@ -1082,7 +1120,6 @@ fn a_content_heading_that_says_the_bars_title_is_named_with_its_repair() {
             && m.contains("Drop this heading, or make it say something else"),
         "{m}"
     );
-    // The same bound value in both, and the same words spaced apart.
     let bound = titled(
         "  text q role=\"heading\"",
         "text q role=\"heading\" aria-level=2",
@@ -1096,13 +1133,14 @@ fn a_content_heading_that_says_the_bars_title_is_named_with_its_repair() {
                 .contains("on iOS once in the navigation bar"),
         "{warnings:?}"
     );
-    let spaced = titled(
-        "  text \"Trivia Quiz\" role=\"heading\" aria-level=1",
-        "text \" Trivia  Quiz\" role=\"heading\" aria-level=2",
-    );
-    assert_eq!(warned(&spaced), [(TITLE_TWICE.to_string(), 14)]);
-    // A level with no role is not a heading (LLP 1115.000 D12.5): it is
-    // named for that, and not as a second title.
+    for tag in ["text", "p"] {
+        let spaced = titled(
+            &format!("  {tag} \"Trivia Quiz\" role=\"heading\" aria-level=1"),
+            &format!("{tag} \" Trivia  Quiz\" role=\"heading\" aria-level=2"),
+        );
+        assert_eq!(warned(&spaced), [(TITLE_TWICE.to_string(), 14)]);
+    }
+    // A level with no role is not a heading (LLP 1115.000 D12.5).
     let bare = titled(
         "  text \"Trivia Quiz\" role=\"heading\" aria-level=1",
         "text \"Trivia Quiz\" aria-level=2",
@@ -1146,6 +1184,28 @@ fn another_name_no_bar_or_a_sections_own_name_is_not_named() {
 }
 
 const WIDTH_PADDING: &str = "lower-width-padding";
+
+#[test]
+fn a_full_width_view_root_with_padding_or_border_is_named() {
+    for (attrs, warns) in [
+        ("padding=16", true),
+        ("border=\"1px solid -exact-separator\"", true),
+        ("padding=16 box-sizing=\"border-box\"", false),
+        ("padding=0", false),
+        ("padding=\"16px 0\"", false),
+        ("", false),
+    ] {
+        let src = format!(
+            "component App\n  view\n    main testId=\"root\" width=\"100%\" height=\"100%\" {attrs}\n      text \"Hello\"\n"
+        );
+        let expected = if warns {
+            vec![(WIDTH_PADDING.to_string(), 3)]
+        } else {
+            vec![]
+        };
+        assert_eq!(warned(&src), expected, "{src}");
+    }
+}
 
 #[test]
 fn a_full_width_box_with_padding_is_named_with_its_repair() {
@@ -1284,9 +1344,7 @@ fn warned_circles(name: &str, body: &str) -> Vec<(String, u32, String)> {
     let src = format!(
         "use RoundButton from \"exact:content\"\ncomponent App\n  state n = 0\n  state title = \"Start quiz\"\n  action go\n    n = n + 1\n  view\n    column\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!("exact-circles-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-circles-{name}-{}", std::process::id()));
     let path = dir.join("app.contract");
     std::fs::write(&path, &src).unwrap();
     let (result, warnings) = contract::compile_path_all_warned(&path, false);

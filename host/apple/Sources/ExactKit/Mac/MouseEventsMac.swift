@@ -3,7 +3,7 @@
 // (NodeViewMac's `rightMouseDown`).
 //
 // A wheel's turn or a trackpad's scroll over a node is heard by every
-// node from it up the authored tree (`eventParent`) that declares `wheel`
+// node from it up the authored tree (`pointerParent`) that declares `wheel`
 // (a disabled box included, as a `<div disabled>` in Chrome; not a
 // disabled form control or a node an `inert` makes inert; a modal dialog's
 // ancestors, inert behind it, hear it), innermost first, as the DOM's
@@ -20,6 +20,12 @@
 #if os(macOS)
 import AppKit
 import UniformTypeIdentifiers
+
+extension NSEvent {
+    func withinDragSlop(of down: NSPoint) -> Bool {
+        max(abs(locationInWindow.x - down.x), abs(locationInWindow.y - down.y)) <= Gesture.slop
+    }
+}
 
 extension Presenter {
     /// Invoke the focused node's contextmenu or contextPopover after key handlers.
@@ -132,14 +138,14 @@ extension Presenter {
         var next = view
         while let view = next {
             if let node = view as? NodeView, node.field != nil || node.textArea != nil { return false }
-            next = eventParent(of: view)
+            next = pointerParent(of: view)
         }
         return true
     }
 
     /// The node a request from the keyboard at `view` reaches (the
     /// ContextMenu key, VoiceOver's show menu): the first from it up the
-    /// authored tree (`eventParent`), whose `contextmenu` or `contextPopover`
+    /// authored tree (`pointerParent`), whose `contextmenu` or `contextPopover`
     /// answers, as Chrome's `contextmenu` at the element bubbles to its
     /// first handler; nil at a field, which keeps its own menu.
     func contextTarget(_ view: NSView?) -> NodeView? {
@@ -149,7 +155,7 @@ extension Presenter {
                 if node.field != nil || node.textArea != nil { return nil }
                 if views[node.id] === node, node.answersContextMenu { return node }
             }
-            next = eventParent(of: view)
+            next = pointerParent(of: view)
         }
         return nil
     }
@@ -173,7 +179,7 @@ extension Presenter {
         var ancestor = node.superview
         while let view = ancestor {
             if let node = view as? NodeView, node.overflowClips {
-                drawn = drawn.intersection(node.drawnRect(node.bounds))
+                drawn = drawn.intersection(node.drawnRect(node.clipBox?.frame ?? node.bounds))
             } else if let clip = view as? NSClipView {
                 let rect = (clip.superview?.superview as? NodeView).map {
                     $0.drawnRect($0.convert(clip.bounds, from: clip))
@@ -205,6 +211,18 @@ extension Presenter {
 
 extension NodeView {
     package override func mouseDown(with event: NSEvent) {
+        if let chain = holdPresenter?.mouseChain {
+            // A drag-only contact whose up never came ends before a new down goes its way
+            chain.endDragOnly()
+            // A first click AppKit gave this view for a drag reaches nothing else, through its up (LLP 1094.000 D5);
+            // one that no longer may drag arms nothing, unless the view now takes the click itself
+            if chain.takeFirstMouseDrag(event, at: self), !(Self.countsFirstMouse(event) || clicksThrough) {
+                chain.downDragOnly(self, event: event, arms: firstMouseDragsHere(event))
+                return
+            }
+        }
+        let releases = TitleBarAreaMac.takesRelease(of: event, at: self)
+        defer { if releases { TitleBarAreaMac.release(to: self) } }
         HeldState.input(at: self) // a press on a held node lets its hold go (HeldState.swift; the window's monitor, ExactViewMac)
         let chain = holdPresenter?.mouseChain
         chain?.receivedDown(self, event: event)
@@ -225,14 +243,13 @@ extension NodeView {
         if pointerdownHeard, takesClickFocus, !keepsFocus, !focusInside(event) { takeClickFocus() }
         if isSurfaceControl { _ = control("down", point: local(event.locationInWindow), timestamp: event.timestamp); return }
         if canvasInput?.pointer(event, phase: "down") == true { return }
-        presenter?.leaves.pressed(self) // a held leaf's box was clicked: made now (LLP 1068 §5.1)
+        presenter?.leaves?.pressed(self) // a held leaf's box was clicked: made now (LLP 1068 §5.1)
         presenter?.collections.pointerDown(id, event: event)
         presenter?.mouseChain.down(self, event: event)
         guard !disabled else { pressed = false; return }
-        presenter?.interacting = id
-        if let target = presenter?.svg.target(id, at: local(event.locationInWindow)) { svgPressed = target; return }
+        if let target = presenter?.svg?.target(id, at: local(event.locationInWindow)) { svgPressed = target; return }
         if isParagraph, let run = inlineTarget(at: local(event.locationInWindow), handler: "press") {
-            inlinePressed = run.id
+            inlinePressed = (run.id, event.locationInWindow)
             if !keepsFocus { window?.makeFirstResponder(self); presenter?.selection.begin(self, event: event) }
             return
         }
@@ -269,6 +286,7 @@ extension NodeView {
         return false
     }
     package override func mouseDragged(with event: NSEvent) {
+        if let chain = holdPresenter?.mouseChain, chain.dragOnly != nil { _ = chain.drag(event); return }
         if contextClicked { return rightMouseDragged(with: event) }
         pointerDragged(event)
         let chain = holdPresenter?.mouseChain
@@ -280,9 +298,9 @@ extension NodeView {
         guard !inert else { return }
         if isSurfaceControl || ownsSurfaceControl { _ = control("move", point: local(event.locationInWindow), timestamp: event.timestamp); return }
         if canvasInput?.pointer(event, phase: "move") == true { return }
-        inlinePressed = nil
+        if let press = inlinePressed, !event.withinDragSlop(of: press.down) { inlinePressed = nil }
         // A gesture that engages ends the press (the chain clears `pressed`).
-        if presenter?.mouseChain.drag(event) == true { return }
+        if presenter?.mouseChain.drag(event) == true { inlinePressed = nil; return }
         pressFollows(inside: pressInside(event.locationInWindow))
         if selectsText, presenter?.mouseChain.preventedContact != true { presenter?.selection.drag(event) } // a prevented contact selects nothing
         else { (chain?.responder(from: self, event: event) ?? (chain == nil ? nextResponder : nil))?.mouseDragged(with: event) }
@@ -292,6 +310,7 @@ extension NodeView {
         if canvasInput?.pointer(event, phase: "up") != true { super.rightMouseUp(with: event) }
     }
     package override func mouseUp(with event: NSEvent) {
+        if let chain = holdPresenter?.mouseChain, chain.dragOnly != nil { _ = chain.up(event); return }
         let chain = holdPresenter?.mouseChain, contact = chain?.bubbledPress
         defer { chain?.completed(contact, at: self) }
         if contextClicked { contextClicked = false; return rightMouseUp(with: event) }
@@ -299,7 +318,6 @@ extension NodeView {
         contact?.validate()
         if contact?.cancelled == true {
             let taken = chain?.up(event) == true
-            chain?.presenter?.interacting = 0
             if !taken, !inert { dispatchDblclick(dblclickTarget(event)) }
             return
         }
@@ -307,7 +325,6 @@ extension NodeView {
         guard !inert else { return }
         if isSurfaceControl || ownsSurfaceControl { _ = control("up", point: local(event.locationInWindow), timestamp: event.timestamp); finishPointerPress(); return }
         if canvasInput?.pointer(event, phase: "up") == true { return }
-        defer { holdPresenter?.interacting = 0 }
         if presenter?.mouseChain.up(event) == true { return }
         presenter?.collections.releaseInteractionLater()
         let double = dblclickTarget(event)
@@ -315,7 +332,7 @@ extension NodeView {
         if let target = svgPressed {
             svgPressed = nil
             // The element has no view of its own: the `svg`'s view stands for it.
-            if !inert, presenter?.svg.target(id, at: local(event.locationInWindow)) == target {
+            if !inert, presenter?.svg?.target(id, at: local(event.locationInWindow)) == target {
                 presenter?.menus.activating(from: self, pressing: nil) {
                     presenter?.pressHeld = KeyCodes.held(event.modifierFlags); presenter?.pressClick = event
                     presenter?.onPress?(target); presenter?.pressHeld = ""; presenter?.pressClick = nil
@@ -323,7 +340,7 @@ extension NodeView {
             }
             return
         }
-        if let run = inlinePressed {
+        if let run = inlinePressed?.id {
             inlinePressed = nil
             if inlineTarget(at: local(event.locationInWindow), handler: "press")?.id == run {
                 presenter?.pressClick = event
@@ -364,17 +381,19 @@ extension NodeView {
     }
 
     /// AppKit keeps the ordinary responder chain; only a lifted view's
-    /// step into the top layer goes through its authored ancestors instead.
+    /// step into the top layer, or a `portal` mover's to its declaration,
+    /// goes through its authored ancestors instead. A mover's ends there:
+    /// its shown ancestors never hear it.
     func bubbleContextMenu(_ event: NSEvent) -> Bool {
-        guard let presenter, let parent = presenter.eventParent(of: self), parent !== superview else { return false }
+        guard let presenter, let parent = presenter.pointerParent(of: self), parent !== superview else { return false }
         var next: NSView? = parent
         while let view = next {
             if let node = view as? NodeView,
                node.dispatchContextMenu(at: node.convert(Self.point(event, in: node.window), from: nil),
                                         sample: node.pointerSample(event), bubbled: true, click: event) { return true }
-            next = presenter.eventParent(of: view)
+            next = presenter.pointerParent(of: view)
         }
-        return false
+        return presenter.declaredParent(of: self) != nil
     }
 
     /// A Control-click is the Mac's secondary click (X85): Chrome sends it as
@@ -383,7 +402,7 @@ extension NodeView {
     /// here up answers it (`contextMenuAuthored`), its down, drags and
     /// release take a right-click's path (`rightMouseDown`) with the primary
     /// button and Control the event holds, and nothing presses. Selectable
-    /// text with none above had its menu from `menu(for:)` (#454); anywhere
+    /// text with none above had its menu from `menu(for:)`; anywhere
     /// else it stays a click with Control held.
     func contextClick(_ event: NSEvent) -> Bool {
         contextClicked = event.type == .leftMouseDown && event.modifierFlags.contains(.control)
@@ -512,7 +531,7 @@ extension NodeView {
             if let node = view as? NodeView, presenter.views[node.id] === node, node.handlers.contains("wheel"), !node.formDisabled, !node.authoredInert {
                 path.append(node)
             }
-            next = presenter.eventParent(of: view)
+            next = presenter.pointerParent(of: view)
         }
         var prevented = false
         presenter.propagating {
@@ -548,41 +567,67 @@ extension NodeView {
         return "\(Double(point.x - box.minX)),\(Double(point.y - box.minY)),\(dx),\(dy),0,\(KeyCodes.held(held))"
     }
 
-    /// A node that hears `drop`, `dragenter` or `dragleave` is a destination
-    /// for files dragged over it (FileDragMac.swift); one that no longer does
-    /// gives them back to whatever is under it.
-    func syncDropTypes() {
-        if !handlers.isDisjoint(with: FileDrag.events) { registerForDraggedTypes([.fileURL]) } else { unregisterDraggedTypes() }
+    /// A node that hears `drop`, `dragenter`, `dragover` or `dragleave`, or
+    /// declares `springload`, is a destination for the presenter's drag types
+    /// (FileDragMac.swift, LLP 1094.002 D4, D5), unless a scroller's clip view
+    /// that is a destination holds it, which is then the drag's one
+    /// destination there (LLP 1094.000 D15); one that no longer does gives
+    /// them back to whatever is under it.
+    func syncDropTypes(types: [NSPasteboard.PasteboardType]? = nil) {
+        let clipped = (enclosingScrollView?.contentView as? DropClipView)?.isDestination == true
+        let wants = !handlers.isDisjoint(with: FileDrag.events) || props["springload"] != nil
+        let wanted = types ?? (presenter?.registeredDragTypes.isEmpty == false ? presenter!.registeredDragTypes : FileDrag.baseTypes)
+        if wants, !clipped {
+            if registeredDraggedTypes != wanted { registerForDraggedTypes(wanted) }
+        } else if !registeredDraggedTypes.isEmpty {
+            unregisterDraggedTypes()
+        }
     }
 
-    package override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { FileDrag.moved(self, sender) ?? [] }
+    package override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { held ? [] : FileDrag.moved(self, sender) ?? [] }
     package override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { FileDrag.moved(self, sender) ?? [] }
     package override func draggingExited(_ sender: NSDraggingInfo?) { FileDrag.exited(self, sender) }
-    package override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { FileDrag.perform(self, sender) ?? false }
-    package override func draggingEnded(_ sender: NSDraggingInfo) { FileDrag.ended() }
+    package override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let result = FileDrag.perform(self, sender) { return result }
+        FileDrag.unclaimedDrop(sender)
+        return false
+    }
+    package override func draggingEnded(_ sender: NSDraggingInfo) { FileDrag.ended(sender) }
 
     /// The innermost node from `view` up that hears `drop`: what a drag
     /// over it lands on, a field inside it included (the agent's `tap … drop`).
     static func dropTarget(_ view: NSView) -> NodeView? {
         var next: NSView? = view
         while let view = next {
-            if let node = view as? NodeView, node.handlers.contains("drop"), !node.formDisabled, !node.inert { return node }
-            next = view.superview
+            let node = view as? NodeView
+            if let node, node.handlers.contains("drop"), !node.disabled, !node.inert { return node }
+            next = FileDrag.parent(of: view, node: node)
         }
         return nil
     }
 
-    /// Files and folders dropped at a window point, of any type: each minted
-    /// for this session and delivered with the `DragEvent`'s line.
-    func drop(_ urls: [URL], at windowPoint: NSPoint) -> Bool {
+    /// What a drag drops (LLP 1094.001 D1, LLP 1094.002 D1, D7): its admitted
+    /// files and folders, each kept or minted for this session, its plain
+    /// text, its link, its canonical `types` and its decoded custom `items`,
+    /// delivered after the point line `line` as
+    /// `[files, text, url, types, items]` (kind 38). False, and nothing heard,
+    /// when nothing admitted arrived.
+    func drop(
+        _ urls: [URL],
+        text: String = "",
+        url: String = "",
+        types: [String] = [],
+        items: [DragAccept.DecodedCustomItem] = [],
+        line: String
+    ) -> Bool {
         guard let presenter, let session = presenter.session else { return false }
-        let docs = Self.droppedDocuments(urls, accepts: { ExactDocuments.accepts($0) },
+        let staged = FileDrag.stagingRoot.standardizedFileURL.path + "/"
+        let docs = Self.droppedDocuments(urls, accepts: { ExactDocuments.accepts($0) && !$0.standardizedFileURL.path.hasPrefix(staged) },
                                          keep: { session.keepDocument($0, noting: true) }, mint: session.mintDocument)
-        guard !docs.isEmpty else {
-            session.log("drop: refused: no file could be opened")
-            return false
-        }
-        presenter.mouseEvent(id, 38, dragLine(windowPoint) + "\n" + docs.joined(separator: "\n"))
+        if docs.isEmpty, !urls.isEmpty { session.log("drop: no file could be opened") }
+        guard !docs.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty,
+              let json = DragAccept.dropJSON(files: docs, text: text, url: url, types: types, items: items) else { return false }
+        presenter.mouseEvent(id, 38, line + "\n" + json)
         return true
     }
 
@@ -595,10 +640,29 @@ extension NodeView {
         urls.filter(\.isFileURL).compactMap { url in (accepts(url) ? keep(url) : nil) ?? mint(url) }
     }
 
-    /// A `DragEvent`'s point line: from the content box, and the modifiers held.
-    func dragLine(_ windowPoint: NSPoint) -> String {
-        let point = local(windowPoint), box = contentBox()
-        return "\(Double(point.x - box.minX)),\(Double(point.y - box.minY)),\(KeyCodes.held(NSEvent.modifierFlags))"
+    /// A `DragEvent`'s point line: from the content box, from the viewport
+    /// (LLP 1094.000 D18), and the modifiers held.
+    package func dragLine(_ windowPoint: NSPoint, held: NSEvent.ModifierFlags = NSEvent.modifierFlags) -> String {
+        let point = local(windowPoint), box = contentBox(), client = presenter?.client(windowPoint) ?? windowPoint
+        return "\(Double(point.x - box.minX)),\(Double(point.y - box.minY)),\(Double(client.x)),\(Double(client.y)),\(KeyCodes.held(held))"
+    }
+}
+
+extension NodeView: NSSpringLoadingDestination {
+    package func springLoadingEntered(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        held ? [] : SpringLoadMac.entered(self, draggingInfo)
+    }
+    package func springLoadingUpdated(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
+        held ? [] : SpringLoadMac.updated(self, draggingInfo)
+    }
+    package func springLoadingHighlightChanged(_ draggingInfo: NSDraggingInfo) {
+        SpringLoadMac.highlightChanged(draggingInfo)
+    }
+    package func springLoadingActivated(_ activated: Bool, draggingInfo: NSDraggingInfo) {
+        SpringLoadMac.activated(activated, draggingInfo)
+    }
+    package func springLoadingExited(_ draggingInfo: NSDraggingInfo) {
+        SpringLoadMac.exited(draggingInfo)
     }
 }
 
@@ -611,7 +675,7 @@ extension NSControl {
     /// nothing; AppKit sends the release on to the node. Chrome sends
     /// `contextmenu` from each, and changes none but a range, whose down
     /// moves its value first.
-    func contextClicked(_ event: NSEvent) -> Bool {
+    package func contextClicked(_ event: NSEvent) -> Bool {
         var view = superview
         while let at = view, !(at is NodeView) { view = at.superview }
         guard let node = view as? NodeView, node.contextClick(event) else { return false }

@@ -1,3 +1,4 @@
+import { bakeSourceInputs, inputHashes, watchedDigest } from './cargo-dep-info.mjs';
 import {test, expect, spyOn} from 'bun:test';
 import * as crypto from 'node:crypto';
 import assert from 'node:assert/strict';
@@ -5,9 +6,9 @@ import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {EventEmitter} from 'node:events';
 import {createServer, get} from 'node:http';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {parse, relative, resolve} from 'node:path';
+import {dirname, parse, relative, resolve} from 'node:path';
 import {PassThrough} from 'node:stream';
 import {closeFilesystemReader, filesystem, filesystemErrorCode} from './filesystem.mjs';
 import {Cdp, captureCdpRequest, cdpFailureContext, copyCdpFailureContext, chromium, closeWindowsBrowser, retainCleanupError, packagedBuildChanges, removeBrowserProfile} from './agent-launch.mjs';
@@ -19,7 +20,8 @@ import {binaryenArchive, binaryenVersion} from './exact.mjs';
 import {buildTreeFile, serveBuildTree, listPublicFiles, publicFileCards, readStaticFile, readStaticFileAsync, staticFile} from '../host/web/serve.mjs';
 import {gameShells} from '../game/app/shells.mjs';
 import {formatProofError, proofFailureRow} from '../game/proof.mjs';
-import {readManifest} from './app.mjs';
+import {pendingBuildInputs, readManifest} from './app.mjs';
+import {noWindowsHost} from '../host/windows/build.mjs';
 
 test('TypeScript captures accept physical path aliases and reject declarations outside them', async () => {
   const {check, configure} = await import('../js/bake/src/typescript.mjs');
@@ -35,7 +37,7 @@ test('TypeScript captures accept physical path aliases and reject declarations o
     symlinkSync(stage,alias,linkType);
     symlinkSync(libraries,libraryAlias,linkType);
     writeFileSync(resolve(stage,'__exact_entry.ts'),"export const word: string = 'inside';\n");
-    configure(stage,false,parseSync);
+    await configure(stage,false,parseSync);
     await check(alias,resolve(libraries,'tsc'),libraryAlias);
     await check(stage,resolve(libraries,'tsc'),libraries);
     writeFileSync(resolve(sibling,'outside.d.ts'),'export type Outside = string;\n');
@@ -133,9 +135,16 @@ test('ordinary Windows host manifests admit only the empty host settings object'
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
+test('a Windows build refuses an app whose app.json names no windows host', () => {
+  const app=(name,manifest)=>({name,manifest});
+  expect(noWindowsHost(app('caltrain',{host:{ios:{},linux:{}}}))).toBe("caltrain's app.json names no windows host, so it has no Windows build (apps/shelf/app.json names one)");
+  expect(noWindowsHost(app('shelf',{host:{windows:{}}}))).toBeNull();
+  expect(noWindowsHost(app('greybox',{game:{}}))).toBeNull();
+});
+
 test('storage error numbers retain platform meaning and require an exact typed suffix', () => {
-  const source=readFileSync(new URL('../js/src/prelude.js',import.meta.url),'utf8');
-  const mapping=source.slice(source.indexOf('  var windowsStorage ='),source.indexOf('  function storageError('));
+  const source=readFileSync(new URL('../js/src/storage.js',import.meta.url),'utf8');
+  const mapping=source.slice(source.indexOf('    var windowsStorage ='),source.indexOf('    function storageError('));
   const make=marker=>{
     const global={__exact_windows_storage:marker};
     const code=new Function('global',`${mapping}\nreturn storageCode;`)(global);
@@ -143,14 +152,19 @@ test('storage error numbers retain platform meaning and require an exact typed s
     return code;
   };
   const windows=make(true), unix=make(undefined);
-  for(const [number,code] of [[2,'ENOENT'],[3,'ENOENT'],[32,'EBUSY'],[33,'EBUSY'],[80,'EEXIST'],[145,'ENOTEMPTY'],[170,'EBUSY'],[183,'EEXIST'],[267,'ENOTDIR']])
+  for(const [number,code] of [[2,'ENOENT'],[3,'ENOENT'],[5,'EACCES'],[32,'EBUSY'],[33,'EBUSY'],[80,'EEXIST'],[145,'ENOTEMPTY'],[170,'EBUSY'],[183,'EEXIST'],[267,'ENOTDIR']])
     expect(windows(`filesystem: unavailable (os error ${number})`)).toBe(code);
-  for(const number of [5,17,21,39]) expect(windows(`filesystem: unavailable (os error ${number})`)).toBe('failed');
+  for(const number of [13,17,21,39]) expect(windows(`filesystem: unavailable (os error ${number})`)).toBe('failed');
+  expect(unix('unavailable (os error 5)')).toBe('failed');
+  expect(unix('unavailable (os error 13)')).toBe('EACCES');
   expect(unix('unavailable (os error 17)')).toBe('EEXIST');
   expect(unix('unavailable (os error 39)')).toBe('ENOTEMPTY');
   expect(unix('unavailable (os error 267)')).toBe('failed');
   expect(windows('fs.readFile doc:/1/folder: cannot read a directory (filesystem code EISDIR)')).toBe('EISDIR');
-  expect(windows('(filesystem code EISDIR) then access refused (os error 5)')).toBe('failed');
+  expect(windows('(filesystem code EISDIR) then access refused (os error 5)')).toBe('EACCES');
+  expect(windows('(filesystem code EISDIR) then unavailable (os error 17)')).toBe('failed');
+  expect(windows('access refused (os error 5) (filesystem code EISDIR)')).toBe('EISDIR');
+  expect(windows('denied: fs.read (os error 5)')).toBe('denied');
   expect(windows('denied: fs.read (filesystem code EISDIR)')).toBe('denied');
   expect(unix('(filesystem code EISDIR)')).toBe('failed');
 });
@@ -771,9 +785,9 @@ test('trusted browser modifier events retain both sides and reach following keys
     const tail=state.events.slice(16);
     expect(tail.map(e=>[e.type,e.code??null,e.ctrl])).toEqual([
       ['keydown','ControlLeft',true],['keydown','ControlRight',true],['keyup','ControlLeft',true],
-      // Chrome opens a context menu at the press on macOS and at the release elsewhere.
+      // Chrome opens a context menu at the press on macOS and Linux and at the release on Windows.
       ['keydown','Digit1',true],['keyup','Digit1',true],['pointerdown',null,true],
-      ...(process.platform==='darwin'?[['contextmenu',null,true],['pointerup',null,true]]:[['pointerup',null,true],['contextmenu',null,true]]),
+      ...(process.platform==='win32'?[['pointerup',null,true],['contextmenu',null,true]]:[['contextmenu',null,true],['pointerup',null,true]]),
       ['keyup','ControlRight',false],['keydown','Digit2',false],['keyup','Digit2',false],
     ]);
     expect(tail.every(e=>e.trusted)).toBe(true);
@@ -802,19 +816,70 @@ test('setup selects supported pinned Binaryen archives on Windows and Unix', () 
   expect(binaryenVersion('wasm-opt version 132 (version_132)')).toBe('version 132');
 });
 
-test('SDK CLI entrypoint executes with spaces in its real file path', () => {
+test('SDK CLI entrypoint executes', () => {
   const result=spawnSync(process.execPath,[resolve(import.meta.dir,'exact.mjs'),'--help'],{encoding:'utf8'});
   expect(result.status).toBe(0);
-  expect(result.stdout).toContain('exact setup [--check]');
+  // The verb and its first flag, not the whole usage line, which grows with its options.
+  expect(result.stdout).toMatch(/^\s*exact setup \[--check\b/m);
 });
 
-test('caps command really runs from a checkout path containing spaces', () => {
+test('caps command reports the checkout budgets', () => {
   const root=resolve(import.meta.dir,'..');
-  const result=spawnSync(process.execPath,[resolve(import.meta.dir,'caps.mjs')],{cwd:root,encoding:'utf8',env:{...process.env,EXACT_CAPS_WASM:'0'}}); // the wasm32 check is wasm-check.test's
+  const result=spawnSync(process.execPath,[resolve(import.meta.dir,'caps.mjs')],{cwd:root,encoding:'utf8'});
   expect(result.stdout).toContain('caps — budgets declared');
-  const kept=process.env.EXACT_CAPS_WASM; process.env.EXACT_CAPS_WASM='0';
-  try { expect(result.status).toBe(runCaps(root).problems.length ? 1 : 0); } finally { if (kept===undefined) delete process.env.EXACT_CAPS_WASM; else process.env.EXACT_CAPS_WASM=kept; }
+  expect(result.status).toBe(runCaps(root).problems.length ? 1 : 0);
 });
+
+test('a checkout with spaces builds a web app and drives its authored interaction', () => {
+  const root=resolve(import.meta.dir,'..');
+  mkdirSync(resolve(root,'target'),{recursive:true});
+  const checkout=realpathSync(mkdtempSync(resolve(root,'target/checkout with spaces ')));
+  try {
+    // Copy sources, rather than link the checkout: import.meta.url must contain the spaces too.
+    const files=spawnSync('git',['ls-files','-z'],{cwd:root,encoding:'utf8',maxBuffer:64*1024*1024});
+    expect(files.status,files.stderr).toBe(0);
+    for(const file of files.stdout.split('\0').filter(Boolean)) {
+      const destination=resolve(checkout,file);
+      mkdirSync(dirname(destination),{recursive:true});
+      cpSync(resolve(root,file),destination,{verbatimSymlinks:true});
+    }
+    symlinkSync(resolve(root,'node_modules'),resolve(checkout,'node_modules'),process.platform==='win32'?'junction':'dir');
+    const app=resolve(checkout,'apps/space-path'), target=resolve(checkout,'target');
+    mkdirSync(app,{recursive:true});
+    writeFileSync(resolve(app,'app.json'),JSON.stringify({
+      name:'Space Path',app:{id:'test.exact.space-path',name:'Space Path'},host:{web:{}},rust:false,
+    }));
+    writeFileSync(resolve(app,'app.contract'),`component App
+  state draft = ""
+  state saved = ""
+  action edit(value: string)
+    draft = value
+  action save
+    saved = draft
+  view
+    column
+      input testId="draft" value=draft input=edit
+      button "Save" testId="save" press=save
+      text saved testId="saved"
+`);
+    const env={...process.env,CARGO_TARGET_DIR:target,CARGO_NET_OFFLINE:'true',EXACT_APP_DIR:app,
+      EXACT_WEB_DIST:resolve(target,'web-dist'),EXACT_WEB_COMPILER:undefined,EXACT_FEEDBACK:'0'};
+    const run=(script,args,timeout)=>{
+      const result=spawnSync(process.execPath,[resolve(checkout,script),...args],{
+        cwd:checkout,env,encoding:'utf8',timeout,maxBuffer:8*1024*1024,
+      });
+      expect(result.status,`${script}: ${result.error ?? ''}\n${result.stderr}\n${result.stdout}`).toBe(0);
+      return result.stdout;
+    };
+    run('host/web/build.mjs',['space-path'],180000);
+    const replies=run('scripts/agent.mjs',['web','--app','space-path','--json',
+      'state','type draft Saved from a spaced checkout','tap save','clock settle','state','tree'],60000)
+      .trim().split('\n').map(line=>JSON.parse(line));
+    expect(replies[0].slots).toMatchObject({draft:'',saved:''});
+    expect(replies[4].slots).toMatchObject({draft:'Saved from a spaced checkout',saved:'Saved from a spaced checkout'});
+    expect(replies[5].nodes.find(node=>node.props.testId==='saved')?.props.text).toBe('Saved from a spaced checkout');
+  } finally { rmSync(checkout,{recursive:true,force:true}); }
+},300000);
 
 test('filesystem errors distinguish Windows access denial from Unix IO failure', () => {
   expect(filesystemErrorCode(5,'win32')).toBe('EACCES');
@@ -830,6 +895,46 @@ test('a real filesystem helper missing-parent response preserves ENOENT', () => 
   finally { rmSync(root,{recursive:true,force:true}); }
 });
 
+test('rebuilt receipt inputs refresh their digest after an equal-size equal-mtime edit', () => {
+  const root = mkdtempSync(resolve(import.meta.dir, '../target/receipt-digest-'));
+  const source = resolve(root, 'main.rs'), app = {target:root}, old = new Date('2000-01-01T00:00:00Z');
+  const receipt = () => {
+    const hashes = inputHashes(app, {});
+    const build = {binary:{inputs:[{path:source,name:'main.rs',sha256:hashes.of(source, statSync(source))}],missing:[],directories:[]}};
+    hashes.save();
+    return build;
+  };
+  try {
+    writeFileSync(source, 'fn main() { println!("one"); }\n'); utimesSync(source, old, old);
+    const original = receipt();
+    assert.deepEqual(pendingBuildInputs(original), []);
+    assert.deepEqual(receipt(), original, 'an unchanged input retains its identity');
+    writeFileSync(source, 'fn main() { println!("two"); }\n'); utimesSync(source, old, old);
+    assert.deepEqual(pendingBuildInputs(original), ['main.rs']);
+    const rebuilt = receipt();
+    assert.notEqual(rebuilt.binary.inputs[0].sha256, original.binary.inputs[0].sha256);
+    assert.deepEqual(pendingBuildInputs(rebuilt), [], 'the new receipt records the current bytes');
+    assert.deepEqual(receipt(), rebuilt);
+  } finally { rmSync(root, {recursive:true,force:true}); }
+});
+
+test('ancestor source watches include ordinary native source changes', () => {
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-source-inventory-notification-'));
+  const appDir = resolve(root, 'app'), service = resolve(appDir, 'modules/apple/notification-service');
+  try {
+    mkdirSync(service, { recursive: true });
+    const swift = resolve(service, 'NotificationService.swift'), json = resolve(service, 'helper.json');
+    writeFileSync(swift, 'class NotificationService {}\n');
+    const app = { dir: appDir, manifest: {} }, recorded = bakeSourceInputs(app, [], []).inventory.sha256;
+    const watched = watchedDigest([resolve(appDir, 'modules')], []);
+    writeFileSync(swift, 'class NotificationService { let changed = true }\n');
+    expect(watchedDigest([resolve(appDir, 'modules')], [])).not.toBe(watched);
+    expect(bakeSourceInputs(app, [], []).inventory.sha256).toBe(recorded);
+    writeFileSync(json, '{}');
+    expect(bakeSourceInputs(app, [], []).inventory.sha256).not.toBe(recorded);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('packaged native freshness rejects changed source and copied binary bytes', () => {
   const root=mkdtempSync(resolve(tmpdir(),'exact-package-receipt-'));
   // Cargo's executable is the crate's; the package names it for the app, as Visual Studio would.
@@ -840,7 +945,11 @@ test('packaged native freshness rejects changed source and copied binary bytes',
     expect(packagedBuildChanges(receipt,root,app)).toEqual(['missing compiler build receipt']);
     mkdirSync(resolve(root,'cargo')); writeFileSync(built,'exe');
     for(const path of [source,binary,gpu]) writeFileSync(path,path===binary?'exe':path);
-    writeFileSync(receipt,JSON.stringify({version:1,binary:{inputs:[{path:source,name:'source',sha256:digest(source)}],missing:[],directories:[]},products:[built,gpu].map(path=>({path,sha256:digest(path)}))}));
+    const build={version:1,binary:{inputs:[{path:source,name:'source',sha256:digest(source)}],missing:[],directories:[]},products:[built,gpu].map(path=>({path,sha256:digest(path)}))};
+    writeFileSync(receipt,JSON.stringify(build));
+    expect(packagedBuildChanges(receipt,root,app)).toEqual(['invalid compiler build receipt']);
+    build.sourceInputs=bakeSourceInputs({dir:root,manifest:{}},[],[root]);
+    writeFileSync(receipt,JSON.stringify(build));
     expect(packagedBuildChanges(receipt,root,app)).toEqual([]);
     writeFileSync(source,'changed'); expect(packagedBuildChanges(receipt,root,app)).toEqual(['source']);
     writeFileSync(source,source); writeFileSync(gpu,'changed'); expect(packagedBuildChanges(receipt,root,app)).toEqual([gpu]);
@@ -855,7 +964,7 @@ test('packaged native freshness verifies executable-relative shader bytes', () =
   const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
   try {
     mkdirSync(resolve(root,'shaders')); writeFileSync(binary,'exe'); writeFileSync(shader,'shader');
-    writeFileSync(receipt,JSON.stringify({version:1,binary:{inputs:[],missing:[],directories:[]},products:[{path:binary,sha256:digest('exe')}]}));
+    writeFileSync(receipt,JSON.stringify({version:1,binary:{inputs:[],missing:[],directories:[]},sourceInputs:bakeSourceInputs({dir:root,manifest:{}},[],[root]),products:[{path:binary,sha256:digest('exe')}]}));
     writeFileSync(resolve(root,'compat.json'),JSON.stringify({embedded:{assets:[{name:'shaders/fog.wgsl',bytes:6,sha256:digest('shader')}]}}));
     const app={id:'com.exact.game',displayName:'game',crate:()=>'game-windows'};
     expect(packagedBuildChanges(receipt,root,app)).toEqual([]);
@@ -879,4 +988,241 @@ test('shifted punctuation is the physical key under it, as on Linux and Apple (b
   for (const [key, code] of [['!', 'Digit1'], ['@', 'Digit2'], ['+', 'Equal'], ['?', 'Slash'], ['~', 'Backquote'], [')', 'Digit0'], ['-', 'Minus']])
     expect(cdpKey(key)).toMatchObject({ key, code });
   expect(cdpKey('Shift++')).toMatchObject({ key: '+', code: 'Equal', modifiers: 8 });
+});
+
+test('Windows release selects static CRT via Cargo resolver when the target tree omits Hermes', async () => {
+  const { windowsCrtMode } = await import('./cargo-check.mjs');
+  const root = resolve(import.meta.dir, '..');
+  const repro = () => ['--locked', '--offline'];
+  // Root workspace: `exact-windows` has no Hermes despite `exact-js` in the same workspace; `shelf-windows` and `bench-windows` link Hermes.
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'exact-windows', cwd: root }], process.env, repro)).toBe('static');
+  expect(windowsCrtMode('windows', 'aarch64-pc-windows-msvc', undefined, [{ name: 'exact-windows', cwd: root }], process.env, repro)).toBe('static');
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'shelf-windows', cwd: root }], process.env, repro)).toBe('dynamic');
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'bench-windows', cwd: root }], process.env, repro)).toBe('dynamic');
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'exact-windows', cwd: root }, { name: 'exact-js', cwd: root }], process.env, repro)).toBe('dynamic');
+  // Non-release without `+crt-static`, non-MSVC targets, and non-Windows platforms return null.
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'gpu-dev', [{ name: 'exact-windows', cwd: root }], process.env, repro)).toBeNull();
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-gnu', 'release', [{ name: 'exact-windows', cwd: root }], process.env, repro)).toBeNull();
+  expect(windowsCrtMode('linux', 'x86_64-pc-windows-msvc', 'release', [{ name: 'exact-windows', cwd: root }], process.env, repro)).toBeNull();
+  // Dev Hermes build with inherited `+crt-static` still resolves to `'dynamic'` so windowsCargo rejects the conflict.
+  expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'gpu-dev', [{ name: 'shelf-windows', cwd: root }], { ...process.env, RUSTFLAGS: '-Ctarget-feature=+crt-static' }, repro)).toBe('dynamic');
+
+  // Verify resolver-1 build-dep feature unification, plain hermes-lean-sys (no link/link-lean), and cfg(target_feature = "crt-static").
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-windows-crt-resolver-'));
+  const home = resolve(dir, 'home'), toolchain = Bun.TOML.parse(readFileSync(resolve(root, 'rust-toolchain.toml'), 'utf8')).toolchain.channel;
+  const env = { ...process.env, CARGO_HOME: home, RUSTUP_TOOLCHAIN: toolchain };
+  try {
+    mkdirSync(home);
+    for (const sub of ['app/src', 'shared/src', 'hermes-lean-sys/src']) mkdirSync(resolve(dir, sub), { recursive: true });
+    writeFileSync(resolve(dir, 'hermes-lean-sys/Cargo.toml'), '[package]\nname = "hermes-lean-sys"\nversion = "0.1.0"\nedition = "2018"\n[features]\nlink = []\nlink-lean = []\n');
+    writeFileSync(resolve(dir, 'hermes-lean-sys/src/lib.rs'), '');
+    writeFileSync(resolve(dir, 'shared/Cargo.toml'), '[package]\nname = "shared"\nversion = "0.1.0"\nedition = "2018"\n[dependencies]\nhermes-lean-sys = { path = "../hermes-lean-sys", optional = true, features = ["link-lean"] }\n[features]\nbindings = ["hermes-lean-sys"]\n');
+    writeFileSync(resolve(dir, 'shared/src/lib.rs'), '');
+    writeFileSync(resolve(dir, 'app/src/main.rs'), 'fn main() {}\n');
+
+    // Resolver 1: build-dep activates bindings on shared target dep -> dynamic CRT.
+    writeFileSync(resolve(dir, 'Cargo.toml'), '[workspace]\nmembers = ["app", "shared", "hermes-lean-sys"]\nresolver = "1"\n');
+    writeFileSync(resolve(dir, 'app/Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2018"\n[dependencies]\nshared = { path = "../shared" }\n[build-dependencies]\nshared = { path = "../shared", features = ["bindings"] }\n');
+    expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'app', cwd: dir }], env, () => [])).toBe('dynamic');
+
+    // Plain hermes-lean-sys dependency with neither `link` nor `link-lean` -> static CRT.
+    writeFileSync(resolve(dir, 'Cargo.toml'), '[workspace]\nmembers = ["app", "shared", "hermes-lean-sys"]\nresolver = "2"\n');
+    writeFileSync(resolve(dir, 'app/Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nhermes-lean-sys = { path = "../hermes-lean-sys", default-features = false }\n');
+    expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'app', cwd: dir }], env, () => [])).toBe('static');
+
+    // Dependency gated on cfg(target_feature = "crt-static") -> probe detects Hermes and falls back to dynamic CRT.
+    writeFileSync(resolve(dir, 'app/Cargo.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[target.\'cfg(target_feature = "crt-static")\'.dependencies]\nhermes-lean-sys = { path = "../hermes-lean-sys", features = ["link-lean"] }\n');
+    expect(windowsCrtMode('windows', 'x86_64-pc-windows-msvc', 'release', [{ name: 'app', cwd: dir }], env, () => [])).toBe('dynamic');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 30_000);
+
+test('windowsCargo preserves Cargo rustflags precedence, case-insensitive env, nonbreaking spaces, and rejects conflicts', async () => {
+  const { WINDOWS_STATIC_CRT: flag, windowsCargo, windowsFlagFingerprint } = await import('./cargo-check.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-windows-cargo-'));
+  const home = resolve(dir, 'cargo-home');
+  try {
+    mkdirSync(resolve(dir, '.cargo'));
+    mkdirSync(home);
+    const staticEnv = { CARGO_HOME: home, EXACT_WINDOWS_CRT: 'static' };
+    const dynamicEnv = { CARGO_HOME: home, EXACT_WINDOWS_CRT: 'dynamic' };
+    // Passthrough when unset, non-MSVC, or non-compile subcommand.
+    for (const [args, env] of [
+      [['build', '--target', 'x86_64-pc-windows-msvc'], { CARGO_HOME: home }],
+      [['metadata', '--target', 'x86_64-pc-windows-msvc'], staticEnv],
+      [['build', '--target', 'x86_64-pc-windows-gnu'], staticEnv],
+      [['build', '--target', 'aarch64-apple-darwin'], staticEnv],
+      [['build'], staticEnv],
+    ]) {
+      const options = { cwd: dir, env };
+      expect(windowsCargo('cargo', args, options)).toEqual(['cargo', args, options]);
+    }
+    // Mixed-case RustFlags (Windows semantics) and non-breaking space argument preservation.
+    const nbspEnv = { ...staticEnv, RustFlags: '--remap-path-prefix=/a\u00a0b=/c', CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: '-Copt-level=2' };
+    const [, nbspArgs, nbspOut] = windowsCargo('cargo', ['rustc', '--target=x86_64-pc-windows-msvc', '--', '-Cfoo'], { cwd: dir, env: nbspEnv });
+    expect(nbspOut.env.RustFlags).toBe(`--remap-path-prefix=/a\u00a0b=/c ${flag}`);
+    expect(nbspOut.env.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS).toBe('-Copt-level=2');
+    expect(nbspEnv.RustFlags).toBe('--remap-path-prefix=/a\u00a0b=/c');
+    expect(nbspArgs).toEqual(['rustc', '--target=x86_64-pc-windows-msvc', '--', '-Cfoo']);
+
+    // Conflicting CRT flags are refused across all rustc spellings, env+config merges, and matching cfgs; inactive cfgs stay ignored.
+    expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: { ...staticEnv, RustFlags: '-Ctarget-feature=-crt-static' } })).toThrow(/conflicts with -crt-static/);
+    for (const bad of ['-C target-feature=+crt-static', '--codegen=target-feature=+crt-static', '-Ctarget_feature=+crt-static', '\t-Ctarget-feature=+crt-static']) {
+      expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: { ...dynamicEnv, RustFlags: bad } })).toThrow(/conflicts with \+crt-static/);
+    }
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[target.\'cfg(target_env = "musl")\']\nrustflags = ["-Ctarget-feature=+crt-static"]\n[target.\'cfg(target_feature = "sse4.2")\']\nrustflags = ["-Ctarget-feature=+crt-static"]\n');
+    expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: dynamicEnv })).not.toThrow();
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[target.\'cfg(windows)\']\nrustflags = ["-Ctarget-feature=+crt-static"]\n');
+    expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: dynamicEnv })).toThrow(/conflicts with \+crt-static/);
+    // Env + config merge: configured conflict is still caught when CARGO_BUILD_RUSTFLAGS or target env var is set.
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[build]\nrustflags = ["-Ctarget-feature=+crt-static"]\n');
+    expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: { ...dynamicEnv, CARGO_BUILD_RUSTFLAGS: '--cfg=custom' } })).toThrow(/conflicts with \+crt-static/);
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[target.x86_64-pc-windows-msvc]\nrustflags = ["-Ctarget-feature=+crt-static"]\n');
+    expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: { ...dynamicEnv, CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '--cfg=custom' } })).toThrow(/conflicts with \+crt-static/);
+    // Active non-empty target.'cfg(windows)' shadows build.rustflags, and i686 maps to target_arch = "x86".
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[build]\nrustflags = ["-Ctarget-feature=-crt-static"]\n[target.\'cfg(windows)\']\nrustflags = ["--cfg=win"]\n');
+    expect(() => windowsCargo('cargo', ['build', '--target', 'x86_64-pc-windows-msvc'], { cwd: dir, env: staticEnv })).not.toThrow();
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[target.\'cfg(target_arch = "x86")\']\nrustflags = ["--cfg=x86_only"]\n');
+    const [, i686Args] = windowsCargo('cargo', ['build', '--target', 'i686-pc-windows-msvc'], { cwd: dir, env: staticEnv });
+    expect(i686Args).toContain(`target."cfg(target_arch = \\"x86\\")".rustflags=["${flag}"]`);
+    expect(i686Args).not.toContain(`build.rustflags=["${flag}"]`);
+
+    // Fingerprint tracks effective target env vars and Cargo config rustflags.
+    writeFileSync(resolve(dir, '.cargo/config.toml'), '[target.x86_64-pc-windows-msvc]\nrustflags = ["--cfg=a"]\n');
+    const fpA = windowsFlagFingerprint('windows', 'x86_64-pc-windows-msvc', { CARGO_HOME: home, EXACT_WINDOWS_CRT: 'static', RustFlags: '--cfg=1' }, dir);
+    const fpB = windowsFlagFingerprint('windows', 'x86_64-pc-windows-msvc', { CARGO_HOME: home, EXACT_WINDOWS_CRT: 'static', RustFlags: '--cfg=2' }, dir);
+    expect(fpA).not.toEqual(fpB);
+    expect(windowsFlagFingerprint('linux', 'x86_64-unknown-linux-gnu', staticEnv, dir)).toEqual({});
+
+    // Verify real Cargo + rustc resolution when Windows MSVC stdlib targets are installed on the repo toolchain.
+    const toolchain = Bun.TOML.parse(readFileSync(resolve(import.meta.dir, '../rust-toolchain.toml'), 'utf8')).toolchain.channel;
+    const rustEnv = { ...process.env, RUSTUP_TOOLCHAIN: toolchain, CARGO_HOME: home };
+    const hasTarget = target => {
+      const probe = spawnSync('rustc', ['--print', 'target-libdir', '--target', target], { cwd: dir, env: rustEnv, encoding: 'utf8' });
+      const libdir = probe.stdout.trim();
+      return probe.status === 0 && existsSync(libdir) && spawnSync('rustc', ['--print', 'cfg', '--target', target], { cwd: dir, env: rustEnv }).status === 0;
+    };
+    const writeProbe = (requireExtra) => {
+      writeFileSync(resolve(dir, 'Cargo.toml'), '[package]\nname = "crt_probe"\nversion = "0.1.0"\nedition = "2021"\n');
+      mkdirSync(resolve(dir, 'src'), { recursive: true });
+      writeFileSync(resolve(dir, 'src/lib.rs'), [
+        '#[cfg(not(target_feature = "crt-static"))]',
+        'compile_error!("missing crt-static");',
+        ...(requireExtra ? ['#[cfg(not(extra_flag))]', 'compile_error!("configured rustflags lost");'] : []),
+        'pub fn ok() {}',
+      ].join('\n') + '\n');
+      writeFileSync(resolve(dir, 'build.rs'), [
+        'fn main() {',
+        '  #[cfg(extra_flag)]',
+        '  compile_error!("build script received target rustflags");',
+        '  let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();',
+        '  assert!(features.split(\',\').any(|f| f == "crt-static"), "CARGO_CFG_TARGET_FEATURE missing crt-static: {features}");',
+        '}',
+      ].join('\n') + '\n');
+    };
+    if (hasTarget('x86_64-pc-windows-msvc')) {
+      const modes = [
+        { extra: false, config: '', env: {}, args: [] },
+        { extra: true, config: '[build]\nrustflags = ["-C", "llvm-args=-fp-contract=off", "--cfg=extra_flag"]\n', env: {}, args: [] },
+        { extra: true, config: '[build]\nrustflags = "-C llvm-args=-fp-contract=off --cfg=extra_flag"\n', env: {}, args: [] },
+        // Empty target rustflags fall through to build.rustflags (must not drop `-fp-contract=off` / `extra_flag`).
+        { extra: true, config: '[build]\nrustflags = ["-C", "llvm-args=-fp-contract=off", "--cfg=extra_flag"]\n[target.x86_64-pc-windows-msvc]\nrustflags = []\n', env: {}, args: [] },
+        { extra: true, config: '[build]\nrustflags = ["-C", "llvm-args=-fp-contract=off", "--cfg=extra_flag"]\n[target.\'cfg(windows)\']\nrustflags = []\n', env: {}, args: [] },
+        { extra: true, config: '[target.x86_64-pc-windows-msvc]\nrustflags = ["--cfg=extra_flag"]\n[target.aarch64-apple-darwin]\nrustflags = ["--invalid-other-target"]\n', env: {}, args: [] },
+        { extra: true, config: '[target.\'cfg(windows)\']\nrustflags = ["--cfg=extra_flag"]\n', env: {}, args: [] },
+        { extra: true, config: '[build]\nrustflags = ["--cfg=extra_flag"]\n[env]\nRUSTFLAGS = { value = "--cfg=ignored", force = true }\n', env: {}, args: [] },
+        { extra: true, config: '', env: { RUSTFLAGS: '--cfg=extra_flag --remap-path-prefix=/a\u00a0b=/c' }, args: [] },
+        { extra: true, config: '', env: { CARGO_ENCODED_RUSTFLAGS: '--cfg=extra_flag' }, args: [] },
+        { extra: true, config: '', env: { CARGO_BUILD_RUSTFLAGS: '--cfg=extra_flag' }, args: [] },
+        { extra: true, config: '', env: { CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '--cfg=extra_flag' }, args: [] },
+        // Inline `--config` string build.rustflags and inline target rustflags.
+        { extra: true, config: '', env: {}, args: ['--config', 'build.rustflags="--cfg=extra_flag"'] },
+        { extra: true, config: '', env: {}, args: ['--config', 'target.x86_64-pc-windows-msvc.rustflags=["--cfg=extra_flag"]'] },
+      ];
+      for (const [index, mode] of modes.entries()) {
+        writeProbe(mode.extra);
+        writeFileSync(resolve(dir, '.cargo/config.toml'), mode.config);
+        const [cmd, cmdArgs, cmdOpts] = windowsCargo('cargo', ['check', ...mode.args, '--target', 'x86_64-pc-windows-msvc'], {
+          cwd: dir,
+          env: { ...rustEnv, CARGO_TARGET_DIR: resolve(dir, `t-${index}`), EXACT_WINDOWS_CRT: 'static', ...mode.env },
+          encoding: 'utf8',
+        });
+        const checked = spawnSync(cmd, cmdArgs, cmdOpts);
+        expect(checked.status, `mode ${index}: ${checked.stderr}`).toBe(0);
+      }
+    }
+    if (hasTarget('aarch64-pc-windows-msvc')) {
+      writeProbe(false);
+      writeFileSync(resolve(dir, '.cargo/config.toml'), '');
+      const [cmd, cmdArgs, cmdOpts] = windowsCargo('cargo', ['check', '--target', 'aarch64-pc-windows-msvc'], {
+        cwd: dir,
+        env: { ...rustEnv, CARGO_TARGET_DIR: resolve(dir, 't-arm64'), EXACT_WINDOWS_CRT: 'static' },
+        encoding: 'utf8',
+      });
+      const checked = spawnSync(cmd, cmdArgs, cmdOpts);
+      expect(checked.status, checked.stderr).toBe(0);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 45_000);
+
+test('Windows PE import inspection rejects VC++ runtime DLL imports and stale cleanup verifies digests', async () => {
+  const { assertNoVcRuntimeImports, peImports, removeStalePackagedDlls } = await import('../host/windows/build.mjs');
+  const buildPe = ({ pe64 = true, imports = [], delayImports = [], delayVa = false }) => {
+    const peOff = 0x80, optSize = pe64 ? 0xf0 : 0xe0, secOff = peOff + 24 + optSize, rawOff = 0x400, rvaBase = 0x1000, imageBase = 0x400000;
+    const buf = Buffer.alloc(0x1000);
+    buf.write('MZ', 0, 'ascii');
+    buf.writeUInt32LE(peOff, 0x3c);
+    buf.write('PE\0\0', peOff, 'ascii');
+    buf.writeUInt16LE(1, peOff + 6);
+    buf.writeUInt16LE(optSize, peOff + 20);
+    const opt = peOff + 24;
+    buf.writeUInt16LE(pe64 ? 0x20b : 0x10b, opt);
+    if (!pe64) buf.writeUInt32LE(imageBase, opt + 28);
+    const countOff = opt + (pe64 ? 108 : 92), dirOff = countOff + 4;
+    buf.writeUInt32LE(16, countOff);
+    buf.write('.rdata', secOff, 'ascii');
+    buf.writeUInt32LE(0xc00, secOff + 8);
+    buf.writeUInt32LE(rvaBase, secOff + 12);
+    buf.writeUInt32LE(0xc00, secOff + 16);
+    buf.writeUInt32LE(rawOff, secOff + 20);
+    let strAt = 0x400;
+    const putStr = name => { const rva = rvaBase + strAt; buf.write(name + '\0', rawOff + strAt, 'ascii'); strAt += name.length + 1; return rva; };
+    if (imports.length) {
+      const tableAt = 0;
+      buf.writeUInt32LE(rvaBase + tableAt, dirOff + 8);
+      buf.writeUInt32LE((imports.length + 1) * 20, dirOff + 12);
+      imports.forEach((name, i) => buf.writeUInt32LE(putStr(name), rawOff + tableAt + i * 20 + 12));
+    }
+    if (delayImports.length) {
+      const tableAt = 0x200;
+      buf.writeUInt32LE(rvaBase + tableAt, dirOff + 13 * 8);
+      buf.writeUInt32LE((delayImports.length + 1) * 32, dirOff + 13 * 8 + 4);
+      delayImports.forEach((name, i) => {
+        const nameRva = putStr(name);
+        buf.writeUInt32LE(delayVa ? 0 : 1, rawOff + tableAt + i * 32);
+        buf.writeUInt32LE(delayVa ? imageBase + nameRva : nameRva, rawOff + tableAt + i * 32 + 4);
+      });
+    }
+    return buf;
+  };
+  expect(peImports(Buffer.from('not a pe'))).toBeNull();
+  expect(() => assertNoVcRuntimeImports('Broken.exe', Buffer.from('MZtruncated'))).toThrow(/malformed PE image/);
+  const clean64 = buildPe({ pe64: true, imports: ['KERNEL32.dll', 'api-ms-win-crt-runtime-l1-1-0.dll'] });
+  expect(peImports(clean64)).toEqual(['KERNEL32.dll', 'api-ms-win-crt-runtime-l1-1-0.dll']);
+  expect(() => assertNoVcRuntimeImports('Koma.exe', clean64)).not.toThrow();
+  const dirty64 = buildPe({ pe64: true, imports: ['KERNEL32.dll', 'VCRUNTIME140.dll'] });
+  expect(() => assertNoVcRuntimeImports('Koma.exe', dirty64)).toThrow(/VCRUNTIME140\.dll/);
+  const dirtyDelay32 = buildPe({ pe64: false, imports: ['KERNEL32.dll'], delayImports: ['VCRUNTIME140_1.dll'] });
+  expect(() => assertNoVcRuntimeImports('Koma.exe', dirtyDelay32)).toThrow(/VCRUNTIME140_1\.dll/);
+  const dirtyDelay32Va = buildPe({ pe64: false, imports: ['KERNEL32.dll'], delayImports: ['VCRUNTIME140.dll'], delayVa: true });
+  expect(() => assertNoVcRuntimeImports('Koma.exe', dirtyDelay32Va)).toThrow(/VCRUNTIME140\.dll/);
+
+  // Stale cleanup warns on unowned VC++ runtime DLLs when no prior receipt exists, without deleting them.
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-windows-stale-'));
+  try {
+    writeFileSync(resolve(dir, 'vcruntime140.dll'), 'unowned');
+    const warnings = [];
+    removeStalePackagedDlls(dir, null, ['Koma.exe'], { staticCrt: true, warn: line => warnings.push(line) });
+    expect(existsSync(resolve(dir, 'vcruntime140.dll'))).toBe(true);
+    expect(warnings.some(line => line.includes('vcruntime140.dll'))).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

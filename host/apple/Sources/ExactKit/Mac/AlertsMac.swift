@@ -30,14 +30,14 @@
 #if os(macOS)
 import AppKit
 
-final class AlertHost {
+package final class AlertHost {
     private weak var presenter: Presenter?
     init(_ presenter: Presenter) { self.presenter = presenter }
 
     /// One of the alert's buttons as presented: the authored button, the
     /// title and enablement it showed, and whether it is the cancel.
     final class Row {
-        weak var node: NodeView?
+        package weak var node: NodeView?
         let title: String, cancel: Bool
         /// A prompt's follows its button as the fields are typed in (`sync`).
         var enabled: Bool
@@ -46,14 +46,18 @@ final class AlertHost {
     /// An alert while its sheet is up, kept until the sheet has ended.
     final class Presented {
         let alert = NSAlert()
-        weak var node: NodeView?
+        package weak var node: NodeView?
         weak var source: NodeView?
         /// A source element, whether an invoker or an explicit `source=`.
         let sourced: Bool
         let invoked: Bool
         /// Shown for its `popover`, not by `show-modal`
         let popover: Bool
+        /// This presentation's rank in the session's top layer.
+        let order: Int
         weak var window: NSWindow?
+        /// The native popover's window that was key as it opened, which is key again when it leaves.
+        weak var keyPopover: NSWindow?
         let rows: [Row]
         /// A prompt's input, whose field the accessory view holds while the
         /// alert shows (`NodeView.lendFieldToAlert`).
@@ -62,14 +66,21 @@ final class AlertHost {
         /// The default button's own target and action (NSAlert's), which a
         /// prompt's Return reaches after its input (`promptDefault`).
         var press: (target: AnyObject?, action: Selector?) = (nil, nil)
+        /// The cancel's own target and action (NSAlert's), which `cancelPressed` forwards to.
+        var cancelPress: (target: AnyObject?, action: Selector?) = (nil, nil)
+        /// Ended by Escape or Command-period at its cancel, HTML's close
+        /// request, which fires `cancel` before `close`. A click of the
+        /// cancel is its authored `command="close"`, which fires `close` alone.
+        var closeRequest = false
         /// Which row Return presses, when one does.
         let defaultRow: Int?
         /// Ended by this host (a batch changed what it shows, `close(id)`, a
         /// reset), not by a button: nothing is pressed.
         var withdrawn = false
-        init(node: NodeView, source: NodeView?, invoked: Bool, popover: Bool, window: NSWindow, rows: [Row], defaultRow: Int?) {
+        init(node: NodeView, source: NodeView?, invoked: Bool, popover: Bool, order: Int,
+             window: NSWindow, rows: [Row], defaultRow: Int?) {
             self.node = node; self.source = source; sourced = source != nil; self.window = window
-            self.invoked = invoked; self.popover = popover
+            self.invoked = invoked; self.popover = popover; self.order = order
             self.rows = rows; self.defaultRow = defaultRow
         }
     }
@@ -79,10 +90,12 @@ final class AlertHost {
     /// The alertdialog that is the top modal: the one presented, or being
     /// answered. Over an open dialog its rows are its own, not the dialog's
     /// to block (`DialogHost.blocks`).
-    var modal: NodeView? { presented?.node ?? answering }
+    package var modal: NodeView? { presented?.node ?? answering }
     /// The sheet's window while an alert is up.
     var sheet: NSWindow? { presented?.alert.window }
     func isOpen(_ node: NodeView) -> Bool { presented?.node === node }
+    /// Open as its app sees it: up, and not withdrawn with its sheet still to leave.
+    func shows(_ node: NodeView) -> Bool { presented?.node === node && presented?.withdrawn == false }
     func isOpenAsPopover(_ node: NodeView) -> Bool { presented?.node === node && presented?.popover == true }
 
     private func closes(_ row: NodeView, _ pop: NodeView, popover: Bool) -> Bool {
@@ -122,16 +135,16 @@ final class AlertHost {
         let texts = children.filter { $0.kind == "text" }
         let fields = children.filter(\.isPromptField)
         // A prompt asks one thing, as lowering holds it to (rules/DEFERRED.md).
-        guard fields.count <= 1, children.count == actions.count + cancels.count + texts.count + fields.count, let cancel = cancels.first,
+        guard fields.count <= 1, children.count == actions.count + cancels.count + texts.count + fields.count,
               actions.allSatisfy({ closes($0, pop, popover: popover) }),
               // A prompt's actions may all be disabled (Save, until a name is
-              // typed): its field and its cancel are still there. With no
+              // typed) only when a cancel lets the user dismiss it. With no
               // action and no field it is the one-button alert, which tells.
-              actions.isEmpty ? fields.isEmpty : !fields.isEmpty || actions.contains(where: { choosable($0, in: pop) }) else { return nil }
+              actions.isEmpty ? fields.isEmpty : (!fields.isEmpty && !cancels.isEmpty) || actions.contains(where: { choosable($0, in: pop) }) else { return nil }
         let lines = texts.map(menus.title(of:)).filter { !$0.isEmpty }
         // A prompt's fields count with its text: what it asks explains it.
         guard ConfirmationShape.isAlert(texts: lines.count + fields.count, actions: actions.count, cancels: cancels.count) else { return nil }
-        let nodes = actions + [cancel]
+        let cancel = cancels.first, nodes = actions + cancels
         let rows = nodes.map { Row($0, title: menus.title(of: $0), enabled: $0 === cancel ? !$0.disabled : choosable($0, in: pop), cancel: $0 === cancel) }
         let destructive = nodes.map { $0.props["destructive"] == "true" }
         // Where the one filled button is the cancel the alert has no Return
@@ -164,11 +177,15 @@ final class AlertHost {
     func present(_ pop: NodeView, from source: NodeView?, popover: Bool) -> Bool {
         // On the sheet of the dialog that is open, when one is: AppKit keeps
         // a second sheet on the page's window waiting behind the first.
-        guard let presenter, presented == nil, presenter.menus.live(pop), let window = presenter.frontWindow,
-              window.attachedSheet == nil, let plan = plan(of: pop, popover: popover) else { return false }
+        guard let presenter, presented == nil, presenter.menus.live(pop), let front = presenter.frontWindow,
+              front.attachedSheet == nil, let plan = plan(of: pop, popover: popover) else { return false }
         let menus = presenter.menus, rows = plan.rows
+        if source == nil { menus.closeOutside(pop) }
+        guard presented == nil, menus.live(pop),
+              let window = presenter.frontWindow, window.attachedSheet == nil else { return false }
         let owner = Presented(node: pop, source: source, invoked: source.map { menus.opens($0, pop) } ?? false, popover: popover,
-                              window: window, rows: rows, defaultRow: plan.defaultRow)
+                              order: presenter.dialogs.nextTopLayerOrder(), window: window, rows: rows, defaultRow: plan.defaultRow)
+        if !popover { owner.keyPopover = menus.focusWindows.first(where: \.isKeyWindow) }
         owner.alert.messageText = plan.title
         owner.alert.informativeText = plan.message
         for (index, row) in rows.enumerated() {
@@ -182,6 +199,11 @@ final class AlertHost {
             // its title. (The Return button is the window's default button
             // cell; AppKit holds its key equivalent while the sheet is key.)
             button.keyEquivalent = index == owner.defaultRow ? "\r" : row.cancel ? (pop.props["closedby"] == "none" ? "" : "\u{1b}") : ""
+            if button.keyEquivalent == "\u{1b}" {
+                owner.cancelPress = (button.target, button.action)
+                button.target = self
+                button.action = #selector(cancelPressed(_:))
+            }
             button.setAccessibilityIdentifier(row.node?.props["testId"])
             // A prompt's Return goes through its input first (`promptDefault`).
             if index == owner.defaultRow, !plan.fields.isEmpty {
@@ -191,33 +213,47 @@ final class AlertHost {
             }
         }
         prompt(owner, plan.fields)
-        // Other popovers end as they do under a dialog.
-        if source == nil { menus.reset() }
         presented = owner
+        if !popover { menus.modalChanged() }
         presenter.popoverEvents.changed(pop, open: true)
-        owner.alert.beginSheetModal(for: window) { [weak self, owner] response in
-            // Off the window now, before the press's batch (Apple's own
-            // advice for work in this handler).
-            owner.alert.window.orderOut(nil)
-            self?.ended(owner, response)
+        // In its turn among AppKit's sheet calls (LLP 1115.002 D7.5): a batch being applied commits first, and
+        // by then the alert may be withdrawn or its window taken.
+        SheetTransitions.perform { [weak self, weak owner] in
+            guard let self, let owner, presented === owner, !owner.withdrawn else { return }
+            guard let window = owner.window, presenter.hosts(window), window.attachedSheet == nil else {
+                return withdraw(owner)
+            }
+            SheetTransitions.animate {
+                owner.alert.beginSheetModal(for: window) { [weak self, owner] response in
+                    // Off the window now, before the press's batch (Apple's own
+                    // advice for work in this handler).
+                    let wasKey = owner.alert.window.isKeyWindow
+                    owner.alert.window.orderOut(nil)
+                    self?.ended(owner, response, wasKey: wasKey)
+                }
+            }
+            presenter.shortcuts.sync()
         }
-        presenter.shortcuts.sync()
         return true
     }
 
     /// The sheet ended. A button of it presses its authored button on the
     /// next turn, once, if the alert still showed what is there; the cancel
-    /// has nothing to press.
-    private func ended(_ owner: Presented, _ response: NSApplication.ModalResponse) {
+    /// has nothing to press, and a close request at it fires `cancel` at a
+    /// modal dialog first. A popover hears none, as in HTML.
+    private func ended(_ owner: Presented, _ response: NSApplication.ModalResponse, wasKey: Bool) {
+        guard !owner.withdrawn else { return }
         // A field's `change` before the action's press, as a blur's before a click.
         endPrompt(owner)
-        if presented === owner { presented = nil; if let pop = owner.node { presenter?.popoverEvents.changed(pop, open: false) } }
-        presenter?.shortcuts.sync()
+        unpresent(owner, wasKey: wasKey)
         let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        guard !owner.withdrawn else { return }
         defer { owner.node?.queueDialogClose() }
-        guard owner.rows.indices.contains(index), valid(owner), !owner.rows[index].cancel else { return }
+        guard owner.rows.indices.contains(index), valid(owner) else { return }
         let row = owner.rows[index]
+        if row.cancel {
+            if owner.closeRequest, !owner.popover { owner.node?.queueDialogCancel() }
+            return
+        }
         DispatchQueue.main.async { [weak self, owner] in
             guard let self, let presenter = self.presenter, self.valid(owner), row.enabled, let node = row.node, let pop = owner.node,
                   self.choosable(node, in: pop) else { return }
@@ -246,34 +282,71 @@ final class AlertHost {
         }
     }
 
-    /// End the sheet with nothing pressed.
+    /// End the sheet with nothing pressed: from here nothing it shows is pressed, and it leaves in its turn among
+    /// AppKit's sheet calls (LLP 1115.002 D7.5).
     private func withdraw(_ owner: Presented) {
         owner.withdrawn = true
+        SheetTransitions.perform { [weak self, weak owner] in
+            if let owner { self?.withdrawNow(owner) }
+        }
+    }
+
+    /// The sheet leaves, and what it lent goes back when it has gone.
+    private func withdrawNow(_ owner: Presented) {
+        guard presented === owner else { return }
+        let sheet = owner.alert.window
+        let wasKey = sheet.isKeyWindow
+        if let window = owner.window, window.attachedSheet === sheet {
+            SheetTransitions.animate { window.endSheet(sheet, returnCode: .abort) }
+        }
+        sheet.orderOut(nil)
+        unpresent(owner, wasKey: wasKey)
         endPrompt(owner)
-        if presented === owner { presented = nil; if let pop = owner.node { presenter?.popoverEvents.changed(pop, open: false) } }
-        if let window = owner.window, window.attachedSheet === owner.alert.window { window.endSheet(owner.alert.window, returnCode: .abort) }
-        owner.alert.window.orderOut(nil)
+    }
+
+    private func unpresent(_ owner: Presented, wasKey: Bool) {
+        guard presented === owner else { return }
+        presented = nil
+        if let pop = owner.node { presenter?.popoverEvents.changed(pop, open: false) }
+        if !owner.popover, let menus = presenter?.menus {
+            // AppKit makes the sheet's parent key as the sheet ends, and a transient popover closes when another
+            // window becomes key: the popover's window is key again before it is transient again.
+            if let popover = owner.keyPopover, popover.isVisible,
+               menus.focusWindows.contains(where: { $0 === popover }),
+               wasKey || owner.window?.isKeyWindow == true || NSApp.isActive && NSApp.keyWindow == nil {
+                popover.makeKey()
+            }
+            menus.modalChanged()
+        }
+        presenter?.shortcuts.sync()
     }
     /// `close(id)` from an action, or the dialog's own `command="close"`
     /// from elsewhere: the alert ends as its cancel ends it. True when
     /// `node` was the alert.
     @discardableResult
-    func close(_ node: NodeView) -> Bool {
+    func close(_ node: NodeView, notify: Bool = true) -> Bool {
         guard let owner = presented, owner.node === node else { return false }
+        // Withdrawn already, its sheet still to leave: it has closed once.
+        if owner.withdrawn { return true }
         withdraw(owner)
-        node.queueDialogClose()
+        if notify { node.queueDialogClose() }
         return true
     }
     /// After a batch: an alert that no longer shows what is there ends, and
     /// nothing it showed is pressed.
     func sync() {
-        if let owner = presented, !owner.fields.isEmpty { followPrompt(owner) }
-        if let owner = presented {
-            if valid(owner) { for row in owner.rows { row.node?.rejectNativeActiveProperties(on: "NSAlert button") } }
-            else { withdraw(owner) }
+        guard let owner = presented, !owner.withdrawn else { return }
+        if !owner.fields.isEmpty { followPrompt(owner) }
+        if valid(owner) { for row in owner.rows { row.node?.rejectNativeActiveProperties(on: "NSAlert button") } }
+        else {
+            owner.withdrawn = true
+            SheetTransitions.run { [weak self, weak owner] in
+                if let owner { self?.withdrawNow(owner) }
+            }
         }
     }
 
+    private static let fieldWidth: CGFloat = 228
     /// A prompt (`kernel/src/confirmation.rs`): the alert's accessory view
     /// holds the authored input's field, lent as the toolbar's search field
     /// is (`NodeView.lendFieldToAlert`): the node is its delegate and it edits
@@ -288,7 +361,7 @@ final class AlertHost {
         for node in fields {
             guard let field = node.lendFieldToAlert() else { continue }
             field.translatesAutoresizingMaskIntoConstraints = false
-            owner.widths.append(field.widthAnchor.constraint(equalToConstant: 228))
+            owner.widths.append(field.widthAnchor.constraint(equalToConstant: Self.fieldWidth))
             stack.addArrangedSubview(field)
             owner.fields.append(node)
         }
@@ -296,6 +369,28 @@ final class AlertHost {
         stack.setFrameSize(stack.fittingSize)
         owner.alert.accessoryView = stack
         owner.alert.window.initialFirstResponder = owner.fields.first?.field
+    }
+    /// A prompt's input whose `type` changed to or from `password` while
+    /// its field is lent: a field of the new class takes the old one's place
+    /// in the accessory view, its width and its first responder, keeping
+    /// the editing and its selection (`NodeView.replaceField`).
+    func relend(_ node: NodeView) {
+        guard let owner = presented, let index = owner.fields.firstIndex(where: { $0 === node }), owner.widths.indices.contains(index),
+              let old = node.field, let stack = old.superview as? NSStackView, let at = stack.arrangedSubviews.firstIndex(of: old) else { return }
+        let lent = node.makeAlertField(like: old)
+        lent.translatesAutoresizingMaskIntoConstraints = false
+        owner.widths[index].isActive = false
+        owner.widths[index] = lent.widthAnchor.constraint(equalToConstant: Self.fieldWidth)
+        owner.widths[index].isActive = true
+        // Read first: AppKit gives the role to an alert button once the field leaves the window.
+        let first = owner.alert.window.initialFirstResponder === old
+        node.replaceField(old, with: lent) {
+            old.removeFromSuperview()
+            stack.insertArrangedSubview(lent, at: at)
+        }
+        if first { owner.alert.window.initialFirstResponder = lent }
+        node.syncFieldSide()
+        node.syncBarField()
     }
     /// Return in a prompt, one rule on every host (docs/contract-for-agents.md):
     /// the input's `key` handlers first (prevented, nothing more); its
@@ -325,6 +420,17 @@ final class AlertHost {
             return
         }
         pressDefault(owner)
+    }
+    /// The cancel, which Escape and Command-period also press: those are a
+    /// close request; a click (or Space with keyboard navigation) is not.
+    /// The current event is the last one dequeued, which a click the driver
+    /// makes does not replace: only a key at this alert's own window counts.
+    @objc private func cancelPressed(_ sender: NSButton) {
+        guard let owner = presented, let action = owner.cancelPress.action else { return }
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.window === sender.window, DialogHost.isCloseRequest(event) {
+            owner.closeRequest = true
+        }
+        NSApp.sendAction(action, to: owner.cancelPress.target, from: sender)
     }
     /// Return from the prompt's field or the key monitor: commit, then press
     /// the default if enabled. The monitor has already dispatched the key.
@@ -364,7 +470,7 @@ final class AlertHost {
     /// change that withdraws the alert. (Its field is the input's own, which
     /// takes the input's props as in the page.)
     private func followPrompt(_ owner: Presented) {
-        guard let pop = owner.node else { return }
+        guard !owner.withdrawn, let pop = owner.node else { return }
         for (index, row) in owner.rows.enumerated() where !row.cancel && owner.alert.buttons.indices.contains(index) {
             guard let node = row.node, presenter?.menus.live(node) == true else { continue }
             row.enabled = choosable(node, in: pop)
@@ -372,7 +478,11 @@ final class AlertHost {
         }
     }
     func reset() {
-        if let owner = presented { withdraw(owner) }
+        if let owner = presented {
+            owner.keyPopover = nil
+            withdraw(owner)
+        }
+        answering = nil
     }
 
     /// The alert's button for an authored one, while it is up.
@@ -401,6 +511,7 @@ final class AlertHost {
         let escapes = owner.node?.props["closedby"] != "none"
         let index = name == "Enter" ? owner.defaultRow : name == "Escape" && escapes ? owner.rows.indices.first { owner.rows[$0].cancel && $0 != owner.defaultRow } : nil
         guard let index, owner.alert.buttons.indices.contains(index), owner.alert.buttons[index].isEnabled else { return false }
+        if name == "Escape" { owner.closeRequest = true }
         owner.alert.buttons[index].performClick(nil)
         return true
     }

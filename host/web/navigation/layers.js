@@ -1,0 +1,59 @@
+import { withOpenPopovers } from "./facts.js";
+const opening = [];
+// an open dialog's or popover's `exactOpened` is when it opened, so the greatest is on top (input-glue.js's menu)
+let order = 0, stamping = false;
+/** Stamp each dialog and popover as it opens, from now on: a page that opens none installs nothing. The inner opening is
+ * stamped, then its still-dispatching callers, innermost first; an outer target already open keeps its stamp. Where
+ * two bundles each install one, only the first to hear an opening stamps it (`exactStamped`). */
+export function stampOpenings() {
+  if (stamping || !globalThis.addEventListener) return;
+  stamping = true;
+  addEventListener("beforetoggle", (e) => {
+    for (let i = opening.length - 1; i >= 0; i--) {
+      if (opening[i].eventPhase === Event.NONE) {
+        opening.splice(i, 1);
+      }
+    }
+    if (e.exactStamped || e.newState !== "open" || e.target.localName !== "dialog" && !e.target.hasAttribute("popover")) {
+      return;
+    }
+    e.exactStamped = true;
+    e.target.exactOpened = ++order;
+    for (let i = opening.length - 1; i >= 0; i--) {
+      const target = opening[i].target;
+      if (!target.matches(withOpenPopovers("dialog:modal"))) {
+        target.exactOpened = ++order;
+      }
+    }
+    opening.push(e);
+  }, true);
+}
+// Open top-layer elements in one scan: the frontmost modal dialog (if any),
+// modal-scoped layers (excluding non-descendant popovers outside a modal), and
+// open popovers inside that modal boundary.
+export function openLayers() {
+  const top = [...document.querySelectorAll(withOpenPopovers("dialog:modal"))];
+  const modals = top.filter((el) => el.matches?.("dialog:modal"));
+  if (!modals.length) return { modal: null, layers: null, popovers: top };
+  const front = Math.max(0, ...modals.map((el) => el.exactOpened ?? 0));
+  const modal = modals.findLast((el) => (el.exactOpened ?? 0) === front);
+  const layers = top.filter((el) => el === modal || (modal.contains(el) && (el.exactOpened ?? 0) >= front));
+  const popovers = layers.filter((el) => el !== modal && !el.matches?.("dialog:modal"));
+  return { modal, layers, popovers };
+}
+// Structural reads retain the front modal and descendant popovers opened after it.
+export function modalLayers() {
+  return openLayers().layers;
+}
+// The nearest inert ancestor (a modal dialog ends the search: its subtree is live).
+export function inertAncestor(el) {
+  for (let node = el; node; node = node.parentElement) {
+    if (node.hasAttribute("inert")) {
+      return node;
+    }
+    if (node.localName === "dialog" && node.matches(":modal")) {
+      return null;
+    }
+  }
+  return null;
+}

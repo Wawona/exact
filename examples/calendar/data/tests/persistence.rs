@@ -24,6 +24,7 @@ mod stickers;
 struct Root(PathBuf);
 impl Root {
     fn new() -> Self {
+        ibex2_sqlite::link();
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -122,6 +123,7 @@ impl App {
 
 fn run(work: Work) -> Outcome {
     match work {
+        Work::HttpResponse(_) => panic!("HTTP fixtures require the HTTP executor"),
         Work::Now(work) => std::thread::spawn(work).join().unwrap(),
         Work::Later(hand) => {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -334,6 +336,7 @@ fn changing_day_during_initial_load_replaces_the_retired_read() {
             target: Target::Mutation(0),
             source: "loadCalendar",
             args: &args,
+            fetch: request.fetch,
             continuation: request.continuation,
         }],
     );

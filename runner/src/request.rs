@@ -80,49 +80,37 @@ pub enum HttpScheduling {
     },
 }
 
-/// What a redirect response does: the Fetch standard's `redirect` option.
-/// Native transports follow it in Rust, re-checking the grant on every hop;
-/// `Manual` hands the 3xx back (its `Location` readable), `Error` fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Redirect {
-    /// Follow to the final response.
-    #[default]
-    Follow,
-    /// Return the redirect response itself.
-    Manual,
-    /// Fail the request on a redirect.
-    Error,
-}
-
-impl Redirect {
-    /// The mode `fetch` names (absent is `follow`), refusing any other word.
-    pub fn parse(name: Option<&str>) -> Result<Redirect, String> {
-        match name.unwrap_or("follow") {
-            "follow" => Ok(Redirect::Follow),
-            "manual" => Ok(Redirect::Manual),
-            "error" => Ok(Redirect::Error),
-            other => Err(format!("redirect: follow, manual or error, not {other}")),
-        }
-    }
-
-    /// Its name as `fetch` spells it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Redirect::Follow => "follow",
-            Redirect::Manual => "manual",
-            Redirect::Error => "error",
-        }
-    }
-}
-
+pub use crate::upload::StreamHead;
+pub use http::{CacheMode, Redirect};
+#[path = "request_preload.rs"]
+mod preload;
+pub use preload::{
+    secret_in_origin, Launch, LaunchContext, LaunchRequest, Preload, PreloadFillError, PreloadPart,
+    PreloadWhen,
+};
+#[path = "request_http.rs"]
+mod http;
 /// One host request, with ordered native execution unless explicitly opted in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// The producing module generation. Kept in process; never part of the wire request.
+    pub module: Option<crate::ModuleInstance>,
+    /// Runner ticket for a native call from a mutation. The runner assigns it when the
+    /// request leaves the source so admission can consult the originating action.
+    pub mutation_ticket: Option<u64>,
     /// Native HTTP scheduling; storage and continuations must remain ordered.
     pub http: HttpScheduling,
     /// Executor-local continuation token, not an HTTP request. The browser
     /// drains its module's microtasks; native hosts take source-owned worker work.
     pub continuation: Option<u64>,
+    /// Maximum retained reply bytes for a lane-1 handoff continuation
+    /// (`Request::independent`, LLP 1162 D1); `None` keeps the continuation ordered.
+    pub independent_continuation: Option<u32>,
+    /// A read from a fetch body the host opened: the executor that opened it
+    /// admits it outside its lanes. Kept in process; never part of the wire request.
+    pub fetch_body_pull: Option<crate::response_body::BodyPull>,
+    /// Whether a continuation is local module/storage work eligible for `RequestClass::Local`.
+    pub local: bool,
     /// Portable storage operation; independent of HTTP and native closures.
     pub storage: Option<Vec<u8>>,
     /// A named surface capture or restore, executed by its owning presenter.
@@ -146,6 +134,13 @@ pub struct Request {
     /// coalesced, and a [`Outcome::Closed`] end; mutations send on it
     /// ([`SocketSend`]). Unset, a socket only listens, as in D4.
     pub socket: bool,
+    /// Ordered WebSocket protocol names (LLP 1016.000); set with [`Request::protocols`].
+    pub protocols: Vec<String>,
+    /// An HTTP stream whose 2xx response opens with a standalone `open` message
+    /// carrying the status and headers before any event or byte chunk (LLP
+    /// 1016.000 D12). Set by TypeScript's `fetch(url, {exactStream, exactStreamOpen: true})`
+    /// and [`Request::stream_open`].
+    pub stream_open: bool,
     /// An HTTP stream whose body, when it is not `text/event-stream`,
     /// arrives as bytes (LLP 1016.000, the byte stream of 2026-10-23): each
     /// [`Message`] is `binary`, the bytes read since the runner took the
@@ -168,11 +163,18 @@ pub struct Request {
     /// URLSession's 60-second idle timeout). A stream takes none, except an upload.
     /// Set by TypeScript's `fetch(url, {exactTimeout})` and [`Request::timeout`].
     pub timeout_ms: Option<u32>,
+    /// A WebSocket stream ends, as [`FailureKind::Timeout`], when nothing
+    /// has arrived on it for this long, in milliseconds (LLP 1016.000 D11):
+    /// its opening and each complete data message count, and the count
+    /// starts when the executor takes the request. Set by TypeScript's
+    /// `fetch(url, {exactStream, exactIdleTimeout})` and
+    /// [`Request::idle_timeout`].
+    pub idle_timeout_ms: Option<u32>,
     /// The body is this app file's bytes (`app:/…`), read by the host when it
-    /// runs the request, under the `fs.read` grant, at most
-    /// [`MAX_BODY_FROM_BYTES`]: the bytes never cross the source. `body` is
+    /// runs the request, under the `fs.read` grant, streamed from disk with
+    /// no size bound of Exact's: the bytes never cross the source. `body` is
     /// then empty. Set by TypeScript's `fetch(url, {exactBodyFrom})` and
-    /// [`Request::body_from`] (LLP 1108 D6 R2).
+    /// [`Request::body_from`] (LLP 1108 D6 R2, LLP 1133.008.000 D4).
     pub body_from: Option<String>,
     /// A 2xx reply's body is written to this app file (`app:/…`) by the
     /// host as it arrives, under the `fs.write` grant, and never crosses the
@@ -184,6 +186,13 @@ pub struct Request {
     pub body_to: Option<String>,
     /// What a redirect response does (`fetch`'s `redirect`).
     pub redirect: Redirect,
+    /// Fetch's HTTP cache mode (LLP 1162 D4).
+    pub cache: CacheMode,
+    /// A preload to take by name when method and URL agree (LLP 1162.000 D1).
+    pub preload: Option<Box<str>>,
+    /// Start a preload alongside the caller's ordinary read on Apple, Linux,
+    /// Windows and Android hosts (LLP 1162.000 D5).
+    pub prefetch: bool,
     /// The server may hold the reply until something changes (a long poll;
     /// LLP 1016.000 D9): pending as any request, but no clock waits on it,
     /// neither a jump nor `clock settle` nor `clock data`, and each reply
@@ -270,9 +279,6 @@ pub struct Retrying {
 /// `None` for a ticket that is not waiting.
 pub type RetryReader = std::sync::Arc<dyn Fn(u64) -> Option<Retrying> + Send + Sync>;
 
-/// The largest file [`Request::body_from`] sends: 64 MiB.
-pub const MAX_BODY_FROM_BYTES: u64 = 64 << 20;
-
 /// The longest [`Request::body_from`] or [`Request::body_to`] path, in bytes.
 pub const MAX_BODY_FROM_PATH: usize = 4096;
 
@@ -305,10 +311,14 @@ impl Request {
     /// D3). The answer is an HTTP-shaped outcome: 200 carries the JSON reply.
     pub fn native(body: Vec<u8>) -> Request {
         Request {
+            module: None,
             http: HttpScheduling::Independent {
                 max_response_bytes: 1 << 20,
             },
             continuation: None,
+            independent_continuation: None,
+            fetch_body_pull: None,
+            local: false,
             storage: None,
             surface: None,
             grants: None,
@@ -317,23 +327,29 @@ impl Request {
             headers: Vec::new(),
             body,
             stream: false,
+            stream_open: false,
             socket: false,
+            protocols: Vec::new(),
             bytes: false,
             upload_progress: false,
             long_poll: None,
             timeout_ms: None,
+            idle_timeout_ms: None,
             body_from: None,
             body_to: None,
             redirect: Redirect::Follow,
+            cache: CacheMode::Unspecified,
+            preload: None,
+            prefetch: false,
             held: false,
             reach: Default::default(),
+            mutation_ticket: None,
             listen: None,
             due_ms: None,
             wake_ms: None,
             fetch: None,
         }
     }
-
     /// An auth session (`openAuthSession`, LLP 1069.006 D1): the body is
     /// [`crate::auth::Session`]'s JSON; the independent lane, a 64 KiB reply.
     pub fn auth(body: Vec<u8>) -> Request {
@@ -345,7 +361,6 @@ impl Request {
             ..Request::native(body)
         }
     }
-
     /// An auth session, for the host's auth arm, not the network.
     pub fn is_auth(&self) -> bool {
         self.url == crate::auth::AUTH_URL
@@ -353,7 +368,25 @@ impl Request {
             && self.storage.is_none()
             && self.surface.is_none()
     }
-
+    /// A durable share acknowledgement (`acknowledgeShare`, LLP 1133.024 D3):
+    /// the body is [`crate::share_ack::AckRequest`]'s JSON; the independent lane,
+    /// a 64 KiB reply.
+    pub fn share_ack(body: Vec<u8>) -> Request {
+        Request {
+            url: crate::share_ack::SHARE_ACK_URL.into(),
+            http: HttpScheduling::Independent {
+                max_response_bytes: 64 << 10,
+            },
+            ..Request::native(body)
+        }
+    }
+    /// A durable share acknowledgement, for the host's share inbox arm, not the network.
+    pub fn is_share_ack(&self) -> bool {
+        self.url == crate::share_ack::SHARE_ACK_URL
+            && self.continuation.is_none()
+            && self.storage.is_none()
+            && self.surface.is_none()
+    }
     /// A long native call, for the source's native handler, not the network.
     pub fn is_native(&self) -> bool {
         self.url == NATIVE_URL
@@ -361,7 +394,6 @@ impl Request {
             && self.storage.is_none()
             && self.surface.is_none()
     }
-
     /// Whether the request may change something at its server: an `http:`
     /// or `https:` request whose method is not safe (RFC 9110 §9.2.1), and
     /// no stream, socket, long poll or held request. One its answer lets go
@@ -379,22 +411,65 @@ impl Request {
             && !self.stream
             && !self.socket
             && self.long_poll.is_none()
-            && !self.held
+            && !self.is_held()
     }
-
-    /// Native ordered lane is mandatory for storage and continuations, even
-    /// when an invalid HTTP annotation will cause their admission to refuse.
+    /// Native ordered lane is mandatory for storage and default continuations,
+    /// even when an invalid HTTP annotation will cause their admission to refuse.
+    /// An independent handoff continuation (`Request::independent`) leaves lane 0.
     pub fn is_ordered(&self) -> bool {
+        if self.is_independent_continuation() {
+            return false;
+        }
         self.http == HttpScheduling::Ordered
             || self.storage.is_some()
             || self.continuation.is_some()
     }
-
+    /// Eligible for read or parallel-send overlap (LLP 1162 D1).
+    pub fn is_plain_http(&self) -> bool {
+        self.http == HttpScheduling::Ordered
+            && self.storage.is_none()
+            && self.continuation.is_none()
+            && self.surface.is_none()
+            && !self.stream
+            && !self.socket
+            && self.listen.is_none()
+            && !self.is_process()
+            && self.long_poll.is_none()
+            && !self.upload_progress
+            && !self.is_native()
+            && !self.is_auth()
+            && !self.is_share_ack()
+            && self.body_from.is_none()
+            && self.body_to.is_none()
+    }
+    /// Local storage or JS module-turn continuation that does not touch the
+    /// network and may overlap plain HTTP `Read`s on `Target::Resource`
+    /// (LLP 1162 §8 Q2).
+    pub fn is_local_work(&self) -> bool {
+        self.http == HttpScheduling::Ordered
+            && (self.storage.is_some() || (self.continuation.is_some() && self.local))
+            && self.surface.is_none()
+            && !self.stream
+            && !self.socket
+            && self.listen.is_none()
+            && !self.is_process()
+            && self.long_poll.is_none()
+            && !self.upload_progress
+            && !self.is_native()
+            && !self.is_auth()
+            && !self.is_share_ack()
+            && self.body_from.is_none()
+            && self.body_to.is_none()
+    }
     /// A `GET`.
     pub fn get(url: &str) -> Request {
         Request {
+            module: None,
             http: HttpScheduling::Ordered,
             continuation: None,
+            independent_continuation: None,
+            fetch_body_pull: None,
+            local: false,
             storage: None,
             surface: None,
             grants: None,
@@ -403,28 +478,50 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             stream: false,
+            stream_open: false,
             socket: false,
+            protocols: Vec::new(),
             bytes: false,
             upload_progress: false,
             long_poll: None,
             timeout_ms: None,
+            idle_timeout_ms: None,
             body_from: None,
             body_to: None,
             redirect: Redirect::Follow,
+            cache: CacheMode::Unspecified,
+            preload: None,
+            prefetch: false,
             held: false,
             reach: Default::default(),
+            mutation_ticket: None,
             listen: None,
             due_ms: None,
             wake_ms: None,
             fetch: None,
         }
     }
-
+    /// A two-way WebSocket to a `ws:` or `wss:` URL (LLP 1016.003 D1): a
+    /// stream whose `parse` receives `open`, each frame in order and the
+    /// close, and whose mapper and the module's mutations send on it through
+    /// [`crate::Socket`]. Answer it with `Answer::Later`.
+    pub fn socket(url: &str) -> Request {
+        let request = Request {
+            stream: true,
+            socket: true,
+            ..Request::get(url)
+        };
+        request.independent_http(1 << 20)
+    }
     /// A `POST` of a JSON text.
     pub fn post_json(url: &str, json: &str) -> Request {
         Request {
+            module: None,
             http: HttpScheduling::Ordered,
             continuation: None,
+            independent_continuation: None,
+            fetch_body_pull: None,
+            local: false,
             storage: None,
             surface: None,
             grants: None,
@@ -433,31 +530,37 @@ impl Request {
             headers: vec![("content-type".into(), "application/json".into())],
             body: json.as_bytes().to_vec(),
             stream: false,
+            stream_open: false,
             socket: false,
+            protocols: Vec::new(),
             bytes: false,
             upload_progress: false,
             long_poll: None,
             timeout_ms: None,
+            idle_timeout_ms: None,
             body_from: None,
             body_to: None,
             redirect: Redirect::Follow,
+            cache: CacheMode::Unspecified,
+            preload: None,
+            prefetch: false,
             held: false,
             reach: Default::default(),
+            mutation_ticket: None,
             listen: None,
             due_ms: None,
             wake_ms: None,
             fetch: None,
         }
     }
-
     /// Host storage work as a bounded protocol payload (LLP 1027.001 D2).
     pub fn storage(payload: Vec<u8>) -> Self {
         Self {
             storage: Some(payload),
+            local: true,
             ..Self::get("")
         }
     }
-
     /// Capture the complete carried state of one named live surface.
     pub fn capture_surface(name: impl Into<String>) -> Self {
         Self {
@@ -495,6 +598,11 @@ impl Request {
         let capability = match surface {
             SurfaceRequest::Capture { name } => format!("surface.read {name}"),
             SurfaceRequest::Restore { name, .. } => format!("surface.write {name}"),
+            // The app's own pixels need no grant; writing them needs
+            // `fs.write`, which the host's write checks (LLP 1133.009 D10).
+            SurfaceRequest::Canvas { path, .. } => {
+                return crate::canvas_capture::path_refusal(path).map_or(Ok(()), Err);
+            }
         };
         let admitted: Vec<_> = admitted
             .lines()
@@ -544,7 +652,7 @@ impl Request {
     /// with good terms. Every host and seam checks it before anything is sent.
     pub fn long_poll_refusal(&self) -> Option<&'static str> {
         let poll = self.long_poll.as_deref()?;
-        let other = self.is_native() || self.is_auth();
+        let other = self.is_native() || self.is_auth() || self.is_share_ack();
         if other || self.surface.is_some() || self.storage.is_some() || self.continuation.is_some()
         {
             return Some("exactLongPoll: a long poll is an HTTP request's, not other host work's");
@@ -598,34 +706,48 @@ impl Request {
         self
     }
 
+    /// With Fetch's HTTP cache mode (LLP 1162 D4).
+    pub fn cache(mut self, mode: CacheMode) -> Self {
+        self.cache = mode;
+        self
+    }
+
     /// With a deadline for the whole exchange (see [`Request::timeout_ms`]).
     pub fn timeout(mut self, ms: u32) -> Self {
         self.timeout_ms = Some(ms);
         self
     }
 
-    /// Held: the server may keep the reply until something changes, and no
-    /// clock waits on it (see [`Request::held`]). On anything but a plain
-    /// HTTP request it changes nothing.
+    /// A WebSocket stream that ends when nothing arrives for `ms` (see
+    /// [`Request::idle_timeout_ms`]).
+    pub fn idle_timeout(mut self, ms: u32) -> Self {
+        self.idle_timeout_ms = Some(ms);
+        self
+    }
+
+    /// Held: the server or data source may keep the reply until something
+    /// changes, and no clock waits on it (see [`Request::held`]; LLP 1016.000
+    /// D9, amended by LLP 1156.008.000 D4). Applies to plain HTTP requests and
+    /// explicit continuations; on anything else it changes nothing.
     pub fn held(mut self) -> Self {
         self.held = true;
         self
     }
 
     /// Whether no clock waits on this request: [`Request::held`] on a plain
-    /// HTTP request (not a stream, storage, a continuation, a surface, a
-    /// native call or an auth request, nor an upload, whose file is read
-    /// before it is sent).
+    /// HTTP request or an explicit continuation (not a stream, storage, a
+    /// surface, a native call or an auth request, nor an upload, whose file is
+    /// read before it is sent).
     pub fn is_held(&self) -> bool {
         self.held
             && !self.stream
             && self.body_from.is_none()
             && self.body_to.is_none()
             && self.storage.is_none()
-            && self.continuation.is_none()
             && self.surface.is_none()
             && !self.is_native()
             && !self.is_auth()
+            && !self.is_share_ack()
     }
 
     /// With its body read from the app file `path` when the host runs it
@@ -664,6 +786,7 @@ impl Request {
             || self.surface.is_some()
             || self.is_native()
             || self.is_auth()
+            || self.is_share_ack()
         {
             Some("only HTTP takes exactBodyFrom")
         } else {
@@ -700,6 +823,7 @@ impl Request {
             || self.surface.is_some()
             || self.is_native()
             || self.is_auth()
+            || self.is_share_ack()
         {
             Some("only HTTP takes exactBodyTo")
         } else {
@@ -729,10 +853,44 @@ impl Request {
         }
     }
 
+    /// Why this request's idle timeout is refused, if it is: zero, over
+    /// [`MAX_TIMEOUT_MS`], or on anything but a WebSocket, event or byte
+    /// stream, which an upload, a long poll and a listener are not (LLP
+    /// 1016.000 D11). A URL that names no scheme is the web's same-origin
+    /// HTTP, as an upload's is. Every host asks it with
+    /// [`Request::timeout_refusal`].
+    pub fn idle_timeout_refusal(&self) -> Option<&'static str> {
+        let ms = self.idle_timeout_ms?;
+        let scheme = (self.url.split_once(':').map(|(scheme, _)| scheme)).filter(|s| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+        let taken = self.stream
+            && self.listen.is_none()
+            && self.long_poll.is_none()
+            && !self.upload_progress
+            && scheme.is_none_or(|scheme| {
+                ["ws", "wss", "http", "https"]
+                    .iter()
+                    .any(|known| scheme.eq_ignore_ascii_case(known))
+            });
+        if ms == 0 || ms > MAX_TIMEOUT_MS {
+            Some("an idle timeout must be 1 to 3600000 ms")
+        } else if !taken {
+            Some("only a WebSocket, event or byte stream takes an idle timeout")
+        } else {
+            None
+        }
+    }
+
     /// Why this request's deadline is refused, if it is: zero, over
     /// [`MAX_TIMEOUT_MS`], on a stream that is not an upload, or on work
     /// that is not HTTP.
     pub fn timeout_refusal(&self) -> Option<&'static str> {
+        if let Some(why) = self.idle_timeout_refusal() {
+            return Some(why);
+        }
         let ms = self.timeout_ms?;
         if ms == 0 || ms > MAX_TIMEOUT_MS {
             Some("a request timeout must be 1 to 3600000 ms")
@@ -743,6 +901,7 @@ impl Request {
             || self.surface.is_some()
             || self.is_native()
             || self.is_auth()
+            || self.is_share_ack()
         {
             Some("only HTTP takes a timeout")
         } else {
@@ -773,14 +932,6 @@ impl Request {
         }
         listen.refusal().map(str::to_string)
     }
-
-    /// Yield to a host-owned executor without inventing a network URL or grant.
-    pub fn continuation(token: u64) -> Self {
-        Self {
-            continuation: Some(token),
-            ..Self::get("")
-        }
-    }
 }
 
 /// Presenter-owned work against one named surface in the current session.
@@ -797,6 +948,18 @@ pub enum SurfaceRequest {
         name: String,
         /// The complete carried state; hosts never project or truncate it.
         bytes: Vec<u8>,
+    },
+    /// Write the kept bitmap of a 2D canvas as an image file
+    /// ([`crate::canvas_capture`]).
+    Canvas {
+        /// The authored canvas surface name.
+        name: String,
+        /// The `app:/` file to write.
+        path: String,
+        /// The image type and quality asked for.
+        encoding: crate::canvas_capture::Encoding,
+        /// The runner's owned drawing boundary; absent until the requesting commit stands.
+        job: Option<crate::canvas_capture::CaptureJob>,
     },
 }
 
@@ -838,16 +1001,22 @@ pub struct Message {
     pub event: String,
     /// The last event id (`id:`), the cursor a re-ask sends back as
     /// `Last-Event-ID` (LLP 1016.000 D6); empty when the stream set none.
-    pub id: String,
+    pub id: Box<str>,
     /// The event's data (`data:` lines joined by newlines).
     pub data: String,
-    /// Messages the host dropped for this one because the runner had not
-    /// taken them yet (LLP 1016.000 D4: display data coalesces to the
-    /// newest). Non-zero is a gap a log re-asks across from its cursor.
+    /// Messages the host folded into this one because the runner had not
+    /// taken them yet. Only an upload's progress folds (LLP 1016.000 D10);
+    /// every other message reaches the source (D4), so this is 0 for it.
     pub coalesced: u32,
+    /// The negotiated WebSocket protocol; empty for other streams or no offer.
+    pub protocol: Box<str>,
     /// A two-way socket's binary frame (LLP 1016.000 D7): its bytes, with
     /// `data` empty. `None` for text and for every server-sent event.
     pub binary: Option<Vec<u8>>,
+    /// The 2xx response head of a host-synthesized HTTP stream `open` event
+    /// (`Request::stream_open`, LLP 1016.000 D12). `None` for every other
+    /// message, including a server-sent `event: open`.
+    pub head: Option<Box<StreamHead>>,
 }
 
 /// One operation a mutation, or the socket's own mapper, stages on a
@@ -859,55 +1028,63 @@ pub enum SocketOp {
     Text(String),
     /// A binary frame.
     Binary(Vec<u8>),
-    /// The closing handshake: 1000 or 3000–4999, and at most 123 bytes of reason.
+    /// Closing handshake: 1000 or 3000–4999, reason ≤ 123 UTF-8 bytes.
     Close {
-        /// The close code.
+        /// Close code.
         code: u16,
-        /// The close reason.
+        /// Close reason.
         reason: String,
     },
-    /// A listener's line to one connection, sent with a `\n` (LLP 1133.005 D6).
+    /// One-shot `bufferedamountlow` arm (LLP 1016.000 D7, #3003): threshold ≤ 1 MiB.
+    NotifyWhenLow(u32),
+    /// Listener line to one connection, sent with `\n` (LLP 1133.005 D6).
     Line {
-        /// The connection's id.
+        /// Connection id.
         connection: u64,
-        /// The line, without its terminator.
+        /// Line without terminator.
         text: String,
     },
-    /// A listener's end of one connection, once what was sent before it
-    /// has been written (LLP 1133.005 D6).
+    /// Listener end of one connection after prior writes (LLP 1133.005 D6).
     End {
-        /// The connection's id.
+        /// Connection id.
         connection: u64,
     },
-    /// An operation on a resource's child process (LLP 1133.007 D2),
-    /// addressed to the incarnation whose handle made it: a host refuses it
-    /// once that incarnation has ended.
+    /// Child process op (LLP 1133.007 D2), addressed to its incarnation.
     Process {
-        /// The incarnation, from 1.
+        /// Incarnation, from 1.
         incarnation: u32,
-        /// What it does.
+        /// Child operation.
         op: crate::process::ProcessOp,
     },
 }
 
 impl SocketOp {
-    /// The payload bytes it puts on the wire (a close's are its reason's).
+    /// Wire payload bytes (`Close`, `End`, and `NotifyWhenLow` carry 0 data bytes).
     pub fn size(&self) -> usize {
         match self {
             SocketOp::Text(text) => text.len(),
             SocketOp::Binary(bytes) => bytes.len(),
-            // Its terminator is on the wire too.
             SocketOp::Line { text, .. } => text.len() + 1,
-            SocketOp::Close { .. } | SocketOp::End { .. } => 0,
+            SocketOp::Close { .. } | SocketOp::End { .. } | SocketOp::NotifyWhenLow(_) => 0,
             SocketOp::Process { op, .. } => op.size(),
         }
     }
 
-    /// Its name in the journal: `send`, `close` or `end`, or a child's
-    /// `write`, `end` or `kill`.
+    /// True for outbound WebSocket data frames whose discard desynchronizes protocols.
+    pub fn is_data_frame(&self) -> bool {
+        matches!(self, SocketOp::Text(_) | SocketOp::Binary(_))
+    }
+
+    /// True for operations counted against the 256-frame per-call / transport bound.
+    pub fn counts_as_frame(&self) -> bool {
+        !matches!(self, SocketOp::Close { .. } | SocketOp::NotifyWhenLow(_))
+    }
+
+    /// Journal verb (`send`, `close`, `notifyWhenLow`, `end`, or child op).
     pub fn name(&self) -> &'static str {
         match self {
             SocketOp::Close { .. } => "close",
+            SocketOp::NotifyWhenLow(_) => "notifyWhenLow",
             SocketOp::End { .. } => "end",
             SocketOp::Process { op, .. } => op.name(),
             _ => "send",
@@ -926,20 +1103,16 @@ impl SocketOp {
 /// What staged a batch of socket operations (LLP 1016.000 D7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SocketOrigin {
-    /// A mutation's synchronous source, by the mutation's name.
+    /// Mutation's synchronous source, by mutation name.
     Mutation(String),
-    /// A resource's mapper answering a frame of its own socket (its `open`
-    /// or a `message`), by the resource's name.
+    /// Resource's mapper answering a frame of its own socket, by resource name.
     Mapper(String),
-    /// One turn of an answer in flight, by its resource's or mutation's
-    /// name (the amendment of 2026-10-18): sent once the commit that ran
-    /// the turn stands, whatever becomes of the answer.
+    /// Turn of an answer in flight (2026-10-18 amendment), by resource or mutation name.
     Answer(String),
 }
 
 impl SocketOrigin {
-    /// Its words in the journal: `send <mutation>`, `mapper <resource>` or
-    /// `answer <resource>`.
+    /// Journal words: `send <mutation>`, `mapper <resource>`, or `answer <resource>`.
     pub fn words(&self) -> (&'static str, &str) {
         match self {
             SocketOrigin::Mutation(name) => ("send", name),
@@ -949,17 +1122,13 @@ impl SocketOrigin {
     }
 }
 
-/// One mutation's, one mapper call's or one answer turn's socket
-/// operations, in the order its code made them, each addressed to the
-/// stream ticket of the resource that owns the socket. Taken by
-/// [`crate::Runner::take_socket_sends`] after the commit that staged them
-/// stands (an answer turn's, after the commit that ran the turn); the
-/// host checks the whole batch, then sends it.
+/// One mutation's, mapper call's, or answer turn's socket operations, addressed
+/// to the owning resource's stream ticket ([`crate::Runner::take_socket_sends`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketSend {
     /// What staged them.
     pub origin: SocketOrigin,
-    /// (stream ticket, resource name, operation), in order.
+    /// `(stream ticket, resource name, operation)`, in order.
     pub ops: Vec<(u64, String, SocketOp)>,
 }
 
@@ -972,9 +1141,16 @@ pub enum Outcome {
     Surface(SurfaceOutcome),
     /// The server answered.
     Response(Response),
+    /// HTTP headers followed by an on-demand native body.
+    FetchBody(crate::response_body::BodyDelivery),
     /// One message of a stream (LLP 1016.000 D1): the stream stays open.
     /// Every other outcome delivered to a stream's ticket ends it.
     Message(Message),
+    /// Messages of one stream that waited for the runner together, in
+    /// arrival order (LLP 1016.000 D4): the source parses each in turn, and
+    /// they commit once, as the last one's answer. Only a host delivers
+    /// this; a source's `parse` is never given it.
+    Messages(Vec<Message>),
     /// A two-way socket's end (LLP 1016.000 D7): the closing handshake's
     /// code and reason, or 1006 when the connection dropped without one.
     Closed {
@@ -994,19 +1170,55 @@ pub enum Outcome {
     },
 }
 
+// Hosts return it as a `Result`'s error; clippy's `result_large_err` refuses 128 bytes or more.
+const _: () = assert!(std::mem::size_of::<Outcome>() < 128);
+
 impl Outcome {
+    /// A native call the host cannot route. Package bindings read its error record
+    /// and a direct `native.later` rejects on its status.
+    pub fn module_refusal(error: &str, message: Option<&str>) -> Self {
+        let mut body = serde_json::json!({ "error": error });
+        if let Some(message) = message {
+            body["message"] = message.into();
+        }
+        Self::Response(Response {
+            status: 500,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.to_string().into_bytes(),
+        })
+    }
+
+    /// The stream messages it carries, in arrival order: none unless it is
+    /// a [`Outcome::Message`] or [`Outcome::Messages`].
+    pub fn messages(&self) -> &[Message] {
+        match self {
+            Outcome::Message(m) => std::slice::from_ref(m),
+            Outcome::Messages(ms) => ms,
+            _ => &[],
+        }
+    }
+
     /// What came back, for the journal: a status and a size, or why nothing
     /// did, cut to 200 characters — never a body. A failure the app catches
     /// is still on the record (LLP 1016 D4).
     pub fn summary(&self) -> String {
         match self {
+            Outcome::FetchBody(body) => body.summary(),
             Outcome::Response(r) => text!("HTTP {}, {} bytes", r.status, r.body.len()),
+            Outcome::Message(m) if m.head.is_some() => {
+                text!("stream open, HTTP {}", m.head.as_deref().unwrap().status)
+            }
             Outcome::Message(m) if m.coalesced > 0 => {
                 text!("message, {} bytes, {} coalesced", m.data.len(), m.coalesced)
             }
             Outcome::Message(m) => text!(
                 "message, {} bytes",
                 m.binary.as_ref().map_or(m.data.len(), Vec::len)
+            ),
+            Outcome::Messages(ms) => text!(
+                "{} messages, {} bytes",
+                ms.len(),
+                ms.iter().map(|m| m.data.len()).sum::<usize>()
             ),
             Outcome::Closed { code, reason, .. } if reason.is_empty() => {
                 text!("socket closed ({})", code)
@@ -1151,6 +1363,10 @@ impl Drop for Reply {
 pub enum Work {
     /// Runs on the host's I/O worker; what it returns is the outcome.
     Now(Box<dyn FnOnce() -> Outcome + Send>),
+    /// A driver response, returned only after the HTTP executor prepares the
+    /// request's file body and checks its abort and deadline. Prefetch and its
+    /// foreground fallback can each ask the same response provider.
+    HttpResponse(std::sync::Arc<dyn Fn() -> Outcome + Send + Sync>),
     /// Hands the reply to another owner and returns at once; the outcome
     /// arrives when that owner sends it. The I/O worker is never held
     /// while a module computes (LLP 1027.002 D4).
@@ -1193,180 +1409,85 @@ impl Dispatch {
     }
 }
 
+/// What the executor may overlap (LLP 1162 D1). The runner sets it when it hands a request out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestClass {
+    /// Starts when everything before it in the ordered sequence has ended.
+    #[default]
+    Ordered,
+    /// A plain HTTP request a resource's answer made: it does not wait for the reads before it.
+    Read,
+    /// Local storage or module-turn work for a resource or background cleanup:
+    /// runs and drains beside plain HTTP `Read`s while staying FIFO with other
+    /// local work and behind earlier sends (LLP 1162 §8 Q2).
+    Local,
+    /// A send of `plan.mutations[m]`, a `parallel` mutation: it does not wait for that mutation's other sends.
+    Parallel(u32),
+}
+
+/// Monotonic milliseconds measured by the executor, apart from the agent clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionTiming {
+    /// The executor supplied a cached body (LLP 1162 D4).
+    pub cached: bool,
+    /// Time spent executing the request, ending before delivery (LLP 1162 D1).
+    pub elapsed_ms: u64,
+    /// Time from the exchange ending until its outcome is drained (LLP 1162 D1).
+    pub delivery_wait_ms: u64,
+}
+
 /// A request the host is to run: its ticket, the resource or mutation it
 /// answers, and the request. Taken by [`Runner::take_requests`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RequestOut {
+    /// Runner-issued authority, shared with this request's lifetime record and
+    /// integer entry (LLP 1172.019 Carry). Retained work keeps it after UI
+    /// retirement; synthetic host work has none.
+    pub completion: Option<crate::runner::CompletionReply>,
     /// Names the reply: [`Runner::fulfill`] takes it back.
     pub ticket: u64,
     /// The resource's or mutation's name.
     pub target: String,
     /// What to run.
     pub request: Request,
+    /// What the executor may overlap (LLP 1162 D1).
+    pub class: RequestClass,
     /// The app forced it (`refresh`): the executor bypasses its cache.
     pub forced: bool,
 }
 
-#[cfg(test)]
-mod summary_tests {
-    use super::*;
-
-    #[test]
-    fn a_summary_is_the_text_format_wrote() {
-        for (status, len) in [(200, 0), (404, 5), (u16::MAX, 70_000)] {
-            let outcome = Outcome::Response(Response {
-                status,
-                headers: vec![],
-                body: vec![0; len],
-            });
-            assert_eq!(outcome.summary(), format!("HTTP {status}, {len} bytes"));
-            let storage = Outcome::Storage(vec![1; len]);
-            assert_eq!(storage.summary(), format!("storage, {len} bytes"));
-            let captured = Outcome::Surface(SurfaceOutcome::Captured(vec![2; len]));
-            assert_eq!(captured.summary(), format!("surface captured, {len} bytes"));
-        }
+// Authority is separate from the work value: replay and full/incremental
+// comparisons must agree across sessions (LLP 1172.005 E10).
+impl PartialEq for RequestOut {
+    fn eq(&self, other: &Self) -> bool {
+        self.ticket == other.ticket
+            && self.target == other.target
+            && self.request == other.request
+            && self.class == other.class
+            && self.forced == other.forced
     }
+}
+impl Eq for RequestOut {}
 
-    #[test]
-    fn a_failure_summary_lowers_its_kind_as_unicode_would() {
-        for kind in [
-            FailureKind::Network,
-            FailureKind::Refused,
-            FailureKind::Unsupported,
-            FailureKind::Aborted,
-            FailureKind::Timeout,
-            FailureKind::NotFound,
-        ] {
-            // Every variant is listed: adding one breaks this match.
-            match kind {
-                FailureKind::Network
-                | FailureKind::Refused
-                | FailureKind::Unsupported
-                | FailureKind::Aborted
-                | FailureKind::Timeout
-                | FailureKind::NotFound => {}
-            }
-            let name = format!("{kind:?}");
-            assert!(name.is_ascii(), "{name}");
-            let outcome = Outcome::Failed {
-                kind,
-                message: "no".into(),
-            };
-            assert_eq!(outcome.summary(), format!("{}: no", name.to_lowercase()));
-        }
+impl std::fmt::Debug for RequestOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestOut")
+            .field("ticket", &self.ticket)
+            .field("target", &self.target)
+            .field("request", &self.request)
+            .field("class", &self.class)
+            .field("forced", &self.forced)
+            .finish()
     }
 }
 
 #[cfg(test)]
-mod reply_tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    type Seen = Arc<Mutex<Vec<String>>>;
-
-    fn recorder() -> (Seen, impl FnMut(Outcome) + Send + 'static) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let into = seen.clone();
-        (seen, move |o: Outcome| {
-            into.lock().unwrap().push(o.summary())
-        })
-    }
-
-    #[test]
-    fn a_stream_reply_sends_many_then_ends_once() {
-        let (seen, deliver) = recorder();
-        let mut reply = Reply::stream(deliver);
-        for data in ["a", "bb"] {
-            reply.message(Message {
-                data: data.into(),
-                ..Message::default()
-            });
-        }
-        reply.send(Outcome::Failed {
-            kind: FailureKind::Network,
-            message: "closed".into(),
-        });
-        assert_eq!(
-            *seen.lock().unwrap(),
-            ["message, 1 bytes", "message, 2 bytes", "network: closed"]
-        );
-    }
-
-    #[test]
-    fn a_stream_reply_dropped_without_an_end_aborts_once() {
-        let (seen, deliver) = recorder();
-        let mut reply = Reply::stream(deliver);
-        reply.message(Message::default());
-        drop(reply);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [
-                "message, 0 bytes",
-                "aborted: the owner ended without a reply"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_message_on_a_single_reply_is_its_one_answer() {
-        let (seen, deliver) = recorder();
-        let mut reply = Reply::new(deliver);
-        reply.message(Message::default());
-        reply.message(Message::default());
-        drop(reply);
-        assert_eq!(*seen.lock().unwrap(), ["message, 0 bytes"]);
-    }
-
-    #[test]
-    fn a_stream_answer_is_independent_and_marked() {
-        let Answer::Later(request) = Answer::stream(Request::get("https://example.test/e")) else {
-            panic!("a stream is a request")
-        };
-        assert!(request.stream);
-        assert_eq!(
-            request.http,
-            HttpScheduling::Independent {
-                max_response_bytes: 1 << 20
-            }
-        );
-        let Answer::Later(kept) =
-            Answer::stream(Request::get("https://example.test/e").independent_http(4096))
-        else {
-            panic!("a stream is a request")
-        };
-        assert_eq!(
-            kept.http,
-            HttpScheduling::Independent {
-                max_response_bytes: 4096
-            }
-        );
-    }
-}
-
-#[cfg(test)]
-mod scheduling_tests {
-    use super::*;
-
-    #[test]
-    fn http_is_ordered_until_the_source_explicitly_opts_in() {
-        for request in [
-            Request::get("https://example.test"),
-            Request::post_json("https://example.test", "{}"),
-            Request::continuation(1),
-            Request::storage(vec![]),
-        ] {
-            assert_eq!(request.http, HttpScheduling::Ordered);
-        }
-        let request = Request::get("https://example.test").independent_http(4096);
-        assert_eq!(
-            request.http,
-            HttpScheduling::Independent {
-                max_response_bytes: 4096
-            }
-        );
-    }
-}
+#[path = "request_reply_tests.rs"]
+mod reply_tests;
 
 #[cfg(test)]
 #[path = "request_tests.rs"]
 mod tests;
+
+#[path = "request_socket.rs"]
+mod socket_protocols;

@@ -21,8 +21,18 @@ package protocol SurfacesCapability: AnyObject {
     func canvas2D() -> Canvas2DCanvases
     /// A `canvas` node's GPU view.
     func makeMetalView() -> MetalView
-    /// Canvas 2D's text measure, which the runner calls back.
-    var canvasTextMeasure: ExactCanvasTextFn { get }
+    /// Canvas 2D for a new session: its text measurer, the image handles it
+    /// decodes and lets go, its held replays, and the display scale it backs
+    /// at, now and when the window moves (LLP 1056 D4, D5, D8, D9).
+    func wire(_ session: ExactSession, scale: CGFloat)
+    /// The display's scale changed: the canvases redraw at it (D4).
+    func display(_ runtime: Runtime, scale: CGFloat) -> Batch
+    /// Canvas draws in a turn of their own (LLP 1072 §8.5).
+    func deferDraws(_ runtime: Runtime)
+    /// The owed canvas draws on the owner, not waited for (LLP 1072 §8.5).
+    func draw(_ runtime: Runtime, done: @escaping (RuntimeCompletion) -> Void)
+    /// One canvas capture op (`mode: "canvas"` surface work, LLP 1056 D9).
+    func capture(_ session: ExactSession, _ op: [String: Any])
     /// Whether a surface wants the pointer locked.
     var pointerLockPreferred: Bool { get }
     /// Whether a GPU module is loaded, so a new generation's shaders matter.
@@ -37,10 +47,12 @@ package protocol SurfacesCapability: AnyObject {
 package struct WorldClock {
     package var pending = false
     package var settleAt: Double?
+    package var nextTickAt: Double?
     package var reply: [String: Any] = [:]
-    package init(pending: Bool = false, settleAt: Double? = nil, reply: [String: Any] = [:]) {
+    package init(pending: Bool = false, settleAt: Double? = nil, nextTickAt: Double? = nil, reply: [String: Any] = [:]) {
         self.pending = pending
         self.settleAt = settleAt
+        self.nextTickAt = nextTickAt
         self.reply = reply
     }
 }
@@ -61,7 +73,7 @@ package protocol Canvases: AnyObject {
     var awaitingDrawable: Bool { get }
     var frameNow: Double? { get set }
     func reset()
-    func surface(view: NodeView, name: String, values: Any)
+    func surface(view: NodeView, name: String, values: Data)
     func destroy(view: UInt32)
     func loadIfNeeded()
     func surfaceWork(_ op: [String: Any], generation: Int)
@@ -76,6 +88,12 @@ package protocol Canvases: AnyObject {
     /// (LLP 1133.013 D6): kept until the next display frame delivers it.
     func sensorWrite(_ surface: String, _ sensor: String, _ values: [Double], dropped: Int, at: Double, ended: Bool)
     func period(_ ms: Double)
+    /// The display callback this tick runs in, on the frame clock: its own
+    /// timestamp, when it began to run, and the display's fastest period.
+    func hostFrame(raw: Double, callback: Double, fastest: Double)
+    /// The display rate the canvases that want frames are capped at (the
+    /// highest of their caps, `Surface::max_fps`); 0 when any is uncapped.
+    var frameCap: Int { get }
     func tick(now: Double) -> Bool
     func settle(now: Double)
     func cancelMovedControls()
@@ -92,13 +110,16 @@ package protocol Canvases: AnyObject {
     var lifecycleNeedsRetry: Bool { get }
     // The agent's seams (LLP 1046.001).
     func waitUntilReady() -> Bool
+    func sampledFrame(of view: NodeView) -> CGImage?
     func decorate(_ request: [String: Any], _ reply: [String: Any]) -> [String: Any]
     func worlds(_ request: [String: Any]) -> [[String: Any]]
     func restoreReply(_ reply: [String: Any]) -> [String: Any]
     func releaseContact(_ request: [String: Any]) -> [String: Any]?
     func clock(settle: Bool) -> WorldClock
+    #if EXACT_AGENT
     func world(_ agent: Agent, _ request: [String: Any]) -> [String: Any]
     func type(_ agent: Agent, _ view: NodeView, _ request: [String: Any]) -> [String: Any]
+    #endif
     #if os(macOS)
     func occlusionChanged()
     func readback(view: NodeView) -> NSBitmapImageRep?
@@ -123,16 +144,29 @@ package protocol Canvas2DCanvases: AnyObject {
     var textEngine: (() -> TextEngine?)? { get set }
     var assetBytes: ((String) -> Data?)? { get set }
     var onImage: ((String, CGImage?) -> Void)? { get set }
+    var onRelease: ((String) -> Void)? { get set }
     var onHeld: ((UInt32, Bool) -> Void)? { get set }
     var onScale: ((CGFloat) -> Void)? { get set }
+    var onReplayEnded: (() -> Void)? { get set }
     var loadingCount: Int { get }
     func apply(_ id: UInt32, _ payload: [String: Any], layer parent: CALayer?)
     /// Places the bitmap of `id` at `box`, its view's content box, clipped
     /// to the content edge's `radii`; every later bitmap shows there too.
-    func place(_ id: UInt32, in box: CGRect, radii: [CGSize])
+    func place(_ id: UInt32, in box: CGRect, radii: [CGSize], placement: @escaping (CGSize) -> CGRect)
     func forget(_ id: UInt32)
+    func reset()
     func load(_ srcs: [String])
+    /// Lets go handles no mounted canvas asks for any more.
+    func drop(_ srcs: [String])
+    func pictureChanged(_ src: String)
+    /// Lands before the frame commits the first pixels of each canvas that `shows` and has shown none.
+    func landFirstPixels(where shows: (UInt32) -> Bool)
     func waitForReplays(timeout: TimeInterval)
+    /// The kept bitmap of canvas `id` encoded as `type` at `quality`, or as a
+    /// PNG where ImageIO cannot write that type; nil when it cannot be encoded
+    /// (LLP 1056 D9, as amended for expo/exact#188 and #504). `snapshot` runs
+    /// the copy synchronously and marks it owned before encoding begins.
+    func capture(_ id: UInt32, lifetime: UInt64, generation: UInt32, sequence: UInt64, width: Int, height: Int, type: String, quality: Double?, snapshot: @escaping (() -> Bool) -> Bool, done: @escaping (Data?) -> Void)
 }
 
 extension Canvas2DCanvases {
@@ -188,11 +222,13 @@ final class NoCanvases: Canvases {
     var isEmpty: Bool { true }
     var status: String { "not linked" }
     var wantsFrames: Bool { false }
+    var frameCap: Int { 0 }
+    func hostFrame(raw: Double, callback: Double, fastest: Double) {}
     var drawn: Int { 0 }
     var awaitingDrawable: Bool { false }
     var frameNow: Double?
     func reset() {}
-    func surface(view: NodeView, name: String, values: Any) {}
+    func surface(view: NodeView, name: String, values: Data) {}
     func destroy(view: UInt32) {}
     func loadIfNeeded() {}
     func surfaceWork(_ op: [String: Any], generation: Int) {}
@@ -219,13 +255,16 @@ final class NoCanvases: Canvases {
     func lifecycleFrame() {}
     var lifecycleNeedsRetry: Bool { false }
     func waitUntilReady() -> Bool { true }
+    func sampledFrame(of view: NodeView) -> CGImage? { nil }
     func decorate(_ request: [String: Any], _ reply: [String: Any]) -> [String: Any] { reply }
     func worlds(_ request: [String: Any]) -> [[String: Any]] { [] }
     func restoreReply(_ reply: [String: Any]) -> [String: Any] { reply }
     func releaseContact(_ request: [String: Any]) -> [String: Any]? { nil }
     func clock(settle: Bool) -> WorldClock { WorldClock() }
+    #if EXACT_AGENT
     func world(_ agent: Agent, _ request: [String: Any]) -> [String: Any] { ["error": "view \(request["id"] ?? "undefined") has no world"] }
     func type(_ agent: Agent, _ view: NodeView, _ request: [String: Any]) -> [String: Any] { ["error": "view \(view.id) has no world"] }
+    #endif
     #if os(macOS)
     func occlusionChanged() {}
     func readback(view: NodeView) -> NSBitmapImageRep? { nil }
@@ -240,12 +279,19 @@ final class NoCanvas2D: Canvas2DCanvases {
     var textEngine: (() -> TextEngine?)?
     var assetBytes: ((String) -> Data?)?
     var onImage: ((String, CGImage?) -> Void)?
+    var onRelease: ((String) -> Void)?
     var onHeld: ((UInt32, Bool) -> Void)?
     var onScale: ((CGFloat) -> Void)?
+    var onReplayEnded: (() -> Void)?
     var loadingCount: Int { 0 }
     func apply(_ id: UInt32, _ payload: [String: Any], layer parent: CALayer?) {}
-    func place(_ id: UInt32, in box: CGRect, radii: [CGSize]) {}
+    func place(_ id: UInt32, in box: CGRect, radii: [CGSize], placement: @escaping (CGSize) -> CGRect) {}
     func forget(_ id: UInt32) {}
+    func reset() {}
     func load(_ srcs: [String]) {}
+    func drop(_ srcs: [String]) {}
+    func pictureChanged(_ src: String) {}
+    func landFirstPixels(where shows: (UInt32) -> Bool) {}
     func waitForReplays(timeout: TimeInterval) {}
+    func capture(_ id: UInt32, lifetime: UInt64, generation: UInt32, sequence: UInt64, width: Int, height: Int, type: String, quality: Double?, snapshot: @escaping (() -> Bool) -> Bool, done: @escaping (Data?) -> Void) { done(nil) }
 }

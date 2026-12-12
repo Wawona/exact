@@ -5,9 +5,10 @@ import { expect, mock, test } from 'bun:test';
 const journal = [], effects = [];
 let Adopting = false;
 mock.module('./rt.js', () => ({
-  adopting: () => Adopting, effect: f => { effects.push(f); f(); }, say: l => journal.push(l),
-  // As rt.js's: a number takes its unit, a blank declares nothing.
-  cssText: (prop, unit, v) => v == null ? null : typeof v === 'number' ? v + unit : String(v).trim() ? String(v) : null,
+  GPU_PLACEMENT: false,
+  adopting: () => Adopting, effect: f => { effects.push(f); f(); }, invalidStyle: (_, p, v) => journal.push([p, v]),
+  // As rt.js's: a number takes its unit, a blank explicitly clears.
+  cssText: (prop, unit, v) => v == null ? null : typeof v === 'number' ? v + unit : !String(v).trim() && !prop.startsWith('--') ? 'unset' : String(v),
   normal: (prop, t) => t === 'bogus' ? '' : t,
   css: (e, prop, unit, v) => { if (v == null) e.style.removeProperty(prop); else e.style.setProperty(prop, typeof v === 'number' ? v + unit : v); },
 }));
@@ -55,7 +56,7 @@ test('a refused value falls to unset, as css does, and is said once', async () =
   Pc(element(), () => 0, '', 'xatwo', [['bogus', 400]], ['color', 'font-weight'], recipe);
   const st = document.getElementById('exact-arms').sheet.cssRules[0].cssRules[0].style;
   expect(st.getPropertyValue('color')).toBe('unset');
-  expect(journal).toEqual(['unset color: "bogus" is not a value it takes']);
+  expect(journal).toEqual([['color', 'bogus']]);
 });
 
 test('a recipe that throws caches nothing; a name that stood for other content throws on a test page', async () => {
@@ -148,17 +149,21 @@ test('the build stamps the arms sheet with a digest of the runtime, lower.js\'s 
   expect(withRuntimeStamp(text, RUNTIME_FILES)).toContain('RUNTIME !== "exact-runtime-unstamped"');
 });
 
-test('adoption sets the class before it removes the renderer\'s inline rows', async () => {
+test('adoption keeps the rows its page served, and the arm\'s first change sets the class before it removes them', async () => {
   page();
   const { Pc } = await import('./lower.js?adopt');
   const e = element('c3'), order = [];
   e.style.setProperty('color', '#000');
+  e.style.setProperty('font-weight', '400');
   const remove = e.style.removeProperty;
   e.style.removeProperty = p => { order.push([p, e.className]); return remove(p); };
+  let k = 0;
   Adopting = true;
-  try { Pc(e, () => 0, 'c3 ', 'xafive', [['#000', 400]], ['color', 'font-weight'], recipe); } finally { Adopting = false; }
-  expect(order).toEqual([['color', 'c3 xafive-0'], ['font-weight', 'c3 xafive-0']]);
-  expect(e.style.getPropertyValue('color')).toBe('');
+  try { Pc(e, () => k, 'c3 ', 'xafive', [['#000', 400], ['#00f', 600]], ['color', 'font-weight'], recipe); } finally { Adopting = false; }
+  expect([e.className, order, [...e.style.map]]).toEqual(['c3', [], [['color', '#000'], ['font-weight', '400']]]);
+  k = 1; effects.at(-1)();
+  expect(order).toEqual([['color', 'c3 xafive-1'], ['font-weight', 'c3 xafive-1']]);
+  expect([...e.style.map]).toEqual([]);
 });
 
 test('a render writes the rows inline as S does, the last write of a property winning', async () => {

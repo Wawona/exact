@@ -5,37 +5,42 @@
 use crate::boundary::HostError;
 use crate::stdlib::abort::{AbortRegistration, AbortSignal};
 use crate::stdlib::fetch::{
-    over_limit, Body, BodySource, Headers, Request, StreamingResponse, Transport,
+    over_limit, Body, BodyFile, BodySource, Headers, Request, StreamingResponse, Transport,
 };
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
     Transport as WireTransport,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Roots {
-    System(usize),
-    CompiledIn,
-}
-impl std::fmt::Display for Roots {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::System(n) => write!(f, "the system's trust store ({n} roots)"),
-            Self::CompiledIn => write!(f, "no system trust store; the compiled-in roots"),
-        }
-    }
-}
+#[cfg(test)]
+static RESOLVER_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+use super::tls::tls_config;
+pub use super::tls::Roots;
+#[cfg(test)]
+use super::tls::{tls_config_from, NATIVE_CERT_LOADS};
 
 #[derive(Default)]
 struct Current {
     generation: u64,
     signal: Option<AbortSignal>,
+    /// The response's head has arrived and its body has no implicit read
+    /// deadline: the request names no timeout of its own and is
+    /// `open_ended`, or its reply is a successful event stream.
+    open_ended: bool,
+    /// The request's body is a file and it names no timeout of its own:
+    /// each write may wait [`IDLE_SEND`], with no limit on the whole
+    /// exchange (Exact patch 46).
+    file_body: bool,
+    idle_timeout: Option<Duration>,
+    /// The upload whose bytes written the response's transport tells.
+    written: Option<Written>,
     /// The lease's request went out on a pooled connection and none of its
     /// response has arrived: cleared when it starts to open a connection of
     /// its own (`CancellableConnector`, a proxy's hop's too) or some of the
@@ -43,13 +48,42 @@ struct Current {
     resendable: bool,
 }
 type Context = Arc<Mutex<Current>>;
+/// An upload's progress as the wire takes it: [`Counted`] stores how much of
+/// the body ureq has read, and each write that succeeds after that read has
+/// put those bytes on the socket, so [`Observed`] tells them then (Exact
+/// patch 46). A read whose write fails is never told.
+struct Written {
+    sent: crate::stdlib::fetch::Sent,
+    read: Arc<std::sync::atomic::AtomicU64>,
+    total: u64,
+    told: u64,
+}
 struct Slot {
     agent: ureq::Agent,
     context: Context,
+    /// Pool generation when this agent was created: slots from an older
+    /// generation are retired instead of reused after a foreground or network change.
+    network_generation: u64,
+    /// The origins its agent's last requests went to, newest first: where
+    /// it may hold a kept-alive connection (Exact patch 49).
+    origins: Vec<String>,
 }
+
+static NETWORK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Retire idle keep-alive pools opened before a foreground or default-network change.
+/// In-flight leases finish on their current agent and drop it instead of returning it.
+pub fn retire_idle_http_pools() {
+    NETWORK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// The origins a slot remembers.
+const SLOT_ORIGINS: usize = 8;
 struct Pool {
     plain_idle: Mutex<Vec<Slot>>,
     tls_idle: Mutex<Vec<Slot>>,
+    #[cfg(test)]
+    generation: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 impl Pool {
     fn idle(&self, tls: bool) -> &Mutex<Vec<Slot>> {
@@ -58,6 +92,13 @@ impl Pool {
         } else {
             &self.plain_idle
         }
+    }
+    fn network_generation(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(generation) = &self.generation {
+            return generation.load(std::sync::atomic::Ordering::Acquire);
+        }
+        NETWORK_GENERATION.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 /// Idle agents retain their connection pools. Each in-flight response exclusively
@@ -68,6 +109,7 @@ pub struct RustlsHttpTransport {
     // once for the transport too, so validation, TLS selection, and every
     // pooled agent always describe the same route.
     proxy: Option<ureq::Proxy>,
+    user_agent: Option<String>,
 }
 impl RustlsHttpTransport {
     pub fn new() -> Self {
@@ -75,43 +117,96 @@ impl RustlsHttpTransport {
             pool: Arc::new(Pool {
                 plain_idle: Mutex::new(Vec::new()),
                 tls_idle: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                generation: None,
             }),
             proxy: ureq::Proxy::try_from_env(),
+            user_agent: None,
+        }
+    }
+    /// Default `User-Agent` header sent when a request supplies none.
+    /// Explicit per-request `User-Agent` headers always take precedence.
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        let ua = user_agent.into();
+        if !ua.is_empty() && ua.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            self.user_agent = Some(ua);
+        }
+        self
+    }
+    #[cfg(test)]
+    fn new_with_generation(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            pool: Arc::new(Pool {
+                plain_idle: Mutex::new(Vec::new()),
+                tls_idle: Mutex::new(Vec::new()),
+                generation: Some(generation),
+            }),
+            proxy: ureq::Proxy::try_from_env(),
+            user_agent: None,
         }
     }
     pub fn roots(&self) -> Roots {
         tls_config().1
     }
-    /// An idle agent, or, when none is or `pooled` is false, a new one,
-    /// whose pool is empty.
-    fn lease(&self, signal: &AbortSignal, tls: bool, pooled: bool) -> Lease {
-        let idle = pooled.then(|| self.pool.idle(tls).lock().unwrap().pop());
-        let slot = idle.flatten().unwrap_or_else(|| {
-            let context = Arc::new(Mutex::new(Current::default()));
-            let connector = ureq::unversioned::transport::ConnectProxyConnector::default()
-                .chain(CancellableConnector(context.clone()))
-                .chain(ureq::unversioned::transport::RustlsConnector::default())
-                .chain(Observe {
-                    context: context.clone(),
-                    proxied: self.proxy.is_some(),
-                });
-            let agent = ureq::Agent::with_parts(
-                agent_config(tls, self.proxy.clone()),
-                connector,
-                Resolver(context.clone()),
-            );
-            Slot { agent, context }
-        });
+    fn make_slot(&self, tls: bool, network_generation: u64) -> Slot {
+        let context = Arc::new(Mutex::new(Current::default()));
+        let connector = ureq::unversioned::transport::ConnectProxyConnector::default()
+            .chain(CancellableConnector(context.clone()))
+            .chain(ureq::unversioned::transport::RustlsConnector::default())
+            .chain(Observe {
+                context: context.clone(),
+                proxied: self.proxy.is_some(),
+            });
+        let agent = ureq::Agent::with_parts(
+            agent_config(tls, self.proxy.clone(), self.user_agent.as_deref()),
+            connector,
+            Resolver(context.clone()),
+        );
+        Slot {
+            agent,
+            context,
+            network_generation,
+            origins: Vec::new(),
+        }
+    }
+    /// An idle agent: of those that went to `origin`, the one that went
+    /// there most recently among its requests, the newest on a tie, so a
+    /// request finds a connection another request left open to it whichever
+    /// agent holds it (Exact patch 49); else the newest; or, when none is
+    /// idle or `pooled` is false, a new one, whose pool is empty.
+    fn lease(&self, signal: &AbortSignal, tls: bool, pooled: bool, origin: &str) -> Lease {
+        let (idle, network_generation) = if pooled {
+            let mut idle = self.pool.idle(tls).lock().unwrap();
+            let network_generation = self.pool.network_generation();
+            idle.retain(|slot| slot.network_generation == network_generation);
+            let at = (idle.iter().enumerate())
+                .filter_map(|(at, slot)| {
+                    let recent = slot.origins.iter().position(|o| o == origin)?;
+                    Some((recent, std::cmp::Reverse(at), at))
+                })
+                .min()
+                .map(|(_, _, at)| at)
+                .or(idle.len().checked_sub(1));
+            (at.map(|at| idle.remove(at)), network_generation)
+        } else {
+            (None, self.pool.network_generation())
+        };
+        let slot = idle.unwrap_or_else(|| self.make_slot(tls, network_generation));
         {
             let mut current = slot.context.lock().unwrap();
             current.generation = current.generation.wrapping_add(1);
             current.signal = Some(signal.clone());
+            current.open_ended = false;
+            current.file_body = false;
+            current.idle_timeout = None;
+            current.written = None;
             current.resendable = true;
         }
         Lease {
             slot: Some(slot),
             pool: self.pool.clone(),
             tls,
+            origin: String::new(),
         }
     }
 
@@ -147,12 +242,22 @@ fn needs_tls(target_https: bool, proxy: Option<&ureq::Proxy>) -> bool {
     target_https || proxy.is_some_and(|proxy| proxy.protocol() == ureq::ProxyProtocol::Https)
 }
 
-/// The longest a request without a timeout of its own takes, its resend's
-/// included.
+/// The longest an ordinary request without a timeout of its own takes,
+/// its resend included. An open-ended response keeps it only until its head.
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn agent_config(tls: bool, proxy: Option<ureq::Proxy>) -> ureq::config::Config {
-    let builder = ureq::Agent::config_builder()
+/// The longest a request whose body is a file waits for one write, when it
+/// names no timeout of its own: URLSession's 60 s without data, in place of
+/// [`GLOBAL_TIMEOUT`], which would end a large upload on a slow uplink
+/// (Exact patch 46).
+const IDLE_SEND: Duration = Duration::from_secs(60);
+
+fn agent_config(
+    tls: bool,
+    proxy: Option<ureq::Proxy>,
+    user_agent: Option<&str>,
+) -> ureq::config::Config {
+    let mut builder = ureq::Agent::config_builder()
         .proxy(proxy)
         .max_redirects(0)
         .max_redirects_will_error(false)
@@ -161,6 +266,9 @@ fn agent_config(tls: bool, proxy: Option<ureq::Proxy>) -> ureq::config::Config {
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_recv_body(Some(Duration::from_secs(15)));
+    if let Some(ua) = user_agent {
+        builder = builder.user_agent(ua);
+    }
     if tls {
         builder.tls_config(tls_config().0.clone()).build()
     } else {
@@ -168,50 +276,13 @@ fn agent_config(tls: bool, proxy: Option<ureq::Proxy>) -> ureq::config::Config {
     }
 }
 
-// Every transport in the process shares the one trust-store read. Keeping the
-// config out of `new` also keeps constructing an unused host endowment cheap.
-// @ref LLP 0068#5-open-questions — native roots are loaded lazily and once per process
-fn tls_config() -> &'static (ureq::tls::TlsConfig, Roots) {
-    static TLS_CONFIG: OnceLock<(ureq::tls::TlsConfig, Roots)> = OnceLock::new();
-    TLS_CONFIG.get_or_init(|| {
-        #[cfg(test)]
-        NATIVE_CERT_LOADS.fetch_add(1, Ordering::SeqCst);
-        tls_config_from(rustls_native_certs::load_native_certs().unwrap_or_default())
-    })
-}
-
-#[cfg(test)]
-static NATIVE_CERT_LOADS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static RESOLVER_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-fn tls_config_from(
-    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-) -> (ureq::tls::TlsConfig, Roots) {
-    let mut store = rustls::RootCertStore::empty();
-    let mut certificates = Vec::new();
-    for cert in certs {
-        if store.add(cert.clone()).is_ok() {
-            certificates.push(ureq::tls::Certificate::from_der(cert.as_ref()).to_owned());
-        }
-    }
-    let (root_certs, roots) = if certificates.is_empty() {
-        (ureq::tls::RootCerts::WebPki, Roots::CompiledIn)
-    } else {
-        let count = certificates.len();
-        (certificates.into(), Roots::System(count))
-    };
-    (
-        ureq::tls::TlsConfig::builder()
-            .root_certs(root_certs)
-            .build(),
-        roots,
-    )
-}
 struct Lease {
     slot: Option<Slot>,
     pool: Arc<Pool>,
     tls: bool,
+    /// Where a reply came from, once one has: the agent's next idle
+    /// preference (Exact patch 49).
+    origin: String,
 }
 impl Lease {
     /// Its request went out on a pooled connection, and none of the response arrived.
@@ -227,11 +298,20 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let slot = self.slot.take().unwrap();
+        let mut slot = self.slot.take().unwrap();
         // Serialized with callbacks: a delayed callback from this lease cannot
         // shut down a connection after it has been handed to another request.
         slot.context.lock().unwrap().signal = None;
+        // An origin is remembered only when a reply came from it.
+        if !self.origin.is_empty() {
+            slot.origins.retain(|o| *o != self.origin);
+            slot.origins.insert(0, std::mem::take(&mut self.origin));
+            slot.origins.truncate(SLOT_ORIGINS);
+        }
         let mut idle = self.pool.idle(self.tls).lock().unwrap();
+        if slot.network_generation != self.pool.network_generation() {
+            return;
+        }
         if idle.len() < 8 {
             idle.push(slot);
         }
@@ -256,7 +336,7 @@ impl ureq::unversioned::resolver::Resolver for Resolver {
         #[cfg(test)]
         RESOLVER_CALLS.fetch_add(1, Ordering::SeqCst);
         let signal = self.0.lock().unwrap().signal.clone().expect("active lease");
-        signal.check().map_err(interrupted)?;
+        signal.check().map_err(cancelled)?;
         let deadline = timeout
             .not_zero()
             .map(|duration| Instant::now() + *duration);
@@ -271,7 +351,7 @@ impl ureq::unversioned::resolver::Resolver for Resolver {
         match found {
             Ok(result) => result,
             Err(super::lookup::Unanswered::Aborted) => {
-                Err(interrupted(signal.check().err().unwrap_or_else(|| {
+                Err(cancelled(signal.check().err().unwrap_or_else(|| {
                     HostError::Failed("AbortError: The operation was aborted".into())
                 })))
             }
@@ -290,8 +370,14 @@ impl std::fmt::Debug for CancellableConnector {
         f.write_str("CancellableConnector")
     }
 }
-fn interrupted(error: HostError) -> ureq::Error {
-    std::io::Error::new(std::io::ErrorKind::Interrupted, error.to_string()).into()
+pub(super) fn cancelled_io(error: HostError) -> std::io::Error {
+    // Interrupted means retry the same I/O. The abort signal is permanent
+    // for this request, including inside rustls complete_io and write_all.
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, error.to_string())
+}
+
+fn cancelled(error: HostError) -> ureq::Error {
+    cancelled_io(error).into()
 }
 impl<In: WireTransport> Connector<In> for CancellableConnector {
     type Out = Either<In, CancellableSocket>;
@@ -310,7 +396,7 @@ impl<In: WireTransport> Connector<In> for CancellableConnector {
             current.resendable = false;
             current.signal.clone().expect("active lease")
         };
-        signal.check().map_err(interrupted)?;
+        signal.check().map_err(cancelled)?;
         let budget = details
             .timeout
             .not_zero()
@@ -320,7 +406,7 @@ impl<In: WireTransport> Connector<In> for CancellableConnector {
         let mut last = std::io::Error::new(std::io::ErrorKind::NotConnected, "no resolved address");
         let count = details.addrs.len();
         for (index, address) in details.addrs.iter().enumerate() {
-            signal.check().map_err(interrupted)?;
+            signal.check().map_err(cancelled)?;
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -330,7 +416,7 @@ impl<In: WireTransport> Connector<In> for CancellableConnector {
             let attempt = remaining / (count - index) as u32;
             match connect_socket(*address, attempt, &signal) {
                 Ok(stream) => {
-                    signal.check().map_err(interrupted)?;
+                    signal.check().map_err(cancelled)?;
                     stream.set_nodelay(details.config.no_delay())?;
                     let socket = stream.try_clone()?;
                     let buffers = LazyBuffers::new(
@@ -353,7 +439,7 @@ impl<In: WireTransport> Connector<In> for CancellableConnector {
                 }
             }
         }
-        signal.check().map_err(interrupted)?;
+        signal.check().map_err(cancelled)?;
         Err(last.into())
     }
 }
@@ -406,10 +492,50 @@ impl<T: WireTransport> WireTransport for Observed<T> {
     fn buffers(&mut self) -> &mut dyn Buffers {
         self.inner.buffers()
     }
-    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.inner.transmit_output(amount, timeout)
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        mut timeout: NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        use ureq::unversioned::transport::time::Duration as Wait;
+        let current = self.context.lock().unwrap();
+        let idle = current
+            .idle_timeout
+            .or(current.file_body.then_some(IDLE_SEND));
+        if let Some(idle) = idle {
+            timeout.after = timeout.after.min(Wait::Exact(idle));
+        }
+        drop(current);
+        self.inner.transmit_output(amount, timeout)?;
+        if self.response {
+            let told = {
+                let mut current = self.context.lock().unwrap();
+                current.written.as_mut().and_then(|w| {
+                    let read = w.read.load(std::sync::atomic::Ordering::Relaxed);
+                    (read > w.told).then(|| {
+                        w.told = read;
+                        (w.sent.0.clone(), read, w.total)
+                    })
+                })
+            };
+            if let Some((sent, at, total)) = told {
+                sent(at, total);
+            }
+        }
+        Ok(())
     }
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+    fn await_input(&mut self, mut timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        // ureq retains the request's deadlines in its body reader. An
+        // open-ended response must also outlive its global limit.
+        let current = self.context.lock().unwrap();
+        if let Some(idle) = current.idle_timeout {
+            timeout.after = timeout
+                .after
+                .min(ureq::unversioned::transport::time::Duration::Exact(idle));
+        } else if self.response && current.open_ended {
+            timeout.after = ureq::unversioned::transport::time::Duration::NotHappening;
+        }
+        drop(current);
         let progress = self.inner.await_input(timeout)?;
         if progress && self.response {
             self.context.lock().unwrap().resendable = false;
@@ -448,9 +574,7 @@ pub(crate) fn connect_socket(
         }
         let deadline = Instant::now() + timeout;
         loop {
-            signal
-                .check()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Interrupted, e.to_string()))?;
+            signal.check().map_err(cancelled_io)?;
             if let Some(error) = socket.take_error()? {
                 return Err(error);
             }
@@ -517,7 +641,7 @@ impl CancellableSocket {
         let Some(signal) = signal else {
             return Ok(());
         };
-        signal.check().map_err(interrupted)?;
+        signal.check().map_err(cancelled)?;
         if self.generation != Some(generation) {
             let socket = self.socket.try_clone()?;
             let context = Arc::downgrade(&self.context);
@@ -547,7 +671,18 @@ impl WireTransport for CancellableSocket {
             .map_err(ureq::Error::from)
     }
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.prepare()?;
+        #[cfg(test)]
+        let gated = abort_tests::before_socket_read();
+        let ready = self.prepare();
+        #[cfg(test)]
+        if gated {
+            // Report a retryable cancellation before returning it to rustls.
+            assert!(
+                matches!(&ready, Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted),
+                "{ready:?}"
+            );
+        }
+        ready?;
         self.stream
             .set_read_timeout(timeout.not_zero().map(|d| *d))?;
         let n = self.stream.read(self.buffers.input_append_buf())?;
@@ -567,19 +702,29 @@ fn failed(error: impl std::fmt::Display) -> HostError {
 }
 
 /// `req` on the lease's agent, its body a slice or a counted reader (Exact
-/// patch 23), within `left` of the request's time. A request's own `timeout`
-/// replaces every agent default: no shorter internal phase limit may win before
-/// it (LLP 0068.000 §4). Without one, the agent's phase limits stand, within
-/// `left` of its global limit.
+/// patch 23), within `left` of the request's time, if it has a limit. A
+/// request's own `timeout` replaces every agent default: no shorter internal
+/// phase limit may win before it (LLP 0068.000 §4). Without one, the agent's
+/// phase and global limits stand until the head of an open-ended response
+/// arrives, but for a file body, which has no global limit (`IDLE_SEND`).
 fn run<S: ureq::AsSendBody>(
     lease: &Lease,
     req: ureq::http::Request<S>,
     timeout: Option<Duration>,
-    left: Duration,
+    left: Option<Duration>,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     let agent = &lease.slot.as_ref().unwrap().agent;
-    let limit = Some(left);
-    let req = agent.configure_request(req).timeout_global(limit);
+    let limit = left;
+    let dns = {
+        let current = lease.slot.as_ref().unwrap().context.lock().unwrap();
+        current
+            .idle_timeout
+            .or(current.file_body.then_some(IDLE_SEND))
+    };
+    let req = agent
+        .configure_request(req)
+        .timeout_global(limit)
+        .timeout_resolve(timeout.and(limit).or(dns));
     let req = match timeout {
         Some(_) => req
             .timeout_connect(limit)
@@ -588,24 +733,41 @@ fn run<S: ureq::AsSendBody>(
             .timeout_await_100(limit)
             .timeout_recv_response(limit)
             .timeout_recv_body(limit),
+        None if lease
+            .slot
+            .as_ref()
+            .unwrap()
+            .context
+            .lock()
+            .unwrap()
+            .idle_timeout
+            .is_some() =>
+        {
+            req.timeout_send_request(None)
+                .timeout_send_body(None)
+                .timeout_await_100(None)
+                .timeout_recv_response(None)
+                .timeout_recv_body(None)
+        }
         None => req,
     };
     agent.run(req.build())
 }
 
-/// `req` with `body`, through `reader` when its bytes sent are told (Exact
-/// patch 23), within `left` of the request's time (`run`).
+/// `req` with `body`, through `reader` when its bytes sent are told or the
+/// body is a file's (Exact patches 23 and 46), within `left` of the
+/// request's time (`run`).
 fn send(
     lease: &Lease,
     req: ureq::http::Request<()>,
-    body: &[u8],
+    body: Option<&[u8]>,
     reader: &mut Option<Counted<'_>>,
     timeout: Option<Duration>,
-    left: Duration,
+    left: Option<Duration>,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     let (parts, ()) = req.into_parts();
-    match reader.as_mut() {
-        Some(reader) => {
+    match (reader.as_mut(), body) {
+        (Some(reader), _) => {
             let counted = ureq::SendBody::from_reader(reader);
             run(
                 lease,
@@ -614,9 +776,40 @@ fn send(
                 left,
             )
         }
-        None => run(
+        // RFC 9110 §8.6 / Fetch §4.6: omit Content-Length when no body is
+        // present and the method does not anticipate one, or on GET/HEAD with
+        // an empty byte slice; an explicitly empty body on methods such as
+        // DELETE or OPTIONS still sends `Content-Length: 0`.
+        (None, None)
+            if !matches!(
+                parts.method,
+                ureq::http::Method::POST | ureq::http::Method::PUT | ureq::http::Method::PATCH
+            ) =>
+        {
+            run(
+                lease,
+                ureq::http::Request::from_parts(parts, ()),
+                timeout,
+                left,
+            )
+        }
+        (None, Some(b))
+            if b.is_empty()
+                && matches!(
+                    parts.method,
+                    ureq::http::Method::GET | ureq::http::Method::HEAD
+                ) =>
+        {
+            run(
+                lease,
+                ureq::http::Request::from_parts(parts, ()),
+                timeout,
+                left,
+            )
+        }
+        (None, body) => run(
             lease,
-            ureq::http::Request::from_parts(parts, body),
+            ureq::http::Request::from_parts(parts, body.unwrap_or_default()),
             timeout,
             left,
         ),
@@ -649,21 +842,57 @@ impl BodySource for Source {
         result
     }
 }
-/// An upload's body as ureq takes it (Exact patch 23): each read is told to
-/// the request's `sent` hook. ureq writes what it read to the socket before
-/// it reads again, so the count leads the wire by at most one output buffer.
+/// A body as ureq reads it: an upload's bytes, whose progress is told as
+/// they are written (Exact patches 23 and 46, [`Written`]), or a file's,
+/// read as it is sent (Exact patch 46), at most its length.
 struct Counted<'a> {
-    body: &'a [u8],
-    at: usize,
-    sent: &'a crate::stdlib::fetch::Sent,
+    body: Outgoing<'a>,
+    at: u64,
+    total: u64,
+    read: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+enum Outgoing<'a> {
+    Bytes(&'a [u8]),
+    File(&'a BodyFile, Box<dyn Read + Send>),
+}
+impl Counted<'_> {
+    /// From the first byte again, for a resend.
+    fn rewind(&mut self) -> std::io::Result<()> {
+        if let Outgoing::File(file, reader) = &mut self.body {
+            *reader = file.0.reader()?;
+        }
+        self.at = 0;
+        if let Some(read) = &self.read {
+            read.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
 }
 impl Read for Counted<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let n = out.len().min(self.body.len() - self.at);
-        out[..n].copy_from_slice(&self.body[self.at..self.at + n]);
-        self.at += n;
-        if n > 0 {
-            (self.sent.0)(self.at as u64, self.body.len() as u64);
+        let left = usize::try_from(self.total - self.at).unwrap_or(usize::MAX);
+        let len = out.len().min(left);
+        let out = &mut out[..len];
+        let n = match &mut self.body {
+            Outgoing::Bytes(body) => {
+                let at = self.at as usize;
+                out.copy_from_slice(&body[at..at + out.len()]);
+                out.len()
+            }
+            Outgoing::File(_, reader) => {
+                let n = reader.read(out)?;
+                if n == 0 && !out.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "the file body ended before its length",
+                    ));
+                }
+                n
+            }
+        };
+        self.at += n as u64;
+        if let Some(read) = &self.read {
+            read.store(self.at, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(n)
     }
@@ -683,7 +912,11 @@ impl Transport for RustlsHttpTransport {
     ) -> Result<StreamingResponse, HostError> {
         signal.check()?;
         let body = request.body.as_deref().unwrap_or_default();
-        let counted = request.sent.as_ref().filter(|_| !body.is_empty());
+        let file = request.body_file.as_ref();
+        let total = file.map_or(body.len() as u64, |f| f.0.len());
+        let sent = request.sent.as_ref().filter(|_| total > 0);
+        // A body read from a reader is otherwise sent chunked.
+        let counted = sent.is_some() || file.is_some();
         let build = || {
             let mut builder = ureq::http::Request::builder()
                 .method(request.method.as_str())
@@ -691,9 +924,8 @@ impl Transport for RustlsHttpTransport {
             for (name, value) in request.headers.entries() {
                 builder = builder.header(name, value);
             }
-            if counted.is_some() {
-                // A body read from a reader is otherwise sent chunked.
-                builder = builder.header("content-length", body.len());
+            if counted {
+                builder = builder.header("content-length", total);
             }
             builder.body(()).map_err(failed)
         };
@@ -707,12 +939,58 @@ impl Transport for RustlsHttpTransport {
         // This precedes leasing (and therefore TLS setup), DNS, and connection.
         let proxy = self.proxy_for(req.uri())?;
         let tls = needs_tls(req.uri().scheme_str() == Some("https"), proxy);
+        if tls {
+            super::tls::ensure_available()?;
+        }
         let started = Instant::now();
-        // The request's whole time, its own timeout or the agent's global limit
-        let limit = request.timeout.unwrap_or(GLOBAL_TIMEOUT);
-        let mut lease = self.lease(signal, tls, true);
-        let mut reader = counted.map(|sent| Counted { body, at: 0, sent });
-        let mut result = send(&lease, req, body, &mut reader, request.timeout, limit);
+        // The request's whole time, its own timeout or the agent's global
+        // limit, which a file body without a timeout does not have.
+        let idle = (file.is_some() || request.idle_timeout.is_some()) && request.timeout.is_none();
+        let limit = (!idle).then(|| request.timeout.unwrap_or(GLOBAL_TIMEOUT));
+        let read = sent.map(|_| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let watch = |lease: &Lease| {
+            let mut current = lease.slot.as_ref().unwrap().context.lock().unwrap();
+            current.file_body = idle;
+            current.idle_timeout = request.idle_timeout.filter(|_| request.timeout.is_none());
+            current.written = sent.zip(read.as_ref()).map(|(sent, read)| Written {
+                sent: sent.clone(),
+                read: read.clone(),
+                total,
+                told: 0,
+            });
+        };
+        // Where a kept-alive connection to the target would be: its scheme
+        // and authority, as ureq's pool keys it.
+        // Its scheme and authority, as ureq's pool keys a connection.
+        let origin = format!(
+            "{}://{}",
+            req.uri().scheme_str().unwrap_or(""),
+            req.uri().authority().map_or("", |a| a.as_str())
+        );
+        let mut lease = self.lease(signal, tls, true, &origin);
+        watch(&lease);
+        let mut reader = match file {
+            Some(file) => Some(Counted {
+                body: Outgoing::File(file, file.0.reader().map_err(failed)?),
+                at: 0,
+                total,
+                read: read.clone(),
+            }),
+            None => counted.then_some(Counted {
+                body: Outgoing::Bytes(body),
+                at: 0,
+                total,
+                read: read.clone(),
+            }),
+        };
+        let mut result = send(
+            &lease,
+            req,
+            request.body.as_deref(),
+            &mut reader,
+            request.timeout,
+            limit,
+        );
         signal.check()?;
         // A request whose pooled connection closed before any of its response
         // arrived may never have reached the server, which can close an idle
@@ -722,29 +1000,58 @@ impl Transport for RustlsHttpTransport {
         // (`Curl_retry_request`) resend on that condition, whatever the method.
         if result.as_ref().is_err_and(closed) && lease.resendable() {
             // The resend has what is left of the request's time, never a time of its own
-            let left = limit.saturating_sub(started.elapsed());
-            if !left.is_zero() {
-                lease = self.lease(signal, tls, false);
+            let left = limit.map(|limit| limit.saturating_sub(started.elapsed()));
+            if left.is_none_or(|left| !left.is_zero()) {
+                lease = self.lease(signal, tls, false, &origin);
                 // The body goes out again from its start, its bytes sent
                 // counted from zero (Exact patch 23), as Chrome resets its
                 // upload stream to resend.
                 if let Some(reader) = reader.as_mut() {
-                    reader.at = 0;
+                    reader.rewind().map_err(failed)?;
                 }
-                result = send(&lease, build()?, body, &mut reader, request.timeout, left);
+                watch(&lease);
+                result = send(
+                    &lease,
+                    build()?,
+                    request.body.as_deref(),
+                    &mut reader,
+                    request.timeout,
+                    left,
+                );
             }
         }
         signal.check()?;
+        // Progress stops at the bytes written: a reply before the whole body
+        // went out tells no more than were (Exact patch 46).
+        drop(reader);
+        lease.slot.as_ref().unwrap().context.lock().unwrap().written = None;
         let response = result.map_err(failed)?;
-        // The whole body was sent once the headers came.
-        if let Some(reader) = reader.filter(|r| r.at < body.len()) {
-            (reader.sent.0)(body.len() as u64, body.len() as u64);
-        }
+        // A reply came from the origin: the agent may hold its connection.
+        lease.origin = origin;
         let status = response.status();
         let mut headers = Headers::new();
         for (name, value) in response.headers() {
-            headers.set_response(name.as_str(), value.to_str().map_err(failed)?);
+            let value = value.to_str().map_err(failed)?;
+            if matches!(
+                name.as_str(),
+                "content-type" | "content-length" | "location"
+            ) {
+                headers.set(name.as_str(), value);
+            } else {
+                headers.append(name.as_str(), value);
+            }
         }
+        let content_type = headers.get("content-type");
+        let context = &lease.slot.as_ref().unwrap().context;
+        let event_stream = status.is_success()
+            && content_type.is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
+        context.lock().unwrap().open_ended =
+            request.timeout.is_none() && (request.open_ended || event_stream);
         let limit = request.body_limit();
         if request.method != "HEAD"
             && !matches!(status.as_u16(), 204 | 304)
@@ -753,6 +1060,9 @@ impl Transport for RustlsHttpTransport {
                 .content_length()
                 .is_some_and(|n| n > limit as u64)
         {
+            if let Some(received) = &request.received {
+                (received.0)(&request.method, &request.url, status.as_u16(), &headers);
+            }
             return Err(over_limit(limit));
         }
         let reader = response.into_body().into_reader();
@@ -781,7 +1091,7 @@ mod tests {
     use std::process::Command;
     use std::sync::{mpsc, MutexGuard};
 
-    fn tls_test_lock() -> MutexGuard<'static, ()> {
+    pub(super) fn tls_test_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap()
     }
@@ -814,12 +1124,15 @@ mod tests {
         let result = opened
             .recv_timeout(Duration::from_secs(5))
             .expect("returned at the abort");
-        let error = result.unwrap_err().to_string();
+        let error = result.unwrap_err();
         assert!(
             aborted.elapsed() < Duration::from_millis(500),
             "returned at the abort"
         );
-        assert!(error.contains("abort"), "{error}");
+        assert_eq!(
+            error,
+            HostError::Failed("AbortError: The operation was aborted".into())
+        );
         assert_eq!(gate.0.waiting(), 1, "the lookup itself still runs");
         drop(gate);
     }
@@ -837,15 +1150,19 @@ mod tests {
     fn trust_uses_platform_certificates_and_falls_back_only_when_none_are_usable() {
         let _guard = tls_test_lock();
         let roots = tls_config().1;
-        assert!(matches!(roots, Roots::System(n) if n > 0) || roots == Roots::CompiledIn);
+        if cfg!(target_os = "android") {
+            assert_eq!(roots, Roots::PlatformVerifier);
+        } else {
+            assert!(matches!(roots, Roots::System(n) if n > 0) || roots == Roots::CompiledIn);
+        }
         for certs in [vec![], vec![vec![0, 1, 2].into()]] {
-            let (tls, roots) = tls_config_from(certs);
+            let (tls, roots) = tls_config_from(false, || certs);
             assert_eq!(roots, Roots::CompiledIn);
             assert!(matches!(tls.root_certs(), ureq::tls::RootCerts::WebPki));
         }
     }
 
-    fn request_head(socket: &mut TcpStream) -> String {
+    pub(super) fn request_head(socket: &mut TcpStream) -> String {
         next_head(socket).expect("a request's head")
     }
 
@@ -896,7 +1213,7 @@ mod tests {
     }
 
     /// The listener's next connection, or none within `limit`.
-    fn accept_within(listener: &TcpListener, limit: Duration) -> Option<TcpStream> {
+    pub(super) fn accept_within(listener: &TcpListener, limit: Duration) -> Option<TcpStream> {
         let end = Instant::now() + limit;
         loop {
             match listener.accept() {
@@ -1132,7 +1449,7 @@ mod tests {
         };
         // Two agents, each idle on a kept connection: the first is held while the second is made
         assert_eq!(get("/one"), b"one");
-        let held = transport.lease(&AbortSignal::default(), false, true);
+        let held = transport.lease(&AbortSignal::default(), false, true, "");
         assert_eq!(get("/two"), b"two");
         drop(held);
         // The first agent's connection closes under the POST, unanswered
@@ -1453,20 +1770,370 @@ mod tests {
             other => panic!("unknown proxy child mode {other}"),
         }
     }
+
+    /// A body sent with a content coding arrives decoded, as a browser's fetch
+    /// gives it (Fetch, "HTTP-network fetch": the codings of `Content-Encoding`
+    /// are undone), and the request names the codings it takes. A server may
+    /// send a stored coding unasked, as Cloud Storage sends a `br` object.
+    #[test]
+    fn a_gzip_or_brotli_body_arrives_decoded() {
+        const GZIP: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x4b, 0x54, 0x48, 0x49,
+            0x4d, 0xce, 0x4f, 0x49, 0x4d, 0x51, 0x48, 0xca, 0x4f, 0xa9, 0x04, 0x00, 0x83, 0xbb,
+            0xad, 0xe5, 0x0e, 0x00, 0x00, 0x00,
+        ];
+        const BROTLI: &[u8] = &[
+            0x8b, 0x06, 0x80, 0x61, 0x20, 0x64, 0x65, 0x63, 0x6f, 0x64, 0x65, 0x64, 0x20, 0x62,
+            0x6f, 0x64, 0x79, 0x03,
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            [("gzip", GZIP), ("br", BROTLI)].map(|(coding, body)| {
+                let (mut socket, _) = listener.accept().unwrap();
+                let head = request_head(&mut socket);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                socket.write_all(body).unwrap();
+                head
+            })
+        });
+        let transport = RustlsHttpTransport::new();
+        for path in ["/gzip", "/br"] {
+            let reply = transport
+                .send(&Request::get(&format!("{url}{path}")))
+                .unwrap();
+            assert_eq!(reply.body, b"a decoded body", "{path}");
+        }
+        for head in peer.join().unwrap() {
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("accept-encoding: gzip, br"),
+                "{head}"
+            );
+        }
+    }
+
+    /// A request takes the idle agent whose connection is to its origin,
+    /// not the newest (Exact patch 49): after a request to `a`, one to `b`
+    /// and another to `a`, `a`'s peer has accepted one connection.
+    #[test]
+    fn a_request_takes_the_agent_that_holds_its_origins_connection() {
+        let peer = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counted = accepted.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::spawn(move || {
+                        let (mut head, mut byte) = (Vec::new(), [0]);
+                        while stream.read_exact(&mut byte).is_ok() {
+                            head.push(byte[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                head.clear();
+                                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                                if stream.write_all(reply).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            (url, accepted)
+        };
+        let ((a, at_a), (b, _)) = (peer(), peer());
+        let transport = RustlsHttpTransport::new();
+        // Two agents idle, each holding a connection: one to `a`, the newer to `b`.
+        let held = transport.lease(&AbortSignal::default(), false, true, "");
+        assert_eq!(transport.send(&Request::get(&a)).unwrap().body, b"ok");
+        drop(held);
+        assert_eq!(transport.send(&Request::get(&b)).unwrap().body, b"ok");
+        assert_eq!(transport.send(&Request::get(&a)).unwrap().body, b"ok");
+        assert_eq!(at_a.load(Ordering::SeqCst), 1);
+    }
+
+    /// Bumping the pool generation retires idle keep-alive agents on the next
+    /// lease, preserves newer-generation slots even when a waiting lease was
+    /// blocked on the idle mutex across the bump, and lets an in-flight HTTP
+    /// exchange complete before dropping its stale slot instead of pooling it.
+    #[test]
+    fn network_generation_bump_retires_idle_and_inflight_keep_alive_slots() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hold_enter_tx, hold_enter_rx) = std::sync::mpsc::channel();
+        let (hold_release_tx, hold_release_rx) = std::sync::mpsc::channel();
+        let hold_release = Arc::new(Mutex::new(Some(hold_release_rx)));
+        let hold_enter = Arc::new(Mutex::new(Some(hold_enter_tx)));
+        let counted = accepted.clone();
+        let stopping = stop.clone();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for stream in listener.incoming() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let hold_enter = hold_enter.clone();
+                let hold_release = hold_release.clone();
+                workers.push(std::thread::spawn(move || {
+                    let (mut head, mut byte) = (Vec::new(), [0]);
+                    while stream.read_exact(&mut byte).is_ok() {
+                        head.push(byte[0]);
+                        if head.ends_with(b"\r\n\r\n") {
+                            let is_hold = head.starts_with(b"GET /hold ");
+                            head.clear();
+                            if is_hold {
+                                if let Some(tx) = hold_enter.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                if let Some(rx) = hold_release.lock().unwrap().take() {
+                                    let _ = rx.recv();
+                                }
+                            }
+                            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                            if stream.write_all(reply).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let transport = Arc::new(RustlsHttpTransport::new_with_generation(generation.clone()));
+        assert_eq!(transport.send(&Request::get(&url)).unwrap().body, b"ok");
+        assert_eq!(transport.send(&Request::get(&url)).unwrap().body, b"ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Idle slot is retired on the next lease after a network change.
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(transport.send(&Request::get(&url)).unwrap().body, b"ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.pool.plain_idle.lock().unwrap().len(), 1);
+
+        // An in-flight HTTP response held open across a generation bump finishes
+        // cleanly and drops its stale slot instead of returning it to the pool.
+        let held_transport = transport.clone();
+        let hold_url = format!("{url}hold");
+        let inflight = std::thread::spawn(move || held_transport.send(&Request::get(&hold_url)));
+        hold_enter_rx.recv().unwrap();
+        generation.fetch_add(1, Ordering::AcqRel);
+        hold_release_tx.send(()).unwrap();
+        assert_eq!(inflight.join().unwrap().unwrap().body, b"ok");
+        assert_eq!(transport.pool.plain_idle.lock().unwrap().len(), 0);
+        assert_eq!(transport.send(&Request::get(&url)).unwrap().body, b"ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+
+        // A waiting lease blocked on the idle mutex while generation bumps and a
+        // fresh-generation slot lands must preserve and reuse the fresh slot.
+        let waiting_transport = transport.clone();
+        let waiting_url = url.clone();
+        let mut guard = transport.pool.plain_idle.lock().unwrap();
+        let waiter =
+            std::thread::spawn(move || waiting_transport.send(&Request::get(&waiting_url)));
+        // Wait until `waiter` is inside `lease()` contending on the idle mutex.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Bump generation while holding the idle mutex, mark the existing pooled
+        // slot as the new generation, and place a stale gen-0 slot ahead of it.
+        let fresh_gen = generation.fetch_add(1, Ordering::AcqRel) + 1;
+        guard[0].network_generation = fresh_gen;
+        guard.insert(0, transport.make_slot(false, 0));
+        drop(guard);
+        assert_eq!(waiter.join().unwrap().unwrap().body, b"ok");
+        // Waiter reused the fresh-gen slot (still 3 connections total) and dropped the stale gen-0 slot.
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(transport.pool.plain_idle.lock().unwrap().len(), 1);
+
+        // Drop the transport first so idle keep-alive sockets close and server workers exit cleanly.
+        drop(transport);
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    /// RFC 9110 §8.6: bodiless methods omit `Content-Length`, while methods
+    /// that anticipate a body (`POST`, `PUT`, `PATCH`) or carry bytes send it.
+    #[test]
+    fn bodiless_methods_omit_content_length_while_body_methods_send_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cases: &[(&str, Option<&[u8]>, Option<&str>)] = &[
+            ("GET", None, None),
+            ("GET", Some(b""), None),
+            ("HEAD", None, None),
+            ("HEAD", Some(b""), None),
+            ("DELETE", None, None),
+            ("DELETE", Some(b""), Some("content-length: 0")),
+            ("OPTIONS", None, None),
+            ("OPTIONS", Some(b""), Some("content-length: 0")),
+            ("DELETE", Some(b"ok"), Some("content-length: 2")),
+            ("POST", None, Some("content-length: 0")),
+            ("POST", Some(b""), Some("content-length: 0")),
+            ("PUT", None, Some("content-length: 0")),
+            ("PATCH", None, Some("content-length: 0")),
+            ("POST", Some(b"hello"), Some("content-length: 5")),
+        ];
+        let expected = cases.len() + 2; // plus 303 POST -> GET (2 hops)
+        let peer = std::thread::spawn(move || {
+            let mut heads = Vec::with_capacity(expected);
+            for i in 0..expected {
+                let (mut socket, _) = listener.accept().unwrap();
+                let head = request_head(&mut socket);
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).unwrap();
+                if head.starts_with("POST /redirect ") {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 303 See Other\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                } else {
+                    let reply = if head.starts_with("HEAD ") { "" } else { "ok" };
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .unwrap();
+                }
+                heads.push((i, head, body));
+            }
+            heads
+        });
+        let transport = RustlsHttpTransport::new();
+        for (index, &(method, body, _)) in cases.iter().enumerate() {
+            let mut req = Request::get(&format!("{url}/case-{index}"));
+            req.method = method.into();
+            req.body = body.map(|b| b.to_vec());
+            let reply = transport.send(&req).unwrap();
+            assert_eq!(reply.status, 200, "{method} case {index}");
+        }
+        let grants = crate::grant::GrantSet::parse(&format!("net.fetch {url}")).unwrap();
+        let mut redirect = post(&format!("{url}/redirect"));
+        redirect.body = Some(b"go".to_vec());
+        let reply = crate::stdlib::fetch::fetch(&transport, &grants, redirect).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"ok");
+
+        let heads = peer.join().unwrap();
+        for ((_, head, seen_body), &(method, body, want_cl)) in heads.iter().zip(cases.iter()) {
+            let lower = head.to_ascii_lowercase();
+            match want_cl {
+                None => {
+                    assert!(
+                        !lower.contains("content-length:"),
+                        "{method} unexpectedly sent Content-Length:\n{head}"
+                    );
+                    assert!(
+                        !lower.contains("transfer-encoding:"),
+                        "{method} unexpectedly sent Transfer-Encoding:\n{head}"
+                    );
+                }
+                Some(header) => {
+                    assert!(
+                        lower.contains(&format!("{header}\r\n")),
+                        "{method} missing `{header}`:\n{head}"
+                    );
+                }
+            }
+            assert_eq!(seen_body.as_slice(), body.unwrap_or_default(), "{method}");
+        }
+        let redirect_post = heads[cases.len()].1.to_ascii_lowercase();
+        let redirect_get = heads[cases.len() + 1].1.to_ascii_lowercase();
+        assert!(
+            redirect_post.contains("content-length: 2\r\n"),
+            "{redirect_post}"
+        );
+        assert!(
+            !redirect_get.contains("content-length:"),
+            "303 GET unexpectedly sent Content-Length:\n{redirect_get}"
+        );
+    }
+
+    #[test]
+    fn configured_default_user_agent_is_sent_unless_request_supplies_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+                heads.push(String::from_utf8_lossy(&raw).into_owned());
+            }
+            heads
+        });
+        let transport = RustlsHttpTransport::new().with_user_agent("WeatherLight/1.0 (Android)");
+        let first = Request::get(&format!("http://{addr}/default"));
+        assert_eq!(transport.send(&first).unwrap().status, 200);
+        let mut second = Request::get(&format!("http://{addr}/override"));
+        second.headers.set("User-Agent", "CustomClient/9");
+        assert_eq!(transport.send(&second).unwrap().status, 200);
+
+        let heads = peer.join().unwrap();
+        let first_lower = heads[0].to_ascii_lowercase();
+        assert!(
+            first_lower.contains("user-agent: weatherlight/1.0 (android)\r\n"),
+            "default UA missing:\n{}",
+            heads[0]
+        );
+        assert!(
+            !first_lower.contains("exact-ureq"),
+            "default UA leaked exact-ureq:\n{}",
+            heads[0]
+        );
+        let second_lower = heads[1].to_ascii_lowercase();
+        assert!(
+            second_lower.contains("user-agent: customclient/9\r\n"),
+            "explicit UA lost:\n{}",
+            heads[1]
+        );
+        assert!(
+            !second_lower.contains("weatherlight/1.0"),
+            "default UA overrode explicit UA:\n{}",
+            heads[1]
+        );
+    }
 }
 
 #[cfg(test)]
-mod tls_selection_tests {
-    use super::needs_tls;
-
-    #[test]
-    fn a_plain_request_through_an_https_proxy_uses_the_tls_agent() {
-        let https_proxy = ureq::Proxy::new("https://proxy.corp:443").unwrap();
-        let http_proxy = ureq::Proxy::new("http://proxy.corp:3128").unwrap();
-        assert!(needs_tls(false, Some(&https_proxy)));
-        assert!(!needs_tls(false, Some(&http_proxy)));
-        assert!(!needs_tls(false, None));
-        assert!(needs_tls(true, None));
-        assert!(needs_tls(true, Some(&http_proxy)));
-    }
-}
+#[path = "rustls_abort_tests.rs"]
+mod abort_tests;
+#[cfg(test)]
+#[path = "rustls_timeout_tests.rs"]
+mod timeout_tests;

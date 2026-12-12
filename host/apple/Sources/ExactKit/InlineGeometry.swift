@@ -12,13 +12,23 @@ private typealias PlatformFont = UIFont
 #endif
 
 extension Runtime {
-    func setInlineGeometry(_ read: @escaping (UInt32) -> CGRect?, range: @escaping (UInt32, UInt32, UInt32) -> CGRect?) {
+    func setInlineGeometry(_ read: @escaping (UInt32) -> CGRect?, range: @escaping (UInt32, UInt32, UInt32) -> CGRect?,
+                          metrics: @escaping (UInt32) -> [Double]?) {
         inlineFrame = read
         rangeFrame = range
+        scrollMetrics = metrics
         let ctx = UInt(bitPattern: Unmanaged.passUnretained(self).toOpaque())
         on {
-            exact_set_inline_geometry(rt, Self.readInlineFrame, Self.readRangeFrame, UnsafeMutableRawPointer(bitPattern: ctx))
+            exact_set_text_geometry(rt, Self.readInlineFrame, Self.readRangeFrame, Self.readScrollMetrics, UnsafeMutableRawPointer(bitPattern: ctx))
         }
+    }
+
+    private static let readScrollMetrics: ExactScrollMetricsFn = { ctx, id, out in
+        guard let ctx, let out else { return 0 }
+        let runtime = Unmanaged<Runtime>.fromOpaque(ctx).takeUnretainedValue()
+        guard let values = Owner.shared.callMain({ runtime.scrollMetrics?(id) }), values.count == 6 else { return 0 }
+        for (i, value) in values.enumerated() { out[i] = value }
+        return 1
     }
 
     private static let readRangeFrame: ExactRangeFrameFn = { ctx, id, start, end in
@@ -41,6 +51,28 @@ extension Runtime {
 }
 
 extension Presenter {
+    func textareaScrollMetrics(_ id: UInt32) -> [Double]? {
+        guard let node = views[id], let field = node.textArea, field.window != nil, !node.cssVisibilityHidden else { return nil }
+        var ancestor: PlatformView? = field
+        while let view = ancestor {
+            if view.isHidden { return nil }
+            ancestor = view.superview
+        }
+        #if os(macOS)
+        guard let scroll = node.textAreaScroll, let document = scroll.documentView else { return nil }
+        scroll.layoutSubtreeIfNeeded()
+        let point = scroll.contentView.bounds.origin, port = scroll.contentView.bounds.size, size = document.frame.size
+        #else
+        field.layoutIfNeeded()
+        let inset = field.adjustedContentInset
+        let point = CGPoint(x: field.contentOffset.x + inset.left, y: field.contentOffset.y + inset.top)
+        let port = CGSize(width: max(0, field.bounds.width - inset.left - inset.right),
+                          height: max(0, field.bounds.height - inset.top - inset.bottom))
+        let size = field.contentSize
+        #endif
+        return [point.x, point.y, max(port.width, size.width), max(port.height, size.height), port.width, port.height].map(Double.init)
+    }
+
     /// `rangeFrame` (LLP 1114.007): a textarea's UTF-16 range as TextKit
     /// last laid it out, a plain one's or a Markdown one's source alike, in
     /// viewport points; collapsed, the caret's rectangle. Nil past the
@@ -54,7 +86,7 @@ extension Presenter {
                 ancestor = view.superview
             }
             guard start <= end, node.window != nil, !node.cssVisibilityHidden, let rect = node.readerAtomFrame(Int(start), Int(end)) else { return nil }
-            return Agent.box(rect, of: node, viewport: viewport)
+            return InspectionGeometry.box(rect, of: node, viewport: viewport)
         }
         guard start <= end, let node = views[id], node.window != nil, !node.isHidden, !node.fieldComposing,
               let field = node.textArea, end <= node.fieldText.utf16.count else { return nil }
@@ -145,17 +177,18 @@ extension Presenter {
         }
         guard !result.isNull, !result.isInfinite else { return nil }
         if start == end { result.size.width = 0 }
-        return Agent.box(result, of: field, viewport: viewport)
+        return InspectionGeometry.box(result, of: field, viewport: viewport)
     }
 
     func inlineFrame(_ id: UInt32) -> CGRect? {
         guard let run = inlineText(id), let owner = textHost(id), owner.window != nil else { return nil }
-        let rect = owner.inlineRects(run).map { Agent.box($0, of: owner, viewport: viewport) }
+        let rect = owner.inlineRects(run).map { InspectionGeometry.box($0, of: owner, viewport: viewport) }
             .reduce(CGRect.null) { $0.union($1) }
         return rect.isNull ? nil : rect
     }
 }
 
+#if EXACT_AGENT
 extension Agent {
     func inlineLayout() -> [[String: Any]] {
         presenter.inlineOwners.keys.sorted().compactMap { id in
@@ -164,8 +197,129 @@ extension Agent {
         }
     }
 }
+#endif
 
 extension NodeView {
+    /// The glyph that `index` is in, in `line`'s coordinates: its left and
+    /// right, whether it runs right to left, and the inline boxes' room
+    /// kerned after it (`exactEdgeRoom`), which its advance includes.
+    static func glyph(_ line: CTLine, at index: Int) -> (lo: CGFloat, hi: CGFloat, rtl: Bool, room: CGFloat)? {
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let range = CTRunGetStringRange(run), count = CTRunGetGlyphCount(run)
+            guard count > 0, index >= range.location, index < range.location + range.length else { continue }
+            var indices = [CFIndex](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            var advances = [CGSize](repeating: .zero, count: count)
+            CTRunGetStringIndices(run, CFRange(), &indices)
+            CTRunGetPositions(run, CFRange(), &positions)
+            CTRunGetAdvances(run, CFRange(), &advances)
+            // The glyph whose characters start nearest at or before it.
+            guard let g = indices.indices.filter({ indices[$0] <= index }).max(by: { indices[$0] < indices[$1] }) else { return nil }
+            let a = positions[g].x, b = a + advances[g].width
+            let room = (CTRunGetAttributes(run) as NSDictionary)[NSAttributedString.Key.exactEdgeRoom] as? CGFloat ?? 0
+            return (min(a, b), max(a, b), CTRunGetStatus(run).contains(.rightToLeft), room)
+        }
+        return nil
+    }
+
+    /// Where the inline box over UTF-16 `extent` is across `line`, in the
+    /// line's coordinates: its glyphs, less the room kerned on them
+    /// (`exactEdgeRoom`), and the room beside its runs where the line draws
+    /// it (`placedRooms`): all of each inner run's and, at its own start and
+    /// end, `before` and `after` of it, beside its text. With `hangs`, the
+    /// line's trailing white space hangs and has none. Pieces that touch are
+    /// one.
+    static func boxSpans(_ line: CTLine, _ extent: NSRange, before: CGFloat, after: CGFloat, hangs: Bool,
+                         boxId: UInt32 = 0, boxClone: Bool = false, runs: [Run] = []) -> [ClosedRange<CGFloat>] {
+        var pieces: [(CGFloat, CGFloat)] = []
+        // Past the line's width under an `ltr` base, left of its pen under `rtl` (CoreText's).
+        let trailing = hangs ? CGFloat(CTLineGetTrailingWhitespaceWidth(line)) : 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) - trailing
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let count = CTRunGetGlyphCount(run)
+            guard count > 0 else { continue }
+            var indices = [CFIndex](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            var advances = [CGSize](repeating: .zero, count: count)
+            CTRunGetStringIndices(run, CFRange(), &indices)
+            CTRunGetPositions(run, CFRange(), &positions)
+            CTRunGetAdvances(run, CFRange(), &advances)
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            let room = attributes[NSAttributedString.Key.exactEdgeRoom] as? CGFloat ?? 0
+            let rtlBase = (attributes[NSAttributedString.Key.paragraphStyle] as? NSParagraphStyle)?.baseWritingDirection == .rightToLeft
+            let reach = (0..<count).max { positions[$0].x + advances[$0].width < positions[$1].x + advances[$1].width }
+            for i in 0..<count where NSLocationInRange(indices[i], extent) {
+                let a = positions[i].x, b = a + advances[i].width
+                let (lo, hi) = (min(a, b), max(a, b) - (i == reach ? room : 0))
+                if trailing > 0, hi > lo, rtlBase ? lo < -0.001 : lo > width - 0.001 { continue }
+                pieces.append((lo, hi))
+            }
+        }
+        for room in TextEngine.placedRooms(line) where NSIntersectionRange(room.run.range, extent) == room.run.range {
+            let raw: CGFloat
+            let cloneReach = runs.indices.contains(room.run.index)
+                ? runs[room.run.index].cloneReaches.first(where: { $0.box == boxId }) : nil
+            switch room.kind {
+            case .start:
+                raw = room.run.range.location == extent.location ? before : room.width
+            case .end:
+                raw = NSMaxRange(room.run.range) == NSMaxRange(extent) ? after : room.width
+            case .cloneStart:
+                raw = cloneReach?.start ?? (boxClone ? before : 0)
+            case .cloneEnd:
+                raw = cloneReach?.end ?? (boxClone ? after : 0)
+            case .joinStart:
+                raw = extent.location < room.run.range.location ? (cloneReach?.joinStart ?? (boxClone ? before : 0)) : 0
+            case .joinEnd:
+                raw = NSMaxRange(extent) > NSMaxRange(room.run.range) ? (cloneReach?.joinEnd ?? (boxClone ? after : 0)) : 0
+            }
+            let w = min(room.width, raw)
+            guard w > 0 else { continue }
+            let lo = room.textLeft ? room.x : room.x + room.width - w
+            pieces.append((lo, lo + w))
+        }
+        var merged: [ClosedRange<CGFloat>] = []
+        for (lo, hi) in pieces.sorted(by: { $0.0 < $1.0 }) where hi >= lo {
+            if let last = merged.last, lo <= last.upperBound + 0.01 {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, hi)
+            } else { merged.append(lo...hi) }
+        }
+        return merged
+    }
+
+    /// The start of the first rendered text baseline in the paragraph view's coordinates.
+    func firstPaintedBaseline(_ run: InlineText?) -> CGPoint? {
+        guard isParagraph, let text else { return nil }
+        let box = paragraphBox()
+        #if os(macOS)
+        if let reader = readerParagraph {
+            guard run == nil, reader.hasPixels, let geometry = reader.accepted?.metadata,
+                  let first = geometry.baselines.first else { return nil }
+            return CGPoint(x: box.minX, y: box.minY + geometry.source.painted(first))
+        }
+        let scale = pixelScale ?? 1
+        #else
+        let scale = traitCollection.displayScale
+        #endif
+        guard let paragraph = paragraphLayout() else { return nil }
+        if let run {
+            guard run.range.length > 0, let rect = inlineRects(run).first(where: { $0.width > 0 }) else { return nil }
+            let fit = props["fitScale"].flatMap(Float.init) ?? 1
+            let font = text.font(run.run(dark: drawsDark).scaled(fit)) as CTFont
+            let (above, _) = CSSLineBox.content(font, scale: paragraph.lineScale)
+            return CGPoint(x: rect.minX, y: rect.minY + above + run.lightRun.backgroundAbove)
+        }
+        guard let line = paragraph.lines.firstIndex(where: { CTLineGetGlyphCount($0) > 0 }) else { return nil }
+        var point = CGPoint(x: box.minX + paragraph.origin(line, align: paragraphSpec().align, width: box.width),
+                            y: TextEngine.paintedLine(paragraph.baselines[line], top: box.minY, scale: scale, lineScale: paragraph.lineScale))
+        if let fragments = columnRecord?.fragments, !fragments.isEmpty {
+            guard let fragment = fragments.first(where: { $0.lines.contains(line) }) else { return nil }
+            point.x += fragment.dx
+            point.y += fragment.dy
+        }
+        return point
+    }
+
     func inlineBounds(_ run: InlineText) -> CGRect? {
         let rect = inlineRects(run).reduce(CGRect.null) { $0.union($1) }
         return rect.isNull ? nil : rect
@@ -177,48 +331,79 @@ extension NodeView {
         // Source ranges precede whitespace collapse and inserted hyphens.
         let start = spec.source.collapsed(run.range.location), end = spec.source.collapsed(NSMaxRange(run.range))
         let fit = props["fitScale"].flatMap(Float.init) ?? 1
-        return shapedRects(start, end, empty: run.range.length == 0, font: text.font(run.run(dark: drawsDark).scaled(fit)) as CTFont)
+        let r = run.lightRun
+        // A run with no text: the room kerned after its place (`Spec.roomPast`).
+        let past = run.range.length == 0 ? inlineText.filter(\.paints).firstIndex { $0.id == run.id }
+            .flatMap { spec.runs.indices.contains($0) ? spec.roomPast($0) : nil } : nil
+        return shapedRects(start, end, empty: run.range.length == 0, font: text.font(run.run(dark: drawsDark).scaled(fit)) as CTFont,
+                           reach: (r.backgroundBefore, r.backgroundAfter, r.backgroundAbove, r.backgroundBelow), past: past ?? 0,
+                           boxId: run.id, boxClone: r.boxDecorationBreakClone)
     }
 
     /// The fragments of the shaped text `start..<end` as the paragraph lays it
-    /// out, each its line's slice of `font`'s content area.
-    func shapedRects(_ start: Int, _ end: Int, empty: Bool, font: CTFont) -> [CGRect] {
+    /// out, each its line's slice of `font`'s content area. With `reach`, an
+    /// inline box's reach past its text (`InlineBackground.reach`), each its
+    /// slice of that box's border box instead (CSS 2 §10.6.1, §8.6), as
+    /// WebKit's `getClientRects` answers (`boxSpans`), every slice `above`
+    /// and `below` its content area. An empty range's box stands either side
+    /// of its place, `past` before the end of the room kerned on the
+    /// character before it.
+    func shapedRects(_ start: Int, _ end: Int, empty: Bool, font: CTFont, line onlyLine: Int? = nil,
+                     reach: (before: CGFloat, after: CGFloat, above: CGFloat, below: CGFloat)? = nil, past: CGFloat = 0,
+                     boxId: UInt32 = 0, boxClone: Bool = false) -> [CGRect] {
         guard let paragraph = paragraphLayout() else { return [] }
         let spec = paragraphSpec(), box = paragraphBox()
-        let (above, below) = CSSLineBox.content(font, scale: paragraph.lineScale)
+        let (ascent, descent) = CSSLineBox.content(font, scale: paragraph.lineScale)
+        let (above, below) = (ascent + (reach?.above ?? 0), descent + (reach?.below ?? 0))
         #if os(iOS) || os(tvOS)
         let scale = traitCollection.displayScale
         #else
         let scale = pixelScale ?? 1
         #endif
         var placedEmpty = false
-        return paragraph.lines.indices.compactMap { index in
+        return paragraph.lines.indices.flatMap { index -> [CGRect] in
+            if let onlyLine, index != onlyLine { return [] }
             let line = paragraph.lines[index], range = CTLineGetStringRange(line)
             let lo = max(start, range.location), hi = min(end, range.location + range.length)
             if empty {
-                guard !placedEmpty, start >= range.location, start <= range.location + range.length else { return nil }
+                guard !placedEmpty, start >= range.location, start <= range.location + range.length else { return [] }
                 placedEmpty = true
-            } else if hi <= lo { return nil }
+            } else if hi <= lo { return [] }
             let x = box.minX + paragraph.origin(index, align: spec.align, width: box.width)
-            let x0 = CTLineGetOffsetForStringIndex(line, lo, nil), x1 = CTLineGetOffsetForStringIndex(line, hi, nil)
-            var rect = CGRect(x: x + min(x0, x1), y: TextEngine.paintedLine(paragraph.baselines[index], top: box.minY, scale: scale, lineScale: paragraph.lineScale) - above,
-                              width: abs(x1 - x0), height: above + below)
-            // An empty inline box keeps its insertion point and font height.
-            // A nonempty run covering only hanging wrap space has no fragment.
-            if !empty && spec.whiteSpace != 1 && spec.whiteSpace != 4 {
-                let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(line))
-                let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) - trailing
-                let left = spec.direction == 1 ? x + trailing : x
-                let right = left + width
-                let start = max(rect.minX, left), end = min(rect.maxX, right)
-                guard end > start else { return nil }
-                rect.origin.x = start; rect.size.width = end - start
+            let y = TextEngine.paintedLine(paragraph.baselines[index], top: box.minY, scale: scale, lineScale: paragraph.lineScale) - above
+            let spans: [ClosedRange<CGFloat>]
+            if empty {
+                // After the glyph before it, whose advance has its room, as the painter places it.
+                let anchor = lo > range.location ? Self.glyph(line, at: lo - 1) : nil
+                let rtl = anchor?.rtl == true
+                let place = anchor.map { rtl ? $0.lo + past : $0.hi - past } ?? CTLineGetOffsetForStringIndex(line, lo, nil)
+                let (before, after) = rtl ? (reach?.after ?? 0, reach?.before ?? 0) : (reach?.before ?? 0, reach?.after ?? 0)
+                spans = [place - before...place + after]
+            } else if let reach {
+                spans = Self.boxSpans(line, NSRange(location: start, length: end - start), before: reach.before, after: reach.after,
+                                      hangs: spec.whiteSpace != 1 && spec.whiteSpace != 4,
+                                      boxId: boxId, boxClone: boxClone, runs: spec.runs)
+                if spans.isEmpty { return [] }
+            } else { spans = TextEngine.selectionSpans(line, range: NSRange(location: lo, length: hi - lo)) }
+            return spans.compactMap { span in
+                var rect = CGRect(x: x + span.lowerBound, y: y, width: span.upperBound - span.lowerBound, height: above + below)
+                // An empty inline box keeps its insertion point and font height.
+                // A nonempty run covering only hanging wrap space has no fragment.
+                // Hanging white space has no fragment: past the line's width
+                // under an `ltr` base, left of its pen under `rtl` (CoreText's).
+                if !empty && reach == nil && spec.whiteSpace != 1 && spec.whiteSpace != 4 {
+                    let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(line))
+                    let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) - trailing
+                    let start = max(rect.minX, x), end = min(rect.maxX, x + width)
+                    guard end > start else { return nil }
+                    rect.origin.x = start; rect.size.width = end - start
+                }
+                if let fragments = columnRecord?.fragments, !fragments.isEmpty {
+                    guard let fragment = fragments.first(where: { $0.lines.contains(index) }) else { return nil }
+                    rect = rect.offsetBy(dx: fragment.dx, dy: fragment.dy)
+                }
+                return rect
             }
-            if let fragments = columnRecord?.fragments, !fragments.isEmpty {
-                guard let fragment = fragments.first(where: { $0.lines.contains(index) }) else { return nil }
-                rect = rect.offsetBy(dx: fragment.dx, dy: fragment.dy)
-            }
-            return rect
         }
     }
 }

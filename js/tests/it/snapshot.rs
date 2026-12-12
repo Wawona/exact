@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const HBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.hbc"));
 const APP: &str = "test.widget-js";
 const GRANTS: &str =
-    "net.fetch https://widget.test\nfs.read app:/data\nfs.write app:/data\nsecret.keep session\n";
+    "net.fetch https://widget.test\nfs.read app:/data\nfs.write app:/data\nsecret.keep session\nfs.read bundle:/Resources/shipped\n";
 fn receipt() -> String {
     let plan = plan().encode();
     serde_json::json!({"version":1,"abi":1,"bytecodeVersion":exact_js::BYTECODE_VERSION,
@@ -21,7 +21,7 @@ fn plan() -> exact_plan::Plan {
     contract::snapshot::compile("shape Props\n  title: string\ncomponent Card\n  props\n    title: string\n  view\n    text title\n", &contract::Widget { requires_secrets: false,
         kind:"card".into(), title:None, description:None, families:vec!["systemSmall".into()], watch_families: vec![],
         component:"Card".into(), props:"Props".into(), refresh:"refresh".into(),
-        preview:serde_json::json!({"title":"preview"})
+        preview:serde_json::json!({"title":"preview"}), configuration: None
     }).unwrap()
 }
 /// The snapshot runner, its turns timed on the ticking clock when `turn`
@@ -64,6 +64,7 @@ fn runner(root: &super::storage::Root, turn: Option<Duration>) -> Runner<Module>
 fn refresh(runner: &mut Runner<Module>, date: f64) -> Result<String, String> {
     runner.snapshot_timeline(
         date,
+        None,
         vec![("session".into(), b"kept secret".to_vec())],
         Instant::now() + Duration::from_secs(30),
         |request, work| {
@@ -110,6 +111,49 @@ fn snapshot_cannot_write_files_or_secrets_and_can_refresh_after_a_refusal() {
     assert!(refresh(&mut r, 5.).unwrap_err().contains("cannot write"));
     assert!(refresh(&mut r, 1.).unwrap().contains("kept secret"));
 }
+/// A widget's refresh reads `app:` only: its activation keeps only `fs.read
+/// app:/` lines (exact2 LLP 1133.007 D6). With a `bundle:` root holding the
+/// file, the app's own module reads it under the grant, and a refresh under
+/// the same grant is refused it as ungranted, root or no root: the grant is
+/// gone before a root is consulted. Unix only: elsewhere a `bundle:` path is
+/// unsupported whatever root is named.
+#[cfg(unix)]
+#[test]
+fn a_refresh_cannot_read_a_shipped_file() {
+    use ibex2::stdlib::fs::{set_roots, Roots};
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            set_roots(Roots::default());
+        }
+    }
+    let _namespaces = super::storage::NAMESPACES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = super::storage::Root::new();
+    let shipped = root.0.join("ExactResources");
+    std::fs::create_dir_all(shipped.join("Resources/shipped")).unwrap();
+    std::fs::write(shipped.join("Resources/shipped/hello.txt"), b"shipped").unwrap();
+    set_roots(Roots {
+        home: None,
+        bundle: Some(shipped),
+        known_folder: None,
+    });
+    let _unset = Unset;
+    let mut app = root.module();
+    app.activate().unwrap();
+    let mut store = exact_runner::Store::new(super::storage::GRANTS, vec![]);
+    assert_eq!(
+        super::storage::call(&mut app, &mut store, "bundle-read", ""),
+        "shipped"
+    );
+    let mut r = runner(&root, None);
+    let result = refresh(&mut r, 6.).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&result).unwrap(),
+        serde_json::json!([{"date":6,"props":{"title":"Error denied"}}])
+    );
+}
 #[test]
 fn snapshot_requires_the_pinned_bytes_and_identity() {
     let mut m = Module::new(HBC.to_vec(), APP, GRANTS);
@@ -152,6 +196,7 @@ fn a_refresh_s_turns_spend_its_deadline_together() {
     let error = r
         .snapshot_timeline(
             2.,
+            None,
             vec![],
             Instant::now() + Duration::from_secs(30),
             |_, _| {
@@ -177,6 +222,7 @@ fn expired_refresh_never_dispatches_io() {
     let error = r
         .snapshot_timeline(
             -1000.,
+            None,
             vec![],
             Instant::now() + Duration::from_secs(30),
             |_, _| panic!("expired first call started I/O"),
@@ -256,13 +302,14 @@ fn apple_bridge_admits_the_plan_it_booted_with_borrowed_module_bytes() {
         plan.len(),
         4,
         0,
+        0,
         Module::new(Vec::new(), APP, GRANTS),
         Hooks::none(),
         160.,
         160.,
     );
     let hang = Instant::now() + Duration::from_secs(30);
-    let len = bridge.entry_timeline_module_until(1., hang, receipt().as_bytes(), HBC) as usize;
+    let len = bridge.entry_timeline_module_until(1., 0, hang, receipt().as_bytes(), HBC) as usize;
     let rows: serde_json::Value = serde_json::from_slice(bridge.output_bytes(len)).unwrap();
     assert_eq!(
         rows,
@@ -312,9 +359,10 @@ fn missing_snapshot_roots_do_not_prevent_activation_or_create_app_directories() 
             assert!(refresh(&mut r, 3.).unwrap().contains("saved with no cache"));
             assert!(!root.0.join("cache").exists() && !root.0.join("tmp").exists());
         } else {
+            let error = refresh(&mut r, 3.).unwrap_err();
             assert!(
-                refresh(&mut r, 3.).is_err(),
-                "a missing file remains a read error for the app's loader"
+                error.contains(&format!("(os error {})", libc::ENOENT)),
+                "{error}"
             );
             assert!(
                 !root.0.exists(),

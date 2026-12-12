@@ -4,9 +4,10 @@ import AppKit
 import Foundation
 import XCTest
 @testable import ExactKit
+@testable import ExactNativeViews
 
 // The build channel's host half (LLP 1122 D4): a pin read as the server
-// sends it (scripts/tamber-builds.mjs `pinRefused`), the commands dispatched
+// sends it (scripts/forma-builds.mjs `pinRefused`), the commands dispatched
 // before generation handling, the process id the server accepts, a live
 // batch's design digest, a batch's moved facts, and the plan's own design
 // after a boot.
@@ -39,7 +40,7 @@ final class BuildChannelTests: XCTestCase {
 
     func testCommandsAndId() {
         XCTAssertEqual(BuildChannel.commands, ["pin", "inspect", "outline", "hold"])
-        XCTAssertFalse(BuildChannel.commands.contains("tamber-batch"))
+        XCTAssertFalse(BuildChannel.commands.contains("forma-batch"))
         XCTAssertNotNil(BuildChannel.id.range(of: #"^(ios|macos)-[A-Za-z0-9_.:-]{1,57}$"#, options: .regularExpression), BuildChannel.id)
         XCTAssertEqual(BuildChannel.id, BuildChannel.id)
     }
@@ -103,7 +104,7 @@ final class BuildChannelTests: XCTestCase {
     }
 
     func testRegistrationUsesTheAcceptedGenerationIdentity() throws {
-        let connection = try XCTUnwrap(PlanURL.open("http://127.0.0.1:1", acceptProgram: { _ in true }, current: { "accepted-generation" }, plan: { "running-plan" }, apply: { _, _, _ in false }))
+        let connection = try XCTUnwrap(PlanURL.open("http://127.0.0.1:1", acceptProgram: { _ in true }, current: { "accepted-generation" }, plan: { "running-plan" }, apply: { _, _, _, _ in .refused("test") }))
         defer { connection.close() }
         XCTAssertEqual(connection.plan, "accepted-generation")
     }
@@ -112,7 +113,7 @@ final class BuildChannelTests: XCTestCase {
     /// baked compat), which this channel, the frame sampler, hatch
     /// diagnostics and the module override follow, is the build's own trust,
     /// `embedded.trust`: an updater-free (L=0) production bake records none
-    /// in its cohort and is still production (#948), and a cohort's trust
+    /// in its cohort and is still production, and a cohort's trust
     /// alone does not make a build production.
     func testProductionBakeIsTheBuildsTrustEvenWithNoUpdater() throws {
         func compat(_ json: String) throws -> [String: Any] {
@@ -127,6 +128,22 @@ final class BuildChannelTests: XCTestCase {
         let override = ["EXACT_MODULES": "/elsewhere/libexact_modules.dylib"]
         XCTAssertEqual(NativeViews.modulePath(standard: "baked", production: BakedCompatibility.production(zero), environment: override), "baked")
         XCTAssertEqual(NativeViews.modulePath(standard: "baked", production: BakedCompatibility.production(developing), environment: override), override["EXACT_MODULES"])
+        let raw = [
+            "EXACT_PLAN": "/tmp/override.plan",
+            "EXACT_DEV_PLAN": "http://127.0.0.1:8765/",
+            "EXACT_AGENT": "1",
+            "EXACT_AGENT_SOCKET": "/tmp/a.sock",
+            "EXACT_HATCHES": "off",
+            "EXACT_MODULES": "/tmp/mod.dylib",
+            "EXACT_STORE": "memory",
+            "KEEP": "yes",
+        ]
+        var unset: [String] = []
+        let prodEnv = ExactEnv.sanitize(raw, production: true) { unset.append($0) }
+        XCTAssertEqual(prodEnv, ["KEEP": "yes"])
+        XCTAssertEqual(Set(unset), ["EXACT_PLAN", "EXACT_DEV_PLAN", "EXACT_AGENT", "EXACT_AGENT_SOCKET", "EXACT_HATCHES", "EXACT_MODULES", "EXACT_STORE"])
+        let devEnv = ExactEnv.sanitize(raw, production: false) { _ in XCTFail("development keeps overrides") }
+        XCTAssertEqual(devEnv, raw)
     }
 
     #if os(macOS)

@@ -24,7 +24,7 @@ const RULES_PATH = 'rules/RULES.md';
 const CODE_EXTENSIONS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.rs', '.go', '.py', '.rb', '.lean',
   '.java', '.kt', '.kts', '.swift', '.c', '.h', '.cc', '.cpp', '.hpp', '.m', '.mm', '.cs', '.php', '.sh', '.lua', '.gd',
-  '.metal', '.wgsl', '.contract', '.tamber',
+  '.metal', '.wgsl', '.contract', '.forma',
 ]);
 const DEAD_STATUSES = new Set(['superseded', 'shelved', 'withdrawn', 'tombstoned', 'archived']);
 // Review artifacts and the overlay directories are not design documents. Counting
@@ -91,13 +91,14 @@ export function runCaps(root = process.cwd()) {
   }
 
   // ---- blocking checks ----------------------------------------------------
-  const maxChecks = budget(rules, 'budget:checks', /([\d,]+)\s*blocking checks/i, 'blocking checks');
-  const checksHeading = rules.match(/##[^\n]*checks\s*\n+([^\n]+)/i);
+  const maxChecks = budget(rules, 'budget:checks', /([\d,]+)\s*blocking checks?/i, 'blocking checks');
+  const checksHeading = rules.match(/^## The gate[^\n]*\n+([^\n]+)/im);
   if (!checksHeading) {
-    fail('checks:undeclared', `${RULES_PATH} has no section naming the blocking checks.`,
+    fail('checks:undeclared', `${RULES_PATH} has no section naming the blocking gate.`,
       'caps counts the backticked names under that heading. Without it the cap is unenforced.');
   } else {
     const names = [...checksHeading[1].matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    if (!names.length) fail('checks:undeclared', 'The gate section names no blocking command.');
     counted.push(`blocking checks: ${names.length} (${names.join(', ') || 'none named'})`);
     if (maxChecks !== null && names.length > maxChecks) {
       fail('cap:checks', `${names.length} blocking checks declared, over the cap of ${maxChecks}.`,
@@ -204,11 +205,68 @@ export function runCaps(root = process.cwd()) {
     counted.push(`recipes: ${recipes.length} files, largest ${largest.f.slice(13)} at ${largest.bytes} bytes, ${over} over their caps`);
   }
 
+  windowsNames(files);
   harnesses(root, files);
   helps(root);
-  wasm(root);
+  lockedWorkspaces(root, files);
+  reentry(root, files);
+  hostLogs(root, files);
 
   return { problems, counted };
+}
+
+/**
+ * Every tracked path must be one Windows can create, or Git for Windows refuses the whole checkout ("invalid path").
+ * Windows reserves the device names CON, PRN, AUX, NUL, COM0-9 and LPT0-9 (and with a superscript 1, 2 or 3) whatever
+ * extension follows, the characters < > : " \ | ? * and 0-31, and a trailing space or period:
+ * https://learn.microsoft.com/windows/win32/fileio/naming-a-file#naming-conventions
+ */
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3])$/i;
+const WINDOWS_CHARACTER = /[<>:"\\|?*\x00-\x1f]/;
+
+function windowsRefusal(name) {
+  if (WINDOWS_DEVICE.test(name.split('.')[0].trimEnd())) return 'a reserved device name';
+  if (WINDOWS_CHARACTER.test(name)) return 'a character Windows reserves';
+  if (/[ .]$/.test(name)) return 'a trailing space or period';
+  return null;
+}
+
+function windowsNames(files) {
+  let refused = 0;
+  for (const f of files) {
+    for (const name of f.split('/')) {
+      const why = windowsRefusal(name);
+      if (!why) continue;
+      refused += 1;
+      fail('path:windows', `${f} has ${why} in "${name}", which a Windows checkout cannot create.`,
+        'Git for Windows then stops the whole clone. Rename it and update what refers to it.');
+      break;
+    }
+  }
+  counted.push(`paths a Windows checkout cannot create: ${refused} of ${files.length}`);
+}
+
+/**
+ * A log line in a native host runs in release builds on every call: an `NSLog` in a per-batch path took 9 ms of the
+ * main thread over one pull past a scroller's top. Native host sources may not call `NSLog` or `print` more often
+ * than they did when the count began; each one removed lowers it.
+ */
+const HOST_LOG_BASELINE = 34;
+function hostLogs(root, files) {
+  const CALL = /(^|[^\w.])(NSLog|print)\(/g;
+  let calls = 0;
+  for (const f of files) {
+    if (!f.startsWith('host/') || !f.endsWith('.swift') || /\/tests?\//i.test(f) || VENDORED.test(f) || !existsSync(resolve(root, f))) continue;
+    for (const line of readFileSync(resolve(root, f), 'utf8').split('\n')) {
+      if (/^\s*\/\//.test(line)) continue;
+      calls += [...line.matchAll(CALL)].length;
+    }
+  }
+  if (calls > HOST_LOG_BASELINE) {
+    fail('cap:host-log', `Native host sources call NSLog or print ${calls} times, more than the ${HOST_LOG_BASELINE} counted when the check began.`,
+      'Each runs in release builds whenever its path runs. Put a diagnostic behind a switch read once at launch, or report through the session\'s log (`session.log`), or remove it before landing; remove another call to make room.');
+  }
+  counted.push(`native host log calls: ${calls} of ${HOST_LOG_BASELINE} allowed`);
 }
 
 /**
@@ -267,6 +325,27 @@ function harnesses(root, files) {
 }
 
 /**
+ * Every workspace `package.json` declares has its entry in `bun.lock`. A missing one makes `bun install
+ * --frozen-lockfile` refuse the checkout, which stops every app that builds against it (expo/exact#892). Read from
+ * the tracked files: a workspace is a tracked `package.json` one level under a `workspaces` glob's directory.
+ */
+function lockedWorkspaces(root, files) {
+  const lockPath = resolve(root, 'bun.lock'), manifestPath = resolve(root, 'package.json');
+  if (!existsSync(lockPath) || !existsSync(manifestPath)) return;
+  const globs = JSON.parse(readFileSync(manifestPath, 'utf8')).workspaces ?? [];
+  const lock = readFileSync(lockPath, 'utf8');
+  const dirs = globs.filter((g) => g.endsWith('/*')).map((g) => g.slice(0, -1));
+  const workspaces = files.filter((f) => dirs.some((d) => f.startsWith(d) && f.slice(d.length).split('/').length === 2 && f.endsWith('/package.json')))
+    .map((f) => f.slice(0, -'/package.json'.length));
+  const missing = workspaces.filter((w) => !lock.includes(`"${w}": {`));
+  counted.push(`bun.lock: ${workspaces.length} workspaces, ${missing.length} without an entry`);
+  if (missing.length) {
+    fail('lock:workspaces', `bun.lock has no entry for ${missing.join(', ')}.`,
+      'Run `bun install` and commit bun.lock: a frozen install refuses a lockfile that would change.');
+  }
+}
+
+/**
  * The helps against the scripts they describe, where a checkout has them (exact2's scripts/help-parity.mjs): a flag
  * with no help row, a row naming a flag no script parses, or a help over its length fails here, before a push, as it
  * would fail help.test after one. Read from source: no browser, no build.
@@ -283,20 +362,65 @@ function helps(root) {
   counted.push(`helps: each verb's flags against its script's, its rows and lengths, ${found.length} problems`);
 }
 
+// Guards written before the check, whose dropped calls are yet to be read (QUEUE.md, "Re-entrancy guards"): each
+// leaves this list as it is read, said or fixed, and none joins it. An entry that matches no unread guard fails.
+const REENTRY_UNREAD = new Set([
+  'host/apple/Sources/ExactDragOut/DragOutMac.swift engaged',
+  'host/apple/Sources/ExactKit/IOS/ContributionsIOS.swift writing',
+  'host/apple/Sources/ExactKit/IOS/PresenterIOS.swift resetting',
+  'host/apple/Sources/ExactKit/Mac/DataTableMac.swift syncing',
+  'host/apple/Sources/ExactNavigation/Mac/SidebarViewsMac.swift configuringInspector',
+  'host/apple/Sources/ExactKit/ForwardingDelegate.swift settling',
+  'host/apple/Sources/ExactControls/IOS/DatesIOS.swift readingDeclared',
+  'host/apple/Sources/ExactKit/IOS/SegmentedControlIOS.swift labelling',
+  'host/apple/Sources/ExactKit/Links/NavigationLink.swift syncing',
+  'host/apple/Sources/ExactKit/Mac/CoversMac.swift delivering',
+  'host/apple/Sources/ExactKit/Mac/PresenterMac.swift applying',
+  'host/apple/Sources/ExactKit/Mac/PresenterMac.swift drainingGeometry',
+  'host/apple/Sources/ExactNavigation/Mac/SidebarMac.swift syncing',
+  'host/apple/Sources/ExactMarkdown/MarkupEditor.swift styling',
+]);
+
 /**
- * The crates a web app links, compiled for wasm32 when a change touches Rust, where a checkout has the check
- * (exact2's scripts/wasm-check.mjs): a native build never compiles them for that target.
+ * A guard that returns while the same work runs drops the call. A call that carries data (a batch's ops), or that
+ * comes after the running pass read what it changed, is then lost until something else runs the work again: the iOS
+ * host's navigation sync lost a stack that way when the app answered a request made inside a sync. So each Swift
+ * guard that returns while a flag its file raises is set says, in a comment on it or on the two lines above that
+ * names re-entry, what a call made meanwhile loses, or keeps the call and runs it after the pass. The check reads a
+ * guard on one flag alone (`guard !flag else { return`, `if flag { return`): a guard on several conditions escapes it.
  */
-function wasm(root) {
-  const check = resolve(root, 'scripts/wasm-check.mjs');
-  if (!existsSync(check)) return;
-  let found;
-  try { found = require(check).wasmCheck(root); } catch (e) {
-    fail('wasm:check', `scripts/wasm-check.mjs could not run, so no crate was checked for wasm32: ${e.message}`);
-    return;
+function reentry(root, files) {
+  const GUARD = /^\s*(?:guard\s+!\s*([A-Za-z_][\w.]*)\s+else|if\s+([A-Za-z_][\w.]*))\s*\{\s*return\b/;
+  const SAID = /re-?entr/i;
+  const matched = new Set();
+  let guards = 0, unread = 0;
+  for (const f of files) {
+    if (!f.endsWith('.swift') || VENDORED.test(f) || !existsSync(resolve(root, f))) continue;
+    const text = readFileSync(resolve(root, f), 'utf8'), lines = text.split('\n');
+    lines.forEach((line, i) => {
+      const m = GUARD.exec(line);
+      if (!m) return;
+      const flag = (m[1] ?? m[2]).split('.').pop();
+      // A flag the file raises around work it runs and lowers as it ends: not a state the guard merely reads
+      if (!new RegExp(`\\b${flag}\\s*=\\s*true\\b`).test(text) || !new RegExp(`defer\\s*\\{[^}]*\\b${flag}\\s*=\\s*false\\b`).test(text)) return;
+      guards += 1;
+      if ([line, lines[i - 1] ?? '', lines[i - 2] ?? ''].some((l) => SAID.test(l))) return;
+      const key = `${f} ${flag}`;
+      if (REENTRY_UNREAD.has(key)) { matched.add(key); unread += 1; return; }
+      fail('cap:reentry', `${f}:${i + 1} returns while \`${flag}\` is set, and says nothing of the call it drops.`,
+        'A call made while the work runs is lost when it carries data or comes after the pass read what it changed. Keep it and run the work again as the pass ends (the iOS host\'s `NavigationHost.sync` keeps a batch\'s children), or say on the guard, naming re-entry, why the call loses nothing.');
+    });
   }
-  for (const p of found.problems) fail(p.code, p.message, p.detail);
-  counted.push(found.counted);
+  // Check the list's entries only in a tree with this repository's Apple host, which the list names (a test's
+  // fixture tree has none)
+  const host = existsSync(resolve(root, 'host/apple/Sources'));
+  for (const key of REENTRY_UNREAD) {
+    if (host && !matched.has(key)) {
+      fail('cap:reentry', `REENTRY_UNREAD lists "${key}", which matches no guard that is yet to be read.`,
+        'The guard was read, said or fixed, or its file or flag changed: remove the entry from REENTRY_UNREAD in scripts/caps.mjs.');
+    }
+  }
+  counted.push(`re-entrancy guards: ${guards} in Swift, each saying what a call during its work loses, ${unread} yet to be read`);
 }
 
 function main() {

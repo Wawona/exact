@@ -56,7 +56,7 @@ impl Dimension {
     /// A space (padding, margin, gap) under `env`'s terminal space rule: a
     /// length that resolves to points is whole cells of `cell` on its axis
     /// ([`space`]); a percentage or a `calc()` with one is as it is.
-    pub(crate) fn spaced(self, env: &Env, cell: f32) -> Dimension {
+    pub(crate) fn spaced(&self, env: &Env, cell: f32) -> Dimension {
         match (env.cell_spaces, self.resolve(env)) {
             // (A calc() whose percentage is 0 is points on every basis.)
             (true, Dimension::Points(v)) => Dimension::Points(space(v, cell)),
@@ -66,10 +66,10 @@ impl Dimension {
             (true, Dimension::Compare(c)) => {
                 match (c.value(env, Some(0.0)), c.value(env, Some(1e4))) {
                     (Some(a), Some(b)) if a == b => Dimension::Points(space(a, cell)),
-                    _ => self,
+                    _ => self.clone(),
                 }
             }
-            _ => self,
+            _ => self.clone(),
         }
     }
 }
@@ -91,7 +91,7 @@ pub fn parse(text: &str) -> Option<f32> {
 }
 
 /// The row's value in pixels when `value` is in cells, refused where the row
-/// admits no length.
+/// admits no length or no negative one.
 pub(crate) fn of(
     id: StyleId,
     value: &StyleValue,
@@ -105,7 +105,17 @@ pub(crate) fn of(
     if !admits_relative(id) {
         return Err(StyleValueError::WrongKind {
             style: id,
-            expected: "no length: `ch` and `lh` are lengths",
+            expected: if super::relative::pixels_only(id) {
+                "px: `ch` and `lh` are not built on this row"
+            } else {
+                "no length: `ch` and `lh` are lengths"
+            },
+        });
+    }
+    if px < 0.0 && crate::style::calc::nonnegative_row(id) {
+        return Err(StyleValueError::WrongKind {
+            style: id,
+            expected: "a nonnegative length",
         });
     }
     Ok(Some(if id.codec() == StyleCodec::LineHeight {

@@ -1,19 +1,136 @@
-//! The end of every commit resolves `rem` and `em` (LLP 1069.000 D3): a
-//! root font size the host set since the last commit reaches the nodes that
-//! inherit it, and every row written in `rem`/`em` is given the pixels it now
-//! means — parents before children, so an `em` font size builds on its
-//! parent's resolved one, as CSS computes it. A hairline row (LLP 1115.000
+//! Each commit resolves the relative rows whose inputs changed (LLP 1069.000 D3).
+//! A root font size the host set reaches the nodes that inherit it, and
+//! affected rows receive their new pixels — parents before children, so an
+//! `em` font size builds on its parent's resolved one, as CSS computes it.
+//! A hairline row (LLP 1115.000
 //! D10.3) is resolved with them, against the display's scale as the host
 //! last set it. Hosts that snap borders resolve their used widths against
 //! that scale before layout too, without changing the authored rows. A
 //! `rem` inside a calculation or a grid track is no row of its own: it
 //! resolves at layout against the environment's root font size, which a
 //! change here writes, restyling the nodes that hold one.
+//! Scalar viewport lengths resolve with these rows; a changed viewport basis
+//! invalidates their owners through `Kernel::replace_env` before layout.
 use super::*;
 use crate::generated::StyleProps;
 use crate::style::env::root_font_readers;
-use crate::style::relative::MEDIUM;
+use crate::style::relative::{LengthSpec, MEDIUM};
 use crate::StyleId;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Slots {
+    pub(crate) all: crate::sorted::SlotSet,
+    pending: IdSet<u32>,
+    // A sparse queue avoids scanning arena-sized bitsets for a small edit.
+    queue: Vec<u32>,
+    /// Live nodes whose `Translate` or `PressTranslate` px changed outside a
+    /// commit, paired with the rows that changed (LLP 1001 §1).
+    pub(crate) restated: IdMap<NodeKey, StyleMask>,
+}
+
+impl Slots {
+    pub(crate) fn update(&mut self, slot: u32, relative: bool) {
+        if relative {
+            self.all.insert(slot);
+            self.invalidate(slot);
+        } else {
+            self.forget(slot, None);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, slot: u32, key: Option<NodeKey>) {
+        self.all.remove(slot);
+        self.pending.remove(&slot);
+        if let Some(key) = key {
+            self.restated.remove(&key);
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, slot: u32) {
+        if self.all.contains(slot) && self.pending.insert(slot) {
+            self.queue.push(slot);
+        }
+    }
+
+    pub(crate) fn record_restated(&mut self, key: NodeKey, rows: StyleMask, live_count: usize) {
+        let allowed =
+            StyleMask::of(StyleId::Translate).union(StyleMask::of(StyleId::PressTranslate));
+        debug_assert!(!rows.is_empty() && rows.minus(allowed).is_empty());
+        self.restated
+            .entry(key)
+            .and_modify(|m| *m = m.union(rows))
+            .or_insert(rows);
+        debug_assert!(
+            self.restated.len() <= live_count,
+            "restated map must stay bounded by live nodes"
+        );
+    }
+
+    fn invalidate_all(&mut self) {
+        for slot in self.all.iter() {
+            if self.pending.insert(slot) {
+                self.queue.push(slot);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn before_prop(arena: &NodeArena, slot: u32) -> Option<f32> {
+    matches!(
+        arena.node_type(slot),
+        NodeType::Control | NodeType::TextInput
+    )
+    .then(|| font_basis(arena, slot))
+}
+
+pub(super) fn after_prop(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    slot: u32,
+    before: Option<f32>,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+) {
+    if before.is_some_and(|font| font != font_basis(arena, slot)) {
+        arena.relative.invalidate(slot);
+        if !arena.style(slot).mask.has(StyleId::FontSize) {
+            propagate_inherited(
+                arena,
+                layout,
+                slot,
+                StyleMask::of(StyleId::FontSize),
+                touched,
+                receipt,
+            );
+        }
+    }
+}
+
+fn font_basis(arena: &NodeArena, slot: u32) -> f32 {
+    // A control's own type, or the bar's for a readout it hosts, is the
+    // size an `em` written on the node reads, not its parent's.
+    arena
+        .control_text_start(slot)
+        .filter(|s| s.mask.has(StyleId::FontSize))
+        .or_else(|| arena.bar_text_start(slot))
+        .map_or_else(
+            || {
+                arena
+                    .parent(slot)
+                    .map_or(arena.document_style.font_size, |s| {
+                        arena.computed_source(s, StyleId::FontSize).font_size
+                    })
+            },
+            |s| s.font_size,
+        )
+}
 
 pub(crate) fn resolve(
     arena: &mut NodeArena,
@@ -21,9 +138,33 @@ pub(crate) fn resolve(
     touched: &mut Vec<NodeKey>,
     receipt: &mut CommitReceipt,
 ) {
+    host_facts(arena, layout, touched, receipt);
+    queued(arena, layout, touched, receipt, false);
+}
+
+/// Resolves the queued rows between commits, after the host changes a block,
+/// a bar item or the environment they read, and returns whether layout is
+/// owed. The root font size, display scale and Bold Text the host set wait
+/// for the next commit, whose receipt names the nodes they change.
+pub(crate) fn resolve_queued(arena: &mut NodeArena, layout: &mut dyn LayoutMirror) -> bool {
+    let mut receipt = CommitReceipt::default();
+    queued(arena, layout, &mut Vec::new(), &mut receipt, true);
+    receipt.layout_invalidated
+}
+
+/// Applies the root font size, display scale and Bold Text the host set
+/// since the last commit.
+fn host_facts(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+) {
     if let Some(px) = arena.root_font_size_next.take() {
         if px != arena.document_style.font_size {
+            arena.relative.invalidate_all();
             arena.document_style.font_size = px;
+            arena.ios_text_styles = Default::default();
             if px == MEDIUM {
                 arena.document_style.mask = arena
                     .document_style
@@ -35,19 +176,33 @@ pub(crate) fn resolve(
             let rows = StyleMask::of(StyleId::FontSize);
             let slots: Vec<u32> = arena.iter_live().collect();
             for slot in slots {
-                // Tab metrics use rem even when an authored local font stops
-                // inheritance. Refresh their minimum and cached host offers.
-                if arena.neutral_tab_root(slot).is_some() || arena.neutral_alert(slot) {
+                // Top-layer and tab metrics use rem even when an authored local
+                // font stops inheritance. Refresh their layout and host offers.
+                if arena.neutral_tab_root(slot).is_some()
+                    || arena.neutral_alert(slot)
+                    || arena.neutral_content_popover(slot)
+                {
                     control_env_changed(arena, layout, slot);
                     receipt.layout_invalidated = true;
                     touched.push(arena.key(slot));
                 }
-                if arena.inherited_source(slot, StyleId::FontSize).is_none()
+                let follows_root_size = arena.inherited_source(slot, StyleId::FontSize).is_none()
                     && !arena
                         .control_text_start(slot)
-                        .is_some_and(|s| s.mask.has(StyleId::FontSize))
+                        .is_some_and(|s| s.mask.has(StyleId::FontSize));
+                let changed = if follows_root_size {
+                    rows
+                } else if crate::style::metrics::column() == crate::style::metrics::Column::Ios
+                    && matches!(arena.node_type(slot), NodeType::Text | NodeType::TextInput)
+                    && arena.text_style_source(slot, StyleId::LineHeight).is_some()
                 {
-                    inherited_changed(arena, layout, slot, rows, receipt);
+                    // A fixed-size run can still inherit a text style's changing ratio.
+                    StyleMask::of(StyleId::LineHeight)
+                } else {
+                    StyleMask::EMPTY
+                };
+                if !changed.is_empty() {
+                    inherited_changed(arena, layout, slot, changed, touched, receipt);
                     touched.push(arena.key(slot));
                 }
             }
@@ -72,10 +227,14 @@ pub(crate) fn resolve(
                     layout.mark_dirty(node);
                 }
                 touched.push(arena.key(slot));
+                crate::kernel::owner::resolved_again(arena, layout, slot, rows, touched, receipt);
             }
         }
     }
     if let Some(scale) = arena.display_scale_next.take() {
+        if arena.display_scale.unwrap_or(1.0) != scale {
+            arena.relative.invalidate_all();
+        }
         arena.display_scale = Some(scale);
         if arena.env().border_scale.is_some_and(|old| old != scale) {
             let mut env = arena.env().clone();
@@ -112,11 +271,20 @@ pub(crate) fn resolve(
         let rows = StyleMask::of(StyleId::FontWeight);
         let slots: Vec<u32> = arena.iter_live().collect();
         for slot in slots {
-            inherited_changed(arena, layout, slot, rows, receipt);
+            inherited_changed(arena, layout, slot, rows, touched, receipt);
             touched.push(arena.key(slot));
         }
     }
-    if arena.relative_slots.is_empty() {
+}
+
+fn queued(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+    record_restated: bool,
+) {
+    if arena.relative.queue.is_empty() {
         return;
     }
     let device = crate::style::relative::device_pixel(arena.display_scale.unwrap_or(1.0));
@@ -128,59 +296,98 @@ pub(crate) fn resolve(
         }
         depth
     };
-    let mut slots: Vec<(u32, u32)> = arena
-        .relative_slots
-        .iter()
-        .map(|slot| (depth(arena, slot), slot))
-        .collect();
-    slots.sort_unstable();
+    let mut slots = BinaryHeap::new();
     let root = arena.document_style.font_size;
-    for (_, slot) in slots {
-        let parent = arena
-            .control_text_start(slot)
-            .filter(|s| s.mask.has(StyleId::FontSize))
-            .map_or_else(
-                || {
-                    arena.parent(slot).map_or(root, |s| {
-                        arena.computed_source(s, StyleId::FontSize).font_size
-                    })
-                },
-                |s| s.font_size,
-            );
+    loop {
+        // Resolving a font can invalidate more descendants. Order those
+        // with the remaining work before resolving any child of theirs.
+        while let Some(slot) = arena.relative.queue.pop() {
+            if arena.relative.pending.contains(&slot) {
+                slots.push(Reverse((depth(arena, slot), slot)));
+            }
+        }
+        let Some(Reverse((_, slot))) = slots.pop() else {
+            break;
+        };
+        if !arena.relative.pending.contains(&slot) {
+            continue;
+        }
+        #[cfg(test)]
+        RESOLVED.with(|count| count.set(count.get() + 1));
+        let parent = font_basis(arena, slot);
         let mut next = StyleProps::clone(arena.style(slot));
         let mut changed = StyleMask::EMPTY;
-        let relative: Vec<_> = next.relative.iter().collect();
+        let relative: Vec<_> = next
+            .relative
+            .iter_specs()
+            .map(|(id, spec)| (id, spec.clone()))
+            .collect();
+        // A container unit is a share of the box's query containers, the content roots it lies
+        // in (LLP 1123 D16), which the arena's environment does not hold
+        let contained = relative.iter().any(|(_, spec)| spec.is_container());
+        let env = match contained {
+            true => {
+                let mut env = arena.env().clone();
+                env.container = Some(crate::kernel::owner::container_at(arena, slot));
+                std::borrow::Cow::Owned(env)
+            }
+            false => std::borrow::Cow::Borrowed(arena.env()),
+        };
         // `font-size` first: an `em` elsewhere on the node is its font size.
         let mut font = arena.computed_source(slot, StyleId::FontSize).font_size;
-        for (id, unit, n) in relative.iter().copied() {
-            if id != StyleId::FontSize {
+        for (id, spec) in &relative {
+            if *id != StyleId::FontSize {
                 continue;
             }
-            let px = unit.px(n, root, parent, device);
-            if next.set_resolved(id, px) {
-                changed.set(id);
+            let px = spec.px(*id, root, parent, device, &env);
+            if next.set_resolved(*id, px) {
+                changed.set(*id);
             }
         }
         if next.mask.has(StyleId::FontSize) {
             font = next.font_size;
         }
-        for (id, unit, n) in relative {
+        let mut tr_env = None;
+        for (id, spec) in relative {
             if id == StyleId::FontSize {
                 continue;
             }
-            let px = unit.px(n, root, font, device);
-            if next.set_resolved(id, px) {
+            let row_changed = match spec {
+                LengthSpec::Translate(_) => {
+                    let tenv = tr_env.get_or_insert_with(|| arena.translate_env());
+                    let v = spec.vec2(tenv).expect("Translate resolves to Vec2");
+                    next.set_resolved_vec2(id, v)
+                }
+                _ => {
+                    let px = spec.px(id, root, font, device, &env);
+                    next.set_resolved(id, px)
+                }
+            };
+            if row_changed {
                 changed.set(id);
             }
         }
         if changed.is_empty() {
+            arena.relative.pending.remove(&slot);
             continue;
         }
         let excluded = crate::flow::is_exclusion(arena, slot);
+        let before = crate::kernel::owner::before_style(arena, slot, changed);
         arena.set_style(slot, next);
         arena.update_exclusion_count(slot, excluded);
+        if record_restated {
+            let translate_rows = changed.intersect(
+                StyleMask::of(StyleId::Translate).union(StyleMask::of(StyleId::PressTranslate)),
+            );
+            if !translate_rows.is_empty() {
+                let (key, live) = (arena.key(slot), arena.live_count());
+                arena.relative.record_restated(key, translate_rows, live);
+            }
+        }
         style_changed(arena, layout, slot, changed, receipt);
         touched.push(arena.key(slot));
         propagate_inherited(arena, layout, slot, changed, touched, receipt);
+        crate::kernel::owner::after_style(arena, layout, slot, before, touched, receipt);
+        arena.relative.pending.remove(&slot);
     }
 }

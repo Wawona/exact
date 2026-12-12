@@ -21,7 +21,7 @@ const kept = process.env.EXACT_CLIPBOARD_FIXTURE;
 export function makeFixture() {
   const reuse = kept && existsSync(join(kept, 'app.json'));
   const app = reuse ? resolve(kept) : kept ? resolve(kept) : join(mkdtempSync(join(tmpdir(), 'exact-clipboard-')), 'clipfixture');
-  if (!reuse) run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  if (!reuse) run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'ios,mac'], root);
   for (const f of ['app.contract', 'app.ts', 'strings']) cpSync(join(here, 'fixture', f), join(app, f), { recursive: true });
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;
@@ -45,6 +45,8 @@ export const KINDS = [
   ['png-bytes', 'ok png-bytes', { types: ['image/png'], image: { width: 8, height: 8 } }],
   ['apng', 'ok apng', { types: ['image/png'], image: { width: 8, height: 8 } }],
   ['text', 'ok text', { types: ['text/plain'], text: 'Copied from the fixture' }],
+  ['html', 'ok html', { types: ['text/plain', 'text/html'], text: 'Plain fallback' }],
+  ['html-only', 'ok html-only', { types: ['text/html'] }],
   ['both', 'ok both', { types: ['text/plain', 'image/png'], text: 'https://example.com/red.png', image: { width: 8, height: 8 } }],
   ['bad', 'DataError: clipboard.write: DataError: not a PNG', null],
   ['large', 'DataError: clipboard.write: DataError: too large: 9000×9000 is over 64,000,000 pixels', null],

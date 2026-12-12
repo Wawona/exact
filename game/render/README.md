@@ -45,14 +45,225 @@ writes that line ([game README](../README.md#exact2-integration)).
 See LLP 1046.006.000 and `tests/hooks.rs` for the independent public fixture.
 
 Hooks borrow `RenderWorld` for immutable extraction and `FrameView` for the exact
-engine camera, interpolation, viewport/capacity and clock-reset facts. Register
-entities through `entities()` to get tick-interpolated `FrameView::pose`. Use
+engine camera, interpolation, viewport/capacity, resolved quality rung
+(`FrameView::rung`) and clock-reset facts.
+`FrameView.time` also carries the frame's timing: `interval_ms` since the
+canvas's previous drawn frame (0 after a rest), `display_period_ms`, the host's
+callback (`host.raw_ms`, `host.callback_ms`, `host.fastest_period_ms`) and
+`thermal_state` (Apple and Android live frames, `Unknown` elsewhere). Android
+moderate is `Serious`. A hook can adapt with `Hooks::max_fps` (the lower non-zero
+of it and `Game::max_fps` caps drawing) and `Hooks::render_scale` (a finite value
+in `(0, 1]` overrides `Game::render_scale` and the quality rung on the next frame).
+Pass `HookGpu::pipeline_cache()` to a hook's pipeline descriptors and count the
+pipelines in `Hooks::work`, so the engine's pipeline cache saves them with its
+own. Register entities through `entities()` to get tick-interpolated
+`FrameView::pose`. Use
 `Pipelines<T>` for asynchronous candidate validation, `Needs::PENDING` until ready,
 and `error()` for a named rejected replacement. Never step or mutate the simulation.
 
-Stages are compute before shadows, opaque, background after sky, an optional
-surface continuation, and optional HDR post before bloom/tone. Geometry uses
-`Game::SAMPLES` (4× MSAA by default; one under the `Low` rung of `Game::quality`); hooks use `FrameView.sample_count`. `SCENE_COPY` supplies resolved HDR and positive view-space depth (zero for
+For incremental preparation, set `Hooks::ALLOWANCE` to the maximum number of
+bounded units one call may complete (LLP 1182.000 D6). Keep an ordered queue
+and check the deadline after each unit.
+
+```rust,ignore
+for _ in 0..view.time.allowance {
+    let Some(unit) = self.todo.pop_first() else { break };
+    self.run(unit, gpu);
+    if view.time.deadline.is_some_and(|deadline| deadline.passed()) { break; }
+}
+```
+
+In each clock mode, timestamps must move past the latest one the budget has
+seen to grant allowance. A timed bind can supply the starting timestamp. With
+no starting timestamp, the first live frame grants the allowance and the first
+agent frame grants zero. Look frames always grant zero.
+The device-free Linux agent draws only look frames, so a budgeted hook's
+window never fills there.
+
+Use `Needs::PENDING` for work a redraw can finish, such as validating a pipeline.
+Add `Needs::STARVED` when all remaining work requires allowance. Under the
+agent's clock, pending work requests another frame until it finishes or becomes
+starved. `Needs::ANIMATE` still requests frames. Live rendering continues while
+either kind of work is pending. `STARVED` alone has no effect.
+
+The live deadline uses the display period as its target. When the last canvas
+interval is at least one and a half display periods and the scheduler has read a
+nonzero cap, the target is the cap's period. An unknown interval uses the display
+period. An unknown display period leaves the call with allowance alone.
+
+The deadline reserves the longest tail from the last eight frames, timed from
+the end of `prepare` to the end of encode. With fewer than eight samples it
+reserves half the target. A display period change clears the history. The
+deadline includes ticks run within the frame. A timed bind can run ticks before
+`frame_start`, outside the deadline. If the deadline has passed on entry to
+`prepare`, a frame with allowance still grants one unit. Keep units short, since
+a started unit runs to completion.
+
+`renderHooks.budget` reports the declared `allowance`, the number of calls
+that ended past the deadline (`overFrames`), and how many milliseconds late
+they ended in total (`overMs`). That total includes time lost before
+`prepare` began. `perf_reset`, a restore and a restart clear both counters.
+The budget report is `null` when the hook leaves `ALLOWANCE` at zero.
+
+### Jobs
+
+Use `exact_game_render::Jobs<J>` for bounded presentation work (LLP 1182.000 D9).
+A `Job` is a function of the data moved into it by `submit`. Keep GPU handles
+out of jobs and install results in `Hooks::prepare`. `take` requires the
+`HookGpu` from that `prepare` and borrows it and the `FrameView` for the
+lifetime of the iterator. Drop the take before using the queue again. On the
+worker lane a take can post work when it drops.
+
+- Declare `Hooks::ALLOWANCE > 0`. The allowance belongs to the hook for that
+  `prepare`. Takes from one `Jobs` share it. A hook with two queues divides
+  the allowance between them itself.
+- `take_per_frame` and the deadline bound delivered results. The pool and
+  inline lanes can deliver the first current result of a late frame.
+  Results invalidated since they completed are dropped without using a unit.
+  After the first delivery, the deadline is checked between results and
+  stale drops (LLP 1182.000 D6). The worker lane shares its late unit with
+  job encoding and hook work.
+- Each step of `take` yields the ready `Done { key, generation, result }`
+  with the highest priority, breaking ties by submission order.
+- `submit(key, generation, priority, job)` supersedes earlier work for the
+  key. `Full(job)` returns the job for retry. The byte limits are thresholds.
+  An empty input queue admits one oversized job. A result's size is known
+  when it completes, so running jobs can finish above the completed threshold.
+  `Job::bytes` measures queued input and `Job::output_bytes` measures completed
+  output. A value of zero for `running` or `take_per_frame` means one.
+- `cancel(key)` invalidates that key. `clear()` invalidates every key and
+  drops waiting results. A running job can poll `Cancel::is_set()` to stop
+  early. Its output is discarded when it returns after `cancel` or `clear`.
+  Clear and advance the hook's generation when a restore or restart
+  invalidates job inputs. The default device-loss reset drops the queue. A
+  native pool cancels and joins its workers, so jobs should poll
+  `Cancel::is_set()` or finish quickly. A remote queue retires immediately.
+  Its transport owns the workers.
+- A job returns `JobError` by value. A native worker that unwinds reports
+  `job panicked` for that job. A hook waiting for work should clear
+  `PENDING` or expose the failure through `error()`. `pending()` counts
+  queued, running and completed work still held by the lane.
+
+Each `Jobs` owns its pool. A hook with two queues has two pools. A live
+`take` starts the native pool if work is queued. With an empty queue, the first
+later `submit` starts the pool. Take before submitting in `prepare` so the queue
+knows the current clock mode. Submit only on an advancing frame. A pool uses
+up to four threads at the platform's default priority, leaving two logical
+CPUs when possible. If no worker can start, the queue runs inline.
+
+WebAssembly runs jobs inline without a transport or until a take sees a ready
+worker. The agent's clock runs jobs inline as the iterator advances.
+A held frame takes no result and runs no job inline. A pool that was working
+when the agent took the clock keeps working until the first advance. That
+advance's `take` waits for running jobs and delivers results in the same
+order with the queued work regardless of the pool's progress. The reported
+lane stays the one selected by the last advancing frame. A hook
+waiting on jobs under the agent's clock reports `PENDING | STARVED`. Advance
+the clock until the hook is ready.
+
+A hook that is `PENDING` for jobs keeps its canvas drawing and ticking where a
+canvas with nothing pending would rest, as any pending hook does. In a game
+that rests, input sent after that lands on a different tick.
+
+Return `Some(jobs.report())` from `Hooks::jobs` to populate
+`state.world.renderHooks.jobs`. The report holds `queued`, `queuedBytes`,
+`running`, `done`, `stale`, `failed` and `lane` (`"pool"`, `"inline"` or
+`"worker"`). On the worker lane, `running` counts jobs out that the hook can
+still receive. A worker can still occupy a posting slot after those jobs are
+cancelled. `done` counts successful results taken, `stale` counts results discarded
+after replacement, cancellation or clear, and `failed` counts error results
+taken. On the worker lane, `stale` counts only answers the queue saw in a
+snapshot. An answer discarded by the transport before that snapshot is
+excluded. `perf_reset` clears those three counters. Use `+` to report several
+queues from one hook. Hooks without a report return `null`.
+
+#### Worker transport
+
+Set `game.render.workers: true` for browser workers (LLP 1182.000 D9).
+Implement `WireJob` with a unique `NAME`, register
+`RemoteJob::of::<YourJob>()` in `Hooks::REMOTE`, and build the queue with
+`Jobs::remote(limits)`. Entries match by type. A value can decline the wire
+with `wire() == false` at submission. Debug pools and inline lanes round-trip
+eligible jobs and outputs, including after the worker lane ends.
+
+The generated adapter owns buffer access and installs its transport on the
+owner thread before creating hooks. The ES module loader imports `gpu-jobs.js` on the first
+eligible live take, for that instance. The web lane is inline for unregistered
+types, versioned dev loads, unavailable workers, and the agent's clock. Each
+queue runs inline until its first take sees a ready worker. If an established
+queue loses its only ready worker, wire jobs wait up to five seconds for the
+replacement. Jobs that decline the wire still run on the page. If the
+replacement fails to start, the lane ends and the wire jobs run on the page.
+Unload, a committed swap and quarantine close the transport. A rolled-back
+swap leaves the original instance's lane running. A page restored from the
+back/forward cache keeps its workers. A lost device clears the hook's queue
+while the transport stays available.
+
+Workers import the same build's glue URL and instantiate the page's compiled
+module without a device. Ship build-specific URLs to keep glue and wasm paired.
+A job must depend only on its inputs. Workers share no memory, keep their own
+statics, and always see `Cancel::is_set()` as false. `run_remote_job` tags
+result bytes or a `JobError`. A trap inside `Job::run` fails that job. Codec
+or glue traps in a worker, unknown names, failed input decoding and invalid
+output are transport failures. A page decoder that returns `Err` triggers
+recovery. A panic in `decode_output` traps the page's module. A job can also
+run inline, so return errors by value.
+
+Rust retains jobs, priorities, generations and limits. A live advancing take
+snapshots readiness and events once. It yields arrivals and declining jobs
+in priority and submission order, copying each buffer only at delivery. A
+missing buffer runs the retained job inline without recording a loss.
+Established queues can drain during replacement startup. At exit, posting
+counts announced bytes still held in 64 bits and stops at the completed
+threshold while an answer is pending. On the worker lane, one late unit per
+`prepare` covers delivery, encoding even if the post is refused, or the hook's
+`mark_late_unit_spent()`. It stays spent across takes even if the lane ends.
+A queue that begins and stays inline or in the pool can deliver its first
+result late. Held takes do nothing. The first advancing agent take forgets
+attempts and requeues out and arrived jobs in original order, including traps.
+Submission, cancellation and clear can discard buffers or withdraw asks.
+
+Protocol version 1 clones the compiled module and transfers input and output
+buffers. Send each attempt as two 32-bit words. Each worker holds one batch
+of 1–16 jobs. A refused post accepts none. At take exit, queues ask while they
+have wire work, room under both limits, and time or a late unit. An ask lasts
+250 ms unless withdrawn for a limit, deadline or refusal. Posting renews the
+queue's own ask. The idle worker goes
+to the least recently served active queue, with never-served queues first.
+Successful posts update that order.
+
+The script stores replies without calling the module. A start must match the
+version and names within five seconds. The first start includes the script
+import. Report `Starting` while none are ready
+and one can still start, and `Ready` with a positive count including busy
+workers. Each wanted attempt ends in an arrival, loss or end. Worker errors,
+throwing posts, rejected answers and ten seconds without a batch answer count
+as losses. Rejection stops posts immediately, reports unanswered attempts at
+the next live snapshot and keeps other received answers. A trap replaces its
+worker without counting a loss and retries the unanswered batch. Ignore replies
+from replaced workers or forgotten attempts.
+
+Only accepted answers reset the loss count, including `JobError` and
+`Trapped`. Three consecutive losses, a failed replacement, or no worker able
+to start ends the lane immediately. The transport terminates all workers,
+drops every buffer and returns `Gone` on subsequent reads. Each queue's next
+snapshot keeps traps and losses in order and omits byte arrivals. The queue
+requeues its remaining work and delivers known traps on live takes.
+
+A remote queue reports copy, decode, encode and post timings and bytes in
+`renderHooks.jobs.wire`, reset by `perf_reset`. Its `idleWithWork` counts
+live, advancing prepares whose first take finds a wire job queued and a ready
+worker with no batch, before posting. The transport reports instance-wide ready
+workers, milliseconds from the first start request to the first worker whose
+names matched, largest worker linear memory, time in message and error
+handlers, and peak buffered answer bytes.
+
+### Render stages
+
+Stages are compute before shadows, opaque, `background` after sky for blended
+geometry that draws without sampling the scene, `surface` for geometry that
+samples the scene copy, and optional HDR post before bloom/tone. Geometry uses
+`Game::samples` (`Game::SAMPLES`, 4× MSAA by default; one under the `Low` rung of `Game::quality`); hooks use `FrameView.sample_count`. `SCENE_COPY` supplies resolved HDR and positive view-space depth (zero for
 sky); `FINAL_DEPTH` requests final sampled depth independently; `HDR_POST` supplies
 a distinct HDR output. Respect the active rectangle inside bucketed textures.
 The refractor writes depth. Transparent objects behind it and intersecting
@@ -76,11 +287,18 @@ the assembled sources, rejects duplicate stems/symlinks and ships ordinary shade
 assets. Compose the corresponding reflected slices with `exact_gpu::shader_packs!`.
 No manual copy or private game dependency is needed in public engine code.
 
-Tree/state report stages. `world.renderHooks` contains CPU rings, attachment-byte
-estimates and separate engine/game creation counts before/after readiness; absent
-raw-device reporting is `null`. Raw hook draws/dispatches are neither culled nor
-counted in the engine’s draw/triangle counters. `world.gpuMs` (below) names each hook
-stage; unsupported finer intervals are `null`.
+A hook's optional `report()` supplies a JSON object at `state.world.renderHooks.game`,
+with refusals for invalid reports in `gameError`.
+
+Implement `frame_work()` to report cumulative `FrameWork` since the hook was
+made (LLP 1182.000 D1). Count draw calls the hook issues in opaque, background,
+surface and post. Count submitted triangles as index count divided by three
+(vertex count for non-indexed triangle lists), times instances. Count the bytes
+given to `write_buffer`, `write_texture` and `create_buffer_init` in any stage.
+Count an item once per frame when it draws, even across layers. Use `item_name()`
+to name that unit. Compute dispatches and engine draws for custom materials do
+not enter these counts. Raw hook draws and dispatches are neither culled nor
+counted in the engine's draw and triangle counters.
 
 ## Culling
 
@@ -170,6 +388,18 @@ fog, cascade, filter and fade changes use that fallback while a worker builds th
 specialization; unchanged frames reuse it. Web builds keep using the fallback
 until the material family is recreated, without compiling a live setting change.
 Shadow and camera-depth families prepare both coverage modes, with no lighting cross-product, so changing opacity does not compile depth pipelines.
+`Game::PREPARE` lists models with how many of each may draw at once
+(`&[("die.model", 16)]`), for what a game spawns later: the dice of a throw, an
+inventory. Before the first frame with a listed model resident, the instance and
+skin buffers are sized for every listed instance at once (unmerged, each record with
+a look), so that spawn grows none. After each frame from the first, the renderer
+builds the pipelines for two more of the keys the listed models' materials draw with
+under that frame's settings (forward, shadow caster when anything casts, camera
+depth under the prepass), for instances that are not fading, until none is left.
+Readiness waits for none of it and no entity is added. A key is prepared once per
+renderer, so a renderer made again (a quality rung, a sample count) prepares again,
+and a changed setting (fog, a light, a cascade count) prepares that frame's keys
+(`surface_tests::prepare::a_prepared_throw_grows_no_buffer_and_builds_no_pipeline`).
 Materials with no authored texture use a texture-free variant: no material
 sampling, UV transforms or cotangent-frame derivatives. Both textured and
 untextured materials use the geometric normal when no normal map is authored;
@@ -280,16 +510,27 @@ engine's saved types.
   at/below 0.005 no singular plane slope is evaluated, including beyond shadow reach.
   Shadow-disabled lighting is unfaded. Ambient, emission and the fill light are unaffected.
 - Local light shadows are opt-in: add the `LightShadows` marker to a `SpotLight` or
-  `PointLight`. A spot takes one 1024² Depth32Float layer (a perspective view of
-  its cone, up to 170°), a point light six (a cube's faces, picked per pixel by the major axis
-  from the light). Lights are served nearest first while the frame has layers
-  left, at most eight (`local_shadows::MAX_VIEWS`). One shadowed point light takes
+  `PointLight`. A spot takes one Depth32Float layer (a perspective view of
+  its cone, up to 170°), a point light six (a cube's faces, picked per pixel by the
+  major axis from the light to the offset receiver). Every layer is
+  `Shadows::local_resolution` square (default 1024, clamped to 128–4096; the Low rung
+  takes at most 1024 and Mid 2048, even from an inserted `Shadows`). Lights are served
+  nearest first while the frame has layers left, at most eight
+  (`local_shadows::MAX_VIEWS`) and only as many as fit in 128 MiB: all eight up to
+  2048² (16 MiB each), two at 4096², too few for a point light. One shadowed point
+  light takes
   six of the eight, leaving two spots; eight spots fit otherwise; the rest light
-  unshadowed. The layer array grows to the most layers a frame has used (4 MiB
-  each, at most 32 MiB) and is kept, so toggling a light reallocates nothing. Each layer's casters are culled
+  unshadowed. The layer array grows to the most layers a frame has used and is
+  kept, so toggling a light reallocates nothing; a new resolution reallocates it. Each layer's casters are culled
   on the GPU (four views per cull pass) and drawn depth-only with the sun's caster
-  pipelines. Receivers offset 1.5 texels along the normal (less towards the light)
-  and take 3×3 PCF. Forward passes always bind group 1 (cascades, the comparison
+  pipelines. `Shadows::local_filter` filters receivers. The default,
+  `ReceiverPlane`, offsets them 1.5 texels along the normal (less towards the light)
+  and takes 3×3 PCF `local_softness` texels apart (default 1); a perspective map
+  has no single receiver plane, so the taps are not corrected along one.
+  `PcfSoft` and `Bilinear` are the sun's kernels, offset `normal_bias` metres along
+  the normal and compared `depth_bias` nearer in the light's normalized depth.
+  The filter rides in each light's record (words 17–19), so it needs no
+  pipeline of its own. Forward passes always bind group 1 (cascades, the comparison
   sampler, local maps), with a one-texel placeholder for an absent map.
 - Screen-space ambient occlusion is off by default; inserting the engine's
   `AmbientOcclusion { radius, intensity }` resource (or setting
@@ -399,7 +640,8 @@ uniform's water words (`water.rs`), so no pipeline varies with them:
   fog's share over the pixel's distance (either fog mode) and by a Henyey-Greenstein
   phase (g = 0.6) of the pixel's own ray, and added. Without fog there are no
   shafts. A scene-copy hook's continuation keeps the depth for it, as for SSAO; its
-  GPU time is the `water shafts` pair.
+  GPU time is the `water shafts` pair. Once shafts draw, depth stays retained so
+  surface crossings reuse the attachments and bloom chain.
 
 With water a frame is never [direct](#direct-frames). `Renderer::set_water_effects`
 clears caustics or shafts at present time: the frame draws as if the resource had
@@ -494,6 +736,53 @@ reach; fragments have no material texture reads or lighting. The pass adds no
 attachment or pass boundary. Device timing is still required on Adreno 620 and iPad;
 these are work counts, not a GPU-time claim.
 
+
+### Unlit materials
+
+`MaterialData.unlit` draws a model material without light: its colour is
+`base + emission`, where `base` is the base colour factor times its texture, the
+vertex colour and the instance tint, and `emission` the emissive factor times its
+texture and `Glow`. Ambient and image-based light, the sun, the fill, local
+lights and rim do not reach it; fog and fading still do, and it is opaque, masked
+or blended as its `alpha_mode` says (three.js's `MeshBasicMaterial`). The bake
+maps glTF's `KHR_materials_unlit` to it, keeping the base colour, its texture,
+alpha and sidedness and, as the extension says, ignoring every other property:
+the emission is zero and no other texture is baked. The flag is a word of the
+material's uniform, read once per fragment, so no pipeline is added for it.
+SSAO, a screen effect, still darkens an opaque unlit surface.
+
+### Clearcoat and sheen
+
+`MaterialData.clearcoat` and `clearcoat_roughness` lay a clear coat over a model
+material, and `sheen_color` and `sheen_roughness` a sheen under it, as glTF's
+`KHR_materials_clearcoat` and `KHR_materials_sheen` (and three.js's
+`MeshPhysicalMaterial`) define them; all four default to zero, which is no
+layer. The coat is a second GGX lobe with F0 0.04 at its own roughness, about
+the geometric normal (a base normal map does not reach it); its Fresnel at the
+view angle weights it and attenuates everything under it, emission included.
+The sheen is a Charlie lobe (roughness squared, Charlie visibility), and the
+base under it is scaled by one less the sheen's brightest channel times the
+lobe's directional albedo, a fit to its numerical integral. Both reach the
+sun, the fill, local lights and the environment: the coat reflects the
+prefiltered environment at its roughness, the sheen its diffuse irradiance.
+Toon (matte) models and unlit materials draw neither. The bake reads both
+extensions' factors; a model that uses either extension's textures
+(`clearcoatTexture`, `clearcoatRoughnessTexture`, `clearcoatNormalTexture`,
+`sheenColorTexture`, `sheenRoughnessTexture`) is refused by name, and so is one
+that lists either extension as required, which the glTF reader does not accept.
+
+Generated models can set `clearcoat_mask_from_alpha: true` to multiply the coat
+factor by the alpha channel of `metallic_roughness_texture`. Green and blue keep
+their roughness and metallic meanings; alpha is linear and uses that texture's
+UV transform. This lets paint or engravings stay uncoated without another draw
+or sampler. The default is false, so existing alpha channels keep their pixels
+and model bytes. A missing texture acts as alpha one. This packing is opt-in;
+the baker still refuses the glTF extensions' separate layer textures.
+
+A material with either layer draws in a *layered* pipeline, a variant key bit
+(`MODEL_LAYERED`) beside the others above, made on first use like them and with
+its own uniform-driven fallback; a material with neither never compiles or runs
+the lobes, and keeps its pixels.
 
 ### Environment lighting
 
@@ -620,6 +909,35 @@ derivatives; baked models contain no tangent arrays. The shader reads a normal
 map's XY and rebuilds Z (`sqrt(1 − x² − y²)`), so RGBA8, BC5 and two-channel ASTC
 draw alike. Material UV transforms apply separately to every texture.
 
+### Contract performance
+
+Contract's opt-in `exactCanvasPerformance("surface")` read receives a bounded
+snapshot at most once per second. The renderer reports the last submitted frame's
+actual pixels, render scale, effective pixel ratio, MSAA and submitted work counts.
+Frame counts and CPU tick/feed/encode means and maxima cover the window since the
+previous snapshot. Late/missed frames and the longest gap describe inter-frame
+intervals completed in that window; an interval may start before its snapshot window.
+An idle poll has no completed interval to report. Enabling, restarting the scene
+or restoring a save starts a fresh window; disabling drops these counters.
+`windowMs` measures monotonic time since the previous snapshot; `fps` is submitted
+frames per second over that window, not display or compositor FPS. An idle window
+reports zero. The first snapshot, virtual-clock snapshots and the first after a
+clock-mode change leave these fields unavailable. A clock-mode change discards the
+open measurement window. Delayed snapshots use their actual elapsed time.
+The cadence comparison honors the canvas frame cap and excludes virtual time and
+the first frame after rest. `quality`, `maxFps` and `idle` are
+read when the snapshot is taken, not over the window (`thermalState` is the last
+drawn frame's, absent from a window with no drawn frame), as are `textureMemoryBytes`
+(the delivered textures the renderer holds, retired ones included, render
+targets excluded) and
+`geometryMemoryBytes` (the shared vertex and index buffers' allocated bytes);
+the GPU module adds the process's footprint and, on the web, its own heap. `audioState` is the game audio output's (`running`, `suspended`,
+`interrupted`, `closed`) where the target has a player. CPU encoding is distinct
+from queue submission (`cpuSubmitMs`, which the GPU module times) and GPU
+execution (`gpuMs`: each frame's timestamp envelope, measured by the agent's
+timing without its samples or trace while only a reader asks); unsupported
+timing, memory and audio fields stay unavailable. No simulation state, save or hash contains these readings.
+
 ### Texture families
 
 A `.tex` record is RGBA8, BC4, BC5, BC7 or ASTC 4×4 (`TextureData.format`,
@@ -627,7 +945,9 @@ A `.tex` record is RGBA8, BC4, BC5, BC7 or ASTC 4×4 (`TextureData.format`,
 delivered, whole blocks per level, and never transcodes. The device requests every
 available block family (`exact_gpu::requested_features`); `Surface::device_ready`
 passes the granted features, and the surface chooses **BC** when granted, else
-**ASTC**, else **RGBA8**. Worlds and models name the authored `x.tex`; the surface asks
+**ASTC**, else **RGBA8**, among the families its target's bundle holds
+(`TextureFamily::BUNDLED`): BC alone on macOS, ASTC alone on iOS and tvOS, so an
+M-series iPad, which grants both, takes ASTC there. Worlds and models name the authored `x.tex`; the surface asks
 the host for `x.bc.tex`, `x.astc.tex` or `x.tex` and maps the delivered file back,
 so hosts fetch by name and the simulation never sees a family. A headless surface
 has no device and fetches RGBA8, which validates and hashes like any delivery
@@ -668,7 +988,58 @@ fragment shader that wants it calls `faded(slot, pixel)` (fade.wgsl, in
 `MaterialOverrides` replaces a model material's base colour factor, zero channels
 included (and adds emission), on one instance: it becomes that material's records'
 tint with a flag that drops the authored factor, so instances in different colours
-still share their batches.
+still share their batches. Its `textures` replace the textures in the slots the
+material samples: the material drawn with them is a renderer material of its own, one
+bind group per (material, texture set), made when the set's textures are resident, so
+instances with the same set batch together. An instance keeps drawing the set it drew
+before (the model's own the first time), on the model it drew it on when its shape
+changed too, until every texture of its new set is
+resident, so a skin never draws with mixed maps; the feed watches the names it waits
+for and rebuilds when one arrives.
+A variant is reclaimed with its material or when one of its textures retires.
+
+`MaterialOverride.roughness`, `metallic`, `clearcoat` and `clearcoat_roughness`
+replace those material factors on one instance. `None` keeps the authored
+factor; finite values are clamped to [0, 1], and non-finite values are ignored.
+Roughness and metallic still multiply their texture channels. A zero coat
+removes its reflection and attenuation; its roughness has the same .045 floor
+as an authored coat. Unlit and custom materials ignore these factors.
+
+The factors live in the optional look table. Their first appearance or removal
+can rebatch; later values patch in place. Enabling a coat on an uncoated material selects a layered variant, shared by all its
+coated instances with the same textures; it may compile that family on first
+use. Changing factors within that family creates no new material or texture.
+Turning off an added coat returns to the uncoated family. The instance record does
+not grow, and simulation state, saves and hashes are unchanged.
+`MaterialOverride.uv_offset` adds to the coordinates the material's base colour and
+emission textures are sampled at on that instance, after the material's
+`KHR_texture_transform` (`MaterialData.uv_transforms`), in the transformed space, so
+an offset of 1 is one repeat of the texture as the material shows it; the sampler's
+wrap mode applies. Normal, metallic-roughness and occlusion maps stay put, and a
+masked material's cutout moves with its base colour. It holds a ribbon's tail
+scrolled each frame in one draw, blended or not. The offset lives in the look
+table, not the instance record: a record with an offset and no merged-part looks
+gets a run of one neutral entry, which adds nothing, and a record with merged-part
+looks carries it in each part's entry. Changing it patches those entries in place;
+its first appearance, or removal, changes the table's shape and rebatches. Instances
+without one draw as before (`surface_tests::cosmetics::a_blended_material_s_uv_offset_scrolls_its_texture_in_place`).
+For motion between world ticks, also write `uv_offset_previous`, the offset at
+the previous tick. The renderer interpolates the pair at each display frame,
+using the same alpha as model poses; neither the world nor its hash changes.
+Omitting it keeps the current offset at every frame. Keep scrolling coordinates
+unwrapped across repeats: interpolate 0.9 to 1.1, then let the sampler wrap.
+Base colour and emission use the same offset, including unlit emission.
+
+When an entity's `Mesh` names a model that cannot draw yet, the feed keeps drawing the
+rigid model (no skin, no animated parts) that entity drew at its last rebuild, with the
+textures it drew, until the named one can; if the named one fails, the old one stays.
+The record is keyed by the full entity id, survives a restore, and is dropped when the
+entity stops drawing; the entity's `ModelLod` levels, which belong to the new model,
+are not drawn meanwhile (its `hide` distance still applies). Bounds, culling and shadows follow the
+records, so they are the drawn model's; picking, layout and physics are the
+simulation's and never see it. The feed reports what it draws, fallbacks included, and
+the surface passes that set to `Sim::hold_assets` before each asset pass, so a model or
+texture still drawn is not retired; once the new look draws, the old one retires.
 Present rebuilds these every tick; the feed compares each entity's content, so
 unchanged looks cost nothing and changed ones (a pulsing glow) patch that entity's
 records and part looks in place in the instance buffer, without a rebatch. Only a
@@ -709,7 +1080,8 @@ while one streams in. Every other level's records carry a hidden word the GPU cu
 reads, in every view and keep-all group (shadow cascades and spot shadows too);
 the blended pass skips them, and their skinning jobs are not dispatched, so a far
 crowd skins nothing. Direct drawing (no indirect execution, or lists past the
-device's storage limits) has no per-instance cull and draws level 0 only. Levels
+device's storage limits) has no per-instance cull: opaque draws and their skinning
+use level 0, even beyond `hide`. Blended draws keep their selected level. Levels
 share the pose, looks and opacity. Distances must be finite, increasing and
 positive, with `hide` beyond them; the feed refuses others by entity.
 `world.perf.culled.cameraTriangles` counts what the cull kept for the camera
@@ -751,19 +1123,63 @@ Engine lights are photometric and share one scale, `PHOTOMETRIC_SCALE` (0.0003):
 `DirectionalLight.illuminance` is lux, and `PointLight.intensity` is candela, so a
 light delivers `intensity / d²` lux at `d` metres. 10,000 lux of sun, or a 10,000 cd
 lamp seen from 1 m, maps to renderer radiance 3; the 100 cd default lights a surface
-1 m away at 1% of the default sun. `FrameInput` carries renderer radiance.
+1 m away at 1% of the default sun. `FrameInput` carries renderer radiance. A point or
+spot light's `decay` (default 2) is the exponent of that distance: it delivers
+`intensity / d^decay`, so at another decay `intensity` is the illuminance 1 m away, an
+artistic scale rather than candela, and at 0 only the range window, a spot's cone and
+N·L shape it (three.js `decay`). Decays 2 and 0 take no `pow` in the shader.
 Missing materials/environment use defaults.
 
-Performance samples appear only in `state.world.perf`: live frame stamps, tick,
-feed, encode (frame input through submit) and ticks/frame distributions. CPU sample
-rings retain 16,384 values. Seekable renders, agent advances and timed binds make
-no CPU frame perf clock calls unless tick spans are armed; samples do not enter hashes.
+`state.world.perf.frameMs` measures intervals between consecutive live frames; a
+seekable frame between two starts the interval again. `tickMs`,
+`feedMs`, `encodeMs` and `pipelineMs` measure CPU work on live frames and, once
+perf is armed, under the agent's clock. `perf.clock` is `"live"` or `"agent"`
+and identifies the CPU rings' clock mode. The first CPU sample of the other
+mode clears the world and hook CPU rings in place. The previous window stays
+readable until that sample arrives. Display intervals and tick counts carry
+across CPU windows. A redraw at the same clock time is a frame and is sampled
+when CPU timing is enabled.
+`ticksPerFrame` counts ticks run. `catchUp` counts live host gaps over 250 ms, the
+most a frame admits. `clampFrames` and `clampMs` count excess time consumed by a
+running clock after a submitted live frame of the same unpaused picture. `idleFrames`
+and `idleMs` count the excess on wakes, pauses and advances without that prior
+submission. Both millisecond totals count only the excess over 250 ms.
+`ticksOwed` and `ticksPerFrame` sample the same drawn frames. `ticksOwed` uses the
+live scheduler's advance target with the full host gap minus the tick at the start
+of the advance, when the gap exceeds 250 ms and the clock is running. Other drawn
+frames use the ticks run: seekable frames, a paused clock, which asks for none, and
+a wake from rest, which discards its gap before the scheduler reads it. A timed
+bind and an advance-only frame update `catchUp` without adding tick count samples.
+`overloadFrames` counts live frames, timed binds and advance-only frames that run
+more than `ceil(display period in seconds × HZ) + 1` ticks when the display period
+is known.
+The first logs the ticks owed and run, the ticks per display period, the clamped
+and idle time, and `perf world:<surface>`.
+`pipelineMs` is the time a measured frame spent creating render and compute pipelines
+on its thread (`perf::pipeline`), including the host's asset preparation, feed
+and encode, earlier frames that stopped short of drawing, and the `Game::PREPARE`
+warm-up after the previous submit. Pipelines made in a measured agent request
+or timed bind count toward the next drawn frame in that mode, and pending time
+waits for a frame of its own mode. A worker compiling a live-settings variant
+stalls no frame and is not counted. The log's `game renderer first frame encoded` line
+gives the same time from the renderer's making to that frame as `pipeline_ms=`
+(`untimed` when that interval was outside CPU measurement or crossed clock modes).
+CPU sample rings retain 16,384 values. On a canvas under the agent's clock, when
+armed, a frame, an agent request or a timed bind samples the last 240 ticks of its
+advance and the feed that follows them. Under the live clock a request and a bind
+time nothing. Unarmed seekable renders and advances make no CPU perf clock calls.
+The tick, feed and encode times in `exactCanvasPerformance` and the trace come
+from live frames only. Samples stay outside hashes and scheduling.
 `perf world:<surface>` arms exclusive tick spans, exposed in
 `state.world.perf.tickSpans`: name, source line, p50, p95, maximum and per-tick
 mean milliseconds. `tick.other` completes the tick. `tickSpans.tickMs` measures
 the same engine interval, before presentation; the exclusive per-tick means sum
 to its mean. Span distributions include zero for ticks before a name first appeared. These rings also retain
-16,384 ticks, including under the agent clock; `during` reads the added ticks. Armed perf also reads back, a few
+16,384 ticks, including under the agent clock; `during` reads the added ticks.
+Each read names its world `incarnation` and recording `generation`; `during`
+refuses a remount, restart, restore, module reload or recording reset even when counters match.
+The incarnation includes a random namespace for the loaded module.
+These identities stay outside saves and hashes. Armed perf also reads back, a few
 frames late and asynchronously, `perf.culled` (instances each view drew: `camera`,
 `shadows[0..3]`) and, where timestamps are granted, `world.gpuMs` rings for every
 pass by `GPU_PASS_NAMES`: forward, the cascades, local shadows, `cull`, skin palettes,
@@ -772,7 +1188,7 @@ end), tonemap, depth resolves, the water's shafts and hook stages; the transluce
 blended models) and inside-pass hook stages where the device times inside passes.
 A pass the frame did not run is not read. GPU timings also fill under the agent's
 virtual clock (seekable frames), so `state world perf:true` then `clock +ms` times
-an offscreen frame there; CPU frame rings stay live-only. Arming allocates the query set and
+an offscreen frame there. Arming allocates the query set and
 readback buffers; an unarmed canvas creates none. GPU intervals overlap; do not sum
 them. The allocation-free claim covers
 only the `steady_sim_feed_and_frame_inputs_allocate_nothing` moving-cube/camera/light
@@ -817,8 +1233,9 @@ each probe hook is one `Option` check, and a record is built only by a closure a
 armed probe calls. A look frame whose encode fails disarms every instrument, and a
 live frame clears any that are left. Hooks see the last live frame held, with no time passing, and
 the hook clock keeps that frame's time, so the next live frame's delta is the one
-it would have had. A look frame draws every sun caster itself and leaves the static
-shadow cache as the live frames left it, and it chooses levels of detail from its
+it would have had. A look frame reads the static shadow cache when its sun matrices
+and caster signature match, otherwise drawing every sun caster itself. It leaves
+the cache as the live frames left it, and chooses levels of detail from its
 own camera and then puts back the live frames' choice (`end_look`), so the
 selection's hysteresis never carries an inspection's level into a live frame. A canvas that draws (web, Apple, a Linux
 host under `EXACT_GPU_RENDER=1`) draws its look frame with its own renderer; a
@@ -869,9 +1286,10 @@ until it has, and the driver asks again.
   so a look frame with particles draws its translucency in a pass of its own, as
   soft particles do, over the attachments the live frame draws into: the HDR
   image, or a direct frame's target, with the direct frame's format, blending and
-  resolve (its colour and depth kept between the two passes in attachments of the
-  look frame's own, released at the next live frame, so the live frame's stay
-  transient). build.rs assembles every quad module, validates it with naga, and
+  resolve. Particle counting keeps any transient colour or depth in retained
+  attachments of the look frame's own, released at the next live frame. HDR
+  looks share the live resolve image and tone binding, preserving effect
+  bindings. build.rs assembles every quad module, validates it with naga, and
   reflects the probe variants' counter group, from which the renderer takes its
   layout, binding numbers and entry points. Limits, each a gap or a stated
   meaning, not an approximation: GL has no fragment storage writes, and a scene
@@ -885,7 +1303,8 @@ until it has, and the driver asks again.
   build) into a counter it zeroes first, and the tell reads those. The listing's caster instances come from the
   shadow passes' draw records and the cull's counts for each cascade; a direct
   frame (no GPU cull, the iOS simulator) draws casters unculled and lists them
-  as unknown.
+  as unknown. Reused static depth is listed as `cached sun casters`; its texels
+  count, but its caster instances are unknown because those draws ran earlier.
 - **The cull's account** (cull.wgsl `probe`): after the passes, the cull's own
   functions run once more over every item into a buffer of the look frame's own:
   its world sphere (swept between ticks, attached, skinned; a kept-whole group's
@@ -926,9 +1345,10 @@ until it has, and the driver asks again.
   outside the view by the quad's own extent about its anchor, or drawn. An
   entity's word combines all of its drawables: when an opaque part drew, that
   part's word (`drawn`, `custom-material`, `outside-cascade <n>`); when only a
-  blended part, a sprite or an emitter drew, `drawn`, the reason naming which;
+  blended part, a sprite or an emitter drew, `drawn`;
   when none drew, the first one's word (the mesh's, then the sprite's, then the
-  emitter's), the reason naming the others'.
+  emitter's). For multiple drawables, the reason lists each drawable's word and
+  explanation in that order.
 - **Views**: the game's camera; an orbit at a yaw, pitch and distance from the
   centre of the scene; or an orthographic plan from above. An orbit or plan first
   reads a camera frame for the scene's bounds: the cull's sphere of every item it
@@ -998,6 +1418,25 @@ instrumentation is outside this slice. `ready` is exactly an empty `readyReasons
 failures are included. Headless state has `ready: false`, reason
 `no device`, and zero GPU work; it is simulation evidence only.
 
+`state.world.renderHooks` reports stages, CPU rings, attachment-byte estimates,
+and engine and game creation counts before and after readiness.
+`cpuMs` times each stage of a frame whose encode succeeds, on a live frame or,
+when armed, under the agent's clock. These rings clear along with the other CPU rings when `perf.clock`
+changes. A look frame is not timed: it adds no sample to these rings or to the
+world's, and leaves `perf.clock` as it was.
+`reportedWork` is `null` without `work()` reporting. `frame` is `null` without
+frame work reporting. A frame report names the unit in `items` and supplies
+`draws`, `triangles`, `uploadBytes` and `itemsDrawn` rings. The first read or a
+decrease in any counter sets a baseline. Frames that run hook
+stages sample the difference, including zero, under either clock; a frame whose
+encode failed samples the work its stages did. A look frame advances the baseline
+and adds no sample: its work is attributed to no frame. Percentiles require arming. Unarmed rings keep `count`, `mean` and
+`max`. `perf_reset` clears the rings and keeps the baseline. Restoring or
+restarting the world clears those totals and releases ring storage while keeping
+the baseline. Device loss drops the frame work and hook CPU rings with the renderer.
+The web live world row shows the largest draws, triangles, upload bytes and ticks in a
+frame. `world.gpuMs` names each hook stage; unsupported finer intervals are `null`.
+
 Both asset fixture proofs exercise same-device restores after ready and compare
 work across ordinary and paranoid ticks. Their web-only response instrumentation
 records browser `performance.measure('a3-restore')` through the first draw. A
@@ -1050,11 +1489,11 @@ and browser hashes. [Game README](../README.md) covers clock, save and dev carry
 `frame.environment.exposure` and `.bloom`. Render failures are either
 `RenderError::Capacity { arena, slot, limit }` or `RenderError::Scene(reason)`.
 Mesh centers support transparent sorting; there is no unused sphere-radius API.
-World surfaces retain small work counters by default. A world-state request with
-`perf: true` or `perf_reset: true` arms the five 16,384-sample diagnostic rings;
-`perf.armed` distinguishes recorded percentiles from the unarmed zero values.
-Arming preserves accumulated counts, means, maxima and cadence; only `perf_reset`
-clears them. The feel probe requests `perf: true`.
+On an unarmed surface, a plain `state` request returns totals and `null`
+percentiles. Set `perf: true` or `perf_reset: true` to arm the seven
+16,384-sample diagnostic rings. Percentiles stay `null` until the first sample
+in each ring. `perf` preserves accumulated totals and cadence. `perf_reset`
+clears them and the five `catchUp` counters. The feel probe requests `perf: true`.
 
 ## Skinned model path
 

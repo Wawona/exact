@@ -1,6 +1,7 @@
 import XCTest
 import WebKit
 @testable import ExactKit
+@testable import ExactWebViews
 #if os(macOS)
 import AppKit
 #endif
@@ -29,7 +30,7 @@ final class IframePostMessageTests: XCTestCase {
             try Data(html.replacingOccurrences(of: "FRAME", with: name).utf8).write(to: directory.appendingPathComponent("\(name).html"))
         }
         let session = ExactApp.shared.makeSession(label: "iframe-replies")
-        session.webviews.moduleLocation = { module }
+        session.webHost.moduleLocation = { module }
         defer { session.destroy() }
         XCTAssertNil(session.boot(plan: try fixturePlan("IFRAME_POST_MESSAGES"), size: CGSize(width: 640, height: 500)).error)
         AppFiles.learn(["roots": ["data": directory.path]])
@@ -111,6 +112,23 @@ final class IframePostMessageTests: XCTestCase {
             checked.fulfill()
         }
         wait(for: [checked], timeout: 30)
+        #if os(macOS)
+        // The app remounts its own unchanged URL when the direct guest loses its channel.
+        let reopened = expectation(description: "the new mount exchanged messages at the original URL")
+        session.presenter.onMessage = { id, text in
+            original?(id, text)
+            guard id != guest.id, let bytes = text.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: String],
+                  value["frame"] == "replacement" else { return }
+            if value["text"] == "ready" { session.presenter.press(button.id) }
+            if value["text"] == "two" { reopened.fulfill() }
+        }
+        web.evaluateJavaScript("location.reload()")
+        wait(for: [reopened], timeout: 30)
+        let renewed = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "guest" })
+        XCTAssertNotEqual(renewed.id, guest.id)
+        XCTAssertEqual(renewed.props["src"], "app:/data/replacement.html")
+        #endif
     }
 }
 #endif

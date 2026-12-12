@@ -32,7 +32,7 @@ import AppKit
 struct BarReads {
     var nodes = Set<UInt32>()
     var names = Set<String>()
-    var controls = false
+    package var controls = false
 }
 
 /// What NavigationHost, the split, the dialogs and the sidebar decided that
@@ -41,9 +41,9 @@ struct BarInputs: Equatable {
     var selection: [UInt32] = []
     var barRoute = false, hasStack = false, backInToolbar = false
     var split: [UInt32] = []
-    var listOwnsWindow = true
+    var listOwnsWindow = false
     var modal: UInt32?
-    var sheet = false, sidebar = false, sidebarItems = false
+    var sheet = false, sidebar = false, sidebarItems = false, inspector = false
     /// The page is in the bar's window, and the window's toolbar is still the bar's.
     var placed = false, installed = false
     /// Whether each route the bar shows a header of is shown and live: the
@@ -119,7 +119,7 @@ extension WindowToolbarHost {
                 // A run taking a name a read button or label refers to: an invocation finds paragraphs' runs too.
                 if !names.isEmpty, op.runs.contains(where: { $0.props["id"].map(names.contains) == true }) { return true }
             case .destroy:
-                if nodes.contains(id) { return true }
+                if !nodes.isEmpty, nodes.contains(id) { return true }
             case .children:
                 if nodes.contains(id) || op.ids.contains(where: nodes.contains) || unplaced(id) { return true }
             case .present:
@@ -138,7 +138,7 @@ extension WindowToolbarHost {
     /// The broad test NavigationHost's sheet headers still use: any op that
     /// makes, removes or moves a node, writes props, style or words, or
     /// carries a command (RouteSheetMac.swift reads only with a sheet up).
-    func mayChangeAHeader(_ batch: Batch) -> Bool { batch.ops.contains { Self.broad.contains($0.op) } }
+    package func mayChangeAHeader(_ batch: Batch) -> Bool { batch.ops.contains { Self.broad.contains($0.op) } }
     private static let broad: Set<BatchOp.Kind> = [.create, .destroy, .children, .roots, .props, .style, .paragraph, .command]
 
     /// What the navigation and its neighbours decide now, of what the bar reads.
@@ -150,9 +150,10 @@ extension WindowToolbarHost {
         inputs.hasStack = navigation.hasStack
         inputs.backInToolbar = navigation.backInToolbar
         inputs.back = navigation.backFacts
-        let split = navigation.split
-        if split.active, let shown = split.shown { inputs.split = [shown.root.id, shown.list.id, shown.detail?.id ?? 0] }
-        inputs.listOwnsWindow = split.listOwnsWindow
+        let split = navigation.stackSplit
+        if split.active, let shown = split.shownSplit { inputs.split = [shown.root.id, shown.list.id, shown.detail?.id ?? 0] }
+        inputs.listOwnsWindow = split.listOwns
+        inputs.inspector = showsInspector
         inputs.modal = presenter.dialogs.active?.id
         let routes = [navigation.headerRoute?.route, navigation.splitHeaderRoutes?.owner, navigation.splitHeaderRoutes?.beside].compactMap { $0 }
         inputs.routes = routes.map { route in route.id << 2 | (visible(route) ? 1 : 0) | (route.inert ? 2 : 0) }
@@ -185,6 +186,11 @@ extension WindowToolbarHost {
         if batch.ops.contains(where: { $0.op == .language }) { sync() }
     }
 
+    /// Whether any node retired in bulk at a staged reveal was read by the bar.
+    func concernsRetired(_ ids: Set<UInt32>) -> Bool {
+        !reads.nodes.isEmpty && !ids.isEmpty && !reads.nodes.isDisjoint(with: ids)
+    }
+
     /// Whether what the navigation decided moved since the bar's last present.
     func inputsChanged() -> Bool { window != nil && inputs != currentInputs() }
 
@@ -213,8 +219,8 @@ extension WindowToolbarHost {
             }
             // `aria-labelledby`: the names and words of what it names are the node's label (`authoredLabel`),
             // a readout's, a tablist's or a search field's item's name.
-            if let refs = node.props["accessibilityLabelledBy"] { refs.split(separator: " ").forEach { named(String($0)) } }
-            for case let child as NodeView in node.container.subviews { subtree(child) }
+            if let refs = node.props["accessibilityLabelledBy"] { NodeView.idRefs(refs).forEach { named($0) } }
+            for child in node.childNodes { subtree(child) }
         }
         let navigation = presenter.navigation
         var routes: [(root: NodeView, route: NodeView, pushed: Bool)] = []
@@ -224,12 +230,12 @@ extension WindowToolbarHost {
             if let beside = s.beside { routes.append((s.root, beside, true)) }
         }
         // Every route in the split's pane: a block's answer for the one under the detail shows the detail.
-        if navigation.split.active, let shown = navigation.split.shown { shown.routes.forEach(note) }
+        if navigation.stackSplit.active, let shown = navigation.stackSplit.shownSplit { shown.routes.forEach(note) }
         for (root, route, _) in routes {
             note(root); note(route)
             // The route's own children: which one is its header (`HeaderRule`). A first child that is a
             // `header` is walked whole by the rule whatever it answers, so it is read whole, refused or not.
-            let kids = route.container.subviews.compactMap { $0 as? NodeView }
+            let kids = route.childNodes
             kids.forEach(note)
             if let first = kids.first, first.props["semanticTag"] == "header" { subtree(first) }
         }
@@ -294,10 +300,10 @@ extension WindowToolbarHost {
         lines.append("hidden owner \(owner.map { "\($0.id) \($0.isHidden)" } ?? "-") header \(header.map { "\($0.header.id) \($0.header.isHidden)" } ?? "-") beside \(beside.map { "\($0.header.id) \($0.header.isHidden)" } ?? "-") parts \(besideParts.map { "\($0.node.id) \($0.node.isHidden)" })")
         lines.append("installed \(window?.toolbar === toolbar && toolbar != nil) projected \(projected) title \(window?.title ?? "") subtitle \(window?.subtitle ?? "")")
         lines.append("decided \(headerDecision ?? "-") | \(besideDecision ?? "-") | kept \(headerKept ?? "-")")
-        lines.append("header \(header.map { "\($0.header.id) lead \($0.leading.map(\.id)) trail \($0.trailing.map(\.id)) backs \($0.backs.map(\.id))" } ?? "-")")
-        lines.append("beside \(beside.map { "\($0.header.id) lead \($0.leading.map(\.id)) trail \($0.trailing.map(\.id))" } ?? "-") parts \(besideParts.map(\.node.id))")
+        lines.append("header \(header.map { "\($0.header.id) lead \($0.leading.map(\.id)) trail \($0.trailing.map(\.id)) backs \($0.backs.map(\.id)) unseen \($0.unseen.map(\.id))" } ?? "-")")
+        lines.append("beside \(beside.map { "\($0.header.id) lead \($0.leading.map(\.id)) trail \($0.trailing.map(\.id)) backs \($0.backs.map(\.id)) unseen \($0.unseen.map(\.id))" } ?? "-") parts \(besideParts.map(\.node.id))")
         lines.append("order \(toolbar?.items.map(\.itemIdentifier.rawValue) ?? [])")
-        lines.append("back \(backItem.isEnabled) segments \(segments.summary(overflow: false).map { s in "\(s["tablist"] ?? "") \(s["label"] ?? "") \(s["selected"] ?? "") \((s["tabs"] as? [[String: Any]] ?? []).map { "\($0["id"] ?? "")/\($0["title"] ?? "")/\($0["enabled"] ?? "")" })" } ?? "-") \(segments.item?.isEnabled ?? false) \(segments.item?.subitems.map { "\($0.label)/\($0.isEnabled)" } ?? [])")
+        lines.append("back \(backItem.isEnabled) history \(historyItem.subitems.map(\.isEnabled)) segments \(segments.summary(overflow: false).map { s in "\(s["tablist"] ?? "") \(s["label"] ?? "") \(s["selected"] ?? "") \((s["tabs"] as? [[String: Any]] ?? []).map { "\($0["id"] ?? "")/\($0["title"] ?? "")/\($0["enabled"] ?? "")" })" } ?? "-") \(segments.item?.isEnabled ?? false) \(segments.item?.subitems.map { "\($0.label)/\($0.isEnabled)" } ?? [])")
         lines.append("search \(search.node?.id.description ?? "-") \(search.item.map { "\($0.label) | \($0.searchField.placeholderString ?? "") | \($0.isEnabled) | \($0.searchField.accessibilityLabel() ?? "")" } ?? "-")")
         for id in items.keys.sorted() {
             guard let item = items[id] else { continue }

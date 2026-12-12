@@ -5,13 +5,14 @@
 //! and lowering again for a value an expansion carried in ([`attrs`]).
 //!
 //! A motion token's name is dotted (`duration.fast`; the crate refuses
-//! another, `tamber-motion-name`), and no CSS property, keyframes name or
+//! another, `forma-motion-name`), and no CSS property, keyframes name or
 //! easing keyword has a dot: so a dotted word of a motion row that is a
 //! token's name is that token wherever it stands in the shorthand. A word
 //! inside quotes, or touching a template's `${…}`, is left as written.
 
+use crate::var_tokens;
 use contract_syntax::{Attr, Expr, File, Node, Span, TemplatePart};
-use exact_tamber as tamber;
+use exact_forma as forma;
 
 /// Whether `name` is a motion row (a param may stand in one, D15).
 pub(crate) fn is_row(name: &str) -> bool {
@@ -24,8 +25,11 @@ fn row(name: &str) -> bool {
     matches!(
         name,
         "transition"
+            | ":active transition"
             | "animation"
             | "-exact-exit-animation"
+            | contract_syntax::VIEW_TRANSITION_NEW
+            | contract_syntax::VIEW_TRANSITION_OLD
             | "-exact-layout-transition"
             | "transition-duration"
             | "transitionDuration"
@@ -44,7 +48,7 @@ fn row(name: &str) -> bool {
 
 /// A literal that names a motion token: a row's, which the loader wrote the
 /// token into, or a component's argument, which an expansion carries into
-/// one. What `uses` reports (`tamber_uses::motion_sites`).
+/// one. What `uses` reports (`forma_uses::motion_sites`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Site {
     /// The literal.
@@ -60,7 +64,7 @@ pub struct Site {
 /// The design's duration and easing tokens, its packages' (LLP 1121 D11),
 /// and its components' params of those kinds, each name and value; none
 /// when it does not check (lowering reports why). An inline `theme`'s names
-/// are undotted, so it declares none (`tamber-motion-name`).
+/// are undotted, so it declares none (`forma-motion-name`).
 pub fn tokens(
     design: Option<&str>,
     packages: &[contract_syntax::DesignSource],
@@ -68,7 +72,7 @@ pub fn tokens(
     components: &[String],
 ) -> Vec<(String, String)> {
     let design = match design {
-        Some(text) => match tamber::parse(text) {
+        Some(text) => match forma::parse(text) {
             Ok(d) => Some(d),
             Err(_) => return Vec::new(),
         },
@@ -78,19 +82,19 @@ pub fn tokens(
     let mut design = match design {
         Some(d) => d,
         None if params.is_empty() => return Vec::new(),
-        None => tamber::Design::default(),
+        None => forma::Design::default(),
     };
     // A component's duration and easing params are written in as its rows
     // read them (LLP 1121 D15), the app's value (its `params` line) if set.
     crate::params::add_to(&mut design, params, components);
     crate::theme::stand_in_profiles(&mut design);
-    let Ok(folding) = tamber::check_design(design, &crate::theme::vocab()) else {
+    let Ok(folding) = forma::check_design(design, &crate::theme::vocab()) else {
         return Vec::new();
     };
     folding
         .tokens
         .iter()
-        .filter(|t| matches!(t.kind, tamber::Kind::Duration | tamber::Kind::Easing))
+        .filter(|t| matches!(t.kind, forma::Kind::Duration | forma::Kind::Easing))
         .filter_map(|t| Some((t.name.clone(), t.values.first()?.css())))
         .collect()
 }
@@ -214,8 +218,8 @@ fn rewrite(e: &mut Expr, tokens: &[(String, String)], sites: &mut Named) {
         }
         // A concatenation's strings (`"opacity " + "duration.fast"`).
         Expr::Binary(contract_syntax::BinOp::Add, left, right, _) => {
-            rewrite(left, tokens, sites);
-            rewrite(right, tokens, sites);
+            rewrite(std::sync::Arc::make_mut(left), tokens, sites);
+            rewrite(std::sync::Arc::make_mut(right), tokens, sites);
         }
         _ => {}
     }
@@ -263,7 +267,11 @@ pub(crate) fn attrs(list: &[Attr], tokens: &[(String, String)]) -> Option<Vec<At
 /// styles, keyframes and views, and give back the sites: those rows'
 /// literals, and the component arguments whose literals name a token (an
 /// expansion writes those in, [`attrs`]).
-pub fn substitute(file: &mut File, tokens: &[(String, String)]) -> Vec<Site> {
+pub fn substitute(
+    file: &mut File,
+    tokens: &[(String, String)],
+    vars: Option<&var_tokens::Tokens>,
+) -> Vec<Site> {
     let mut sites = Vec::new();
     if tokens.is_empty() {
         return sites;
@@ -293,6 +301,7 @@ pub fn substitute(file: &mut File, tokens: &[(String, String)]) -> Vec<Site> {
     fn nodes(
         list: &mut [Node],
         tokens: &[(String, String)],
+        vars: Option<&var_tokens::Tokens>,
         rows: &mut dyn FnMut(&mut Vec<Attr>, &mut Vec<Site>),
         sites: &mut Vec<Site>,
     ) {
@@ -302,18 +311,7 @@ pub fn substitute(file: &mut File, tokens: &[(String, String)]) -> Vec<Site> {
                     attrs: a, children, ..
                 } => {
                     rows(a, sites);
-                    nodes(children, tokens, rows, sites);
-                }
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    nodes(then, tokens, rows, sites);
-                    nodes(otherwise, tokens, rows, sites);
-                }
-                Node::Each { body, .. } => nodes(body, tokens, rows, sites),
-                Node::Match { some, none, .. } => {
-                    nodes(&mut some.1, tokens, rows, sites);
-                    nodes(none, tokens, rows, sites);
+                    nodes(children, tokens, vars, rows, sites);
                 }
                 Node::Use {
                     name,
@@ -324,6 +322,9 @@ pub fn substitute(file: &mut File, tokens: &[(String, String)]) -> Vec<Site> {
                     // Read, not written: the argument may be no motion row's.
                     for a in args.iter() {
                         let mut value = a.value.clone();
+                        if let Some(vars) = vars {
+                            var_tokens::write_names(&mut value, vars);
+                        }
                         let mut found = Vec::new();
                         rewrite(&mut value, tokens, &mut found);
                         sites.extend(found.into_iter().map(|(span, tokens)| Site {
@@ -333,14 +334,18 @@ pub fn substitute(file: &mut File, tokens: &[(String, String)]) -> Vec<Site> {
                             tokens,
                         }));
                     }
-                    nodes(children, tokens, rows, sites);
+                    nodes(children, tokens, vars, rows, sites);
                 }
-                Node::Children { .. } => {}
+                node => {
+                    for list in node.child_lists_mut() {
+                        nodes(list, tokens, vars, rows, sites);
+                    }
+                }
             }
         }
     }
     for c in &mut file.components {
-        nodes(&mut c.view, tokens, &mut rows, &mut sites);
+        nodes(&mut c.view, tokens, vars, &mut rows, &mut sites);
     }
     sites
 }

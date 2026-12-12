@@ -3,23 +3,27 @@
 // and its keys, holding the runner's rows (`TableFeed`, TableFeedMac.swift).
 // Contract marks the lists whose rows are cells; this host reads that mark.
 //
-// A marked list is a table whether the runner windows its rows or keeps
-// them all mounted. Contract excludes carousels, authored arrangements,
-// grouped forms and sections (D16). Kept painted too, each said once in the log
-// and queued (LLP 1115.002 §3, stage 3b): a list whose rows are in
-// `section`s, a list inside another list's row, and a list whose rows are
-// dragged to reorder.
+// A marked list can keep every row mounted or let the runner window them.
+// In a split's list column, a sectioned list also takes a table. Its
+// headers become AppKit group rows, including offscreen ones. Outside the
+// split, the same sections keep their authored or grouped presentation.
 //
 // Under the agent the rows are painted, as the header and the tablist are,
 // and `--chrome platform` shows the table.
 #if os(macOS)
 import AppKit
 
-final class TableHost {
+package final class TableHost {
     private weak var presenter: Presenter?
-    private(set) var feeds: [UInt32: TableFeed] = [:]
+    private(set) package var feeds: [UInt32: TableFeed] = [:]
     private var pressContact: PressNode?
     private weak var pressCell: TableRowCell?
+
+    /// A row's view renewed for another item (RenewMac.swift): a press of
+    /// it, or of a node in it, was the old item's.
+    func renewed(_ node: NodeView) {
+        if let pressed = pressContact?.node, pressed === node || pressed.isDescendant(of: node) { cancelPress() }
+    }
 
     func cancelPress() {
         pressContact?.node?.pressed = false
@@ -57,14 +61,23 @@ final class TableHost {
     /// Painted rows, not AppKit's table: the driver's own chrome
     /// (`--chrome agent`), as it paints the header and the tablist. A test
     /// of the painted list says so.
-    var painted = ExactEnv.authoredChrome { didSet { if painted != oldValue { decide(); syncPainted() } } }
+    var painted = ExactEnv.authoredChrome { didSet { if painted != oldValue { decide(); syncPainted(); presenter?.dataTables.sync() } } }
     /// Why each list that is no table is none, as last said in the log.
     private var said: [UInt32: String] = [:]
     init(_ presenter: Presenter) { self.presenter = presenter }
 
+    private var sectionTables: [UInt32: WindowedTableSections] = [:]
+    private var splitList: UInt32?
+    package func setSplitList(_ id: UInt32?) {
+        guard id != splitList else { return }
+        splitList = id
+        decide()
+    }
+
     /// Why `list` is not a table; nil when it is one.
-    private func refusal(_ list: NodeView) -> String? {
+    private func refusal(_ list: NodeView, splitSections: Bool) -> String? {
         guard presenter != nil, list.kind == "list" else { return "it is no list" }
+        if splitSections && !list.handlers.contains("reorderdrop") { return nil }
         if list.props["listStyle"] != nil { return "appearance=\"auto\": the grouped form, painted (LLP 1115.002 D6)" }
         if list.style["appearance"]?.string == "none" { return "appearance=\"none\": the author's rows" }
         guard list.props["listRows"] == "true" else { return "Contract leaves its authored rows (LLP 1115.000 D16)" }
@@ -84,12 +97,24 @@ final class TableHost {
         guard let presenter else { return }
         for (id, feed) in feeds where presenter.views[id] == nil || presenter.listViews[id] == nil { feeds[id] = nil; said[id] = nil; feed.remove() }
         for (id, list) in presenter.listViews {
-            let why = painted ? "" : refusal(list)
+            let windowed = presenter.collections.owns(id)
+            let projection = id == splitList && windowed ? sectionTables[id] : nil
+            let sections = projection != nil || (id == splitList && !windowed && (list.props["listStyle"] != nil ||
+                rowChildren[id]?.contains { presenter.views[$0]?.props["semanticTag"] == "section" } == true))
+            let why = painted ? "" : refusal(list, splitSections: sections)
+            if let feed = feeds[id], feed.sections != sections {
+                feeds[id] = nil
+                feed.remove()
+                presenter.keyViewLoopStale = true
+            }
             if let why {
                 if let feed = feeds.removeValue(forKey: id) { feed.remove(); presenter.keyViewLoopStale = true }
                 if !why.isEmpty, said[id] != why { said[id] = why; presenter.session?.log("table: list #\(id) keeps painted rows: \(why)") }
-            } else if feeds[id] == nil {
-                feeds[id] = TableFeed(list, presenter: presenter, style: .inset)
+            } else if let feed = feeds[id] {
+                feed.windowedSections = projection
+            } else {
+                feeds[id] = TableFeed(list, presenter: presenter, style: .inset, sections: sections, windowed: projection)
+                if sections { list.fitScroll() }
                 presenter.keyViewLoopStale = true
                 if said[id] != "" { said[id] = ""; presenter.session?.log("table: list #\(id) is an NSTableView") }
             }
@@ -106,6 +131,7 @@ final class TableHost {
     /// document, and a child that is no row in the document.
     func owns(_ node: NodeView, in list: UInt32) -> Bool {
         guard let feed = feeds[list] else { return node.superview is TableRowCell }
+        if feed.sections && (node.props["semanticTag"] == "section" || node.props["listItemKey"] != nil) { return false }
         guard node.superview == nil || feed.children != nil else { return node.superview is TableRowCell }
         guard feed.expects(node) else { return false }
         feed.dirty = true
@@ -114,6 +140,7 @@ final class TableHost {
     }
     /// The list's logical children, including a windowed list's spacers.
     func children(_ list: UInt32, _ want: [NodeView]) {
+        if let splitList { feeds[splitList]?.updateSection(list, children: want) }
         if presenter?.listViews[list] != nil {
             rowChildren[list] = want.map(\.id)
             var next: [UInt32: UInt32] = [:]
@@ -125,12 +152,12 @@ final class TableHost {
 
     /// A windowed row's authored first root. The wrapper remains the row for
     /// geometry and shadow intent.
-    func authoredRow(of row: NodeView) -> NodeView? {
+    package func authoredRow(of row: NodeView) -> NodeView? {
         guard row.props["listItemKey"] != nil else { return row }
         guard let presenter else { return nil }
         // An exiting child stays in the hierarchy as a paint ghost after it
         // leaves `views`. It is no longer the wrapper's authored row.
-        for case let child as NodeView in row.container.subviews where presenter.views[child.id] === child {
+        for child in row.childNodes where presenter.views[child.id] === child {
             return child
         }
         return nil
@@ -140,8 +167,11 @@ final class TableHost {
     /// The wrapper is the row; only its authored child's edge intent is read.
     /// Logical siblings include the children AppKit does not make table rows.
     func separates(_ row: NodeView, in list: UInt32) -> Bool {
-        guard let nextID = nextRow[list]?[row.id], let next = presenter?.views[nextID],
-              row.props["accessibilityElementsHidden"] != "true", !row.wrote("box_shadow") else { return false }
+        guard let nextID = nextRow[list]?[row.id], let next = presenter?.views[nextID] else { return false }
+        return separates(row, before: next)
+    }
+    func separates(_ row: NodeView, before next: NodeView) -> Bool {
+        guard row.props["accessibilityElementsHidden"] != "true", !row.wrote("box_shadow") else { return false }
         func owns(_ node: NodeView?, _ edge: String) -> Bool {
             node.map { $0.wrote("border_width_" + edge) || $0.wrote("border_style_" + edge) } ?? false
         }
@@ -151,7 +181,7 @@ final class TableHost {
     /// The native cell and the painted row use the same leading paragraph.
     static func textStart(of node: NodeView) -> NodeView? {
         if node.kind == "text" { return node }
-        for case let child as NodeView in node.container.subviews where !child.isHidden {
+        for child in node.childNodes where !child.isHidden {
             if let found = textStart(of: child) { return found }
         }
         return nil
@@ -277,21 +307,36 @@ final class TableHost {
 
     /// After a batch's ops (`Presenter.apply`).
     func sync(_ batch: Batch) {
-        if !painted || !feeds.isEmpty, batch.ops.contains(where: { Self.deciding.contains($0.op) }) { decide() }
-        for feed in feeds.values { feed.sync() }
-        syncPainted()
+        for op in batch.ops where op.op == .collections {
+            guard let updates = op.sectionTables else { continue }
+            for update in updates {
+                guard case .array(let fields) = update, let list = fields.first?.number.flatMap(UInt32.init(exactly:)) else { continue }
+                sectionTables[list] = WindowedTableSections(fields, previous: sectionTables[list])
+            }
+        }
+        let hasLists = presenter.map { !$0.listViews.isEmpty } ?? false
+        if (!painted || !feeds.isEmpty), (hasLists || !feeds.isEmpty || !said.isEmpty),
+           batch.ops.contains(where: { Self.deciding.contains($0.op) }) { decide() }
+        // A separator follows its row's authored border, shadow and `aria-hidden`, and its neighbour.
+        if !feeds.isEmpty {
+            let provenance = batch.ops.contains { Self.deciding.contains($0.op) && $0.op != .collections }
+            for feed in feeds.values { feed.sync(separators: provenance) }
+        }
+        if hasLists || !rowChildren.isEmpty || !lines.isEmpty { syncPainted() }
         if let pressContact, !pressContact.isLive { cancelPress() }
-        for op in batch.ops where op.op == .style {
-            var view: NSView? = op.nodeID.flatMap { presenter?.views[$0] }
-            while let next = view, !(next is NSTableView) {
-                if let cell = next as? TableRowCell { cell.syncSelectionPaint(); break }
-                view = next.superview
+        if !feeds.isEmpty {
+            for op in batch.ops where op.op == .style {
+                var view: NSView? = op.nodeID.flatMap { presenter?.views[$0] }
+                while let next = view, !(next is NSTableView) {
+                    if let cell = next as? TableRowCell { cell.syncSelectionPaint(); break }
+                    view = next.superview
+                }
             }
         }
     }
     /// Whether the separator under a painted row is drawn: a split's
     /// selected row hides those beside it (SplitMac.swift `mark`).
-    func hideLine(of row: NodeView, _ hidden: Bool) {
+    package func hideLine(of row: NodeView, _ hidden: Bool) {
         guard let line = lines[row.id], line.isHidden != hidden else { return }
         CATransaction.begin(); CATransaction.setDisableActions(true)
         line.isHidden = hidden
@@ -301,6 +346,8 @@ final class TableHost {
         cancelPress()
         feeds.values.forEach { $0.remove() }
         feeds.removeAll()
+        sectionTables.removeAll()
+        splitList = nil
         said.removeAll()
         rowChildren.removeAll()
         nextRow.removeAll()

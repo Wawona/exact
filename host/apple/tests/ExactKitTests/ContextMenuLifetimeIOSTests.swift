@@ -1,4 +1,5 @@
 #if os(iOS)
+import ObjectiveC
 import UIKit
 import XCTest
 @testable import ExactKit
@@ -8,11 +9,59 @@ import XCTest
 final class ContextMenuLifetimeIOSTests: XCTestCase {
     private var window: UIWindow!
 
+    func testIdleAndCleanRowBatchesDoNotReadMountedLinkInteractions() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("the agent paints the popover (D4)") }
+        let p = Presenter()
+        defer { p.reset() }
+        let links = Array(20..<170)
+        var ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "scroll"],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Before"]],
+        ]
+        ops += links.map { ["op": "create", "id": $0, "kind": "button", "props": ["href": "https://example.org"]] }
+        ops += [["op": "children", "id": 1, "ids": [2] + links], ["op": "children", "id": 2, "ids": [3]], ["op": "roots", "ids": [1]]]
+        p.apply(wireBatch(ops))
+        p.apply(wireBatch([]))
+        let interactions = links.compactMap { p.views[UInt32($0)]?.interactions.compactMap { $0 as? UIContextMenuInteraction }.first }
+        XCTAssertEqual(interactions.count, 150)
+
+        let getter = #selector(getter: UIContextMenuInteraction.view)
+        let method = try XCTUnwrap(class_getInstanceMethod(UIContextMenuInteraction.self, getter))
+        typealias ReadView = @convention(c) (UIContextMenuInteraction, Selector) -> UIView?
+        let original = method_getImplementation(method)
+        let readView = unsafeBitCast(original, to: ReadView.self)
+        var reads = 0
+        let count: @convention(block) (UIContextMenuInteraction) -> UIView? = { interaction in
+            if interaction.delegate === p.menus.context { reads += 1 }
+            return readView(interaction, getter)
+        }
+        let replacement = imp_implementationWithBlock(count)
+        method_setImplementation(method, replacement)
+        defer { method_setImplementation(method, original); imp_removeBlock(replacement) }
+        XCTAssertNotNil(try XCTUnwrap(interactions.first).view)
+        XCTAssertEqual(reads, 1, "the counter sees a read of an installed interaction")
+
+        reads = 0
+        let before = p.menus.kept.syncCount
+        p.apply(wireBatch([]))
+        XCTAssertEqual(reads, 0, "the idle batch does not check link interactions")
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["text": "After"]]]))
+        XCTAssertEqual(reads, 0, "the clean row fill does not check link interactions")
+        XCTAssertEqual(p.menus.kept.syncCount, before)
+    }
+
     private final class Commit: NSObject, UIContextMenuInteractionCommitAnimating {
         var preferredCommitStyle: UIContextMenuInteractionCommitStyle = .pop
         var previewViewController: UIViewController? { nil }
         func addAnimations(_ animations: @escaping () -> Void) { animations() }
         func addCompletion(_ completion: @escaping () -> Void) { completion() }
+    }
+    private final class Animation: NSObject, UIContextMenuInteractionAnimating {
+        var previewViewController: UIViewController? { nil }
+        var completions: [() -> Void] = []
+        func addAnimations(_ animations: @escaping () -> Void) { animations() }
+        func addCompletion(_ completion: @escaping () -> Void) { completions.append(completion) }
+        func finish() { completions.forEach { $0() }; completions.removeAll() }
     }
     /// A source (1) naming popover 2, whose rows are a preview (3) and an item (4).
     private func presenter(kind: String = "button") -> Presenter {
@@ -64,6 +113,28 @@ final class ContextMenuLifetimeIOSTests: XCTestCase {
 
     private final class ProjectedCell: UIView, GroupedMenuSurface {
         var menuSource: NodeView?
+        var liftOutline: UIBezierPath?
+    }
+
+    /// A standard row's cell whose ground runs on past its frame (a plain list beside the folded iPhone Duo's strip)
+    /// lifts in that outline, the cell and its strip, as UIKit's preview stands in for it while the press is held.
+    func testAProjectedCellLiftsInItsOutline() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("the agent paints the popover (D4)") }
+        let p = presenter(kind: "view")
+        defer { p.menus.reset(); window.isHidden = true }
+        let cell = ProjectedCell(frame: CGRect(x: 0, y: 200, width: 300, height: 60))
+        p.viewport.addSubview(cell)
+        cell.menuSource = try XCTUnwrap(p.views[1])
+        let outline = UIBezierPath(rect: cell.bounds)
+        outline.append(UIBezierPath(rect: CGRect(x: 300, y: 0, width: 84, height: 60)))
+        cell.liftOutline = outline
+        p.menus.context.syncProjected(cell)
+        let interaction = try XCTUnwrap(cell.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+        let configuration = try XCTUnwrap(p.menus.context.contextMenuInteraction(interaction, configurationForMenuAtLocation: CGPoint(x: 10, y: 10)))
+        defer { p.menus.context.contextMenuInteraction(interaction, willEndFor: configuration, animator: nil) }
+        let lifted = try XCTUnwrap(p.menus.context.contextMenuInteraction(interaction, configuration: configuration, highlightPreviewForItemWithIdentifier: configuration.identifier))
+        XCTAssertTrue(lifted.view === cell, "the cell itself")
+        XCTAssertEqual(lifted.parameters.visiblePath?.cgPath, outline.cgPath, "the cell and its strip")
     }
 
     func testProjectedContextMenuFollowsThePresentationOwnerAndRetiresOnReuse() throws {
@@ -130,6 +201,25 @@ final class ContextMenuLifetimeIOSTests: XCTestCase {
         let controller = try XCTUnwrap(p.menus.context.lift(try XCTUnwrap(p.menus.context.open)))
         XCTAssertTrue(p.menus.context.lift(try XCTUnwrap(p.menus.context.open)) === controller, "asked again, the same controller")
         return (interaction, configuration, controller)
+    }
+
+    func testContextMenuTransitionsEndWithUIKitsAnimations() throws {
+        let p = presenter()
+        defer { p.menus.reset(); window.isHidden = true }
+        let (interaction, configuration, _) = try opened(p)
+        _ = try XCTUnwrap(p.menus.context.menu(try XCTUnwrap(p.menus.context.open)))
+        let showing = Animation()
+        p.menus.context.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: showing)
+        XCTAssertTrue(p.menus.inTransition, "clock settle must wait for UIKit's presentation")
+        showing.finish()
+        XCTAssertFalse(p.menus.inTransition)
+        XCTAssertNotNil(p.menus.observation())
+        let hiding = Animation()
+        p.menus.context.contextMenuInteraction(interaction, willEndFor: configuration, animator: hiding)
+        XCTAssertTrue(p.menus.inTransition, "the menu and its preview are still leaving")
+        hiding.finish()
+        XCTAssertFalse(p.menus.inTransition)
+        XCTAssertNil(p.menus.observation())
     }
 
     func testCommandsCloseTheContextMenuAndReturnItsPreviewImmediately() throws {
@@ -209,12 +299,19 @@ final class ContextMenuLifetimeIOSTests: XCTestCase {
     func testASourceThatStopsNamingThePopoverEndsTheMenuAndReturnsTheRow() throws {
         if ExactEnv.agentPaints { throw XCTSkip("the agent paints the popover (D4)") }
         let p = presenter()
-        _ = try opened(p)
+        defer { p.menus.reset() }
+        let (interaction, configuration, _) = try opened(p)
+        let source = try XCTUnwrap(p.views[1])
+        XCTAssertTrue(source.becomeFirstResponder())
+        p.menus.context.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: nil)
+        XCTAssertTrue(p.menus.focus.suspended)
         let row = try XCTUnwrap(p.views[3]), pop = try XCTUnwrap(p.views[2])
         p.apply(wireBatch([["op": "props", "id": 1, "clear": ["contextPopover"]]]))
         XCTAssertNil(p.menus.context.open)
         XCTAssertTrue(row.superview === pop.container, "back without waiting for willEnd")
-        XCTAssertTrue(try XCTUnwrap(p.views[1]).interactions.compactMap { $0 as? UIContextMenuInteraction }.isEmpty)
+        XCTAssertNil(interaction.view)
+        XCTAssertFalse(p.menus.focus.suspended)
+        XCTAssertTrue(source.isFirstResponder)
     }
 
     func testAConfigurationThatNeverShowsIsNoMenuAndADroppedRowStaysOut() throws {
@@ -252,6 +349,69 @@ final class ContextMenuLifetimeIOSTests: XCTestCase {
         p.menus.context.contextMenuInteraction(interaction, willEndFor: configuration, animator: nil)
         XCTAssertTrue(source.isFirstResponder, "and back when it has ended")
         XCTAssertEqual(events, [], "neither blur nor focus reaches the app")
+    }
+
+    private func showWebLinkMenu(_ p: Presenter) throws -> (NodeView, UIContextMenuInteraction, UIContextMenuConfiguration) {
+        p.apply(wireBatch([["op": "props", "id": 1, "clear": ["contextPopover"], "set": ["href": "https://example.com/detail"]]]))
+        let source = try XCTUnwrap(p.views[1])
+        let interaction = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+        let host = p.menus.context
+        let configuration = try XCTUnwrap(host.contextMenuInteraction(interaction, configurationForMenuAtLocation: CGPoint(x: 20, y: 20)))
+        XCTAssertEqual(host.open?.isLink, true)
+        _ = try XCTUnwrap(host.menu(try XCTUnwrap(host.open)))
+        XCTAssertTrue(source.becomeFirstResponder())
+        host.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: nil)
+        XCTAssertTrue(p.menus.focus.suspended)
+        XCTAssertFalse(source.isFirstResponder)
+        return (source, interaction, configuration)
+    }
+
+    func testAWebLinkMenuReturnsFocusWhenItsLinkBecomesAnInAppLink() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("the agent paints the popover (D4)") }
+        XCTAssertNil(ExactEnv.appMetadata["ExactOrigin"], "the fixture has no declared origin")
+        let p = presenter()
+        defer { p.menus.reset(); window.isHidden = true }
+        let (source, interaction, _) = try showWebLinkMenu(p)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["href": "/detail"]]]))
+        XCTAssertNil(p.menus.context.open)
+        XCTAssertNil(interaction.view, "the in-app link has no interaction")
+        XCTAssertFalse(p.menus.focus.suspended)
+        XCTAssertTrue(source.isFirstResponder, "the link gets its focus back without willEndFor")
+    }
+
+    func testAWebLinkMenuReturnsFocusWhenAnAuthoredMenuReplacesIt() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("the agent paints the popover (D4)") }
+        let p = presenter()
+        defer { p.menus.reset(); window.isHidden = true }
+        let (source, interaction, configuration) = try showWebLinkMenu(p)
+        let host = p.menus.context
+        p.apply(wireBatch([["op": "props", "id": 9, "set": ["contextPopover": "m"]]]))
+        XCTAssertNil(host.open)
+        XCTAssertNil(interaction.view)
+        XCTAssertFalse(p.menus.focus.suspended)
+        XCTAssertTrue(source.isFirstResponder)
+
+        p.menus.focus.setAside()
+        host.contextMenuInteraction(interaction, willEndFor: configuration, animator: nil)
+        XCTAssertTrue(p.menus.focus.suspended, "a late dismissal leaves a later focus suspension alone")
+    }
+
+    func testAWebLinkMenuKeepsFocusAsideUntilDismissalEnds() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("the agent paints the popover (D4)") }
+        let p = presenter()
+        defer { p.menus.reset(); window.isHidden = true }
+        let (source, interaction, configuration) = try showWebLinkMenu(p)
+        let host = p.menus.context
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["href": "https://example.com/other"]]]))
+        XCTAssertNil(host.open)
+        XCTAssertTrue(interaction.view === source)
+        XCTAssertTrue(p.menus.focus.suspended, "the interaction keeps focus aside during dismissal")
+        let dismissal = Animation()
+        host.contextMenuInteraction(interaction, willEndFor: configuration, animator: dismissal)
+        XCTAssertFalse(source.isFirstResponder)
+        dismissal.finish()
+        XCTAssertFalse(p.menus.focus.suspended)
+        XCTAssertTrue(source.isFirstResponder)
     }
 
     func testAPressThatClearsItsSourcesPopoverEndsTheMenuAndItsInteraction() throws {

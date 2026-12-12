@@ -7,6 +7,10 @@
 //! source that can be moved to the thread and a TypeScript module that must
 //! be built there.
 
+mod calls;
+mod order;
+use order::{Running, Waiting};
+mod worker;
 use crate::envelope;
 use exact_plan::{Plan, Value};
 use exact_runner::{
@@ -14,8 +18,10 @@ use exact_runner::{
     Request, Store, Target, Work,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use worker::{TurnGuard, TurnRecord};
 
 fn unavailable(message: impl Into<String>) -> DataError {
     DataError::Unavailable(message.into())
@@ -27,22 +33,33 @@ pub type Obtain<D> = Box<dyn FnOnce() -> Result<D, DataError> + Send + 'static>;
 /// One turn for the owner: a call, or a resumption after a yield. A plan
 /// `Value` is not `Send`, so arguments cross as their canonical bytes.
 enum Job {
+    SendReplacers(Vec<String>, Arc<OnceLock<SendReplacers>>),
+    Changes(exact_runner::Changed),
     Answer {
+        instance: Option<exact_runner::ModuleInstance>,
         target: Option<Target>,
         source: String,
         args: Vec<Vec<u8>>,
         snapshot: Vec<(String, Vec<u8>)>,
         /// The runner's clock at dispatch (`Store::clock_ms`).
         clock: f64,
+        /// The launch wall-clock epoch at `clock == 0` (`Store::epoch_at_zero`).
+        epoch: f64,
+        guard: TurnGuard,
         reply: Reply,
     },
     Resume {
+        instance: Option<exact_runner::ModuleInstance>,
+        fetch: Option<u64>,
+        continuation: Option<u64>,
         target: Option<Target>,
         source: String,
         args: Vec<Vec<u8>>,
         outcome: Outcome,
         snapshot: Vec<(String, Vec<u8>)>,
         clock: f64,
+        epoch: f64,
+        guard: TurnGuard,
         reply: Reply,
     },
     /// What is still in flight, after a commit that let requests go: the
@@ -57,13 +74,16 @@ enum Job {
         token: u64,
         outcome: Outcome,
         snapshot: Vec<(String, Vec<u8>)>,
+        clock: f64,
+        epoch: f64,
+        guard: TurnGuard,
         reply: Reply,
     },
 }
 
-/// A call still in flight as the owner hears it: its target, source and
-/// encoded arguments, without a token.
-type Flight = (Target, String, Vec<Vec<u8>>);
+type Call = (Target, String, Vec<Vec<u8>>);
+/// A request as the owner hears it: its call and fetch (LLP 1162 D2).
+type Flight = (Call, Option<u64>);
 
 type Retirement = (Vec<Flight>, Vec<(String, Vec<u8>)>);
 
@@ -76,7 +96,7 @@ struct OwnerQueue {
     /// takes it out, as the instance lets a parked call go, and its job is
     /// then never sent: it would begin after the marker that let it go, and
     /// park for good.
-    unqueued: HashMap<u64, Option<Flight>>,
+    unqueued: HashMap<u64, Option<Call>>,
 }
 
 /// A dispatched turn's entry in [`OwnerQueue::unqueued`], removed when its
@@ -101,7 +121,7 @@ impl OwnerQueue {
                 // lets go stays let go. What stays in flight is what both say
                 // is; the newer storage snapshot stands.
                 let (mut in_flight, snapshot) = retirement;
-                in_flight.retain(|entry| was.contains(entry));
+                in_flight.retain(|(call, _)| was.iter().any(|(prior, _)| prior == call));
                 *current = Some((in_flight, snapshot));
                 return;
             }
@@ -144,6 +164,22 @@ fn publish_aborts(
     }
 }
 
+struct RetirementWake {
+    instance: Option<exact_runner::ModuleInstance>,
+    wake: Arc<Mutex<Option<AbortWake>>>,
+}
+
+impl Drop for RetirementWake {
+    fn drop(&mut self) {
+        if self.instance.as_ref().and_then(|i| i.failure()).is_some() {
+            let wake = self.wake.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    }
+}
+
 fn encode_args(args: &[Value]) -> Vec<Vec<u8>> {
     args.iter().map(Value::to_bytes).collect()
 }
@@ -160,11 +196,15 @@ fn decode_args(args: &[Vec<u8>]) -> Result<Vec<Value>, DataError> {
 /// A call recorded at `answer` or `parse`, dispatched later.
 enum Recorded {
     Answer {
+        instance: Option<exact_runner::ModuleInstance>,
         target: Option<Target>,
         source: String,
         args: Vec<Value>,
     },
     Resume {
+        instance: Option<exact_runner::ModuleInstance>,
+        fetch: Option<u64>,
+        continuation: Option<u64>,
         target: Option<Target>,
         source: String,
         args: Vec<Value>,
@@ -176,8 +216,11 @@ enum Recorded {
 /// outcome for the request its turn yielded.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    Turn,
-    Yielded,
+    Turn(u64),
+    Yielded {
+        outer: Option<u64>,
+        child: Option<u64>,
+    },
 }
 
 /// A call's stages are keyed by the runner's target when it named one,
@@ -199,6 +242,7 @@ fn recorded_key(recorded: &Recorded) -> Key {
             target,
             source,
             args,
+            ..
         }
         | Recorded::Resume {
             target,
@@ -216,7 +260,27 @@ enum Spawn<D> {
     Move(fn(D) -> Obtain<D>),
     /// The instance is built there from what the template on this thread
     /// knows (a TypeScript module: bytecode, identity, directories, plan).
-    Build(fn(&D) -> Obtain<D>),
+    Build(fn(&D, Arc<AtomicBool>) -> Obtain<D>),
+}
+
+struct SendReplacers {
+    default: Option<exact_runner::QueuedSendReplacer>,
+    named: BTreeMap<String, Option<exact_runner::QueuedSendReplacer>>,
+}
+
+impl SendReplacers {
+    fn read(source: &mut impl DataSource, names: Vec<String>) -> Self {
+        Self {
+            default: source.queued_send_replacer(None),
+            named: names
+                .into_iter()
+                .map(|name| {
+                    let replacer = source.queued_send_replacer(Some(&name));
+                    (name, replacer)
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A source with a placement.
@@ -224,10 +288,18 @@ pub struct Placed<D> {
     /// The source (`Main`), the template (`Worker`, built there), or nothing
     /// once moved to its owner (`Worker`, moved there).
     inner: Option<D>,
+    queued_send_names: Vec<String>,
+    queued_send_replacers: Arc<OnceLock<SendReplacers>>,
+    identity: Option<exact_runner::ModuleIdentity>,
+    generation: Option<exact_runner::ModuleInstance>,
     placement: Placement,
     spawn: Spawn<D>,
     app_id: String,
+    /// The base app's id, when `named` was given one: a replacement naming it takes `app_id` too.
+    base: Option<String>,
     grants: String,
+    preloads: Vec<exact_runner::request::Preload>,
+    launch: Option<exact_runner::request::Launch>,
     revision: Option<String>,
     /// Taken at construction: a moved source's handle still reaches it on its
     /// owner, and a built instance shares its template's.
@@ -237,13 +309,26 @@ pub struct Placed<D> {
     /// The Canvas 2D roster, read at construction (LLP 1056 D1).
     canvas_surfaces: Vec<(String, usize)>,
     owner: Option<Arc<Mutex<OwnerQueue>>>,
+    retired: Arc<AtomicBool>,
     recorded: BTreeMap<u64, Recorded>,
     hosted: HashMap<u64, u64>,
-    sent: HashMap<Key, u64>,
+    worker_work: HashMap<u64, Work>,
+    sent: HashSet<(Key, u64)>,
     kept: HashMap<u64, Option<u64>>,
     deliveries: HashMap<u64, Arc<Mutex<Option<Outcome>>>>,
     delivery_waiters: HashSet<u64>,
-    stages: HashMap<Key, VecDeque<Stage>>,
+    /// What holds the Store on the owner while its reply is outstanding, and
+    /// what waits for it, in order (`order.rs`, LLP 1027.002 Change 2).
+    running: Option<Running>,
+    held: VecDeque<Waiting>,
+    /// A kept reply's delivery continuation, to its kept token.
+    deliveries_of: HashMap<u64, u64>,
+    /// Tests of the owner queue's own mechanics (coalesced retirements,
+    /// unqueued turns) queue several turns at once; production never does.
+    #[cfg(test)]
+    unordered: bool,
+    stages: HashMap<(Key, Option<u64>), VecDeque<Stage>>,
+    more: HashMap<Target, Vec<Request>>,
     next: u64,
     validation: bool,
     logs: Vec<String>,
@@ -253,7 +338,21 @@ pub struct Placed<D> {
     /// The host's wake, which the owner calls when it hands an abort over
     /// with no reply to bring the host (a let-go's).
     abort_wake: Arc<std::sync::Mutex<Option<AbortWake>>>,
+    /// Latest topic announcer passed via [`DataSource::changes`], forwarded to
+    /// a `Spawn::Build` worker on spawn or an existing owner via `Job::Changes`.
+    changes: Option<exact_runner::Changed>,
     storage_changed: Arc<std::sync::atomic::AtomicBool>,
+    ambient_clock: Arc<std::sync::atomic::AtomicBool>,
+    ambient_entropy: Arc<std::sync::atomic::AtomicBool>,
+    /// Dispatched turns and kept deliveries whose envelopes have not yet been parsed.
+    turn_records: HashMap<u64, Arc<TurnRecord>>,
+    delivery_records: HashMap<u64, Arc<TurnRecord>>,
+    /// Turns let go or discarded before their envelopes were parsed.
+    abandoned: Vec<Arc<TurnRecord>>,
+    abandoned_draws: usize,
+    abandoned_clocks: usize,
+    abandoned_clock: bool,
+    abandoned_entropy: bool,
     /// The sources the journal said don't overlay on the owner thread.
     told_overlay: std::collections::BTreeSet<String>,
 }
@@ -273,38 +372,68 @@ fn moved<D: DataSource + Send + 'static>(source: D) -> Obtain<D> {
 
 impl<D: DataSource + 'static> Placed<D> {
     /// `template`, placed; on `Worker` the owner thread builds its own
-    /// instance from `build(&template)` at activation, and the template stays
-    /// here for identity, configuration and replacement. For a source that
-    /// cannot be sent — one that owns a VM.
-    pub fn built(template: D, placement: Placement, build: fn(&D) -> Obtain<D>) -> Self {
+    /// instance from `build(&template, retired)` at activation. The template
+    /// stays here for identity, configuration and replacement. For a source that
+    /// cannot be sent — one that owns a VM. Its waits must observe `retired`,
+    /// set when its owner retires, without waiting for another owner turn.
+    pub fn built(
+        template: D,
+        placement: Placement,
+        build: fn(&D, Arc<AtomicBool>) -> Obtain<D>,
+    ) -> Self {
         Self::with_spawn(template, placement, Spawn::Build(build))
     }
 
     fn with_spawn(source: D, placement: Placement, spawn: Spawn<D>) -> Self {
         Self {
+            queued_send_names: Vec::new(),
+            queued_send_replacers: Arc::default(),
             storage_changed: Default::default(),
+            ambient_clock: Default::default(),
+            ambient_entropy: Default::default(),
+            turn_records: HashMap::new(),
+            delivery_records: HashMap::new(),
+            abandoned: Vec::new(),
+            abandoned_draws: 0,
+            abandoned_clocks: 0,
+            abandoned_clock: false,
+            abandoned_entropy: false,
             app_id: source.app_id().to_string(),
+            base: None,
             grants: source.grants().to_string(),
+            preloads: source.preloads().to_vec(),
+            launch: source.launch(),
             revision: source.revision().map(str::to_string),
             interrupt: source.interrupt(),
             native: source.native(),
             canvas_surfaces: source.canvas_surfaces(),
+            generation: source.module_identity("").map(|m| m.instance()),
+            identity: source.module_identity(""),
             inner: Some(source),
             placement,
             spawn,
             owner: None,
+            retired: Arc::default(),
             recorded: BTreeMap::new(),
             hosted: HashMap::new(),
-            sent: HashMap::new(),
+            worker_work: HashMap::new(),
+            sent: HashSet::new(),
             kept: HashMap::new(),
             deliveries: HashMap::new(),
             delivery_waiters: HashSet::new(),
+            running: None,
+            held: VecDeque::new(),
+            deliveries_of: HashMap::new(),
+            #[cfg(test)]
+            unordered: false,
             stages: HashMap::new(),
+            more: HashMap::new(),
             next: 0,
             validation: false,
             logs: Vec::new(),
             aborted: Default::default(),
             abort_wake: Default::default(),
+            changes: None,
             told_overlay: Default::default(),
         }
     }
@@ -312,6 +441,20 @@ impl<D: DataSource + 'static> Placed<D> {
     #[cfg(test)]
     pub(crate) fn staged_keys(&self) -> usize {
         self.stages.len()
+    }
+
+    /// The app's identity for a source composed beside app.ts (LLP 1153.003
+    /// D2): `app` is the TypeScript module's, which `Mixed` requires both
+    /// sides to share, and `base` the base app's id under a selected variant
+    /// (the bake's `APP_BASE`). A source that names none or either takes
+    /// `app`; any other keeps its id, and `Mixed` refuses the pair
+    /// (`exact_runner::names_app`, LLP 1030.008 D2).
+    pub fn named(mut self, app: &str, base: Option<&str>) -> Self {
+        if exact_runner::names_app(&self.app_id, app, base) {
+            self.app_id = app.into();
+        }
+        self.base = base.map(str::to_owned);
+        self
     }
 
     /// The placement this was given (what `placement()` reports outside
@@ -337,306 +480,22 @@ impl<D: DataSource + 'static> Placed<D> {
             .ok_or_else(|| unavailable("placed tokens exhausted"))?;
         Ok(self.next)
     }
+}
 
-    fn record(&mut self, k: Key, recorded: Recorded) -> Result<Answer, DataError> {
-        let token = self.token()?;
-        self.recorded.insert(token, recorded);
-        self.stages.entry(k).or_default().push_back(Stage::Turn);
-        Ok(Answer::Later(Request::continuation(token)))
-    }
-
-    fn answer_with(
+impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
+    fn queued_send_replacer(
         &mut self,
-        target: Option<Target>,
-        store: &mut Store,
-        source: &str,
-        args: &[Value],
-    ) -> Result<Answer, DataError> {
-        if self.inline() {
-            return crate::answer(self.here()?, target, store, source, args);
+        source: Option<&str>,
+    ) -> Option<exact_runner::QueuedSendReplacer> {
+        if self.placement == Placement::Main || self.validation {
+            return self.inner.as_mut()?.queued_send_replacer(source);
         }
-        self.record(
-            key(target, source, args),
-            Recorded::Answer {
-                target,
-                source: source.to_string(),
-                args: args.to_vec(),
-            },
-        )
+        let replacers = self.queued_send_replacers.get()?;
+        source
+            .and_then(|name| replacers.named.get(name).copied())
+            .unwrap_or(replacers.default)
     }
 
-    fn parse_with(
-        &mut self,
-        target: Option<Target>,
-        store: &mut Store,
-        source: &str,
-        args: &[Value],
-        outcome: Outcome,
-    ) -> Result<Answer, DataError> {
-        if self.inline() {
-            return crate::parse(self.here()?, target, store, source, args, outcome);
-        }
-        let k = key(target, source, args);
-        let stage = self.stages.get_mut(&k).and_then(VecDeque::pop_front);
-        if self.stages.get(&k).is_some_and(VecDeque::is_empty) {
-            self.stages.remove(&k);
-        }
-        match stage {
-            Some(Stage::Turn) => {
-                let mut answer = envelope::apply(outcome, store, &mut self.logs);
-                if let Ok(Answer::Later(request)) = &mut answer {
-                    if let Some(fetch) = request.fetch.filter(|fetch| {
-                        request.has_effects()
-                            && self.inner.as_ref().is_some_and(|s| s.keeps_sent(*fetch))
-                    }) {
-                        self.sent.insert(k.clone(), fetch);
-                    }
-                    if let Some(child) = request.continuation {
-                        if self
-                            .inner
-                            .as_ref()
-                            .is_some_and(|s| s.host_continuation(child))
-                        {
-                            let token = self.token()?;
-                            self.hosted.insert(token, child);
-                            request.continuation = Some(token);
-                        }
-                    }
-                }
-                // A wait for the answer's own timer: its next turn, recorded
-                // now, under a token the runner keeps back until it is due.
-                if let Ok(Answer::Later(Request {
-                    due_ms: Some(due), ..
-                })) = &answer
-                {
-                    let resume = Recorded::Resume {
-                        target,
-                        source: source.to_string(),
-                        args: args.to_vec(),
-                        outcome: Dispatch::again_outcome(),
-                    };
-                    let due = *due;
-                    return self.record(k, resume).map(|answer| match answer {
-                        Answer::Later(request) => Answer::Later(request.due(due)),
-                        answer => answer,
-                    });
-                }
-                if let Ok(Answer::Later(_)) = &answer {
-                    self.stages.entry(k).or_default().push_back(Stage::Yielded);
-                }
-                answer
-            }
-            Some(Stage::Yielded) => {
-                self.sent.remove(&k);
-                self.record(
-                    k,
-                    Recorded::Resume {
-                        target,
-                        source: source.to_string(),
-                        args: args.to_vec(),
-                        outcome,
-                    },
-                )
-            }
-            None => Err(unavailable(format!(
-                "`{source}`: a reply for an answer not in flight"
-            ))),
-        }
-    }
-
-    /// Start the owner (LLP 1027.002 D2): it obtains its instance, then runs
-    /// turns in order until this proxy drops its end of the channel.
-    fn spawn_owner(&mut self, obtain: Obtain<D>) -> Result<(), DataError> {
-        let (jobs, rx) = channel::<Job>();
-        let grants = self.grants.clone();
-        let storage_changed = self.storage_changed.clone();
-        let aborted = self.aborted.clone();
-        let abort_wake = self.abort_wake.clone();
-        std::thread::Builder::new()
-            .name("exact-owner".into())
-            .spawn(move || {
-                let mut source = obtain();
-                for job in rx {
-                    let (target, name, args, outcome, snapshot, clock, reply) = match job {
-                        Job::Keep {
-                            calls,
-                            snapshot,
-                            refused,
-                        } => {
-                            if let Ok(source) = &mut source {
-                                let decoded: Vec<_> = calls
-                                    .iter()
-                                    .filter_map(|(target, name, args)| {
-                                        Some((*target, name.as_str(), decode_args(args).ok()?))
-                                    })
-                                    .collect();
-                                let view: Vec<_> = decoded
-                                    .iter()
-                                    .map(|(target, name, args)| InFlight {
-                                        target: *target,
-                                        source: name,
-                                        args,
-                                        continuation: None,
-                                    })
-                                    .collect();
-                                source.keep_sent(&Store::new(&grants, snapshot), &view, refused);
-                            }
-                            continue;
-                        }
-                        Job::KeptReply {
-                            token,
-                            outcome,
-                            snapshot,
-                            reply,
-                        } => {
-                            let mut local = Store::new(&grants, snapshot);
-                            let result = match &mut source {
-                                Ok(source) => source
-                                    .module_landed(&mut local, token, outcome)
-                                    .map(|()| Answer::Now(Value::Unit)),
-                                Err(error) => Err(error.clone()),
-                            };
-                            if source.as_mut().is_ok_and(|s| s.take_storage_changed()) {
-                                storage_changed.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            let logs = source.as_mut().map(|s| s.take_logs()).unwrap_or_default();
-                            if let Ok(source) = source.as_mut() {
-                                publish_aborts(source.take_aborted(), &aborted, &abort_wake);
-                            }
-                            reply.send(envelope::encode(result, &mut local, logs));
-                            continue;
-                        }
-                        Job::Forgotten(slot) => {
-                            let retirement = slot.lock().unwrap().take();
-                            if let (Ok(source), Some((in_flight, snapshot))) =
-                                (&mut source, retirement)
-                            {
-                                forget(source, &Store::new(&grants, snapshot), &in_flight);
-                                // A let-go call's continuations run here, and
-                                // may abort another call's fetch.
-                                publish_aborts(source.take_aborted(), &aborted, &abort_wake);
-                            }
-                            continue;
-                        }
-                        Job::Answer {
-                            target,
-                            source,
-                            args,
-                            snapshot,
-                            clock,
-                            reply,
-                        } => (target, source, args, None, snapshot, clock, reply),
-                        Job::Resume {
-                            target,
-                            source,
-                            args,
-                            outcome,
-                            snapshot,
-                            clock,
-                            reply,
-                        } => (target, source, args, Some(outcome), snapshot, clock, reply),
-                    };
-                    let mut local = Store::new(&grants, snapshot);
-                    local.set_clock_ms(clock);
-                    let result = match &mut source {
-                        Err(e) => Err(e.clone()),
-                        Ok(source) => decode_args(&args).and_then(|args| {
-                            turn(source, &mut local, target, &name, &args, outcome)
-                        }),
-                    };
-                    if source.as_mut().is_ok_and(|s| s.take_storage_changed()) {
-                        storage_changed.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    let logs = source.as_mut().map(|s| s.take_logs()).unwrap_or_default();
-                    if let Ok(source) = source.as_mut() {
-                        publish_aborts(source.take_aborted(), &aborted, &abort_wake);
-                    }
-                    reply.send(envelope::encode(result, &mut local, logs));
-                }
-                // Retired on its owner, after its last turn.
-                drop(source);
-            })
-            .map_err(|e| unavailable(format!("the owner thread could not start: {e}")))?;
-        self.owner = Some(Arc::new(Mutex::new(OwnerQueue {
-            sender: jobs,
-            pending: None,
-            unqueued: HashMap::new(),
-        })));
-        Ok(())
-    }
-}
-
-/// Tell the instance on its owner what is still in flight, without tokens:
-/// the proxy's mean nothing there. An argument that doesn't cross leaves its
-/// request out, which only lets its call go too.
-fn forget<D: DataSource>(
-    source: &mut D,
-    store: &Store,
-    in_flight: &[(Target, String, Vec<Vec<u8>>)],
-) {
-    let decoded: Vec<(Target, &str, Vec<Value>)> = in_flight
-        .iter()
-        .filter_map(|(target, name, args)| Some((*target, name.as_str(), decode_args(args).ok()?)))
-        .collect();
-    let view: Vec<InFlight<'_>> = decoded
-        .iter()
-        .map(|(target, source, args)| InFlight {
-            target: *target,
-            source,
-            args,
-            continuation: None,
-        })
-        .collect();
-    source.forgotten(store, &view);
-}
-
-/// One turn (LLP 1027.002 D3, change 3): begin or resume; stay on the owner
-/// through every wait the source runs itself (its storage, its own worker
-/// closures); end at an answer, an error, or a request only the host can run
-/// (`fetch`, the portable storage protocol) — a yield.
-fn turn<D: DataSource>(
-    source: &mut D,
-    local: &mut Store,
-    target: Option<Target>,
-    name: &str,
-    args: &[Value],
-    outcome: Option<Outcome>,
-) -> Result<Answer, DataError> {
-    let mut result = match outcome {
-        None => crate::answer(source, target, local, name, args),
-        Some(outcome) => crate::parse(source, target, local, name, args, outcome),
-    };
-    loop {
-        match result {
-            // A long poll on the worker's own work (LLP 1016.000 D8): refused before that work runs.
-            Ok(Answer::Later(request)) if request.long_poll_refusal().is_some() => {
-                if let Some(token) = request.continuation {
-                    source.discard(token);
-                }
-                return Err(unavailable(request.long_poll_refusal().unwrap_or_default()));
-            }
-            // A wait for the answer's own timer is the runner's to keep
-            // until due (LLP 1027.000 D1): it yields, as a fetch does.
-            Ok(Answer::Later(request))
-                if request.continuation.is_some()
-                    && request.due_ms.is_none()
-                    && !source.host_continuation(request.continuation.expect("checked")) =>
-            {
-                let token = request.continuation.expect("checked");
-                let Some(work) = source.continuation(token) else {
-                    return Err(unavailable(format!(
-                        "`{name}`: a continuation with no work on its owner"
-                    )));
-                };
-                let outcome = work();
-                result = crate::parse(source, target, local, name, args, outcome);
-            }
-            other => return other,
-        }
-    }
-}
-
-impl<D: DataSource + 'static> DataSource for Placed<D> {
     fn prepare_snapshot(
         &mut self,
         module: Option<exact_runner::SnapshotModule<'_>>,
@@ -660,10 +519,57 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             || owner
     }
 
+    fn note_storage_changed(&mut self) {
+        if self.owner.is_some() {
+            self.storage_changed
+                .store(true, std::sync::atomic::Ordering::Release);
+        } else if let Some(inner) = &mut self.inner {
+            inner.note_storage_changed();
+        }
+    }
+
     fn set_document_owner(&mut self, owner: u64) {
         if let Some(inner) = &mut self.inner {
             inner.set_document_owner(owner);
         }
+    }
+
+    /// On the template, which an owner's instance is built from.
+    fn render_web(&mut self) {
+        if let Some(inner) = &mut self.inner {
+            inner.render_web();
+        }
+    }
+
+    fn ambient_taint(&self, source: &str) -> (bool, bool) {
+        let (ic, ie) = self
+            .inner
+            .as_ref()
+            .map_or((false, false), |inner| inner.ambient_taint(source));
+        let (ac, ae) = self.abandoned_taint();
+        (
+            ic || self.ambient_clock.load(Ordering::Acquire) || ac,
+            ie || self.ambient_entropy.load(Ordering::Acquire) || ae,
+        )
+    }
+
+    fn dropped_reply(&mut self, store: &mut Store, outcome: &Outcome) {
+        if self.owner.is_some() {
+            self.flush_abandoned(store);
+        } else if let Some(inner) = self.inner.as_mut() {
+            inner.dropped_reply(store, outcome);
+        }
+    }
+
+    fn abandoned_work_in_flight(&self) -> bool {
+        self.abandoned
+            .iter()
+            .any(|record| !record.done.load(Ordering::Acquire))
+            || (self.owner.is_none()
+                && self
+                    .inner
+                    .as_ref()
+                    .is_some_and(DataSource::abandoned_work_in_flight))
     }
 
     /// The wrapper's envelope lines, plus the inline module's journal.
@@ -685,7 +591,43 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
         *self.abort_wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
     }
 
+    fn changes(&mut self, changed: exact_runner::Changed) {
+        self.changes = Some(changed.clone());
+        if let Some(owner) = &self.owner {
+            let _ = owner.lock().unwrap().sender.send(Job::Changes(changed));
+        } else if let Some(source) = &mut self.inner {
+            DataSource::changes(source, changed);
+        }
+    }
+
+    fn parse_tool(
+        &mut self,
+        fetch: Option<u64>,
+        continuation: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Answer, DataError> {
+        if self.inline() {
+            return self
+                .here()?
+                .parse_tool(fetch, continuation, store, source, args, outcome);
+        }
+        self.parse_with_request(None, (fetch, continuation), store, source, args, outcome)?
+            .ok_or_else(|| unavailable("the tool has no reply in flight"))
+    }
+
+    fn module_identity(&self, source: &str) -> Option<exact_runner::ModuleIdentity> {
+        if self.inline() {
+            self.inner.as_ref()?.module_identity(source)
+        } else {
+            self.identity.clone()
+        }
+    }
+
     fn take_aborted(&mut self) -> Vec<u64> {
+        self.sync_generation();
         if self.owner.is_none() {
             if let Some(source) = &mut self.inner {
                 return DataSource::take_aborted(source);
@@ -704,6 +646,13 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
 
     fn app_id(&self) -> &str {
         &self.app_id
+    }
+
+    fn launch(&self) -> Option<exact_runner::request::Launch> {
+        self.launch.clone()
+    }
+    fn preloads(&self) -> &[exact_runner::request::Preload] {
+        &self.preloads
     }
 
     fn grants(&self) -> &str {
@@ -735,6 +684,19 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
 
     /// A worker-placed module does not draw yet (LLP 1056 stage 1; QUEUE):
     /// its canvases report the error through `state`.
+    fn draw_2d(
+        &mut self,
+        surface: &str,
+        args: &[Value],
+        ctx: &exact_runner::exact_canvas::Context2d,
+        frame: &exact_runner::exact_canvas::Frame,
+    ) -> Result<bool, exact_runner::exact_canvas::DrawError> {
+        match (&self.owner, self.inner.as_mut()) {
+            (None, Some(inner)) => inner.draw_2d(surface, args, ctx, frame),
+            _ => Err("a worker-placed module does not draw Canvas 2D yet".into()),
+        }
+    }
+
     fn draw(
         &mut self,
         request: &exact_runner::DrawRequest<'_>,
@@ -772,6 +734,15 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     fn bind(&mut self, plan: &Plan) {
         if let Some(inner) = self.inner.as_mut() {
             inner.bind(plan);
+        }
+        if self.placement == Placement::Worker {
+            self.queued_send_names = plan
+                .sources
+                .iter()
+                .map(|row| plan.str(row.name).to_owned())
+                .collect();
+            self.queued_send_replacers = Arc::default();
+            self.request_send_replacers();
         }
     }
 
@@ -812,8 +783,12 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
                 "a worker placement is unavailable on this host",
             ));
         }
-        let obtain: Obtain<D> = match self.spawn {
-            Spawn::Build(build) => build(self.here()?),
+        let (obtain, initial_changes): (Obtain<D>, Option<exact_runner::Changed>) = match self.spawn
+        {
+            Spawn::Build(build) => {
+                let retired = self.retired.clone();
+                (build(self.here()?, retired), self.changes.clone())
+            }
             Spawn::Move(moved) => {
                 let mut source = self
                     .inner
@@ -823,10 +798,20 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
                     self.inner = Some(source);
                     return Err(e);
                 }
-                moved(source)
+                // The pure mergers stay on the runner's owner when the
+                // data source moves to its own (LLP 1027.002 D2).
+                let _ = self.queued_send_replacers.set(SendReplacers::read(
+                    &mut source,
+                    self.queued_send_names.clone(),
+                ));
+                (moved(source), None)
             }
         };
-        self.spawn_owner(obtain)
+        self.spawn_owner(obtain, initial_changes)?;
+        if self.queued_send_replacers.get().is_none() {
+            self.request_send_replacers();
+        }
+        Ok(())
     }
 
     /// Validation is disposable and runs inline, on this thread: a candidate
@@ -834,7 +819,9 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     /// template is what gets validated.
     fn activate_for_validation(&mut self) -> Result<(), DataError> {
         self.validation = true;
+        self.retired.store(true, Ordering::Release);
         self.owner = None;
+        self.retired = Arc::default();
         self.here()?.activate_for_validation()
     }
 
@@ -891,6 +878,29 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
         Ok(None)
     }
 
+    fn more_for(&mut self, target: Target) -> Vec<Request> {
+        if self.inline() {
+            return self.here().map(|d| d.more_for(target)).unwrap_or_default();
+        }
+        self.more.remove(&target).unwrap_or_default()
+    }
+    fn parse_fetch_for(
+        &mut self,
+        target: Target,
+        fetch: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Option<Answer>, DataError> {
+        if self.inline() {
+            return self
+                .here()?
+                .parse_fetch_for(target, fetch, store, source, args, outcome);
+        }
+        self.parse_with_fetch(Some(target), fetch, store, source, args, outcome)
+    }
+
     fn parse_for(
         &mut self,
         target: Target,
@@ -912,22 +922,41 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     /// key whose recorded call hasn't been dispatched.
     fn forgotten(&mut self, store: &exact_runner::Store, in_flight: &[InFlight<'_>]) {
         let tokens: HashSet<u64> = in_flight.iter().filter_map(|f| f.continuation).collect();
-        self.recorded.retain(|token, _| tokens.contains(token));
-        self.hosted.retain(|token, _| tokens.contains(token));
         let live: HashMap<Key, Option<u64>> = in_flight
             .iter()
             .map(|f| (key(Some(f.target), f.source, f.args), f.continuation))
             .collect();
+        let held_live = self.held_live(&live);
+        self.recorded.retain(|token, call| {
+            recorded_key(call).0.is_none() || tokens.contains(token) || held_live.contains(token)
+        });
+        self.hosted.retain(|token, _| tokens.contains(token));
+        self.worker_work.retain(|token, _| tokens.contains(token));
+        self.let_go(&live);
         let recorded = &self.recorded;
-        let newer = |k: &Key| matches!(live.get(k), Some(Some(t)) if recorded.contains_key(t));
-        self.stages
-            .retain(|k, _| k.0.is_none() || live.contains_key(k));
-        for (k, stages) in self.stages.iter_mut() {
+        let newer = |k: &Key| matches!(live.get(k), Some(Some(t)) if matches!(recorded.get(t), Some(Recorded::Answer { .. })));
+        self.more
+            .retain(|target, _| in_flight.iter().any(|f| f.target == *target));
+        self.stages.retain(|(k, fetch), _| {
+            k.0.is_none() || live.contains_key(k) && (!newer(k) || fetch.is_none())
+        });
+        for ((k, _), stages) in self.stages.iter_mut() {
             if k.0.is_some() && newer(k) {
                 stages.clear();
-                stages.push_back(Stage::Turn);
+                stages.push_back(Stage::Turn(live[k].expect("a recorded call")));
             }
         }
+        let live_turns: HashSet<u64> = self
+            .stages
+            .values()
+            .flatten()
+            .filter_map(|s| match s {
+                Stage::Turn(t) => Some(*t),
+                Stage::Yielded { .. } => None,
+            })
+            .collect();
+        self.abandon_turns(|t| !live_turns.contains(&t));
+        self.flush_abandoned(store);
         if let Some(owner) = &self.owner {
             let view: Vec<Flight> = in_flight
                 .iter()
@@ -937,7 +966,12 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
                         Some(Recorded::Answer { .. })
                     )
                 })
-                .map(|f| (f.target, f.source.to_string(), encode_args(f.args)))
+                .map(|f| {
+                    (
+                        (f.target, f.source.to_string(), encode_args(f.args)),
+                        f.fetch,
+                    )
+                })
                 .collect();
             let snapshot = envelope::snapshot(store, &self.grants);
             let mut queue = owner.lock().unwrap();
@@ -945,9 +979,10 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             // go is never sent: under the same lock as the marker, so it is
             // either queued before the marker or not at all. By key, as the
             // instance lets parked calls go (a wrapper may not pass tokens).
-            queue
-                .unqueued
-                .retain(|_, key| key.as_ref().is_none_or(|key| view.contains(key)));
+            queue.unqueued.retain(|_, key| {
+                key.as_ref()
+                    .is_none_or(|key| view.iter().any(|(call, _)| call == key))
+            });
             queue.forgotten((view, snapshot));
         } else if let Some(inner) = self.inner.as_mut() {
             inner.forgotten(store, in_flight);
@@ -955,7 +990,8 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     }
 
     fn host_continuation(&self, token: u64) -> bool {
-        self.hosted.contains_key(&token)
+        self.worker_work.contains_key(&token)
+            || self.hosted.contains_key(&token)
             || (self.owner.is_none()
                 && self
                     .inner
@@ -964,6 +1000,10 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     }
 
     fn dispatch(&mut self, token: u64, store: &Store) -> Dispatch {
+        self.flush_abandoned(store);
+        if let Some(work) = self.worker_work.remove(&token) {
+            return Dispatch::Run(work);
+        }
         if let Some(slot) = self.deliveries.get(&token) {
             let outcome = slot.lock().unwrap().take();
             let Some(outcome) = outcome else {
@@ -984,6 +1024,12 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             }
             return dispatch;
         }
+        if self.owner.is_some() && !self.unordered() {
+            self.sync_generation();
+            if !self.reserve(token) {
+                return Dispatch::Held;
+            }
+        }
         let Some(recorded) = self.recorded.remove(&token) else {
             return match self.inner.as_mut() {
                 Some(inner) if self.owner.is_none() => inner.dispatch(token, store),
@@ -996,42 +1042,64 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
         let snapshot = envelope::snapshot(store, &self.grants);
         // Everything the closure carries is `Send`: names, bytes, the
         // outcome, the snapshot. The reply arrives on the host's I/O worker.
-        let (target, source, args, outcome) = match recorded {
+        let (instance, target, source, args, outcome) = match recorded {
             Recorded::Answer {
+                instance,
                 target,
                 source,
                 args,
-            } => (target, source, encode_args(&args), None),
+            } => (instance, target, source, encode_args(&args), None),
             Recorded::Resume {
+                instance,
+                fetch,
+                continuation,
                 target,
                 source,
                 args,
                 outcome,
-            } => (target, source, encode_args(&args), Some(outcome)),
+            } => (
+                instance,
+                target,
+                source,
+                encode_args(&args),
+                Some((fetch, continuation, outcome)),
+            ),
         };
         let clock = store.clock_ms();
+        let epoch = store.epoch_at_zero();
         let key = target.map(|target| (target, source.clone(), args.clone()));
         owner.lock().unwrap().unqueued.insert(token, key);
         // An abandoned closure (the host drops it unrun) leaves no entry.
         let guard = Unqueued(owner.clone(), token);
+        let record = Arc::new(TurnRecord::default());
+        self.turn_records.insert(token, record.clone());
+        let turn_guard = TurnGuard(record);
         Dispatch::Run(Work::Later(Box::new(move |reply| {
             let _guard = guard;
             let job = match outcome {
                 None => Job::Answer {
+                    instance,
                     target,
                     source,
                     args,
                     snapshot,
                     clock,
+                    epoch,
+                    guard: turn_guard,
                     reply,
                 },
-                Some(outcome) => Job::Resume {
+                Some((fetch, continuation, outcome)) => Job::Resume {
+                    instance,
+                    fetch,
+                    continuation,
                     target,
                     source,
                     args,
                     outcome,
                     snapshot,
                     clock,
+                    epoch,
+                    guard: turn_guard,
                     reply,
                 },
             };
@@ -1049,6 +1117,7 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     }
 
     fn release(&mut self, store: &Store) -> Vec<(u64, Dispatch)> {
+        self.flush_abandoned(store);
         let ready: Vec<_> = self
             .deliveries
             .iter()
@@ -1059,8 +1128,12 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             .collect();
         let mut out: Vec<_> = ready
             .into_iter()
-            .map(|token| (token, self.dispatch(token, store)))
+            .map(|token| (token, DataSource::dispatch(self, token, store)))
             .collect();
+        if self.owner.is_some() {
+            self.sync_generation();
+            self.release_next(store, &mut out);
+        }
         let Some(inner) = self.inner.as_mut() else {
             return out;
         };
@@ -1082,10 +1155,31 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
     }
 
     fn discard(&mut self, token: u64) {
+        self.worker_work.remove(&token);
+        if let Some(kept) = self.deliveries_of.get(&token).copied() {
+            self.delivery_ended(kept);
+            self.kept.remove(&kept);
+            if let Some(record) = self.delivery_records.remove(&kept) {
+                self.abandoned.push(record);
+                self.sweep_abandoned();
+            }
+        }
+        if let Some(record) = self.turn_records.remove(&token) {
+            self.abandoned.push(record);
+            self.sweep_abandoned();
+        }
         if self.deliveries.remove(&token).is_some() {
             self.delivery_waiters.remove(&token);
             return;
         }
+        self.turn_ended(token);
+        self.held
+            .retain(|w| !matches!(w, Waiting::Turn(t) if *t == token));
+        // The exact stage, so a later call with the same key cannot take it.
+        for stages in self.stages.values_mut() {
+            stages.retain(|s| !matches!(s, Stage::Turn(t) if *t == token));
+        }
+        self.stages.retain(|_, stages| !stages.is_empty());
         if let Some(child) = self.hosted.remove(&token) {
             if let Some(inner) = self.inner.as_mut() {
                 inner.discard(child);
@@ -1093,20 +1187,13 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             return;
         }
         match self.recorded.remove(&token) {
-            Some(recorded) => {
-                let k = recorded_key(&recorded);
-                if let Some(stages) = self.stages.get_mut(&k) {
-                    stages.pop_back();
-                    if stages.is_empty() {
-                        self.stages.remove(&k);
-                    }
-                }
-            }
+            Some(_) => {}
             None => {
+                // On an owner, a token not recorded here is ended or
+                // unknown: it is never the child's to hear.
                 if let Some(owner) = &self.owner {
                     owner.lock().unwrap().unqueued.remove(&token);
-                }
-                if let Some(inner) = self.inner.as_mut() {
+                } else if let Some(inner) = self.inner.as_mut() {
                     inner.discard(token);
                 }
             }
@@ -1150,10 +1237,14 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
         &mut self,
         store: &Store,
         in_flight: InFlight<'_>,
+        fetch: Option<u64>,
     ) -> Option<(u64, Request)> {
         match self.owner {
             Some(_) => None,
-            None => self.inner.as_mut()?.timer_before_reply(store, in_flight),
+            None => self
+                .inner
+                .as_mut()?
+                .timer_before_reply(store, in_flight, fetch),
         }
     }
 
@@ -1172,7 +1263,13 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
         let kept = let_go
             .iter()
             .map(|f| {
-                let child = self.sent.remove(&key(Some(f.target), f.source, f.args))?;
+                let child = f.fetch?;
+                if !self
+                    .sent
+                    .remove(&(key(Some(f.target), f.source, f.args), child))
+                {
+                    return None;
+                }
                 let token = self.token().ok()?;
                 self.kept.insert(token, Some(child));
                 Some(token)
@@ -1180,7 +1277,12 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             .collect();
         let calls = let_go
             .iter()
-            .map(|f| (f.target, f.source.to_owned(), encode_args(f.args)))
+            .map(|f| {
+                (
+                    (f.target, f.source.to_owned(), encode_args(f.args)),
+                    f.fetch,
+                )
+            })
             .collect();
         let unsent = owner.lock().unwrap().turn(Job::Keep {
             calls,
@@ -1205,6 +1307,15 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
             .remove(&token)
             .ok_or_else(|| unavailable("unknown kept worker reply"))?;
         let Some(child) = child else {
+            // The delivery's envelope is back, whatever it holds: the Store
+            // is free before it is applied, so a failing apply cannot hold it.
+            self.delivery_ended(token);
+            if let Some(record) = self.delivery_records.remove(&token) {
+                if !envelope::is_turn(&outcome) {
+                    self.abandoned.push(record);
+                    self.flush_abandoned(store);
+                }
+            }
             envelope::apply(outcome, store, &mut self.logs)?;
             return Ok(None);
         };
@@ -1219,14 +1330,33 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
                 wake();
             }
         });
-        let unsent = owner.lock().unwrap().turn(Job::KeptReply {
-            token: child,
-            outcome,
-            snapshot: envelope::snapshot(store, &self.grants),
-            reply,
-        });
-        drop(unsent);
-        Ok(Some(Request::continuation(continuation)))
+        drop(owner);
+        // It reads and writes the Store too: it takes its turn (`order.rs`).
+        self.deliver_in_turn((token, continuation, child), outcome, reply, store);
+        Ok(Some(Request::continuation::<crate::host_work::WorkerTurn>(
+            continuation,
+        )))
+    }
+
+    fn module_landed(
+        &mut self,
+        store: &mut Store,
+        token: u64,
+        outcome: Outcome,
+    ) -> Result<(), DataError> {
+        if self.owner.is_some() {
+            return Err(unavailable("a worker reply needs module_delivery"));
+        }
+        self.here()?.module_landed(store, token, outcome)
+    }
+
+    /// A worker's module makes none: its listener's fetch is refused (LLP
+    /// 1175 D6).
+    fn take_reports(&mut self) -> Vec<exact_runner::Report> {
+        match (&self.owner, &mut self.inner) {
+            (None, Some(source)) => DataSource::take_reports(source),
+            _ => Vec::new(),
+        }
     }
 
     fn background_state(&self) -> Option<exact_runner::BackgroundState> {
@@ -1236,21 +1366,23 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
         }
     }
 
-    /// A replacement keeps its placement (LLP 1027.002 §6). A moved source
-    /// has no `Self` left here to pair; a built one is replaced through its
-    /// template.
+    /// A replacement keeps its placement (LLP 1027.002 §6) and is named as
+    /// this was. A moved source has no `Self` left here to pair; a built one
+    /// is replaced through its template.
     fn replacement(&self, plan: &[u8], receipt: &str, module: Vec<u8>) -> Result<Self, DataError> {
         match (&self.inner, &self.spawn) {
             (Some(inner), Spawn::Build(build)) => Ok(Self::with_spawn(
                 inner.replacement(plan, receipt, module)?,
                 self.placement,
                 Spawn::Build(*build),
-            )),
+            )
+            .named(&self.app_id, self.base.as_deref())),
             (Some(inner), Spawn::Move(moved)) => Ok(Self::with_spawn(
                 inner.replacement(plan, receipt, module)?,
                 self.placement,
                 Spawn::Move(*moved),
-            )),
+            )
+            .named(&self.app_id, self.base.as_deref())),
             (None, _) => Err(unavailable(
                 "a placed source is binary-bound once on its owner; rebuild it",
             )),
@@ -1260,8 +1392,9 @@ impl<D: DataSource + 'static> DataSource for Placed<D> {
 
 impl<D> Drop for Placed<D> {
     fn drop(&mut self) {
-        // Closing the channel ends the owner after its current turn; the
-        // runner's thread never waits on it (LLP 1027.002 D5).
+        // A built source's waiter observes retirement without needing its
+        // owner to return first. No queued turn starts after retirement.
+        self.retired.store(true, Ordering::Release);
         self.owner.take();
     }
 }

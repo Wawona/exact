@@ -1,6 +1,136 @@
 //! Authored tests: a `test` block and its steps (LLP 1017 P7).
 use crate::{Expr, Span, TapForm};
 
+/// One entry in a drag leg's `during` clause: a plain read or clock op, or a
+/// single-reply expectation checked against its waypoint's recorded reply after
+/// the gesture lifts (LLP 1080.000 §11 AR6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DuringOp {
+    /// A quoted read or clock op (`tree`, `layout`, `state`, `logs`, `screenshot`, `clock`).
+    Read(String),
+    /// A single-reply expectation (`ExpectState`, `ExpectTree`, or `ExpectText`).
+    Expect(Box<Step>),
+}
+
+impl DuringOp {
+    /// The span of a checkpoint expectation, or `None` for a plain read or clock op.
+    pub fn expect_span(&self) -> Option<Span> {
+        match self {
+            Self::Read(_) => None,
+            Self::Expect(step) => Some(step.span()),
+        }
+    }
+}
+
+/// A drag's `then dx dy [over ms] [hold ms] [during "op" …]`: a further leg
+/// of the same contact, from where the one before ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DragLeg {
+    /// Points across.
+    pub dx: f64,
+    /// Points down.
+    pub dy: f64,
+    /// Milliseconds the move takes.
+    pub over: Option<f64>,
+    /// Milliseconds held after the move.
+    pub hold: Option<f64>,
+    /// Quoted reads, `clock`, or checkpoint expectations, after the move and before the hold.
+    pub during: Vec<DuringOp>,
+}
+
+/// The comparison in an authored `expect state` step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateComparison {
+    /// Structural equality.
+    Equal,
+    /// Structural inequality.
+    NotEqual,
+    /// A numeric lower bound, inclusive.
+    AtLeast,
+    /// A numeric upper bound, inclusive.
+    AtMost,
+    /// Membership in a list of alternatives.
+    In,
+}
+
+/// What an `expect fetch` step checks on requests matched by a declared fixture (#3518).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchCheck {
+    /// `times <op> <uint>` (or space-separated unsigned integers for `in`).
+    Times {
+        /// Comparison operator.
+        comparison: StateComparison,
+        /// Expected count(s).
+        values: Vec<u32>,
+    },
+    /// `method <op> <string>`: the last request's method, uppercased (`==`, `!=`, or `in`).
+    Method {
+        /// Comparison operator (`Equal`, `NotEqual`, or `In`).
+        comparison: StateComparison,
+        /// Expected uppercased method(s).
+        values: Vec<String>,
+    },
+    /// `body[.<path>] <op> <json>`: at the whole body (empty `path`), a string operand compares the raw text.
+    Body {
+        /// Dot-separated JSON field/index path; empty for the whole body.
+        path: String,
+        /// Comparison operator.
+        comparison: StateComparison,
+        /// Expected JSON literal (or JSON array of literals for `in`).
+        json: String,
+    },
+    /// `has header "<name>"` or `missing header "<name>"`.
+    HeaderPresence {
+        /// Lowercased HTTP header name.
+        name: String,
+        /// `true` for `has`, `false` for `missing`.
+        present: bool,
+    },
+    /// `header "<name>" <op> <string>` (`authorization`, `proxy-authorization`, `cookie` refused).
+    HeaderValue {
+        /// Lowercased HTTP header name.
+        name: String,
+        /// Comparison operator (`Equal`, `NotEqual`, or `In`).
+        comparison: StateComparison,
+        /// Expected string value(s).
+        values: Vec<String>,
+    },
+}
+
+/// The right operand of an authored state assertion.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StateOperand {
+    /// A value literal, or the alternatives for `in`.
+    Literal(Expr),
+    /// A declaration followed by fields and list indexes, joined by `.`.
+    State(String),
+}
+
+/// The right side of a comparison in viewport points.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutOperand {
+    /// A viewport coordinate or length.
+    Points(f64),
+    /// A measurement on another node, optionally moved by a signed offset in points.
+    BoxMeasure {
+        /// The other node's testId.
+        target: String,
+        /// The coordinate or size to measure.
+        dimension: String,
+        /// Signed offset in viewport points (`+ <points>` or `- <points>`).
+        offset: Option<f64>,
+    },
+}
+
+/// The answer in an authored held-ticket step (`tap "@target" choice` or `type "@target" "text"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketAnswer {
+    /// A discrete choice (`tap "@browser" dismissed`, `tap "@share" cancel`).
+    Choice(String),
+    /// Typed text (`type "@date" "2026-10-10"`).
+    Text(String),
+}
+
 /// `test "name"` with steps: the agent API's own operations (LLP 1012) and
 /// `expect` lines that read their replies — compiled to a script the agent
 /// driver runs against the real hosts; never a second evaluator (LLP 1017 P7).
@@ -34,6 +164,13 @@ steps! {
 /// One step of a `test`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Bring a mounted node into view without pressing it.
+    Scroll {
+        /// The target's testId.
+        target: String,
+        /// Where.
+        span: Span,
+    },
     /// `tap "testId"`, or one of the driver's other forms of it
     /// (`modifiers "Shift"` for a press with keys held).
     Tap {
@@ -41,19 +178,23 @@ pub enum Step {
         target: String,
         /// Which input: a press, unless the step names another.
         form: TapForm,
+        /// An explicit point in CSS pixels from the target's top-left corner.
+        at: Option<(f64, f64)>,
         /// `modifiers "Shift+Meta"`: the keys held through a press (empty
         /// for none; gallery F20).
         modifiers: String,
         /// Where.
         span: Span,
     },
-    /// `tap "testId" drag dx dy [from x y] [mouse] [press ms] [over ms]
-    /// [hold ms] [during "op" …]`: one whole drag from the node's middle, or
-    /// from `from` in its box, a finger's or the left button's; the driver's
-    /// `tap … drag` (kanban F18, files diary F10). `tap "A" drag to "B" [at x y] …`
-    /// ends at B's middle, or at `at` from its top left (LLP 1094 D12).
-    /// `during` is last: quoted reads or `clock` while the finger is down,
-    /// after the move and before the hold (drums R8).
+    /// `tap "testId" drag dx dy [from x y] [mouse] [modifiers "Shift"] [press ms]
+    /// [over ms] [hold ms] [into keyboard] [during "op" …] [then dx dy [over ms]
+    /// [hold ms] [during "op" …]]…`: one whole drag from the node's middle, or
+    /// from `from` in its box, a finger's or the left button's, read as the
+    /// driver's `tap … drag` reads it (`scripts/agent-drag.mjs` `parseDrag`;
+    /// kanban F18, files diary F10). `tap "A" drag to "B" [at x y] …` ends at
+    /// B's middle, or at `at` from its top left (LLP 1094 D12), and takes no
+    /// `then`. A leg's `during` is quoted reads or `clock` while the finger is
+    /// down, after its move and before its hold (drums R8).
     Drag {
         /// The node, by `testId`.
         target: String,
@@ -67,6 +208,8 @@ pub enum Step {
         from: Option<(f64, f64)>,
         /// The left button rather than a finger, where a carrier has both.
         mouse: bool,
+        /// Extend the end below the viewport, above the screen's bottom safe area.
+        into: Option<String>,
         /// Milliseconds held before the move.
         press: Option<f64>,
         /// Milliseconds the move takes.
@@ -75,7 +218,12 @@ pub enum Step {
         hold: Option<f64>,
         /// Quoted ops run while the finger is down, after the move, before
         /// the hold. Empty when the step names none.
-        during: Vec<String>,
+        during: Vec<DuringOp>,
+        /// `modifiers "Shift+Meta"`: the keys held from the press to the lift
+        /// (empty for none).
+        modifiers: String,
+        /// The legs after the first, each from where the one before ended.
+        path: Vec<DragLeg>,
         /// Where.
         span: Span,
     },
@@ -119,12 +267,30 @@ pub enum Step {
         /// Where.
         span: Span,
     },
-    /// A media preference, before observations or between steps.
+    /// A media preference or a module's permission, before observations or
+    /// between steps.
     Prefer {
-        /// CSS media feature name.
+        /// A CSS media feature, or `permission.` and the module's name.
         name: String,
         /// The driver's value.
         value: String,
+        /// Where.
+        span: Span,
+    },
+    /// A package substitute, keyed as in a drive. An absent value clears it.
+    PreferExtension {
+        /// The qualified source or agent word.
+        key: String,
+        /// The JSON the package receives.
+        value: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// `prefer platform <name>`: launch-only override of `exactPage().platform`
+    /// and `formatShortcut()`'s keyboard notation.
+    PreferPlatform {
+        /// One of the runner's ten `Platform::name()` values.
+        platform: String,
         /// Where.
         span: Span,
     },
@@ -147,9 +313,98 @@ pub enum Step {
         /// Where.
         span: Span,
     },
-    /// `pass fetch "…"`: the prefix stops failing (LLP 1103).
+    /// `fail source <name> ["<message>"] [times N]`: every later query or
+    /// mutation against the named source fails at the runner / web-js source
+    /// boundary with `code: "error"`, or the next `times` of them.
+    FailSource {
+        /// The source name as the app's resources and sends name it.
+        source: String,
+        /// Optional error message (`None` uses the driver default).
+        message: Option<String>,
+        /// How many matching calls fail; `None`, every one until `pass source`.
+        times: Option<u32>,
+        /// Where.
+        span: Span,
+    },
+    /// An immediate HTTP fixture, installed before boot when leading a test.
+    AnswerFetch {
+        /// What a matching fetch's URL starts with.
+        prefix: String,
+        /// An explicit HTTP method restricts the fixture to that method.
+        method: Option<String>,
+        /// Response status, headers and text body, encoded as JSON.
+        response: String,
+        /// Where.
+        span: Span,
+    },
+    /// A scripted HTTP stream fixture (`answer stream`, LLP 1103), installed before boot when leading a test.
+    AnswerStream {
+        /// What a matching stream request's URL starts with.
+        prefix: String,
+        /// An explicit HTTP method restricts the fixture to that method.
+        method: Option<String>,
+        /// Stream schedule or buffered non-streaming reply, encoded as JSON.
+        stream: String,
+        /// Where.
+        span: Span,
+    },
+    /// `answer source <name> with <json>`: what the named source answers
+    /// from here on, under `contract verify`'s runner. Leading a test (or the
+    /// file), before boot; later, a step that asks again every resource
+    /// reading the source.
+    AnswerSource {
+        /// The source, as the app's resources and sends name it.
+        source: String,
+        /// The answer as JSON text; a record may leave fields out.
+        value: String,
+        /// Where.
+        span: Span,
+    },
+    /// `pass fetch "…"`: the prefix stops failing or answering (LLP 1103).
     PassFetch {
         /// The prefix a `fail fetch` armed.
+        prefix: String,
+        /// Where.
+        span: Span,
+    },
+    /// `hold fetch "<prefix>" [method <M>]` (LLP 1158.000): park admitted
+    /// matching fetches before transport until `release fetch` or deadline.
+    HoldFetch {
+        /// What a matching fetch's URL starts with.
+        prefix: String,
+        /// An explicit HTTP method restricts the hold to that method.
+        method: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// `release fetch "<prefix>" [method <M>]` (LLP 1158.000): disarm matching
+    /// hold rule(s) and dispatch matching parked fetches against the current
+    /// fault table.
+    ReleaseFetch {
+        /// The prefix to disarm and release.
+        prefix: String,
+        /// An explicit HTTP method restricts the release to that method.
+        method: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// `pass source <name>`: the source stops failing.
+    PassSource {
+        /// The source name a `fail source` armed.
+        source: String,
+        /// Where.
+        span: Span,
+    },
+    /// `pass stream "…"`: stream rules at the prefix stop answering (LLP 1103).
+    PassStream {
+        /// The prefix an `answer stream` armed.
+        prefix: String,
+        /// Where.
+        span: Span,
+    },
+    /// End open network streams whose URL starts with the prefix.
+    DropStream {
+        /// The URL prefix.
         prefix: String,
         /// Where.
         span: Span,
@@ -178,6 +433,35 @@ pub enum Step {
     Fresh {
         /// The seed file, as written.
         seed: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// A local OIDC fixture session in the test's initial store.
+    SignedIn {
+        /// The provider's secret.keep name.
+        key: String,
+        /// The fixture account as JSON.
+        account: String,
+        /// Where.
+        span: Span,
+    },
+    /// A plain `secret.keep` value seeded in the test's initial scratch store (LLP 1018.000 D1).
+    Secret {
+        /// The granted plain `secret.keep` name.
+        name: String,
+        /// The seeded secret value text.
+        value: String,
+        /// Where.
+        span: Span,
+    },
+    /// A persisted state in the test's initial store (LLP 1116 D5).
+    Stored {
+        /// The state name, including names used by earlier builds.
+        name: String,
+        /// The app declares this state with `persist window`.
+        window: bool,
+        /// The value as JSON text.
+        value: String,
         /// Where.
         span: Span,
     },
@@ -234,6 +518,41 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// Answer the pending user-presence prompt through the driver's `tap @presence`.
+    Presence {
+        /// `allow`, `cancel`, `fail`, `lockout` or `invalidated`.
+        answer: String,
+        /// Where.
+        span: Span,
+    },
+    /// `tap "@target" <choice>` or `type "@target" "<text>"`: answer a held device
+    /// or package ticket by its capability or target name.
+    Ticket {
+        /// The ticket's name without its leading `@` (for example `browser`, `share`, `date`).
+        target: String,
+        /// The choice or typed text answering the hold.
+        answer: TicketAnswer,
+        /// Where.
+        span: Span,
+    },
+    /// `tap listed <state> "<key>" [kind <kind>] [<choice>]`: tap a live entry
+    /// listed by a package's `substitute.list` (for example `globalShortcuts`,
+    /// `notifications`, `alarms`, `geofences`, `backgroundSync`, or `calls`) by
+    /// resolving its runtime `ref` from `state.<state>` (#2454).
+    TapListed {
+        /// The `state` list name declared by the package (e.g. `globalShortcuts`).
+        state: String,
+        /// The entry's key value (matching the package's `list.key` field).
+        key: String,
+        /// Optional `kind` discriminator when a state list holds multiple kinds (e.g. `sync`, `periodicsync`).
+        kind: Option<String>,
+        /// Optional tap choice or edge (e.g. `down`, `up`, `stop`, `snooze`, `answer`, or a notification action).
+        choice: Option<String>,
+        /// The package's declared `list.key` field name, resolved when compiled with the app.
+        key_field: Option<String>,
+        /// Where.
+        span: Span,
+    },
     /// `type "testId" copy`, `… cut`, `… paste "text"`: the clipboard's
     /// event at the node, a paste carrying `text` as the clipboard's.
     Clipboard {
@@ -254,6 +573,27 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `background <ms>` moves the app to the background and back through iOS.
+    Background {
+        /// Elapsed wall time with the app away.
+        ms: u32,
+        /// Where.
+        span: Span,
+    },
+    /// Turn an iOS simulator and wait for the scene.
+    Rotate {
+        /// The requested interface orientation, as reported by `layout`.
+        orientation: String,
+        /// Where.
+        span: Span,
+    },
+    /// Move the iOS simulator's hinge and wait for its angle.
+    Fold {
+        /// Hinge angle from closed (0) to fully open (180).
+        degrees: f64,
+        /// Where.
+        span: Span,
+    },
     /// `resize 800x600`: the window (a desktop's, the browser's), mid-test,
     /// as the driver's `resize` (reader: repagination on resize).
     Resize {
@@ -268,6 +608,30 @@ pub enum Step {
     Screenshot {
         /// The file.
         path: String,
+        /// Where.
+        span: Span,
+    },
+    /// Compare a painted pixel at an offset from a node's top-left corner.
+    ExpectSample {
+        /// The node's testId.
+        target: String,
+        /// Viewport points from the left.
+        x: f64,
+        /// Viewport points from the top.
+        y: f64,
+        /// The expected sRGB hex color.
+        color: String,
+        /// Maximum difference in each 8-bit channel.
+        tolerance: u8,
+        /// Where.
+        span: Span,
+    },
+    /// Compare a node's visible border box with a reference PNG.
+    ExpectScreenshot {
+        /// The node's testId.
+        target: String,
+        /// PNG relative to the authored test.
+        reference: String,
         /// Where.
         span: Span,
     },
@@ -294,6 +658,29 @@ pub enum Step {
         target: String,
         /// `disabled`, or `enabled`.
         disabled: bool,
+        /// Where.
+        span: Span,
+    },
+    /// `expect focused "testId"`: the node holds the keyboard focus, as each host's tree
+    /// reports it (the web's `document.activeElement`, the platform's first responder).
+    ExpectFocused {
+        /// The node, by `testId`.
+        target: String,
+        /// Where.
+        span: Span,
+    },
+    /// A comparison between measurements of presented boxes in viewport points (LLP 1012).
+    ExpectLayout {
+        /// The node, by `testId`.
+        target: String,
+        /// The measurement to read from the box.
+        dimension: String,
+        /// `Equal`, `AtLeast` or `AtMost`.
+        comparison: StateComparison,
+        /// The expected measurement.
+        value: LayoutOperand,
+        /// The allowed difference, in viewport points.
+        tolerance: Option<f64>,
         /// Where.
         span: Span,
     },
@@ -329,15 +716,73 @@ pub enum Step {
         /// Where.
         span: Span,
     },
-    /// `expect state name == literal`: a slot, derive, or resource from the
-    /// `state` reply, or a field of one (`name.field.field`, feed F10), or a
-    /// list index (`rows.0`, drums R7), compared to a number (negative
-    /// included), string, bool, or `none`.
+    /// `session settings`: the later steps go to the session that label
+    /// names, a Mac window's name (`main`, a link's `target`, `window-<n>`)
+    /// or a sample host's pane, as the driver's `session` does.
+    Session {
+        /// The session's label.
+        label: String,
+        /// Where.
+        span: Span,
+    },
+    /// `keyboard height <points|clear>` (LLP 1039 D11): set a synthetic resting
+    /// keyboard overlap in logical points (0 or more), or clear it back to the
+    /// host's own keyboard geometry.
+    KeyboardHeight {
+        /// Synthetic overlap in logical points, or `None` to clear.
+        points: Option<f64>,
+        /// Where.
+        span: Span,
+    },
+    /// `await keyboard overlap` / `await keyboard no overlap` (LLP 1039 D11):
+    /// wait on iOS simulator or Android API 31+ for the current generation's
+    /// accepted resting overlap to be > 0 or == 0.
+    AwaitKeyboard {
+        /// `true` for `overlap` (> 0), `false` for `no overlap` (== 0).
+        overlap: bool,
+        /// Where.
+        span: Span,
+    },
+    /// `expect state name <comparison> <operand>`: a slot, derive, or resource from the
+    /// `state` reply (or a leading `.` for a top-level record of the reply itself,
+    /// LLP 1017.000 P7), or a field of one (`name.field.field`, feed F10), or a
+    /// list index (`rows.0`, drums R7).
     ExpectState {
-        /// The declaration's name, then fields and list indexes, joined by `.`.
+        /// The declaration's name (or a leading `.` for a `state` reply record), then fields and list indexes, joined by `.`.
         name: String,
-        /// The literal.
-        value: Expr,
+        /// The comparison.
+        comparison: StateComparison,
+        /// A literal or another state path.
+        value: StateOperand,
+        /// Where.
+        span: Span,
+    },
+    /// `expect sent <source>[.<path>] <comparison> <operand>` or
+    /// `expect sent <source> times <comparison> <operand>`: the last arguments
+    /// sent to a mutation source, or how many times it was sent (#2458).
+    ExpectSent {
+        /// The source name (e.g. `save` or `photos.addToPhotoLibrary`).
+        source: String,
+        /// Dot-separated path into the last argument list (e.g. `""`, `"0"`, `"0.path"`).
+        path: String,
+        /// Whether this step compares the send count (`times`) instead of the last arguments.
+        times: bool,
+        /// The comparison.
+        comparison: StateComparison,
+        /// A literal or a state path.
+        value: StateOperand,
+        /// Where.
+        span: Span,
+    },
+    /// `expect fetch "<prefix>" [method METHOD] …`: inspect requests matched by
+    /// a declared `answer fetch` fixture (#3518).
+    ExpectFetch {
+        /// URL prefix matching a declared fixture.
+        prefix: String,
+        /// Optional uppercased HTTP method matching a declared fixture.
+        method: Option<String>,
+        /// What to assert on the fixture's recorded requests.
+        check: FetchCheck,
         /// Where.
         span: Span,
     },
@@ -382,6 +827,23 @@ pub enum Step {
         pan: Option<f64>,
         /// How it ended: `end`, `group`, `cut`, `stop` or `cancelled` (D4).
         by: Option<String>,
+        /// Where.
+        span: Span,
+    },
+    /// `expect drag "<testId>" none | has "<type>" [== "<value>"] [name
+    /// "<name>"] | missing "<type>"`: what the node's drag carries, as its
+    /// admitted props declare it on every host (LLP 1094.000 D10).
+    ExpectDrag {
+        /// The node, by `testId`.
+        target: String,
+        /// The type `has` or `missing` names; none for `none`.
+        kind: Option<String>,
+        /// `has` rather than `missing`.
+        present: bool,
+        /// The string `has … ==` compares.
+        value: Option<String>,
+        /// The file's own name `has … name` compares.
+        name: Option<String>,
         /// Where.
         span: Span,
     },

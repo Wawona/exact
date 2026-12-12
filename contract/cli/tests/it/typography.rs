@@ -3,23 +3,15 @@
 //! inside it (LLP 1093); what exact2 leaves out of fragmentation (the
 //! spanning element, pages, regions) is refused by what it would need.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Hyphens, Kernel, StyleMask};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Runner};
+use exact_runner::Runner;
 
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
-fn boot(src: &str) -> Runner<NoData> {
-    let plan = contract::bake(contract::compile(src).unwrap(), NoData).unwrap();
+fn boot(src: &str) -> Runner<Source> {
+    let plan = contract::bake(contract::compile(src).unwrap(), boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -112,7 +104,7 @@ fn multicol_rows_lower_with_their_keywords() {
     let node = |t: &str| k.node_by_key(k.find_by_test_id(t)[0]).unwrap();
     let flow = node("flow").style;
     assert_eq!(
-        (flow.rare.column_width, flow.column_count),
+        (flow.rare.column_width.clone(), flow.column_count),
         (Dimension::Points(120.0), 3)
     );
     assert_eq!(flow.column_fill, ColumnFill::Auto);
@@ -126,7 +118,7 @@ fn multicol_rows_lower_with_their_keywords() {
     assert_eq!(node("para").style.break_inside, BreakInside::Avoid);
     let rule = node("rule").style;
     assert_eq!(
-        (rule.column_count, rule.rare.column_width),
+        (rule.column_count, rule.rare.column_width.clone()),
         (0, Dimension::Points(200.0))
     );
     assert_eq!(
@@ -136,7 +128,7 @@ fn multicol_rows_lower_with_their_keywords() {
     assert!(rule.column_rule_color.is_some());
     let two = node("two").style;
     assert_eq!(
-        (two.column_count, two.rare.column_width),
+        (two.column_count, two.rare.column_width.clone()),
         (2, Dimension::Auto)
     );
     assert_eq!(two.column_rule_width, 5.0);
@@ -465,4 +457,30 @@ fn font_smoothing_is_inherited_and_refuses_what_no_host_draws() {
             "{error}"
         );
     }
+}
+
+/// `box-decoration-break` (CSS Fragmentation 3 §5.1, LLP 1093 §5): `slice | clone`,
+/// not inherited; invalid values are refused.
+#[test]
+fn box_decoration_break_is_not_inherited_and_refuses_other_values() {
+    let r = boot("component App\n  view\n    text\n      text testId=\"outer\" box-decoration-break=\"clone\" padding=\"0 6px\"\n        text \"inner\" testId=\"inner\"\n");
+    let k = r.kernel();
+    let outer = k.node_by_key(k.find_by_test_id("outer")[0]).unwrap();
+    let inner = k.node_by_key(k.find_by_test_id("inner")[0]).unwrap();
+    assert_eq!(
+        outer.style.rare.box_decoration_break,
+        exact_kernel::BoxDecorationBreak::Clone
+    );
+    assert_eq!(
+        inner.style.rare.box_decoration_break,
+        exact_kernel::BoxDecorationBreak::Slice
+    );
+    let error = contract::compile(
+        "component App\n  view\n    text \"Hello\" box-decoration-break=\"repeat\"\n",
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("slice") && error.message.contains("clone"),
+        "{error}"
+    );
 }

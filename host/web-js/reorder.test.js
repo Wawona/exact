@@ -15,12 +15,16 @@ test('idle Arrange reconciliation and reset tolerate a collection controller tha
 const clock = { now: 0, timers: [] };
 mock.module('./rt-link.js', () => ({ rt: { clock, journal: [], commit(action, what, finished) { const result = action(); finished?.(true); return result; }, every(ms, action) { clock.timers.push({ due: clock.now + ms, action }); } } })); // (reorder.js takes the runtime's objects there: rt-link.js)
 mock.module('./navigation.js', () => import('../web/navigation.js'));
+mock.module('./motion-glue.js', () => import('../web/motion-glue.js'));
+mock.module('./group-glue.js', () => import('../web/group-glue.js'));
 const { install } = await import('./reorder.js');
+const { arrangeDrags } = await import('./arrange.js');
 
-test('grouped hold starts at the packet release time after an idle page', () => {
+function board() {
   const binding = { handle: 1, list: 2, wrapper: 3, root: 4, rowEpoch: 5 };
   const geometry = { list: 2, revision: 1, scrollSequence: 1, scrollTop: 0, portWidth: 100, portHeight: 100, rowWidth: 100, totalExtent: 20 };
-  const list = { hasAttribute: () => false, $reorderdrop() {}, dataset: { reordergroup: 'cards' }, id: 'cards', isConnected: true };
+  const targets = [];
+  const list = { hasAttribute: () => false, $reorderdrop() {}, $reordertargetchange(on) { targets.push(on); }, dataset: { reordergroup: 'cards' }, id: 'cards', isConnected: true };
   const grip = { hasAttribute: () => false, parentElement: list, dataset: { reorderfor: 'cards' }, isConnected: true, closest: () => null, getClientRects: () => [1] };
   class Collection {}
   const c = new Collection();
@@ -30,19 +34,62 @@ test('grouped hold starts at the packet release time after an idle page', () => 
     previewItem: () => 's:a', setHidden() {}, holdDrop: () => ['a', null], placeOf: () => [null, null],
   });
   list.$list = c;
+  const Lists = new Map([[2, c]]), Views = new Map([[1, grip]]);
+  return { binding, geometry, targets, list, grip, c, lists: { internals: { Collection, Lists, Views, settled() {}, controller() {} } } };
+}
+
+test('grouped hold starts at release and clears the receiving list', async () => {
+  const { binding, geometry, targets, lists } = board();
   const timers = clock.timers.length, previous = clock.now;
   clock.now = 0;
   try {
-    const reorder = install({ internals: { Collection, Lists: new Map([[2, c]]), Views: new Map([[1, grip]]), settled() {}, controller() {} } }, {}, []);
+    const reorder = install(lists, {}, []);
     const token = reorder.beginGroup(binding, geometry, true).token;
     expect(reorder.dropGroup(token, geometry, NaN)).toBe(false);
     expect(clock.now).toBe(0);
     expect(reorder.dropGroup(token, geometry, 3000)).toBe(true);
     expect(reorder.session().deadline).toBe(4000);
     expect(clock.timers.at(-1).due).toBe(4000);
+    await Promise.resolve();
+    expect(targets).toEqual([true, false]);
   } finally {
     clock.timers.splice(timers);
     clock.now = previous;
+  }
+});
+
+test('a grouped key lift can finish after its source list leaves', () => {
+  const { binding, geometry, list, grip, c, lists } = board();
+  c.mounted = [];
+  c.index = { pos: new Map() };
+  const { Lists, Views } = lists.internals, After = [];
+  const previousDocument = globalThis.document, previousExact = globalThis.exact;
+  globalThis.document = { getElementById: () => null };
+  globalThis.exact = { lists };
+  try {
+    const { request, before } = arrangeDrags({ views: Views, lower: () => [], ops: ops => ({ ops }), hooks: {}, After });
+    const packet = { ...geometry, runtime: '1', handleKey: binding.handle, listKey: binding.list, wrapperKey: binding.wrapper,
+      rootKey: binding.root, rowEpoch: binding.rowEpoch, now: 0 };
+    const begin = () => request({ ...packet, op: 'reorder-begin', flags: 2 });
+    const lift = begin();
+    expect(lift).toMatchObject({ accepted: true, phase: 'active' });
+    const finish = () => request({ ...packet, op: 'reorder-finish', token: lift.token });
+    expect(finish()).toEqual({ accepted: false });
+
+    Lists.delete(binding.list);
+    list.isConnected = grip.isConnected = false;
+    before();
+    expect(finish()).toEqual({ accepted: true, batch: { ops: [] } });
+    for (const after of After) after();
+
+    list.isConnected = grip.isConnected = true;
+    Lists.set(binding.list, c);
+    expect(begin()).toMatchObject({ accepted: true, phase: 'active' });
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+    if (previousExact === undefined) delete globalThis.exact;
+    else globalThis.exact = previousExact;
   }
 });
 
@@ -53,8 +100,8 @@ test('a pending drop with unchanged order does not scan keys', () => {
   let scans = 0;
   order.indexOf = function (key) { scans++; return Array.prototype.indexOf.call(this, key); };
   c.index = { order, pos:new Map(order.map((key, i) => [key, i])) };
-  c.preview = {source:'s:9990', before:'s:9991', dropped:true, holding:true};
-  const ordinary = {}, drop = {source:'s:9990', before:'s:9991', anchor:{order}};
+  c.pendingDrops = new Map([[1, {source:'s:9990', before:'s:9991'}]]);
+  const ordinary = {}, drop = {drops:[['s:9990', 's:9991']], anchors:[{order}]};
   expect(c.committedAnchor(ordinary, drop)).toBe(ordinary);
   expect(scans).toBe(0);
 });

@@ -18,6 +18,11 @@ use crate::host::Host;
 use exact_runner::{DataSource, Event};
 use std::cell::RefCell;
 
+/// Whether the baked plan calls `setScheme`, for the shell's before-paint restore.
+pub fn chooses_scheme(plan: &[u8]) -> bool {
+    exact_plan::Plan::decode(plan).is_ok_and(|plan| exact_runner::uses::chooses_scheme(&plan))
+}
+
 /// The buffers and the host behind the exports.
 pub struct Bridge<D: DataSource> {
     host: Option<Host<D>>,
@@ -52,6 +57,7 @@ pub struct Bridge<D: DataSource> {
 }
 
 mod clock;
+mod geometry;
 mod midi;
 mod mode;
 mod presence;
@@ -59,6 +65,8 @@ mod requests;
 
 #[cfg(test)]
 mod refusal_tests;
+#[cfg(test)]
+mod store_tests;
 
 impl<D: DataSource> Bridge<D> {
     /// Empty; `boot` fills it.
@@ -95,7 +103,8 @@ impl<D: DataSource> Bridge<D> {
 
     /// The page's snapshot of the app's kept secrets (LLP 1018 D6): the
     /// input buffer's first `len` bytes (`page_snapshot`), taken by the next
-    /// `boot` (a `boot_plan` carries the running store instead).
+    /// `boot` or `boot_plan` (a `boot_plan` beside a running host carries its
+    /// store instead).
     pub fn store(&mut self, len: usize) {
         self.snapshot = page_snapshot(&self.input[..len.min(self.input.len())]);
     }
@@ -110,18 +119,33 @@ impl<D: DataSource> Bridge<D> {
             .map(|(digest, page)| (digest.to_string(), page.to_string()));
     }
 
-    /// The page's facts as bits, for the next boot: the display preferences
-    /// in bits 0–7 and 26–31, and the fold
-    /// (LLP 1078 D4, D6) above them — bit 8 `folded`, bits 9–16 the columns,
-    /// bits 17–24 the rows (0 reads as 1). The browser resolves the
-    /// `env(viewport-segment-*)` lengths itself; the runner answers the
-    /// three `exactViewport` fields. Bit 25 is reserved. Bits 26–27 carry
-    /// gamut, 28 HDR, and 29–31 display mode; unpack these above the low
-    /// byte for the runner.
+    /// Display preferences occupy bits 0–7, gamut 26–27, HDR 28 and display mode 29–31.
+    /// Bit 8 is folded, 9–16 are the segment columns and 17–24 the rows (zero means one).
+    /// The browser resolves segment lengths (LLP 1078 D6). Bit 25 is reserved.
+    /// Screen orientation, screen reader and `update` arrive separately.
     pub fn set_preferences(&mut self, bits: u32) {
-        self.preferences =
-            exact_runner::Preferences::from_bits((bits & 0xff) | ((bits >> 26) << 8));
+        self.preferences = exact_runner::Preferences {
+            orientation: self.preferences.orientation,
+            update: self.preferences.update,
+            screen_reader: self.preferences.screen_reader,
+            ..exact_runner::Preferences::from_bits((bits & 0xff) | ((bits >> 26) << 8))
+        };
         self.fold = fold_bits(bits);
+    }
+
+    /// Screen orientation for the next boot or resize.
+    pub fn set_orientation(&mut self, code: u32) {
+        self.preferences.orientation = exact_runner::ScreenOrientation::from_code(code);
+    }
+
+    /// The page's `update` media feature for the next boot or resize (0 = fast, 1 = slow, 2 = none).
+    pub fn set_update(&mut self, code: u32) {
+        self.preferences.update = exact_runner::Preferences::from_bits((code & 3) << 15).update;
+    }
+
+    /// The agent's substitute; a browser's own reading is always unknown (LLP 1039 D10).
+    pub fn set_screen_reader(&mut self, code: u32) {
+        self.preferences.screen_reader = exact_runner::ScreenReader::from_bits(code);
     }
 
     /// UTF-8 launch location carried after optional plan bytes.
@@ -202,9 +226,9 @@ impl<D: DataSource> Bridge<D> {
                 if i > 0 {
                     json.push(',');
                 }
-                exact_runner::agent::quote(key, &mut json);
+                exact_runner::json::quote(key, &mut json);
                 json.push(':');
-                exact_runner::agent::quote(value, &mut json);
+                exact_runner::json::quote(value, &mut json);
             }
             json.push_str(",\"grantSet\":");
             json.push_str(&exact_runner::grants::normalized_json(data.grants()));
@@ -217,10 +241,10 @@ impl<D: DataSource> Bridge<D> {
 
     /// Activate after first pixel; no-op for binary-bound sources.
     pub fn data_ready(&mut self) -> u32 {
-        let batch = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
-            Host::data_ready,
-        );
+        let batch = self
+            .host
+            .as_mut()
+            .map_or_else(|| exact_runner::json::error("not booted"), Host::data_ready);
         self.emit(batch)
     }
 
@@ -281,8 +305,18 @@ impl<D: DataSource> Bridge<D> {
             height,
             preferences: self.preferences,
             fold: self.fold,
+            ..exact_runner::Viewport::default()
         };
-        let (checkpoint, launch_facts) = (self.checkpoint.take(), self.launch());
+        let (checkpoint, mut launch_facts) = (self.checkpoint.take(), self.launch());
+        launch_facts.external_launch = checkpoint.is_none()
+            && launch
+                .rsplit('\n')
+                .next()
+                .is_some_and(|l| !l.is_empty() && l != "/");
+        let sequence = self
+            .host
+            .as_ref()
+            .map(|host| host.runner().reboot_sequence());
         let booted = exact_runner::time::launching_with(launch_facts, || match checkpoint {
             Some((digest, page)) => Host::boot_checkpoint_linked(
                 self.links,
@@ -290,6 +324,7 @@ impl<D: DataSource> Bridge<D> {
                 data,
                 &page,
                 &digest,
+                sequence.as_ref(),
                 snapshot,
                 self.compat,
                 viewport,
@@ -299,7 +334,7 @@ impl<D: DataSource> Bridge<D> {
                 self.links,
                 plan,
                 data,
-                None,
+                sequence.as_ref(),
                 snapshot,
                 self.compat,
                 viewport,
@@ -323,19 +358,29 @@ impl<D: DataSource> Bridge<D> {
     pub fn boot_plan(&mut self, len: usize, data: D, width: f64, height: f64, launch: &str) -> u32 {
         let plan = self.input[..len.min(self.input.len())].to_vec();
         let carried = self.host.as_ref().map(Host::carry);
+        // A page's first dev boot has no host to carry from: it reads the
+        // store the page handed in, as `boot` does.
+        let snapshot = std::mem::take(&mut self.snapshot);
         let viewport = exact_runner::Viewport {
             width,
             height,
             preferences: self.preferences,
             fold: self.fold,
+            ..exact_runner::Viewport::default()
         };
-        let booted = exact_runner::time::launching_with(self.launch(), || {
+        let mut launch_facts = self.launch();
+        launch_facts.external_launch = carried.is_none()
+            && launch
+                .rsplit('\n')
+                .next()
+                .is_some_and(|l| !l.is_empty() && l != "/");
+        let booted = exact_runner::time::launching_with(launch_facts, || {
             Host::boot_linked(
                 self.links,
                 &plan,
                 data,
                 carried.as_ref(),
-                Vec::new(),
+                snapshot,
                 self.compat,
                 viewport,
                 launch,
@@ -354,30 +399,27 @@ impl<D: DataSource> Bridge<D> {
     /// The locations `plan` renders at build (LLP 1048.000 D7), as a JSON
     /// array: the web build runs no render step when there are none.
     pub fn build_locations(&mut self, plan: &[u8]) -> u32 {
-        // The routes whose pages a source lists count too, by pattern.
+        // The routes whose pages a source lists count too, by pattern, and the not-found document where a
+        // pattern takes its location: the render entry refuses it beside the build's other refusals.
         let found = exact_plan::Plan::decode(plan)
             .map_err(|e| format!("{e:?}"))
-            .and_then(|plan| {
-                let mut found = crate::document::build_locations(&plan)?;
+            .map(|plan| {
+                let (mut found, refused) = crate::document::build_locations(&plan);
+                found.extend(refused.map(|(location, _)| (location, true)));
                 for row in plan.routes.iter().filter(|r| {
                     r.render == exact_plan::RenderPolicy::Build && !plan.str(r.pages).is_empty()
                 }) {
                     found.push((plan.str(row.pattern).to_string(), false));
                 }
-                Ok(found)
+                found
             });
         let out = match found {
             Ok(found) => {
-                let mut json = String::from("[");
-                for (i, (location, _)) in found.iter().enumerate() {
-                    if i > 0 {
-                        json.push(',');
-                    }
-                    json.push('"');
-                    json.push_str(&escape(location));
-                    json.push('"');
-                }
-                json + "]"
+                let quoted: Vec<_> = found
+                    .iter()
+                    .map(|(l, _)| format!("\"{}\"", escape(l)))
+                    .collect();
+                format!("[{}]", quoted.join(","))
             }
             Err(error) => format!("{{\"error\":\"{}\"}}", escape(&error)),
         };
@@ -450,7 +492,9 @@ impl<D: DataSource> Bridge<D> {
             .unwrap_or(u32::MAX)
     }
 
-    /// Logical text for all rows (empty keys), or two UTF-16 endpoints.
+    /// Logical text for the whole list, or between two UTF-16 endpoints, each
+    /// a keyed row or the fixed lead (`fixed` 0) or trail (1); any other
+    /// `fixed` names a row. As the Apple host's `list_text`.
     #[allow(clippy::too_many_arguments)]
     pub fn list_text(
         &mut self,
@@ -461,6 +505,8 @@ impl<D: DataSource> Bridge<D> {
         first_offset: usize,
         last_paragraph: usize,
         last_offset: usize,
+        first_fixed: u32,
+        last_fixed: u32,
     ) -> u32 {
         let bytes = &self.input[..len.min(self.input.len())];
         if first_len > bytes.len() {
@@ -468,13 +514,15 @@ impl<D: DataSource> Bridge<D> {
         }
         let first = String::from_utf8_lossy(&bytes[..first_len]);
         let last = String::from_utf8_lossy(&bytes[first_len..]);
-        let range = (first_len != 0).then_some((
+        let range = (first_len != 0 || first_fixed <= 1).then_some((
             exact_runner::ListTextPosition {
+                fixed: (first_fixed <= 1).then_some(first_fixed == 1),
                 key: &first,
                 paragraph: first_paragraph,
                 offset: first_offset,
             },
             exact_runner::ListTextPosition {
+                fixed: (last_fixed <= 1).then_some(last_fixed == 1),
                 key: &last,
                 paragraph: last_paragraph,
                 offset: last_offset,
@@ -497,9 +545,9 @@ impl<D: DataSource> Bridge<D> {
     /// 7 = submit, 8 = load, 9 = message (the payload — a change's text, a
     /// key's chord with its code, repeat and isComposing (`KeyboardEvent::parse`), or a
     /// guest message — is the input buffer's first `len` bytes, UTF-8).
-    /// Kind 43 is `keyup`; 44 is `keycapture`, with the keydown payload (#140).
+    /// Kind 43 is `keyup`; 44 is `keycapture`, with the keydown payload.
     /// Kind 45 is `intersect`, `0|1,ratio` (LLP 1005).
-    /// Kinds 46/47 are `focusin`/`focusout`, with target and relatedTarget (#283).
+    /// Kinds 46/47 are `focusin`/`focusout`, with target and relatedTarget.
     /// Kind 14 is navigate: one UTF-8 location at the navigation root (LLP 1038 D8).
     /// Kind 20 is pan (`dx,dy`); 28 panrelease (`vx,vy`, px/s; LLP 1057 §10.6).
     /// Kind 23 is a text field's `input`; 24 and 25 a checkbox's `change`
@@ -507,6 +555,7 @@ impl<D: DataSource> Bridge<D> {
     /// 42 a text field's `input`, `change` and `select` with its selection
     /// (x2apps codeedit #2); 48 is replacement input with that selection payload.
     pub fn dispatch(&mut self, view: u32, kind: u32, len: usize, now_ms: f64) -> u32 {
+        let (kind, act) = Event::unmark_kind(kind);
         let payload =
             String::from_utf8_lossy(&self.input[..len.min(self.input.len())]).into_owned();
         let event = match kind {
@@ -534,15 +583,27 @@ impl<D: DataSource> Bridge<D> {
             // select with its selection, replacement input (48), a key's down (6), up (43) and capture (44)
             // with its code and repeat, and focusin (46) and focusout (47) with
             // their targets, toggle (50), scrollend (51), a file drag's enter
-            // and leave (55, 56), a paste with files (57), an iframe's record (58), an atom's press (59) (`Event::of_host_kind`).
-            6 | 10 | 13 | 19 | 20 | 21 | 28..=48 | 50..=59 => {
+            // and leave (55, 56), a paste with files (57), an iframe's record (58), an atom's press (59),
+            // a left swipe (61), a scroll drag's start (62) and release (63), a drag source's start (69) and end
+            // (70), `dragover` (71) and `keyboardgeometrychange` (73) (`Event::of_host_kind`).
+            6 | 10 | 13 | 19 | 20 | 21 | 28..=48 | 50..=59 | 61..=63 | 65 | 69..=71 | 73 => {
                 match Event::of_host_kind(kind, &payload) {
                     Ok(event) => event,
                     Err(error) => return self.refuse(error),
                 }
             }
-            // @ref LLP 1038 D8 — the next ABI kind after scroll.
+            // @ref LLP 1038 D8 — the next ABI kind after scroll; 72 is external entry.
             14 => Event::Navigate(payload),
+            72 => {
+                let target = match self.host.as_mut() {
+                    Some(h) => match h.runner_mut().resolve_external(&payload) {
+                        Ok(target) => target,
+                        Err(reason) => return self.refuse(&reason),
+                    },
+                    None => return self.refuse("not booted"),
+                };
+                Event::Navigate(target)
+            }
             15 => {
                 let Some(event) = Event::height_release_payload(&payload) else {
                     return self.refuse("invalid height release");
@@ -591,10 +652,13 @@ impl<D: DataSource> Bridge<D> {
                     Event::Input(on)
                 }
             }
+            1 => Event::Change(payload.into()),
+            Event::ACT_END_KIND if act && len == 0 => Event::ActEnd,
+            _ if act => return self.refuse(&format!("unknown event kind {kind}")),
             _ => Event::Change(payload.into()),
         };
         let out = match self.host.as_mut() {
-            Some(h) => h.dispatch_at(view, event, now_ms),
+            Some(h) => h.dispatch_at(view, event.acted(act), now_ms),
             None => "{\"ops\":[],\"timers\":false,\"error\":\"not booted\"}".to_string(),
         };
         self.emit(out)
@@ -609,7 +673,7 @@ impl<D: DataSource> Bridge<D> {
             .split_once('\0')
             .map_or((text, None), |(name, json)| (name, Some(json)));
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("surface record: not booted"),
+            || exact_runner::json::error("surface record: not booted"),
             |host| host.surface_record(name, json),
         );
         self.emit(out)
@@ -655,9 +719,10 @@ impl<D: DataSource> Bridge<D> {
             height,
             preferences: self.preferences,
             fold: self.fold,
+            ..exact_runner::Viewport::default()
         };
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.resize(viewport, now_ms),
         );
         self.emit(out)
@@ -666,7 +731,7 @@ impl<D: DataSource> Bridge<D> {
     /// Re-answer `exactTime` resources (LLP 1027.000.000).
     pub fn set_time(&mut self, epoch_at_zero: f64, utc_offset: f64) -> u32 {
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.set_time(epoch_at_zero, utc_offset),
         );
         self.emit(out)
@@ -678,7 +743,7 @@ impl<D: DataSource> Bridge<D> {
     pub fn set_page(&mut self, bits: u32) -> u32 {
         let page = exact_runner::Page::from_bits(bits);
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.set_page(page),
         );
         self.emit(out)
@@ -688,7 +753,7 @@ impl<D: DataSource> Bridge<D> {
     /// element's computed `font-size`.
     pub fn set_root_font_size(&mut self, px: f64) -> u32 {
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.set_root_font_size(px),
         );
         self.emit(out)
@@ -698,7 +763,7 @@ impl<D: DataSource> Bridge<D> {
     /// `devicePixelRatio`.
     pub fn set_display_scale(&mut self, scale: f64) -> u32 {
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.set_display_scale(scale),
         );
         self.emit(out)
@@ -711,31 +776,10 @@ impl<D: DataSource> Bridge<D> {
         };
         let topic = topic.to_owned();
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.changed(&topic),
         );
         self.emit(out)
-    }
-
-    /// The date the next boot's first settle reads; the running host is
-    /// not told. A date that does not validate leaves the last one.
-    pub fn set_launch_time(&mut self, epoch_at_zero: f64, utc_offset: f64) {
-        let time = exact_runner::time::WallTime {
-            epoch_at_zero,
-            utc_offset,
-        };
-        if time.validate().is_ok() {
-            self.launch_facts.time = Some(time);
-        }
-    }
-
-    /// Where the viewer is, for the next boot's first settle
-    /// (`locale NUL timeZone NUL seed`); the running host is not told.
-    pub fn set_launch_place(&mut self, len: usize) {
-        let text = std::str::from_utf8(&self.input[..len.min(self.input.len())]).unwrap_or("");
-        if let Some(place) = exact_runner::time::Place::launched(text) {
-            self.launch_facts.place = Some(place);
-        }
     }
 
     /// The locale and time zone, as `locale NUL timeZone` in the input buffer.
@@ -749,7 +793,7 @@ impl<D: DataSource> Bridge<D> {
         let seed = fields.next().and_then(|s| exact_num::parse_f64(s).ok());
         let (locale, zone) = (locale.to_owned(), zone.to_owned());
         let out = self.host.as_mut().map_or_else(
-            || exact_runner::agent::error("not booted"),
+            || exact_runner::json::error("not booted"),
             |h| h.set_place(&locale, &zone, seed, fields.next()),
         );
         self.emit(out)
@@ -790,16 +834,16 @@ impl<D: DataSource> Bridge<D> {
         if self.input.get(..4) == Some(&3u32.to_le_bytes()) {
             let out = match (self.host.as_mut(), self.input.get(..len)) {
                 (Some(host), Some(bytes)) => host.reorder_motion(bytes),
-                (None, _) => exact_runner::agent::error("not booted"),
-                _ => exact_runner::agent::error("malformed reorder input"),
+                (None, _) => exact_runner::json::error("not booted"),
+                _ => exact_runner::json::error("malformed reorder input"),
             };
             return self.emit(out);
         }
         if len == 120 {
             let out = match (self.host.as_mut(), self.input.get(..len)) {
                 (Some(host), Some(bytes)) => host.transform_motion(bytes),
-                (None, _) => exact_runner::agent::error("not booted"),
-                _ => exact_runner::agent::error("malformed transform input"),
+                (None, _) => exact_runner::json::error("not booted"),
+                _ => exact_runner::json::error("malformed transform input"),
             };
             return self.emit(out);
         }
@@ -828,7 +872,7 @@ impl<D: DataSource> Bridge<D> {
                 decoded.map_err(|_| "malformed motion input".to_string())?;
             if op == 11 {
                 // The thresholds exact2 defines itself (LLP 1057.001 §3).
-                let [knee, resistance, edge, slop] = exact_motion::gesture::CONSTANTS;
+                let [knee, resistance, edge, slop, ..] = exact_motion::gesture::CONSTANTS;
                 return Ok(format!(
                     "{{\"knee\":{knee},\"resistance\":{resistance},\"edge\":{edge},\"slop\":{slop}}}"
                 ));
@@ -895,12 +939,16 @@ impl<D: DataSource> Bridge<D> {
                     None => Ok("{\"accepted\":false}".into()),
                 };
             }
+            // A held spring's ready time (x), and the deadline's release (LLP 1003.001 D9).
             let batch = match op {
+                15 => Ok(Property::ALL.get(property as usize).and_then(|p| host.present_curve(view, *p, value.x, now))),
+                16 => Ok(Some(host.release_overdue(now))),
                 1 => host.update_hold(serial, value, now),
                 2 => host.end_hold(serial, HoldEnd::Release { velocity: value }, now),
                 3 => host.end_hold(serial, HoldEnd::Cancel, now),
                 4 => return Ok(format!("{{\"accepted\":{}}}", host.has_hold(serial))),
-                5 => Ok(host.dispatch_held(serial, now)),
+                // x: the presented offset, whose sign says which swipe.
+                5 => Ok(host.dispatch_held(serial, value.x, now)),
                 // Release at the engine's measured velocity (LLP 1057.001 §3).
                 10 => host.end_hold_measured(serial, now),
                 // The constrained value a display shows for the hold.
@@ -913,7 +961,7 @@ impl<D: DataSource> Bridge<D> {
                 None => "{\"accepted\":false}".into(),
             })
         })()
-        .unwrap_or_else(|error| exact_runner::agent::error(&error));
+        .unwrap_or_else(|error| exact_runner::json::error(&error));
         self.emit(out)
     }
 
@@ -934,8 +982,12 @@ impl<D: DataSource> Bridge<D> {
         // `tap @t` / `type @t` answer a held device request (LLP 1069.007
         // D4) before any view is looked up.
         let out = match self.host.as_mut() {
-            Some(h) => h.answer_hold(&request).unwrap_or_else(|| h.agent(&request)),
-            None => exact_runner::agent::error("not booted"),
+            Some(h) => match exact_runner::agent::drop_stream(h.runner_mut(), &request) {
+                Some(Ok(drop)) => h.advanced(drop),
+                Some(Err(e)) => exact_runner::json::error(&e),
+                None => h.answer_hold(&request).unwrap_or_else(|| h.agent(&request)),
+            },
+            None => exact_runner::json::error("not booted"),
         };
         self.emit(out)
     }
@@ -948,7 +1000,7 @@ impl<D: DataSource> Bridge<D> {
             String::from_utf8_lossy(&self.input[..len.min(self.input.len())]).into_owned();
         let out = match self.host.as_mut() {
             Some(h) => exact_runner::commands::request(h.runner_mut(), &request),
-            None => exact_runner::agent::error("not booted"),
+            None => exact_runner::json::error("not booted"),
         };
         self.emit(out)
     }
@@ -959,7 +1011,7 @@ impl<D: DataSource> Bridge<D> {
             String::from_utf8_lossy(&self.input[..len.min(self.input.len())]).into_owned();
         let out = match self.host.as_mut() {
             Some(h) => h.auth(&request),
-            None => exact_runner::agent::error("not booted"),
+            None => exact_runner::json::error("not booted"),
         };
         self.emit(out)
     }
@@ -1070,6 +1122,12 @@ macro_rules! host {
             EXACT_BRIDGE.with(|b| b.borrow_mut().checkpoint(len as usize))
         }
 
+        /// Whether the shell can restore a stored scheme before paint.
+        #[no_mangle]
+        pub extern "C" fn exact_chooses_scheme() -> u32 {
+            u32::from($crate::abi::chooses_scheme($plan))
+        }
+
         /// The locations the baked plan renders at build (LLP 1048.000 D7),
         /// as a JSON array, for the web build.
         #[no_mangle]
@@ -1151,11 +1209,7 @@ macro_rules! host {
             EXACT_BRIDGE.with(|b| b.borrow_mut().fonts())
         }
 
-        /// Whether the booted plan needs the presence module (`presence::needed`): 1 or 0.
-        #[no_mangle]
-        pub extern "C" fn exact_presence() -> u32 {
-            EXACT_BRIDGE.with(|b| b.borrow().presence())
-        }
+        $crate::presence_exports!();
 
         /// Dispatch an event; returns the batch's length.
         #[no_mangle]
@@ -1197,8 +1251,8 @@ macro_rules! host {
         /// `hlen` bytes of `name: value` header lines then `blen` bytes of
         /// body (or the message). Returns the batch's length.
         #[no_mangle]
-        pub extern "C" fn exact_fulfill(ticket: f64, kind: u32, status: u32, hlen: u32, blen: u32, now_ms: f64) -> u32 {
-            EXACT_BRIDGE.with(|b| b.borrow_mut().fulfill(ticket, kind, status, hlen as usize, blen as usize, now_ms))
+        pub extern "C" fn exact_fulfill(ticket: f64, kind: u32, status: u32, hlen: u32, blen: u32, now_ms: f64, asked_at: f64, after_ms: u32, timeout_ms: u32) -> u32 {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().fulfill(ticket, kind, status, (hlen as usize, blen as usize), now_ms, (asked_at, after_ms, timeout_ms)))
         }
 
         /// Whether the runner still holds request `ticket`: the page asks
@@ -1209,14 +1263,30 @@ macro_rules! host {
             EXACT_BRIDGE.with(|b| b.borrow().request_active(ticket))
         }
 
-        /// The viewport or the page's facts (bit 0 reduced motion, bit 1
-        /// reduced transparency, bit 2 contrast more, bit 3 contrast less,
-        /// bit 4 a dark system; bit 8 folded, bits 9–16 and 17–24 the
-        /// viewport segment columns and rows, LLP 1078 D6) changed; returns
-        /// the batch length.
+        /// The screen orientation for the next boot or resize.
         #[no_mangle]
-        pub extern "C" fn exact_resize(width: f64, height: f64, now_ms: f64, preferences: u32) -> u32 {
-            EXACT_BRIDGE.with(|b| b.borrow_mut().resize(width, height, preferences, now_ms))
+        pub extern "C" fn exact_set_orientation(code: u32) {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().set_orientation(code))
+        }
+
+        /// The page's `update` media feature for the next boot or resize.
+        #[no_mangle]
+        pub extern "C" fn exact_set_update(code: u32) {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().set_update(code))
+        }
+
+        /// The agent's substitute for the screen reader's state, which a
+        /// browser never reports (`Bridge::set_screen_reader`; LLP 1039 D10).
+        #[no_mangle]
+        pub extern "C" fn exact_set_screen_reader(code: u32) {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().set_screen_reader(code));
+        }
+
+        /// Apply the size, the bits documented on `Bridge::set_preferences` and the geometry
+        /// in the first `geometry` input bytes (zero for none). Returns the batch length (LLP 1039 D9).
+        #[no_mangle]
+        pub extern "C" fn exact_resize(width: f64, height: f64, now_ms: f64, preferences: u32, geometry: u32) -> u32 {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().resize_with(width, height, preferences, now_ms, geometry as usize))
         }
 
         /// The date: Unix ms at clock zero and minutes east of UTC.
@@ -1246,6 +1316,17 @@ macro_rules! host {
             EXACT_BRIDGE.with(|b| b.borrow_mut().set_display_scale(scale))
         }
 
+        /// Whether this canvas name is read by a performance resource.
+        #[no_mangle]
+        pub extern "C" fn exact_canvas_performance_requested(len: u32) -> u32 {
+            EXACT_BRIDGE.with(|b| b.borrow().canvas_performance_requested(len as usize))
+        }
+        /// Publish or clear a canvas's performance record.
+        #[no_mangle]
+        pub extern "C" fn exact_canvas_performance_record(len: u32) -> u32 {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().canvas_performance_record(len as usize))
+        }
+
         /// The aborts a realm heard between batches.
         #[no_mangle]
         pub extern "C" fn exact_collect_aborts() -> u32 {
@@ -1259,6 +1340,7 @@ macro_rules! host {
         }
 
         $crate::mode_exports!();
+        $crate::geometry_exports!();
         $crate::midi_exports!();
 
         /// The locale and time zone: `locale NUL timeZone` in the input buffer.
@@ -1270,9 +1352,10 @@ macro_rules! host {
         /// The date and the place (`locale NUL timeZone NUL seed` in the
         /// input buffer, `place_len` 0 for none) the next boot reads first.
         #[no_mangle]
-        pub extern "C" fn exact_set_launch(epoch_at_zero: f64, utc_offset: f64, place_len: u32) {
+        pub extern "C" fn exact_set_launch(epoch_at_zero: f64, utc_offset: f64, place_len: u32, keyboard: u32) {
             EXACT_BRIDGE.with(|b| {
                 let mut b = b.borrow_mut();
+                b.set_launch_keyboard(keyboard);
                 b.set_launch_time(epoch_at_zero, utc_offset);
                 if place_len > 0 {
                     b.set_launch_place(place_len as usize);
@@ -1359,6 +1442,8 @@ macro_rules! list_exports {
             first_offset: u32,
             last_paragraph: u32,
             last_offset: u32,
+            first_fixed: u32,
+            last_fixed: u32,
         ) -> u32 {
             EXACT_BRIDGE.with(|b| {
                 b.borrow_mut().list_text(
@@ -1369,6 +1454,8 @@ macro_rules! list_exports {
                     first_offset as usize,
                     last_paragraph as usize,
                     last_offset as usize,
+                    first_fixed,
+                    last_fixed,
                 )
             })
         }
@@ -1383,51 +1470,6 @@ macro_rules! list_exports {
         #[no_mangle]
         pub extern "C" fn exact_into_view(view: u32, len: u32) -> u32 {
             EXACT_BRIDGE.with(|b| b.borrow_mut().into_view(view, len as usize))
-        }
-    };
-}
-
-/// GPU surfaces' export group (LLP 1047 D3), beside [`host!`]: the generated
-/// entry invokes it when the plan has a canvas with a surface, and the glue
-/// calls it only for one.
-#[macro_export]
-macro_rules! surface_exports {
-    () => {
-        /// A 2D canvas's content box and device scale (LLP 1056 D4), from
-        /// the page's `ResizeObserver`; returns the batch length.
-        #[no_mangle]
-        pub extern "C" fn exact_canvas_geometry(
-            view: u32,
-            width: f64,
-            height: f64,
-            scale: f64,
-        ) -> u32 {
-            EXACT_BRIDGE.with(|b| b.borrow_mut().canvas_geometry(view, width, height, scale))
-        }
-
-        /// A Canvas 2D image handle loaded or failed (LLP 1056 D9); the
-        /// payload is in the input buffer. Returns the batch length.
-        #[no_mangle]
-        pub extern "C" fn exact_canvas_image(len: u32) -> u32 {
-            EXACT_BRIDGE.with(|b| b.borrow_mut().canvas_image(len as usize))
-        }
-
-        /// A font finished loading (LLP 1056 D8); returns the batch length.
-        #[no_mangle]
-        pub extern "C" fn exact_canvas_fonts() -> u32 {
-            EXACT_BRIDGE.with(|b| b.borrow_mut().canvas_fonts())
-        }
-
-        /// Publish or clear a named surface record; returns the batch length.
-        #[no_mangle]
-        pub extern "C" fn exact_surface_record(len: u32) -> u32 {
-            EXACT_BRIDGE.with(|b| {
-                let Ok(mut bridge) = b.try_borrow_mut() else {
-                    eprintln!("exact_surface_record refused: nested bridge export");
-                    return 0;
-                };
-                bridge.surface_record(len as usize)
-            })
         }
     };
 }

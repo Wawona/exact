@@ -76,19 +76,21 @@ impl Occlusion {
             label: Some("game occlusion"),
             source: wgpu::ShaderSource::Wgsl(crate::pipeline::OCCLUSION.into()),
         });
-        let reduce = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("game occlusion reduce"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("game occlusion reduce"),
-                    bind_group_layouts: &[Some(&reduce_layout)],
-                    immediate_size: 0,
-                }),
-            ),
-            module: &module,
-            entry_point: Some("reduce"),
-            compilation_options: Default::default(),
-            cache: None,
+        let reduce = crate::perf::pipeline(|| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("game occlusion reduce"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("game occlusion reduce"),
+                        bind_group_layouts: &[Some(&reduce_layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                module: &module,
+                entry_point: Some("reduce"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
         });
         let occluder_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("game occluder"),
@@ -107,34 +109,36 @@ impl Occlusion {
             label: Some("game occluder"),
             source: wgpu::ShaderSource::Wgsl(crate::pipeline::occluder_source().into()),
         });
-        let occluder = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("game occluder"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("game occluder"),
-                    bind_group_layouts: &[Some(scene_layout), Some(&occluder_layout)],
-                    immediate_size: 0,
+        let occluder = crate::perf::pipeline(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("game occluder"),
+                layout: Some(
+                    &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("game occluder"),
+                        bind_group_layouts: &[Some(scene_layout), Some(&occluder_layout)],
+                        immediate_size: 0,
+                    }),
+                ),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_occluder"),
+                    buffers: &crate::pipeline::vertex_layout(),
+                    compilation_options: Default::default(),
+                },
+                fragment: None,
+                // Both windings: a mirrored group's front faces wind the other way.
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: Default::default(),
                 }),
-            ),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_occluder"),
-                buffers: &crate::pipeline::vertex_layout(),
-                compilation_options: Default::default(),
-            },
-            fragment: None,
-            // Both windings: a mirrored group's front faces wind the other way.
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
         });
         let (uniforms, uniforms_bind) = uniforms(device, &occluder_layout, 1);
         Self {
@@ -314,7 +318,7 @@ fn uniforms(
 /// the same distance along each axis (occluder.wgsl).
 pub(crate) fn boxed(vertices: &[Vertex], indices: &[u32]) -> bool {
     let at = |i: u32| Vec3::from_array(vertices[i as usize].position);
-    indices.chunks_exact(3).all(|t| {
+    indices.as_chunks::<3>().0.iter().all(|t| {
         let n = (at(t[1]) - at(t[0]))
             .cross(at(t[2]) - at(t[0]))
             .normalize_or_zero()
@@ -337,7 +341,7 @@ pub(crate) fn inscribed(vertices: &[Vertex], indices: &[u32]) -> f32 {
     let key = |p: Vec3| p.to_array().map(f32::to_bits);
     let mut edges = std::collections::HashMap::new();
     let mut radius = f32::INFINITY;
-    for t in indices.chunks_exact(3) {
+    for t in indices.as_chunks::<3>().0 {
         let [a, b, c] = [at(t[0]), at(t[1]), at(t[2])];
         let n = (b - a).cross(c - a);
         if n.length_squared() <= f32::EPSILON * f32::EPSILON {

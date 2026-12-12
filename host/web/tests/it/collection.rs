@@ -232,20 +232,18 @@ component App
 fn real_browser_collection_feedback_and_navigation() {
     use std::{path::Path, process::Command};
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = std::env::temp_dir().join(format!("exact-collection-browser-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::TestDir::new("exact-collection-browser");
     // Bake the constant data: the carrier wasm supplies only the host, never a
     // fixture-specific data implementation or an authored scroll event handler.
     let baked = contract::bake(exact_plan::Plan::decode(&plan()).unwrap(), NoData).unwrap();
     std::fs::write(dir.join("app.plan"), baked.encode()).unwrap();
     let output = Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
         .arg("host/web/tests/collection.mjs")
-        .env("EXACT_COLLECTION_TEST", &dir)
+        .env("EXACT_COLLECTION_TEST", &*dir)
         .current_dir(root)
         .output()
         .unwrap();
     eprintln!("{}", String::from_utf8_lossy(&output.stdout));
-    std::fs::remove_dir_all(dir).unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -290,20 +288,17 @@ component App
         ),
     ] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let dir =
-            std::env::temp_dir().join(format!("exact-collection-edges-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::TestDir::new("exact-collection-edges");
         let baked = contract::bake(contract::compile(&source).unwrap(), NoData).unwrap();
         std::fs::write(dir.join("app.plan"), baked.encode()).unwrap();
         let output = Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
             .arg("host/web/tests/collection.mjs")
-            .env("EXACT_COLLECTION_TEST", &dir)
+            .env("EXACT_COLLECTION_TEST", &*dir)
             .env("EXACT_COLLECTION_EDGES", case)
             .current_dir(root)
             .output()
             .unwrap();
         eprintln!("{}", String::from_utf8_lossy(&output.stdout));
-        std::fs::remove_dir_all(dir).unwrap();
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -333,23 +328,66 @@ component App
           text `${x.index}` height=32
 "#;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = std::env::temp_dir().join(format!("exact-collection-jump-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::TestDir::new("exact-collection-jump");
     let baked = contract::bake(contract::compile(source).unwrap(), NoData).unwrap();
     std::fs::write(dir.join("app.plan"), baked.encode()).unwrap();
     let output = Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
         .arg("host/web/tests/collection.mjs")
-        .env("EXACT_COLLECTION_TEST", &dir)
+        .env("EXACT_COLLECTION_TEST", &*dir)
         .env("EXACT_COLLECTION_JUMP", "1")
         .current_dir(root)
         .output()
         .unwrap();
     eprintln!("{}", String::from_utf8_lossy(&output.stdout));
-    std::fs::remove_dir_all(dir).unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn virtualized_list_suppresses_raw_css_align_content_while_plain_scroll_keeps_it() {
+    exact_web::link(exact_web_capabilities::ALL);
+    let source = r#"shape Row
+  index: number
+component App
+  resource rows = rows(2) as shape Row[]
+  view
+    column width=300 height=400
+      list virtualized=true align-content="end" height=200 testId="vlist"
+        for x in rows key=x.index
+          text `${x.index}` height=32
+      scroll align-content="end" height=200 testId="plain"
+        text "hello"
+"#;
+    let encoded = contract::compile(source).unwrap().encode();
+    let (host, first) = Host::boot(&encoded, NoData, Default::default(), "/").unwrap();
+    let k = host.runner().kernel();
+    let id_of = |tid: &str| k.node_by_key(k.find_by_test_id(tid)[0]).unwrap().id;
+    let vlist = id_of("vlist");
+    let plain = id_of("plain");
+    let batch: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let css_of = |target: u32| -> String {
+        batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| {
+                matches!(op["op"].as_str(), Some("create" | "style")) && op["id"] == target
+            })
+            .filter_map(|op| op["css"].as_str())
+            .collect()
+    };
+    let vlist_css = css_of(vlist);
+    let plain_css = css_of(plain);
+    assert!(
+        !vlist_css.contains("align-content"),
+        "virtualized list must not emit unsafe raw CSS align-content: {vlist_css}"
+    );
+    assert!(
+        plain_css.contains("align-content:end"),
+        "plain scroll keeps CSS align-content: {plain_css}"
     );
 }

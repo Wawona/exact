@@ -1,15 +1,15 @@
 //! Computes size using styles and measure functions
 
-#[cfg(feature = "content_size")]
-use crate::geometry::Rect;
 use crate::geometry::Size;
-use crate::style::{AvailableSpace, Overflow, Position};
+#[cfg(feature = "content_size")]
+use crate::geometry::{Point, Rect};
+use crate::style::{AvailableSpace, CalcHandle, Overflow};
 use crate::tree::{Baselines, CollapsibleMarginSet, RequestedAxis, RunMode};
 use crate::tree::{LayoutInput, LayoutOutput, SizingMode};
+use crate::util::MaybeMath;
 use crate::util::debug::debug_log;
 use crate::compute::ratio::{container_sizes_through_ratio, floors_height, Ratio};
 use crate::util::sys::{f32_max, f32_min};
-use crate::util::MaybeMath;
 use crate::util::{MaybeResolve, ResolveOrZero};
 use crate::{BoxSizing, CoreStyle};
 use core::unreachable;
@@ -21,27 +21,34 @@ use core::unreachable;
 pub(crate) fn height_bounds(
     inputs: &LayoutInput,
     style: &impl CoreStyle,
-    resolve_calc_value: impl Fn(*const (), f32) -> f32,
+    resolve_calc_value: impl Fn(CalcHandle, f32) -> f32,
 ) -> (Option<f32>, Option<f32>) {
     let parent_size = inputs.parent_size;
     let padding = style.padding().resolve_or_zero(parent_size.width, &resolve_calc_value);
     let border = style.border().resolve_or_zero(parent_size.width, &resolve_calc_value);
     let pb_sum = (padding + border).sum_axes();
     let box_sizing_adjustment = if style.box_sizing() == BoxSizing::ContentBox { pb_sum } else { Size::ZERO };
-    let min = style.min_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment);
+    let min = crate::compute::content_min(
+        style.min_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment),
+        style,
+        pb_sum,
+    );
     let max = style.max_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment);
     (min.height, max.height)
 }
 
 /// Compute the size of a leaf node (node with no children)
+///
+/// A definite `inputs.available_space` is treated as the space available to the node's border box:
+/// the caller is expected to have already subtracted the node's margins from it.
 pub fn compute_leaf_layout<MeasureFunction>(
     inputs: LayoutInput,
     style: &impl CoreStyle,
-    resolve_calc_value: impl Fn(*const (), f32) -> f32,
-    measure_function: MeasureFunction,
+    resolve_calc_value: impl Fn(CalcHandle, f32) -> f32,
+    mut measure_function: MeasureFunction,
 ) -> LayoutOutput
 where
-    MeasureFunction: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
+    MeasureFunction: FnMut(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
 {
     let LayoutInput { known_dimensions, parent_size, available_space, sizing_mode, run_mode, .. } = inputs;
 
@@ -82,11 +89,21 @@ where
             },
         ),
         SizingMode::ContentSize => (known_dimensions, Size::NONE, Size::NONE),
-        SizingMode::InherentSize => (
-            known_dimensions.or(style.size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment)),
-            style.min_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment),
-            style.max_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment),
-        ),
+        SizingMode::InherentSize => {
+            let given =
+                known_dimensions.or(style.size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment));
+            let (keyword_min, keyword_max) =
+                keyword_bounds(style, given, ratio, available_space.width, pb_sum, &mut measure_function);
+            (
+                given,
+                crate::compute::content_min(
+                    style.min_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment).or(keyword_min),
+                    style,
+                    pb_sum,
+                ),
+                style.max_size().maybe_resolve(parent_size, &resolve_calc_value).maybe_add(box_sizing_adjustment).or(keyword_max),
+            )
+        }
     };
     let floor_height = floors_height(style, raw_min_size.height);
     let (node_size, node_min_size, node_max_size) = match ratio {
@@ -112,7 +129,7 @@ where
     let has_styles_preventing_being_collapsed_through = !style.is_block()
         || style.overflow().x.is_scroll_container()
         || style.overflow().y.is_scroll_container()
-        || style.position() == Position::Absolute
+        || style.position().is_out_of_flow()
         || style.contain().establishes_independent_formatting_context()
         || padding.top > 0.0
         || padding.bottom > 0.0
@@ -135,7 +152,7 @@ where
             return LayoutOutput {
                 size,
                 #[cfg(feature = "content_size")]
-                scrollable_overflow_rect: Rect::ZERO,
+                scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
                 baselines: Baselines::NONE,
                 top_margin: CollapsibleMarginSet::ZERO,
                 bottom_margin: CollapsibleMarginSet::ZERO,
@@ -144,7 +161,8 @@ where
         };
     }
 
-    // Compute available space
+    // Compute available space. EXACT PATCH 25: the parent has already subtracted
+    // this node's margins, so only its padding and border come off here.
     let available_space = Size {
         width: known_dimensions
             .width
@@ -214,16 +232,28 @@ where
         let is_rtl = style.direction().is_rtl();
         let start_padding = if is_rtl { padding.right } else { padding.left };
         let end_padding = if is_rtl { padding.left } else { padding.right };
-        // EXACT PATCH 5: replaced pixels do not enlarge scrollable overflow.
-        if style.is_compressible_replaced() {
+        let rect = if style.is_compressible_replaced() || style.is_form_control() {
+            // EXACT PATCH 5: replaced pixels do not enlarge scrollable overflow.
+            // EXACT PATCH 82: nor does a form control's natural size, which its
+            // measure answers even when its box is narrower.
             let padding_box = size - border.sum_axes();
             Rect { left: 0.0, top: 0.0, right: padding_box.width, bottom: padding_box.height }
-        } else { Rect {
-            left: 0.0,
-            right: start_padding + measured_size.width + if is_scroll_container { end_padding } else { 0.0 },
+        } else {
+            let client_width = (size.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
+            let content_end = start_padding + measured_size.width + if is_scroll_container { end_padding } else { 0.0 };
+            Rect {
+                left: if is_rtl { (client_width - content_end).min(0.0) } else { 0.0 },
+                right: if is_rtl { client_width } else { content_end },
             top: 0.0,
             bottom: padding.top + measured_size.height + if is_scroll_container { padding.bottom } else { 0.0 },
-        } }
+            }
+        };
+        super::common::scrollable_overflow::finalize_scrollable_overflow(
+            rect,
+            size - border.sum_axes() - Size { width: scrollbar_gutter.x, height: scrollbar_gutter.y },
+            Point { x: is_rtl, y: false },
+            is_scroll_container,
+        )
     };
 
     LayoutOutput {
@@ -282,4 +312,62 @@ fn replaced_constraints(size: Size<f32>, min: Size<Option<f32>>, max: Size<Optio
         (_, _, _, true) => (f32_min(min_h * w / h, max_w), min_h),
     };
     Size { width: rw, height: rh } + ratio.inset
+}
+
+/// EXACT PATCH 78: a leaf's keyword minimum and maximum sizes, as
+/// `crate::compute::common::sizing_keyword::keyword_bounds` resolves a container's, measured
+/// with the leaf's own measure function, since a leaf has no tree to measure itself through.
+/// `given` is its border-box size where known, and with a ratio a definite height gives the
+/// inline content size (CSS Sizing 3 §5.1); `available` is the width it is offered, the
+/// stretch size for `fit-content`.
+fn keyword_bounds(
+    style: &impl CoreStyle,
+    given: Size<Option<f32>>,
+    ratio: Option<Ratio>,
+    available: AvailableSpace,
+    pb_sum: Size<f32>,
+    measure: &mut impl FnMut(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
+) -> (Size<Option<f32>>, Size<Option<f32>>) {
+    use crate::CompactLength;
+    let (style_min, style_max) = (style.min_size(), style.max_size());
+    let (mut min, mut max) = (Size::NONE, Size::NONE);
+    if !crate::compute::common::sizing_keyword::has_keyword_bounds(style_min, style_max) {
+        return (min, max);
+    }
+    let keyword = |d: crate::Dimension| d.is_sizing_keyword() && !d.is_stretch();
+    let width = given.width;
+    let transferred = ratio.zip(given.height).map(|(ratio, height)| ratio.width(height));
+    let mut content_width = |constraint| match transferred {
+        Some(width) => width,
+        None => measure(Size::NONE, Size { width: constraint, height: AvailableSpace::MaxContent }).width + pb_sum.width,
+    };
+    let mut inline = |bound: crate::Dimension| match bound.tag() {
+        CompactLength::MIN_CONTENT_TAG => Some(content_width(AvailableSpace::MinContent)),
+        CompactLength::MAX_CONTENT_TAG => Some(content_width(AvailableSpace::MaxContent)),
+        _ => match available {
+            AvailableSpace::Definite(stretch) => {
+                let least = content_width(AvailableSpace::MinContent);
+                Some(least.max(stretch.min(content_width(AvailableSpace::MaxContent))))
+            }
+            constraint => Some(content_width(constraint)),
+        },
+    };
+    if keyword(style_min.width) {
+        min.width = inline(style_min.width);
+    }
+    if keyword(style_max.width) {
+        max.width = inline(style_max.width);
+    }
+    if keyword(style_min.height) || keyword(style_max.height) {
+        let inner = width.or(available.into_option()).map(|w| f32_max(w - pb_sum.width, 0.0));
+        let space = Size { width: inner.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite), height: AvailableSpace::MaxContent };
+        let height = measure(Size { width: inner, height: None }, space).height + pb_sum.height;
+        if keyword(style_min.height) {
+            min.height = Some(height);
+        }
+        if keyword(style_max.height) {
+            max.height = Some(height);
+        }
+    }
+    (min, max)
 }

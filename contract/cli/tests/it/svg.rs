@@ -2,26 +2,17 @@
 //! and props on the kernel, the keyframes resolved onto the `animation` row,
 //! the longhands composed, and every refusal by its id.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, NodeType, PropId, StyleId};
 use exact_motion::{Direction, Easing, FillMode, Property};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Runner};
+use exact_runner::Runner;
 
-#[derive(Default)]
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
-fn boot(src: &str) -> Runner<NoData> {
+fn boot(src: &str) -> Runner<Source> {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
-    let plan = contract::bake(plan, NoData).unwrap();
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -101,6 +92,81 @@ fn the_sparkline_compiles_to_nodes_rows_and_resolved_animations() {
     // The ring's stroke is inherited from its `g`.
     let computed = ring.computed_style(exact_kernel::StyleMask::of(StyleId::Stroke));
     assert_eq!(computed.stroke, exact_kernel::svg::Paint::CurrentColor);
+}
+
+#[test]
+fn animation_lists_refuse_computed_longhands() {
+    for (name, literal) in [
+        (
+            "animation",
+            r#"animation="spin 1s linear infinite, fade 2s""#,
+        ),
+        ("animation-name", r#"animation-name="spin, fade""#),
+    ] {
+        for computed in [
+            r#"animation-play-state=(frozen ? "paused" : "running")"#,
+            "animation-duration=duration",
+        ] {
+            for attrs in [
+                format!("{literal} {computed}"),
+                format!("{computed} {literal}"),
+            ] {
+                let src = format!(
+                    r#"keyframes spin
+  to rotate="360deg"
+keyframes fade
+  to opacity=0
+component A
+  state frozen = false
+  state duration = "3s"
+  view
+    column {attrs}
+"#
+                );
+                let error = contract::compile(&src).unwrap_err();
+                assert_eq!(error.id, "lower-animation-longhand", "{error}");
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "`{name}` is a list, and another part is computed: a computed animation is one animation"
+                    )
+                );
+                assert_eq!(error.span.line, 9);
+                assert_eq!(error.span.col as usize, 12 + attrs.find(literal).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_longhands_keep_the_shorthand_list() {
+    for (longhand, paused) in [("", false), (r#"animation-play-state="paused""#, true)] {
+        let r = boot(&format!(
+            r#"keyframes spin
+  to rotate="360deg"
+keyframes fade
+  to opacity=0
+component A
+  view
+    column testId="a" animation="spin 1s linear infinite, fade 2s" {longhand}
+"#
+        ));
+        let k = r.kernel();
+        let animations = &k
+            .node_by_key(k.find_by_test_id("a")[0])
+            .unwrap()
+            .style
+            .animation;
+        assert_eq!(
+            animations
+                .0
+                .iter()
+                .map(|a| (a.name.as_str(), a.duration, a.paused))
+                .collect::<Vec<_>>(),
+            [("spin", 1.0, paused), ("fade", 2.0, paused)]
+        );
+        assert!(animations.0[0].iterations.is_infinite());
+    }
 }
 
 #[test]
@@ -287,6 +353,12 @@ fn attribute_lengths_check_concatenated_literals() {
 }
 
 #[test]
+fn attribute_lengths_preserve_app_function_precedence() {
+    let source = "fn toString(x: string): string = \"5\"\ncomponent A\n  view\n    svg\n      line x1=(toString(\"1em\") + \"\")\n";
+    contract::compile(source).unwrap();
+}
+
+#[test]
 fn attribute_lengths_preserve_marker_keywords() {
     let mut failures = Vec::new();
     for (attr, words) in [
@@ -452,6 +524,26 @@ fn attribute_lengths_refuse_finished_bare_exponents() {
 }
 
 #[test]
+fn text_path_refusal_points_to_positioned_svg_text() {
+    let svg =
+        |body: &str| format!("component A\n  view\n    svg width=100 height=40\n      {body}\n");
+    for body in [
+        "text \"hi\" x=10 y=20",
+        "text x=10 y=20\n        tspan \"hi\"",
+    ] {
+        contract::compile(&svg(body)).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let error = contract::compile(&svg("textPath \"hi\"")).unwrap_err();
+    assert_eq!(error.id, "lower-unknown-tag");
+    assert_eq!(
+        error.message,
+        "unknown tag `textPath`; `textPath` (text on a path) is not in exact2's SVG yet \
+         (LLP 1055.000 §4, stage 11); use `text` with `x` and `y` inside `svg`, \
+         with `tspan` for runs"
+    );
+}
+
+#[test]
 fn refusals_are_named() {
     let svg = |body: &str| {
         format!("component A\n  state n = 0\n  action go\n    n = 1\n  view\n    svg width=10 height=10\n      {body}\n")
@@ -523,7 +615,7 @@ fn stage_one_geometry_transforms_and_classes() {
     let e = node("e");
     assert_eq!(e.node_type, NodeType::SvgEllipse);
     assert_eq!(
-        (e.style.cx, e.style.cy, e.style.rx),
+        (e.style.cx.clone(), e.style.cy.clone(), e.style.rx.clone()),
         (Points(50.0), Percent(50.0), Points(10.0))
     );
     assert_eq!(e.style.ry, exact_kernel::Dimension::Auto);
@@ -534,9 +626,15 @@ fn stage_one_geometry_transforms_and_classes() {
     );
     assert_eq!(e.style.transform_box, exact_kernel::TransformBox::FillBox);
     let rect = node("r");
-    assert_eq!((rect.style.x, rect.style.y), (Percent(10.0), Points(2.0)));
+    assert_eq!(
+        (rect.style.x.clone(), rect.style.y.clone()),
+        (Percent(10.0), Points(2.0))
+    );
     assert_eq!(rect.style.height, Points(96.0), "1in is 96 user units");
-    assert_eq!((rect.style.width, rect.style.rotate), (Points(40.0), 15.0));
+    assert_eq!(
+        (rect.style.width.clone(), rect.style.rotate),
+        (Points(40.0), 15.0)
+    );
     // A component's root inside a `g`; a computed number is a length's text.
     let tick = node("tick");
     assert_eq!(tick.node_type, NodeType::SvgLine);
@@ -750,7 +848,7 @@ fn stage_ten_geometry_and_blend() {
     );
 }
 
-// LLP 1055.000 D15 (issue #123): a path's `d` is a transition property, as
+// LLP 1055.000 D15: a path's `d` is a transition property, as
 // CSS names it; `all` covers it. No keyframe names it yet.
 #[test]
 fn d_transitions_and_all_covers_it() {
@@ -794,6 +892,7 @@ component App
       view testId="aliases" transform="translateX(3px) rotateZ(0.5turn) scale(2, 2)"
       view testId="y" transform="translateY(-4px)"
       view testId="percent" transform="translate(-50%, 8px) scale(80%)"
+      view testId="calc" transform="translateY(calc(-100% + 4px))"
       text "Moved" testId="text" transform="translate(2px, 3px)"
       button testId="button" transform="scale(1.2)"
         text "Move"
@@ -807,14 +906,14 @@ component App
           view testId="foreign" transform="scale(0.8)"
 "#,
     );
-    let rows = |r: &Runner<NoData>, id: &str| {
+    let rows = |r: &Runner<Source>, id: &str| {
         let k = r.kernel();
         let s = &k.node_by_key(k.find_by_test_id(id)[0]).unwrap().style;
         (
             (s.translate.x, s.translate.y),
             (s.translate_percent.x, s.translate_percent.y),
             s.rotate,
-            s.scale,
+            s.scale.x,
         )
     };
     let none = ((0.0, 0.0), (0.0, 0.0), 0.0, 1.0);
@@ -830,6 +929,7 @@ component App
         ("aliases", ((3.0, 0.0), (0.0, 0.0), 180.0, 2.0)),
         ("y", ((0.0, -4.0), (0.0, 0.0), 0.0, 1.0)),
         ("percent", ((0.0, 8.0), (-50.0, 0.0), 0.0, 0.8)),
+        ("calc", ((0.0, 4.0), (0.0, -100.0), 0.0, 1.0)),
         ("text", ((2.0, 3.0), (0.0, 0.0), 0.0, 1.0)),
         ("button", ((0.0, 0.0), (0.0, 0.0), 0.0, 1.2)),
         ("class", shifted),
@@ -845,7 +945,7 @@ component App
     let k = r.kernel();
     let svg = k.node_by_key(k.find_by_test_id("svg")[0]).unwrap();
     assert_eq!(svg.style.transform.matrix(), [0.8, 0.0, 0.0, 0.8, 0.0, 0.0]);
-    assert_eq!(svg.style.scale, 1.0);
+    assert_eq!(svg.style.scale, exact_kernel::Vec2 { x: 1., y: 1. });
     r.act("change", vec![]).unwrap();
     for (id, expected) in [
         ("class-choice", shifted),
@@ -873,13 +973,8 @@ fn box_transforms_are_refused_inline_and_through_classes() {
             "`skewX(…)` has no individual property",
         ),
         (
-            "transform=\"scale(2, 1)\"",
-            "`scale(2, 1)` scales the axes differently",
-        ),
-        ("transform=\"scaleX(2)\"", "`scaleX(…)` scales one axis"),
-        (
             "transform=\"scale3d(1, 1, 1)\"",
-            "`scale3d(…)` scales one axis",
+            "`scale3d(…)` is a 3D function",
         ),
         (
             "transform=\"translate3d(1px, 1px, 1px)\"",
@@ -1204,7 +1299,7 @@ component App
         text "HTML text"
 "#,
     );
-    let matrix = |r: &Runner<NoData>, id: &str| {
+    let matrix = |r: &Runner<Source>, id: &str| {
         let k = r.kernel();
         k.node_by_key(k.find_by_test_id(id)[0])
             .unwrap()
@@ -1236,4 +1331,96 @@ component App
         node.props.str(PropId::NativeViewProps),
         Some(r#"{"fx":"bloom","offset":"2"}"#)
     );
+}
+
+#[test]
+fn basic_clip_shapes_compile_and_bad_values_name_the_supported_grammar() {
+    for css in [
+        "polygon(0% 2%, 50% 0%, 100% 3%, 100% 97%, 50% 100%, 0% 98%)",
+        "inset(4px round 8px)",
+        "circle(40% at 50% 50%)",
+        "ellipse(40% 30% at center)",
+        "path('m2 2h20v20h-20z')",
+    ] {
+        boot(&format!(
+            "component A\n  view\n    view clip-path=\"{css}\"\n"
+        ));
+    }
+    for css in [
+        "polygon(0% 0%,)",
+        "inset(4px round -1px)",
+        "path('M 0 NaN')",
+    ] {
+        let message = refused(&format!(
+            "component A\n  view\n    view clip-path=\"{css}\"\n"
+        ));
+        assert!(message.contains("lower-attr-value"));
+        assert!(message.contains("CSS pixels"));
+        assert!(!message.contains("explicit absolute"));
+    }
+}
+
+#[test]
+fn svg_basic_clips_are_web_only_and_native_errors_name_alternatives() {
+    let dir = crate::scratch::Scratch::new(format!("exact-svg-clips-{}", std::process::id()));
+    let source = dir.join("app.contract");
+    for host in [
+        "web", "ios", "macos", "tvos", "watchos", "linux", "windows", "android",
+    ] {
+        std::fs::write(
+            dir.join("app.json"),
+            format!(
+                r#"{{"app":{{"id":"dev.test.clips","name":"Clips"}},"host":{{"{host}":{{}}}}}}"#
+            ),
+        )
+        .unwrap();
+        for tag in [
+            "rect width=100 height=80",
+            "g",
+            "text \"Hello\"",
+            "svg x=40 y=30",
+        ] {
+            for value in [
+                "\"inset(25%)\"",
+                "\"circle(10px)\"",
+                "(on ? \"ellipse(30% 40%)\" : \"none\")",
+            ] {
+                let src = format!("component App\n  state on = true\n  state clip = \"polygon(0 0, 100% 0, 0 100%)\"\n  view\n    svg\n      {tag} clip-path={value}\n");
+                std::fs::write(&source, &src).unwrap();
+                let result = contract::compile_path(&source);
+                if host == "web" {
+                    result.unwrap_or_else(|e| panic!("{src}: {e}"));
+                } else {
+                    let message = result
+                        .err()
+                        .unwrap_or_else(|| panic!("{host} compiled {src}"))
+                        .to_string();
+                    assert!(message.contains("lower-svg-clip-host"), "{message}");
+                    assert!(
+                        message.contains("path()") && message.contains("userSpaceOnUse"),
+                        "{message}"
+                    );
+                    assert!(message.contains(host), "{message}");
+                }
+            }
+        }
+        for body in [
+            "view clip-path=\"inset(25%)\"",
+            "svg clip-path=\"circle(40%)\"",
+            "svg\n      rect clip-path=\"path('m0 0h20v20h-20z')\"",
+            "svg\n      g clip-path=\"url(#cut)\"",
+            "svg\n      rect clip-path=clip",
+            "svg\n      rect clip-path=`path('M0 0H${n}V20Z')`",
+            "svg\n      text \"Hello\" clip-path=(on ? \"path('M0 0H20V20Z')\" : \"none\")",
+        ] {
+            std::fs::write(
+                &source,
+                format!("component App\n  state on = true\n  state n = 20\n  state clip = \"url(#cut)\"\n  view\n    {body}\n"),
+            )
+            .unwrap();
+            contract::compile_path(&source).unwrap_or_else(|e| panic!("{host}: {body}: {e}"));
+        }
+        std::fs::write(&source, "style Cut\n  clip-path=\"inset(0)\"\ncomponent App\n  view\n    svg\n      g class=Cut\n").unwrap();
+        assert_eq!(contract::compile_path(&source).is_ok(), host == "web");
+    }
 }

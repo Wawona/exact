@@ -15,7 +15,9 @@
 //! - [`Module`] — the device and the instances, one per canvas node.
 //! - [`json`] — the values as the batch carries them.
 //! - [`shaders`] — the WGSL by name, registered at run time (LLP 1030 D8).
+//! - [`dynamic_offset`] — opt a reflected buffer binding into dynamic offsets.
 //! - [`module!`] — the exports for one app's registry.
+//! - [`android_init!`] — an artifact's Android initialization entry.
 //! - `fixture` (native) — a surface rendered and read back, for fixtures.
 
 #![deny(missing_docs)]
@@ -23,7 +25,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 // Web surfaces stay on the browser thread; native acquisition shares them with a worker.
@@ -32,31 +34,46 @@ use std::rc::Rc as SurfaceRef;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc as SurfaceRef;
 
-pub use exact_plan::Value;
+pub use exact_color as color;
+pub use exact_plan::{surface_arguments, Value};
 pub use wgpu;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod acquire;
+mod bind_layout;
+pub use bind_layout::dynamic_offset;
 mod binding;
 #[cfg(target_os = "android")]
 mod buffers;
 mod children;
+#[cfg(all(test, target_os = "macos"))]
+mod color_space_tests;
 mod frame;
 #[cfg(all(test, target_os = "macos"))]
 mod hdr_tests;
 mod input;
+mod instance;
+mod pace;
+mod performance;
+pub use pace::{lower_cap, FrameTiming, HostTiming, ThermalState};
 #[cfg(not(target_arch = "wasm32"))]
 mod readback;
 mod release;
 #[cfg(any(target_os = "android", test))]
 mod ring_order;
 pub use input::{InputEvent, PointerKind, PointerPhase, SensorKind};
+pub mod haptics;
 pub mod json;
 pub mod shaders;
 mod target;
+pub use target::{ColorSpace, ColorTarget};
 pub mod tier;
 pub use tier::{set_thread_tier, set_tier, tier, GpuTier};
+#[cfg(not(target_arch = "wasm32"))]
+mod storage;
 mod uniform;
+mod wake;
+pub use wake::SurfaceWaker;
 #[cfg(windows)]
 mod window;
 pub use uniform::FrameUniform;
@@ -122,6 +139,10 @@ pub enum Lifecycle {
     Interrupted,
     /// The external interruption ended; device work may resume.
     Resumed,
+    /// A trusted press anywhere in the page, delivered inside it: a browser
+    /// starts audio output only in a user gesture, and a press on the app's
+    /// own controls is one even when it never reaches the canvas.
+    Activated,
 }
 
 /// Delivery failure, independent of GPU readiness.
@@ -200,12 +221,35 @@ impl AssetChanges {
 
 /// What an app implements per canvas.
 pub trait Surface {
+    /// Receive this canvas's wake handle, once at surface creation before any
+    /// other callback (LLP 1009 D12). Call [`SurfaceWaker::wake`] from any
+    /// thread when asynchronous work finishes and a resting canvas needs
+    /// another frame.
+    fn set_waker(&mut self, _waker: SurfaceWaker) {}
+    /// This canvas's native session directories, once before its first bind.
+    /// Copy paths you keep; create directories only when needed. The paths map
+    /// to `app:/data`, `app:/cache` and `app:/tmp`, including named agent stores.
+    /// Not called on the web, which has no native filesystem paths.
+    fn storage(
+        &mut self,
+        _data: &std::path::Path,
+        _cache: &std::path::Path,
+        _temporary: &std::path::Path,
+    ) {
+    }
     /// Presented raster size relative to device pixels; layout stays in CSS pixels.
     /// The compositor stretches it to the canvas box. Finite (0, 1]; invalid values
     /// use 1. Explicit readback/fixture sizes are unaffected.
     fn render_scale(&self) -> f32 {
         1.0
     }
+    /// Drawn frames per second at most, 0 for the display's rate: a host that
+    /// paces its canvases ([`Module::due`]) skips frames to keep under it.
+    fn max_fps(&self) -> u32 {
+        0
+    }
+    /// The timing facts of the frame about to render, just before `render`.
+    fn timing(&mut self, _timing: &FrameTiming) {}
     /// Device work follows visibility: a hidden chart stops its ticker, a video
     /// stops decoding, and both resume when shown. This never advances saved
     /// state; events still arrive when the agent owns the clock.
@@ -213,14 +257,31 @@ pub trait Surface {
     /// Clock ownership, before first input and whenever it changes. A seekable
     /// chart/video uses explicit time and must not open a live device.
     fn clock(&mut self, _seekable: bool) {}
-    /// Named inputs and their defaults, in bind order. An empty declaration
-    /// accepts positional inputs only. Names are resolved before `bind` runs.
+    /// The person prefers reduced motion (CSS `prefers-reduced-motion: reduce`).
+    /// Told when the surface is made and whenever the preference changes.
+    fn reduced_motion(&mut self, _reduce: bool) {}
+    /// Named inputs and their defaults, in bind order. Without `rest_arguments`,
+    /// an empty declaration accepts positional inputs only. Names are resolved
+    /// before `bind` runs.
     fn arguments(&self) -> Vec<(&'static str, Value)> {
         Vec::new()
+    }
+    /// Whether a named bind may carry arguments `arguments` does not declare.
+    /// When true, `bind` receives one more input after the declared ones: a
+    /// list of `[name, value]` pairs, in the order the canvas wrote them.
+    /// Changed binds retain omitted pairs; positional binds supply an empty list.
+    fn rest_arguments(&self) -> bool {
+        false
     }
     /// The canvas's inputs from the plan, as typed values; before the
     /// first render and whenever they change. A refusal names the input.
     fn bind(&mut self, inputs: &[Value], at_ms: Option<f64>) -> Result<(), SurfaceError>;
+    /// The canvas's size in points, given before a bind when the host knows
+    /// it, since a stamped bind may advance the surface's state before its
+    /// first `render`. True when it changed what the canvas shows.
+    fn size(&mut self, _width: f32, _height: f32) -> bool {
+        false
+    }
     /// Drain asset requests and retirements together; hosts cancel old flights first.
     fn assets(&mut self) -> AssetChanges {
         AssetChanges::default()
@@ -272,13 +333,37 @@ pub trait Surface {
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) -> bool;
-    /// Whether the last render produced a complete image. On native targets,
-    /// false retains the last image and retries; the browser owns web presentation.
+    /// Whether the last render completed the current picture, qualifying its
+    /// `presented` record. Native presentation follows [`Surface::frame_presentable`].
     fn frame_ready(&self) -> bool {
         true
     }
+    /// Whether the last render may be shown, including a retained picture while
+    /// its replacement prepares. Only `frame_ready` qualifies the current generation.
+    fn frame_presentable(&self) -> bool {
+        self.frame_ready()
+    }
+    /// The canvas has no picture, including any previously presented image.
+    /// Hosts show its styles and children until a new complete frame is presented.
+    fn is_empty(&self) -> bool {
+        false
+    }
     /// The commands the last `render` recorded were submitted: map what it
     /// copied for reading (a map cannot precede the submit of the copy).
+    ///
+    /// On native hosts, a surface may call `device.poll(wgpu::PollType::Poll)`
+    /// in later `render` calls to drive map callbacks without waiting for the
+    /// GPU. Keep returning `true` from `render` while a readback is pending.
+    /// Later queue submits also drive callbacks, but the host promises no
+    /// polling after the surface rests. Android's buffered path polls to
+    /// retire buffers; native capture and `Module::sync` wait on the device.
+    /// Direct presentation has no additional per-frame device poll. On the
+    /// web, WebGPU drives callbacks when control returns to the browser.
+    ///
+    /// Do not block a live frame with `PollType::Wait` or a channel receive,
+    /// or spin until a map completes. Keep callbacks short, consume completed
+    /// bytes in a later frame, drop mapped views and unmap before reusing the
+    /// buffer. See `gpu/README.md`, "Reading GPU results" for an example.
     fn submitted(&mut self) {}
     /// A display frame the module does not render, the GPU holding as many as
     /// it may: bring the surface's state up to `frame`, so the next `render`
@@ -286,10 +371,19 @@ pub trait Surface {
     /// the next rendered frame's commands.
     fn advance(&mut self, _frame: &Frame, _device: &wgpu::Device, _queue: &wgpu::Queue) {}
     /// A presentation target acquired a device, before its first draw. Its
-    /// granted features (e.g. block-compressed textures) choose what to fetch.
-    fn device_ready(&mut self, _features: wgpu::Features) {}
+    /// granted features and limits choose the resources and compute tier to use.
+    fn device_ready(&mut self, _features: wgpu::Features, _limits: wgpu::Limits) {}
     /// Presentation was lost; release device resources without discarding owned state.
-    fn device_lost(&mut self) {}
+    ///
+    /// Returns `false` by default: the module drops this surface and builds a fresh one
+    /// from its registered factory under the same canvas ID, replaying host configuration
+    /// and the last accepted bind so surfaces that cache wgpu handles need no custom
+    /// recovery code. Return `true` only if this surface has dropped every handle from
+    /// the lost device (including cloned child views and any external cache) and can
+    /// safely continue in place on a replacement device.
+    fn device_lost(&mut self) -> bool {
+        false
+    }
     /// The GPU tier changed (`gpu_retier`, LLP 1139.003 D2): true when the
     /// surface released its renderer to remake it at the new rung.
     fn retier(&mut self) -> bool {
@@ -311,18 +405,50 @@ pub trait Surface {
     fn high_dynamic_range(&self) -> bool {
         false
     }
+    /// The SDR target's RGB primaries. Display P3 is granted only when the
+    /// target supports it; a granted HDR request keeps extended sRGB.
+    /// Asked when the target is configured, including after restoration.
+    fn color_space(&self) -> ColorSpace {
+        ColorSpace::Srgb
+    }
+    /// The target's granted RGB primaries, after `device_ready` and before
+    /// preparation or drawing, on attachment, device restoration and retiering.
+    /// HDR uses sRGB primaries; its range is reported separately by headroom.
+    /// Offscreen and Android hardware-buffer targets always report sRGB.
+    /// Every native readback reports sRGB before capture, including after
+    /// detachment, then restores any P3 presentation grant after capture.
+    fn color_space_granted(&mut self, _space: ColorSpace) {}
+    /// The current destination for a bound colour. Called before preparing or rendering
+    /// for a window, hardware buffer or native readback.
+    fn color_target(&mut self, _target: ColorTarget) {}
     /// Every output pixel of this instance has alpha one under its current
     /// clear/background policy. Evaluated after binding, never by surface type.
-    /// Allows a host to present a full-window canvas beneath its UI.
+    /// Allows a host to present a full-window canvas beneath its UI. On Android
+    /// that is a `SurfaceView` the system compositor takes as its own layer; a
+    /// canvas that is not opaque is composed into the window instead, so every
+    /// frame it draws makes HWUI redraw the window.
     fn opaque(&self) -> bool {
         false
     }
-    /// Raw input inside this canvas (LLP 1046.002 S1); app gestures elsewhere are untouched.
+    /// Deliver raw device events inside the canvas to [`Surface::input`] (LLP 1046.002 S1).
+    /// On macOS, the canvas's Contract pointer, wheel and context menu handlers also run.
     fn wants_input(&self) -> bool {
         false
     }
+    /// Whether this canvas reads gamepads; a host whose pad service costs
+    /// something to open (Apple's GameController) opens it only for one that
+    /// does. Every canvas that takes input does unless it says otherwise.
+    fn wants_pads(&self) -> bool {
+        self.wants_input()
+    }
     /// One device event in canvas points, stamped with the host's clock.
     fn input(&mut self, _event: &InputEvent) {}
+    /// Why the surface requested this frame, sampled before rendering during a platform trace.
+    fn draw_reasons(&self, _input_poll: bool, _record: &mut dyn FnMut(&str)) {}
+    /// Remember this completed draw for the trace and return samples consumed since its predecessor.
+    fn finish_draw_trace(&mut self, _traced: bool) -> Option<u64> {
+        None
+    }
     /// Whether the event the last [`Surface::input`] took changed what the
     /// canvas shows, as [`Surface::frame_ready`] answers for `render`. False
     /// asks for no frame, so a resting scene can take a sensor's samples or a
@@ -331,15 +457,56 @@ pub trait Surface {
     fn input_changed(&self) -> bool {
         true
     }
+    /// The host can poll queued input separately from a requested draw.
+    fn poll_input_before_draw(&mut self) {}
+    /// A live display callback with only device input pending. A surface that
+    /// queues its input can tick it here and keep its last complete picture.
+    /// Pending requests another callback for input that has yet to reach a tick.
+    fn redraw_for_input(&mut self, _now_ms: f64, _period_ms: f64) -> std::task::Poll<bool> {
+        std::task::Poll::Ready(true)
+    }
+    /// A completed draw left device input waiting for a simulation tick.
+    fn input_pending(&self) -> bool {
+        false
+    }
     /// Strings posted to the app, drained after render, input and agent calls (S2).
+    /// The host consumes `"exact:audio"` and [`haptics::Haptic::message`]'s instead.
+    /// On iOS/tvOS it asks for the app's `audio_session` configuration and activation;
+    /// first success sends no reply. Failure sends `Lifecycle::Interrupted`,
+    /// retries after 300 live display-link frames, on becoming visible or a
+    /// gesture, and sends `Lifecycle::Resumed` only on recovery. An interruption
+    /// without `shouldResume` blocks automatic retries until visibility or input.
+    /// Before making a surface, iOS/tvOS prepare an unclaimed session as ambient,
+    /// without activation: output started before the request mixes with other
+    /// apps and obeys the ring/silent switch. The driver's frozen clock skips
+    /// preparation and opens no output. With `EXACT_AGENT_TIMING=platform`,
+    /// preparation runs, but the driver drops requests, leaving ambient in force.
     fn messages(&mut self) -> Vec<String> {
         Vec::new()
     }
     /// The surface's public record — one JSON object — when it changed since last
-    /// asked. The host offers it to the app as `exactSurface("<name>")`.
-    /// The first live instance owns a surface name; other instances cannot publish or clear its record.
+    /// asked. The host offers it to the app as `exactSurface("<name>")`, with the
+    /// module's `presented` member added (LLP 1009), a name the record
+    /// cannot use. The first live instance owns a surface name; other
+    /// instances cannot publish or clear its record.
     fn published(&mut self) -> Option<String> {
         None
+    }
+    /// Enable bounded, read-only performance collection for an authored HUD.
+    /// Disabled by default; collection must not affect saved state or replay.
+    fn set_performance_reporting(&mut self, _enabled: bool) {}
+    /// The latest snapshot as a JSON object, without unavailable metrics or the module's
+    /// own (`processMemoryBytes`, `gameHeapBytes`, `cpuSubmitMs`, `cpuSubmitMaxMs`).
+    /// Called only while enabled, at most once a second; `now_ms` is the host's
+    /// monotonic clock, polled while rendering is idle too.
+    fn take_performance(&mut self, _now_ms: f64) -> Option<String> {
+        None
+    }
+    /// Which picture the surface draws (a world restarted or restored draws a
+    /// new one): a change makes the canvas's `presented` false until a frame
+    /// of the new picture is presented.
+    fn generation(&self) -> u64 {
+        0
     }
     /// An agent request and reply as JSON objects; the host adds clock and size (S3).
     fn agent(&mut self, _request: &str) -> Option<String> {
@@ -372,6 +539,11 @@ pub trait Surface {
     /// excludes the subtree from painting, hit-testing and accessibility.
     fn placement(&self, _index: usize) -> Option<Placement> {
         None
+    }
+    /// The opacity a host compositing the `index`th placed child multiplies into
+    /// it, 0 to 1. Visual only: hit-testing and accessibility are unchanged.
+    fn placement_opacity(&self, _index: usize) -> f32 {
+        1.0
     }
     /// The canvas's children as a texture (LLP 1014 D2, D3) — laid
     /// out by the kernel in the canvas's box, painted by the host at the
@@ -420,6 +592,8 @@ pub struct Module {
     #[cfg(windows)]
     window: Option<window::WindowFrame>,
     registry: &'static Registry,
+    requirements: &'static [grants::Requirements],
+    refused: HashMap<&'static str, String>,
     #[cfg(not(target_arch = "wasm32"))]
     pipeline_cache: PipelineCache,
     #[cfg(not(target_arch = "wasm32"))]
@@ -427,11 +601,18 @@ pub struct Module {
     gpu: Option<Gpu>,
     instance: Option<wgpu::Instance>,
     device_lost: Arc<AtomicBool>,
+    /// The first validation error no scope caught since the last
+    /// [`Module::flush`] ([`Module::set_gpu`]).
+    uncaptured: Arc<Mutex<Option<String>>>,
     instances: HashMap<u32, Instance>,
     next: u32,
     error: String,
     seekable: bool,
+    frame_samples: bool,
+    reduced_motion: bool,
     period_ms: f64,
+    /// The host's last display callback and the device's thermal state ([`pace`]).
+    host: (HostTiming, ThermalState),
     /// The tick's commands, recorded by every canvas rendered since the last
     /// flush (LLP 1009 D7).
     open: Option<frame::Open>,
@@ -465,6 +646,7 @@ pub(crate) fn swapchains<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+mod presented;
 mod recovery;
 
 /// Frames a presented canvas may have queued for the compositor. Android
@@ -476,12 +658,16 @@ mod recovery;
 /// free (the compositor releases one some 5 ms after it) and a kernel
 /// stall of 8 ms then cost a refresh: about five a 90-second tour, none to
 /// two with four, for some 0.6 frames more queued on average.
-const FRAME_LATENCY: u32 = if cfg!(target_os = "android") { 4 } else { 2 };
+pub(crate) const FRAME_LATENCY: u32 = if cfg!(target_os = "android") { 4 } else { 2 };
 
 struct Instance {
+    name: String,
+    arity: usize,
+    factory: Factory,
     surface: Box<dyn Surface>,
     messages: Vec<String>,
     published: Option<String>,
+    performance: performance::Reporting,
     /// An acquired image retained while the surface prepares a complete
     /// frame: it drops before `presentation`, its surface ([`release`]).
     held: Option<wgpu::SurfaceTexture>,
@@ -498,23 +684,49 @@ struct Instance {
     acquire: acquire::Acquire,
     #[cfg(not(target_arch = "wasm32"))]
     readback: Option<readback::Readback>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sampled: Option<readback::Rows>,
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     layer: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    storage_dirs: Option<[std::path::PathBuf; 3]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    poll_input: bool,
+    last_size: Option<(f32, f32)>,
+    visibility: Option<Lifecycle>,
+    interrupted: Option<Lifecycle>,
     outstanding: BTreeSet<String>,
     answered: BTreeSet<String>,
     bound: bool,
+    /// Reconstructed surface awaits its last accepted bind once `finish_attach`
+    /// has announced `device_ready` and `color_space_granted`.
+    needs_rebind: bool,
+    /// The inputs its last accepted bind gave its surface ([`Module::bind_changed_json`]).
+    inputs: Vec<Value>,
+    last_bind_at_ms: Option<f64>,
+    has_color_inputs: bool,
+    destination: ColorTarget,
     dirty: bool,
+    input_dirty: bool,
+    wake: wake::WakeState,
+    #[cfg(exact_android_draw_trace)]
+    draw_trace: android::DrawTrace,
     /// Its first frame has been handed to the compositor (`Module::seen`);
     /// shared with the callback that says so.
     seen: Arc<AtomicBool>,
+    /// Whether its current picture has been presented, for its record.
+    presented: presented::Presented,
     children: Option<Children>,
     children_generation: u32,
     /// Per-child textures (LLP 1014 D5), by index.
     each: Vec<Option<ChildTexture>>,
+    child_geometry: Vec<Option<(String, [f32; 4])>>,
     /// Its target is extended sRGB (LLP 1100 D12b).
     hdr: bool,
     alpha_modes: Vec<wgpu::CompositeAlphaMode>,
     headroom: f32,
+    /// When its next frame is due under its cap, and when its last drew ([`pace`]).
+    cadence: pace::Cadence,
 }
 
 /// The format a window target's frames render in: its sRGB view when the
@@ -525,31 +737,6 @@ pub(crate) fn view_format(config: &wgpu::SurfaceConfiguration) -> wgpu::TextureF
         .first()
         .copied()
         .unwrap_or(config.format)
-}
-
-impl Instance {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn offscreen_format(&self) -> wgpu::TextureFormat {
-        if self.surface.srgb_target() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        }
-    }
-
-    fn has_ring(&self) -> bool {
-        #[cfg(target_os = "android")]
-        return self.ring.is_some();
-        #[cfg(not(target_os = "android"))]
-        false
-    }
-
-    fn drain(&mut self) {
-        self.messages.extend(self.surface.messages());
-        if let Some(record) = self.surface.published() {
-            self.published = Some(record);
-        }
-    }
 }
 
 /// One direct child's texture on the device (LLP 1014 D5).
@@ -580,6 +767,8 @@ impl Module {
             #[cfg(windows)]
             window: None,
             registry,
+            requirements: &[],
+            refused: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             pipeline_cache: PipelineCache::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -587,11 +776,15 @@ impl Module {
             gpu: None,
             instance: None,
             device_lost: Arc::new(AtomicBool::new(false)),
+            uncaptured: Arc::default(),
             instances: HashMap::new(),
             next: 0,
             error: String::new(),
             seekable: false,
+            frame_samples: false,
+            reduced_motion: false,
             period_ms: 0.0,
+            host: Default::default(),
             open: None,
             retired: Vec::new(),
         }
@@ -599,14 +792,21 @@ impl Module {
 
     /// Adopt a device (the platform-specific loader made it).
     pub fn set_gpu(&mut self, gpu: Gpu) {
+        self.set_gpu_inner(gpu, true);
+    }
+
+    pub(crate) fn set_gpu_inner(&mut self, gpu: Gpu, attach_layers: bool) {
         #[cfg(windows)]
         {
             self.window = None;
         }
-        self.check_device();
+        if self.gpu.is_some() {
+            self.lose_device();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         for inst in self.instances.values_mut() {
             inst.readback = None;
+            inst.sampled = None;
             inst.scratch = None;
         }
         // A frame recorded on another device is never submitted on this one.
@@ -619,30 +819,56 @@ impl Module {
             #[cfg(target_arch = "wasm32")]
             crate::web::notify_loss(&lost);
         });
+        // Rendering and readback hold error scopes (`frame::Recording`); an
+        // error outside them (preparing assets, say) is kept for the next
+        // flush to report, where wgpu's default handler would abort.
+        self.uncaptured = Arc::default();
+        let uncaptured = self.uncaptured.clone();
+        gpu.device.on_uncaptured_error(Arc::new(move |error| {
+            let mut kept = uncaptured.lock().unwrap_or_else(|e| e.into_inner());
+            kept.get_or_insert_with(|| error.to_string());
+        }));
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pipeline_cache = PipelineCache::for_module(&gpu.device, self.cache_artifact);
         }
+        self.refused = grants::refusals(self.requirements, &gpu);
         for inst in self.instances.values_mut() {
-            let format = if let (Some(target), Some(config)) = (&inst.presentation, &inst.config) {
-                swapchains(|| target.configure(&gpu.device, config));
-                view_format(config)
-            } else {
-                if inst.config.is_some() {
-                    continue;
-                }
-                // Web targets are reattached by web::recover; native offscreen
-                // surfaces use the same format as readback.
-                #[cfg(target_arch = "wasm32")]
+            if self.refused.contains_key(inst.name.as_str()) {
                 continue;
-                #[cfg(not(target_arch = "wasm32"))]
-                inst.offscreen_format()
-            };
-            inst.surface.device_ready(gpu.device.features());
-            inst.surface.prepare_assets(&gpu.device, &gpu.queue, format);
-            inst.dirty = true;
+            }
+            let destination =
+                if let (Some(target), Some(config)) = (&inst.presentation, &mut inst.config) {
+                    let caps = target.get_capabilities(&gpu.adapter);
+                    inst.hdr = target::configure(&*inst.surface, &gpu.adapter, &caps, config);
+                    inst.alpha_modes = caps.alpha_modes;
+                    swapchains(|| target.configure(&gpu.device, config));
+                    ColorTarget::of(config)
+                } else {
+                    if inst.config.is_some() {
+                        continue;
+                    }
+                    // Web targets are reattached by web::recover; native offscreen
+                    // surfaces use the same format as readback.
+                    #[cfg(target_arch = "wasm32")]
+                    continue;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ColorTarget::readback(inst.offscreen_format())
+                };
+            if let Err(e) = inst.finish_attach(&gpu, destination, true) {
+                self.error = e.0;
+                continue;
+            }
         }
         self.gpu = Some(gpu);
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        if attach_layers {
+            if let Err(error) = self.reattach_layers() {
+                self.error = error;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        let _ = attach_layers;
     }
 
     pub(crate) fn recovery_report(&mut self) -> String {
@@ -650,13 +876,16 @@ impl Module {
         ids.sort_unstable();
         let rows: Vec<_> = ids
             .into_iter()
-            .map(|id| {
-                let inst = self.instances.get_mut(&id).unwrap();
+            .filter_map(|id| {
+                let inst = self.instances.get_mut(&id)?;
+                if self.refused.contains_key(inst.name.as_str()) {
+                    return None;
+                }
                 let state = inst
                     .surface
                     .agent("{\"op\":\"state\"}")
                     .unwrap_or("null".into());
-                format!("{{\"id\":{id},\"preparation\":{state}}}")
+                Some(format!("{{\"id\":{id},\"preparation\":{state}}}"))
             })
             .collect();
         format!(
@@ -676,6 +905,15 @@ impl Module {
         self.gpu
             .as_ref()
             .filter(|_| !self.device_lost.load(Ordering::Acquire))
+    }
+
+    /// Move an error no scope caught into [`Module::take_error`]; whether
+    /// there was one.
+    fn take_uncaptured(&mut self) -> bool {
+        let kept = (self.uncaptured.lock())
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        kept.map(|e| self.error = e).is_some()
     }
 
     /// Consume the last failure's text, for the presenter to report once.
@@ -713,7 +951,7 @@ impl Module {
         match shaders::set_shader(name, text, Some(expected)) {
             Ok(()) => {
                 for inst in self.instances.values_mut() {
-                    inst.dirty = true;
+                    inst.invalidate();
                 }
                 true
             }
@@ -729,195 +967,62 @@ impl Module {
         None
     }
 
-    /// Create a canvas's surface by name on a platform target; `None` (and
-    /// [`Module::take_error`]) when the name is unknown or the target refused.
-    pub fn create(
-        &mut self,
-        name: &str,
-        target: wgpu::Surface<'static>,
-        width: u32,
-        height: u32,
-    ) -> Option<u32> {
-        self.check_device();
-        let Some(gpu) = self.gpu.as_ref() else {
-            return self.fail("no device");
-        };
-        let Some((_, _, factory)) = self.registry.surfaces.iter().find(|(n, _, _)| *n == name)
-        else {
-            return self.fail(format!("no surface named `{name}` in this module"));
-        };
-        // Every shader this module's surfaces bind against has its text, at
-        // the interface the binary was built for (LLP 1030 D8): a pipeline
-        // built over nothing would be wgpu's error, not a refusal by name.
-        if let Some(why) = shaders::missing(self.registry.shaders) {
-            return self.fail(why);
-        }
-        let Some(mut config) = target.get_default_config(&gpu.adapter, width.max(1), height.max(1))
-        else {
-            return self.fail("the adapter cannot present to this target");
-        };
-        let caps = target.get_capabilities(&gpu.adapter);
-        let surface = factory();
-        let hdr = target::configure(&*surface, &gpu.adapter, &caps, &mut config);
-        config.present_mode = wgpu::PresentMode::AutoVsync;
-        config.desired_maximum_frame_latency = FRAME_LATENCY;
-        swapchains(|| target.configure(&gpu.device, &config));
-        let id = self.insert(surface, Some((target, config)))?;
-        if let Some(inst) = self.instances.get_mut(&id) {
-            inst.hdr = hdr;
-            inst.alpha_modes = caps.alpha_modes;
-        }
-        Some(id)
-    }
-
-    /// Whether canvas `id` draws above SDR white: it asked, and its target
-    /// is extended sRGB (LLP 1100 D12b).
-    pub fn high_dynamic_range(&self, id: u32) -> bool {
-        self.instances.get(&id).is_some_and(|i| i.hdr)
-    }
-
-    /// The headroom an HDR canvas draws its next frames to (LLP 1100 D12b);
-    /// at least 1.
-    pub fn set_headroom(&mut self, id: u32, headroom: f32) {
-        if let Some(inst) = self.instances.get_mut(&id) {
-            let h = if headroom.is_finite() {
-                headroom.max(1.0)
-            } else {
-                1.0
-            };
-            if inst.headroom != h {
-                inst.headroom = h;
-                inst.dirty = true;
-            }
-        }
-    }
-
-    /// Give a canvas made without a target ([`Module::create_headless`]) a
-    /// platform target to present to, configured as [`Module::create`] does
-    /// (a host whose windows come after the surface, as Android's do).
-    pub fn attach(
-        &mut self,
-        id: u32,
-        target: wgpu::Surface<'static>,
-        width: u32,
-        height: u32,
-    ) -> bool {
-        self.settle(id);
-        self.detach(id);
-        self.check_device();
-        let Some(gpu) = self.gpu.as_ref() else {
-            return self.fail::<()>("no device").is_some();
-        };
-        if let Some(why) = shaders::missing(self.registry.shaders) {
-            return self.fail::<()>(why).is_some();
-        }
-        let Some(mut config) = target.get_default_config(&gpu.adapter, width.max(1), height.max(1))
-        else {
-            return self
-                .fail::<()>("the adapter cannot present to this target")
-                .is_some();
-        };
-        let caps = target.get_capabilities(&gpu.adapter);
-        config.present_mode = wgpu::PresentMode::AutoVsync;
-        config.desired_maximum_frame_latency = FRAME_LATENCY;
-        let features = gpu.device.features();
-        let Some(inst) = self.instances.get_mut(&id) else {
-            return self.fail::<()>(format!("no canvas {id}")).is_some();
-        };
-        inst.alpha_modes = caps.alpha_modes.clone();
-        inst.hdr = target::configure(&*inst.surface, &gpu.adapter, &caps, &mut config);
-        swapchains(|| target.configure(&gpu.device, &config));
-        inst.seen = Default::default();
-        inst.presentation = Some(SurfaceRef::new(target));
-        inst.config = Some(config);
-        inst.surface.device_ready(features);
-        inst.dirty = true;
-        true
-    }
-
-    /// Drop a canvas's target (its window is going); its state stays. This
-    /// never waits for the compositor ([`release`]).
-    pub fn detach(&mut self, id: u32) {
-        self.settle(id);
-        self.release(id);
-    }
-
-    /// Give a canvas made without a target buffers to render into, which a
-    /// reader draws itself ([`buffers`]); `false` when the device cannot
-    /// (the canvas then needs a window).
-    #[cfg(target_os = "android")]
-    pub fn attach_buffers(&mut self, id: u32, width: u32, height: u32) -> bool {
-        // A frame rendered into the target these replace is submitted into
-        // it, and presented, first (`detach`).
-        self.settle(id);
-        self.check_device();
-        let Some(gpu) = self.gpu.as_ref() else {
-            return self.fail::<()>("no device").is_some();
-        };
-        if let Some(why) = shaders::missing(self.registry.shaders) {
-            return self.fail::<()>(why).is_some();
-        }
-        let format = self
-            .instances
-            .get(&id)
-            .map_or(buffers::FORMAT, Instance::offscreen_format);
-        let Some(ring) = buffers::Ring::new(gpu, width, height, format) else {
-            return self
-                .fail::<()>("the device cannot render into hardware buffers")
-                .is_some();
-        };
-        let features = gpu.device.features();
-        self.release(id);
-        let Some(inst) = self.instances.get_mut(&id) else {
-            return self.fail::<()>(format!("no canvas {id}")).is_some();
-        };
-        inst.ring = Some(ring);
-        inst.surface.device_ready(features);
-        inst.dirty = true;
-        true
-    }
-
-    /// The newest frame a canvas with buffers has finished: `[generation,
-    /// slot, serial]` and the `AHardwareBuffer*`.
-    #[cfg(target_os = "android")]
-    pub fn buffer(&mut self, id: u32) -> Option<([u32; 3], *mut std::ffi::c_void)> {
-        if let Some(gpu) = &self.gpu {
-            let _ = gpu.device.poll(wgpu::PollType::Poll);
-        }
-        let ring = self.instances.get_mut(&id)?.ring.as_mut()?;
-        ring.settle();
-        ring.take()
-    }
-
     /// Create surface ownership without a device, target, or registered shaders.
     pub fn create_headless(&mut self, name: &str) -> Option<u32> {
-        let Some((_, _, factory)) = self.registry.surfaces.iter().find(|(n, _, _)| *n == name)
+        if let Some(error) = self.refused.get(name).cloned() {
+            return self.fail(error);
+        }
+        let Some((_, arity, factory)) = self.registry.surfaces.iter().find(|(n, _, _)| *n == name)
         else {
             return self.fail(format!("no surface named `{name}` in this module"));
         };
-        self.insert(factory(), None)
+        let mut surface = factory();
+        let (wake, waker) = wake::WakeState::new();
+        surface.set_waker(waker);
+        self.insert(name, *arity, *factory, surface, wake, None)
     }
 
     fn insert(
         &mut self,
+        name: &str,
+        arity: usize,
+        factory: Factory,
         mut surface: Box<dyn Surface>,
+        wake: wake::WakeState,
         presentation: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     ) -> Option<u32> {
         self.next += 1;
         let id = self.next;
+        let destination = presentation.as_ref().map_or_else(
+            || {
+                ColorTarget::readback(if surface.srgb_target() {
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                } else {
+                    wgpu::TextureFormat::Rgba8Unorm
+                })
+            },
+            |(_, config)| ColorTarget::of(config),
+        );
         surface.clock(self.seekable);
+        surface.reduced_motion(self.reduced_motion);
         if let Some(gpu) = &self.gpu {
-            surface.device_ready(gpu.device.features());
+            surface.device_ready(gpu.device.features(), gpu.device.limits());
+            surface.color_space_granted(destination.space);
         }
+        surface.color_target(destination);
         let (presentation, config) = presentation.map_or((None, None), |(target, config)| {
             (Some(SurfaceRef::new(target)), Some(config))
         });
         self.instances.insert(
             id,
             Instance {
+                name: name.into(),
+                arity,
+                factory,
                 surface,
                 messages: Vec::new(),
                 published: None,
+                performance: performance::Reporting::default(),
                 presentation,
                 config,
                 held: None,
@@ -929,42 +1034,85 @@ impl Module {
                 acquire: Default::default(),
                 #[cfg(not(target_arch = "wasm32"))]
                 readback: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                sampled: None,
                 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
                 layer: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                storage_dirs: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                poll_input: false,
+                last_size: None,
+                visibility: None,
+                interrupted: None,
                 outstanding: BTreeSet::new(),
                 answered: BTreeSet::new(),
                 bound: false,
+                needs_rebind: false,
+                inputs: Vec::new(),
+                last_bind_at_ms: None,
+                has_color_inputs: false,
+                destination,
                 dirty: false,
+                input_dirty: false,
+                wake,
+                #[cfg(exact_android_draw_trace)]
+                draw_trace: Default::default(),
                 seen: Default::default(),
+                presented: Default::default(),
                 children: None,
                 children_generation: 0,
                 each: Vec::new(),
+                child_geometry: Vec::new(),
                 hdr: false,
                 alpha_modes: Vec::new(),
                 headroom: 1.0,
+                cadence: Default::default(),
             },
         );
         Some(id)
     }
 
-    /// Release presentation resources while preserving every surface's state.
+    /// Release presentation resources, and drop or reconstruct surfaces whose
+    /// GPU handles belong to the lost device.
     pub fn lose_device(&mut self) {
+        let had_gpu = self.gpu.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         self.pipeline_cache.invalidate();
         #[cfg(windows)]
         {
             self.window = None;
         }
+        // Detach the old device's loss latch before dropping anything so a
+        // retired device's callback cannot look active for this module.
+        self.device_lost = Arc::new(AtomicBool::new(false));
         // The recorded frame and its drawables go before their surfaces do.
         self.open = None;
         for inst in self.instances.values_mut() {
             self.retired.extend(inst.release());
-            inst.surface.device_lost();
+            inst.seen = Arc::new(AtomicBool::new(false));
+            inst.cadence.rest();
+            // Notify retained surfaces that module-owned child GPU views are gone
+            // before dropping them or calling `device_lost`. Textureless geometry
+            // slots hold no GPU resources and stay intact for retained surfaces.
+            if inst.children.is_some() {
+                inst.surface.children(None, None);
+                inst.children = None;
+            }
+            for (index, slot) in inst.each.iter_mut().enumerate() {
+                if slot.take().is_some() {
+                    inst.surface.child(index, "", None, [0.0; 4]);
+                }
+            }
+            let retained = inst.surface.device_lost();
             inst.answered.clear();
             inst.outstanding.clear();
-            inst.dirty = true;
-            inst.children = None;
-            inst.each.clear();
+            if had_gpu && !retained {
+                inst.each.clear();
+                inst.child_geometry.clear();
+                inst.reconstruct(self.seekable, self.reduced_motion);
+            }
+            inst.invalidate();
         }
         self.gpu = None;
     }
@@ -1001,8 +1149,22 @@ impl Module {
         }
     }
 
-    /// Deliver host lifecycle codes: 0 hidden, 1 visible, 2 interrupted, 3 resumed.
-    /// Unknown codes are ignored, including from a newer host.
+    /// Tell every canvas the host's motion preference (LLP 1181 D7).
+    pub fn set_reduced_motion(&mut self, reduce: bool) {
+        if self.reduced_motion == reduce {
+            return;
+        }
+        self.flush();
+        self.reduced_motion = reduce;
+        for inst in self.instances.values_mut() {
+            inst.surface.reduced_motion(reduce);
+            inst.invalidate();
+            inst.drain();
+        }
+    }
+
+    /// Deliver host lifecycle codes: 0 hidden, 1 visible, 2 interrupted, 3 resumed,
+    /// 4 activated. Unknown codes are ignored, including from a newer host.
     pub fn lifecycle(&mut self, id: u32, code: u32) {
         self.settle(id);
         let event = match code {
@@ -1010,9 +1172,15 @@ impl Module {
             1 => Lifecycle::Visible,
             2 => Lifecycle::Interrupted,
             3 => Lifecycle::Resumed,
+            4 => Lifecycle::Activated,
             _ => return,
         };
         if let Some(inst) = self.instances.get_mut(&id) {
+            match event {
+                Lifecycle::Hidden | Lifecycle::Visible => inst.visibility = Some(event),
+                Lifecycle::Interrupted | Lifecycle::Resumed => inst.interrupted = Some(event),
+                Lifecycle::Activated => {}
+            }
             inst.surface.lifecycle(event);
             inst.drain();
         }
@@ -1026,9 +1194,11 @@ impl Module {
             .unwrap_or_default()
     }
 
-    /// Take the latest changed public record exactly once.
+    /// Take the latest changed public record exactly once, with its
+    /// `presented` member; the last record again when only that changed.
     pub fn take_published(&mut self, id: u32) -> Option<String> {
-        self.instances.get_mut(&id).and_then(|i| i.published.take())
+        let inst = self.instances.get_mut(&id)?;
+        inst.presented.take(inst.published.take())
     }
 
     /// Ask this canvas an agent question; an answer or posted message marks it dirty.
@@ -1040,7 +1210,9 @@ impl Module {
         };
         let reply = inst.surface.agent(request);
         let messages = inst.surface.messages();
-        inst.dirty |= reply.is_some() || !messages.is_empty();
+        if reply.is_some() || !messages.is_empty() {
+            inst.invalidate();
+        }
         inst.messages.extend(messages);
         if let Some(record) = inst.surface.published() {
             inst.published = Some(record);
@@ -1055,6 +1227,10 @@ impl Module {
     /// New inputs for a canvas; a refusal is reported and the surface keeps
     /// its last accepted inputs.
     pub fn bind(&mut self, id: u32, inputs: &[Value], at_ms: Option<f64>) -> bool {
+        self.bind_inputs(id, inputs, at_ms, false)
+    }
+
+    fn bind_inputs(&mut self, id: u32, inputs: &[Value], at_ms: Option<f64>, tagged: bool) -> bool {
         self.settle(id);
         self.check_device();
         let Some(inst) = self.instances.get_mut(&id) else {
@@ -1064,7 +1240,15 @@ impl Module {
             Ok(()) => {
                 inst.drain();
                 inst.bound = true;
-                inst.dirty = true;
+                inst.has_color_inputs =
+                    tagged && binding::has_color(inputs, inst.surface.rest_arguments());
+                inst.inputs = inputs.to_vec();
+                inst.last_bind_at_ms = at_ms;
+                inst.invalidate();
+                #[cfg(windows)]
+                if inst.surface.is_empty() {
+                    self.discard_window_picture(id);
+                }
                 true
             }
             Err(SurfaceError(e)) => {
@@ -1086,7 +1270,7 @@ impl Module {
             retired,
         } = inst.surface.assets();
         if !retired.is_empty() {
-            inst.dirty = true;
+            inst.invalidate();
         }
         for name in &retired {
             inst.answered.remove(name);
@@ -1110,6 +1294,7 @@ impl Module {
     /// Deliver one requested asset, with None for a missing file; works without a device.
     pub fn asset(&mut self, id: u32, name: &str, bytes: Result<&[u8], AssetError>) -> bool {
         self.settle(id);
+        self.check_device();
         if !asset_name(name) {
             self.error = format!("asset `{name}`: invalid relative asset path");
             return false;
@@ -1131,7 +1316,7 @@ impl Module {
                 .prepare_assets(&gpu.device, &gpu.queue, view_format(config));
         }
         inst.drain();
-        inst.dirty = true;
+        inst.invalidate();
         if let Some(SurfaceError(error)) = inst.surface.take_error() {
             self.error = error;
             return false;
@@ -1163,8 +1348,10 @@ impl Module {
                 // be delivered alongside the restored state. Refusals keep them.
                 inst.messages.clear();
                 inst.published = None;
+                inst.presented.forget_record();
+                inst.presented.reset();
                 inst.drain();
-                inst.dirty = true;
+                inst.invalidate();
                 true
             }
             Err(error) => {
@@ -1172,15 +1359,6 @@ impl Module {
                 false
             }
         }
-    }
-
-    /// Whether a canvas has something to render: inputs it has not shown.
-    pub fn dirty(&self, id: u32) -> bool {
-        self.has_device(id)
-            && self
-                .instances
-                .get(&id)
-                .is_some_and(|i| i.dirty || i.surface.preparing())
     }
 
     /// Whether a canvas's last render went without a drawable (`acquire`):
@@ -1200,8 +1378,7 @@ impl Module {
 
     /// Every command submitted to the device so far, complete (LLP 1008 §9):
     /// a host that hands the module textures it renders itself waits here
-    /// before drawing into one the module may still be reading — sampling
-    /// it, or copying it into the previous children.
+    /// before drawing into one the module may still be reading.
     pub fn sync(&mut self) -> bool {
         self.flush();
         match self.gpu() {
@@ -1219,156 +1396,11 @@ impl Module {
     /// Drop a canvas's surface.
     pub fn destroy(&mut self, id: u32) {
         self.settle(id);
+        if let Some(inst) = self.instances.get(&id) {
+            inst.wake.kill();
+        }
         self.release(id);
         self.instances.remove(&id);
-    }
-
-    /// Import the host's retained Metal children texture; reuse an unchanged
-    /// pointer, copying previous children before the next hand-over.
-    ///
-    /// # Safety
-    /// `raw` is a live `MTLTexture` of that size and format, valid until
-    /// the canvas is destroyed or another texture replaces it.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
-    pub unsafe fn texture_from_metal(
-        &mut self,
-        id: u32,
-        width: u32,
-        height: u32,
-        raw: *mut std::ffi::c_void,
-    ) -> bool {
-        self.check_device();
-        self.settle(id);
-        use objc2::rc::Retained;
-        use objc2::runtime::ProtocolObject;
-        use objc2_metal::MTLTexture;
-        if width == 0 || height == 0 || raw.is_null() {
-            self.error = format!("children: a {width}x{height} Metal texture at {raw:?}");
-            return false;
-        }
-        let Some(gpu) = self.gpu.as_ref() else {
-            self.error = "no device".into();
-            return false;
-        };
-        let Some(inst) = self.instances.get_mut(&id) else {
-            self.error = "no such canvas".into();
-            return false;
-        };
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let same = matches!(&inst.children, Some(c) if c.width == width && c.height == height && c.metal == Some(raw as usize));
-        if !same {
-            // SAFETY: the caller's contract — a live MTLTexture; `retain`
-            // takes its own reference to it.
-            let Some(retained) =
-                (unsafe { Retained::retain(raw as *mut ProtocolObject<dyn MTLTexture>) })
-            else {
-                self.error = "children: the Metal texture could not be retained".into();
-                return false;
-            };
-            // SAFETY: the texture's own size and format, as the host made it.
-            let hal = unsafe {
-                wgpu::hal::metal::Device::texture_from_raw(
-                    retained,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    objc2_metal::MTLTextureType::Type2D,
-                    1,
-                    1,
-                    wgpu::hal::CopyExtent {
-                        width,
-                        height,
-                        depth: 1,
-                    },
-                    None,
-                )
-            };
-            // SAFETY: the hal texture matches the descriptor.
-            let texture = unsafe {
-                gpu.device.create_texture_from_hal::<wgpu::hal::api::Metal>(
-                    hal,
-                    &wgpu::TextureDescriptor {
-                        label: Some("children (metal)"),
-                        size,
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    },
-                    wgpu::TextureUses::RESOURCE,
-                )
-            };
-            // The previous children, out of the texture bound until now,
-            // before the surface hears of the new one.
-            let previous = match inst.children.take() {
-                Some(Children {
-                    texture: old,
-                    previous: Some(previous),
-                    width: w,
-                    height: h,
-                    ..
-                }) if w == width && h == height => {
-                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                    encoder.copy_texture_to_texture(
-                        old.as_image_copy(),
-                        previous.as_image_copy(),
-                        size,
-                    );
-                    gpu.queue.submit([encoder.finish()]);
-                    Some(previous)
-                }
-                _ => matches!(
-                    inst.surface.children_mode(),
-                    ChildrenMode::Composite { previous: true }
-                )
-                .then(|| {
-                    gpu.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("previous children"),
-                        size,
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING
-                            | wgpu::TextureUsages::COPY_DST
-                            | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    })
-                }),
-            };
-            let view = texture.create_view(&Default::default());
-            let previous_view = previous
-                .as_ref()
-                .map(|p| p.create_view(&Default::default()));
-            inst.surface.children(Some(&view), previous_view.as_ref());
-            inst.children = Some(Children {
-                texture,
-                previous,
-                width,
-                height,
-                metal: Some(raw as usize),
-            });
-        } else if let Some(Children {
-            texture,
-            previous: Some(previous),
-            ..
-        }) = &inst.children
-        {
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            encoder.copy_texture_to_texture(
-                texture.as_image_copy(),
-                previous.as_image_copy(),
-                size,
-            );
-            gpu.queue.submit([encoder.finish()]);
-        }
-        inst.children_generation += 1;
-        inst.dirty = true;
-        true
     }
 
     /// A canvas's picture as pixels, rendered again into a module-owned
@@ -1419,10 +1451,13 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
 mod pipeline_cache;
 pub use pipeline_cache::PipelineCache;
 mod device;
+pub mod grants;
 pub use device::{
-    load_gpu, requested_features, requested_limits, DeviceFailure, DeviceFailureKind,
+    load_gpu, load_gpu_with_requirements, requested_features, requested_limits, DeviceFailure,
+    DeviceFailureKind,
 };
 
+pub mod android;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fixture;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1433,42 +1468,5 @@ pub mod web;
 mod asset_name;
 pub use asset_name::asset_name;
 
-/// The panic line a GPU module reports before it aborts, from the hook's
-/// `PanicHookInfo` ("panicked at <file>:<line>:<column>:\n<message>").
-fn panic_line(info: &dyn std::fmt::Display) -> String {
-    format!("GPU module panicked: {info}")
-}
-
-/// Release GPU modules abort on panic. On the web that surfaces only as
-/// `RuntimeError: unreachable`, so the message goes to the console first; a
-/// native module repeats it after the default report, whose backtrace would
-/// otherwise push it out of a log's tail. Installed once, at load.
-pub(crate) fn report_panics() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        #[cfg(target_arch = "wasm32")]
-        std::panic::set_hook(Box::new(|info| web::console_error(&panic_line(info))));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let default = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                default(info);
-                eprintln!("{}", panic_line(info));
-            }));
-        }
-    });
-}
-
-#[cfg(test)]
-mod panic_tests {
-    // The formatter alone: the process-wide hook is never swapped under
-    // concurrently running tests.
-    #[test]
-    fn a_panic_line_names_the_message_and_location() {
-        let info = "panicked at gpu/src/frame.rs:12:5:\nslot has not been initialized";
-        assert_eq!(
-            super::panic_line(&info),
-            "GPU module panicked: panicked at gpu/src/frame.rs:12:5:\nslot has not been initialized"
-        );
-    }
-}
+mod panic;
+pub(crate) use panic::report_panics;

@@ -35,9 +35,17 @@
 // of its own, so the rectangle it is anchored to is moved out by it); the
 // popover itself is the size of its border box.
 //
+// A popover that holds an open modal dialog stays beneath it and takes no
+// mouse. AppKit closes a transient popover when the sheet's window becomes
+// key, so an auto popover is `.applicationDefined` while a modal is over it,
+// and its window is key again before it is transient again (measured in a
+// window really made key, macOS 27.2.1).
+//
 // The driver's own chrome (`--chrome agent`) paints it in the top layer as
 // before, and a menu's shape is painted there under either chrome: over the
-// page, or in the sheet of the dialog its invoker is in.
+// page, or in the sheet of the dialog its invoker is in. A painted menu
+// whose author wrote no surface stands on AppKit's menu panel
+// (`paintedMenuRadius`).
 #if os(macOS)
 import AppKit
 
@@ -50,7 +58,7 @@ final class NativePopover: NSObject, NSPopoverDelegate {
     weak var node: NodeView?
     /// The popover's box in the page, for its return.
     let home: NSRect
-    private var finished = false
+    private(set) var finished = false
     var window: NSWindow? { content.window }
 
     init(host: MenuHost, node: NodeView, home: NSRect) {
@@ -110,6 +118,7 @@ extension MenuHost {
         entry.layer.setPaintForeground()
         entry.layer.addSubview(entry.popover)
         entry.popover.isHidden = false
+        entry.popover.updateMaterial()
     }
 
     /// The view that owns a painted popover's layer: its invoker's split
@@ -117,7 +126,7 @@ extension MenuHost {
     /// split collapsing takes the route back into the page).
     func layerHost(_ entry: Entry, in window: NSWindow?) -> NSView? {
         guard let presenter else { return nil }
-        if let pane = presenter.navigation.split.pane(holding: entry.source) { return pane }
+        if let pane = presenter.navigation.stackSplit.pane(holding: entry.source) { return pane }
         guard let window else { return nil }
         return window === presenter.viewport.window ? presenter.viewport : window.contentView ?? presenter.viewport
     }
@@ -132,6 +141,7 @@ extension MenuHost {
             else { parent.addSubview(pop) }
             pop.frame = entry.frame
         }
+        pop.updateMaterial()
     }
 
     /// A style change moves the same open subtree between presentations;
@@ -151,8 +161,7 @@ extension MenuHost {
             // Closing only the container must not close the logical popover,
             // and no outgoing animation may later take its subtree back.
             entry.native = nil
-            native.popover.animates = false
-            dismiss(native)
+            dismiss(native, immediately: true)
             paint(entry, in: window)
         } else {
             // BlockHost must record the authored parent as the subtree's home.
@@ -177,6 +186,20 @@ extension MenuHost {
     func hosts(_ window: NSWindow) -> Bool {
         entries.contains { $0.native?.window === window } || leaving.contains { $0.window === window }
     }
+    /// Hold popovers below the front modal open without mouse input until exposed again.
+    func syncModalWindows() {
+        let modal = presenter?.dialogs.modalOrder ?? 0
+        for entry in entries { syncModalWindow(entry, belowModal: entry.order < modal) }
+    }
+
+    private func syncModalWindow(_ entry: Entry, belowModal: Bool) {
+        guard let native = entry.native else { return }
+        let behavior: NSPopover.Behavior = belowModal || entry.value == "manual" ? .applicationDefined : .transient
+        if native.popover.behavior != behavior { native.popover.behavior = behavior }
+        // Pass clicks through to the window behind the popover so it cannot take the key window from the sheet.
+        native.window?.ignoresMouseEvents = belowModal
+    }
+
     /// The popovers AppKit shows, each a Tab loop of its own (KeyViewLoopMac.swift).
     var windowed: [NativePopover] { entries.compactMap(\.native) }
 
@@ -219,7 +242,7 @@ extension MenuHost {
         // and one not yet told is not told over AppKit's.
         entry.block = nil
         presenter.regionsUntold.removeValue(forKey: pop.id)
-        native.popover.behavior = entry.value == "manual" ? .applicationDefined : .transient
+        syncModalWindow(entry, belowModal: entry.order < presenter.dialogs.modalOrder)
         native.popover.animates = !ExactEnv.agentFreezes
         native.content.pointerTracking = { [weak presenter] in presenter?.trackPointer($0) }
         // As large as its content, at most what the screen can show beside AppKit's own margin.
@@ -227,7 +250,7 @@ extension MenuHost {
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? window.frame.size
         let maximum = CGSize(width: max(1, screen.width - 2 * Self.popoverMargin), height: max(1, screen.height - 2 * Self.popoverMargin))
         let margins = PositionArea.margins(of: pop), edge = Self.edge(PositionArea.of(pop))
-        presenter.blocks.show(pop, in: native.content, block: .atMost(maximum)) { [weak native, weak pop] size in
+        presenter.blocks.show(pop, in: native.content, block: .atMost(maximum), owner: false) { [weak native, weak pop] size in
             // Its margins as they are now: a change while open resizes it too.
             let margins = pop.map(PositionArea.margins(of:)) ?? margins
             native?.fit(CGSize(width: size.width - margins.left - margins.right, height: size.height - margins.top - margins.bottom))
@@ -277,6 +300,7 @@ extension MenuHost {
         }
         // The Tab loop in it is this session's, never AppKit's geometric one.
         native.window?.autorecalculatesKeyViewLoop = false
+        syncModalWindow(entry, belowModal: entry.order < presenter.dialogs.modalOrder)
         presenter.syncKeyViewLoop()
         // AppKit puts the caret in its first field; an `autofocus` the author wrote wins.
         if let target = presenter.carrying("autofocus").first(where: {
@@ -296,8 +320,11 @@ extension MenuHost {
     /// This host closes `native`: the page's rules did, or its own buttons.
     /// AppKit animates it away and says when it has gone (`closed`); one
     /// that is not shown, or shown with no animation, has gone already.
-    func dismiss(_ native: NativePopover) {
-        leaving.append(native)
+    /// `immediately`: with no animation, so its subtree is home when this returns.
+    func dismiss(_ native: NativePopover, immediately: Bool = false) {
+        guard !native.finished else { return }
+        if !leaving.contains(where: { $0 === native }) { leaving.append(native) }
+        if immediately { native.popover.animates = false }
         if native.popover.isShown { native.popover.close() }
         if !native.popover.isShown || !native.popover.animates { native.finish() }
     }
@@ -321,6 +348,23 @@ extension MenuHost {
         guard let mark = dismissedByClick, mark.source == ObjectIdentifier(source), let event = NSApp.currentEvent,
               [.leftMouseDown, .leftMouseUp].contains(event.type), event.eventNumber == mark.click else { return false }
         return true
+    }
+}
+
+extension NodeView {
+    /// The corner of AppKit's menu panel under a menu this host paints: the
+    /// driver's (LLP 1021 D4), and a person's where no `NSMenu` shows it.
+    /// An `NSMenu`'s window holds an `NSGlassEffectView`, `.regular`, with
+    /// this corner (the metrics' `menu-radius`, sent as
+    /// `defaultSurfaceRadius`), and without it an unstyled menu is bare rows
+    /// over the page. Nil where its author wrote a surface in any state,
+    /// which is then the menu's (the compiler's `defaultSurface` says so, as
+    /// for any popover), and where it is not painted.
+    var paintedMenuRadius: CGFloat? {
+        guard superview is PopoverLayer, props["popover"] != nil, props["accessibilityRole"] == "menu",
+              props["defaultSurface"] == "true", backdropOperations.isEmpty,
+              let radius = props["defaultSurfaceRadius"].flatMap(Double.init) else { return nil }
+        return CGFloat(radius)
     }
 }
 #endif

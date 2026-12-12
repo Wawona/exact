@@ -10,11 +10,13 @@ use crate::css;
 use crate::xml::Event;
 use crate::{Document, Error, Natural};
 use exact_kernel::{NodeType, Op, PropId, PropKind, PropValue, StyleId, StyleProps, StyleValue};
+use std::collections::HashMap;
 
 /// Elements past this count are a file no picture needs (D2's bound).
 pub const MAX_ELEMENTS: usize = 50_000;
-/// Nesting past this depth is a file no picture needs.
-pub const MAX_DEPTH: usize = 256;
+/// The deepest level a node of the document takes, which is the kernel's
+/// bound on its tree: the root view is level 0 and the `svg` level 1.
+pub const MAX_DEPTH: usize = exact_kernel::MAX_DEPTH as usize;
 
 /// Lower the events of a document to its ops.
 pub fn lower(events: Vec<Event>) -> Result<Document, Error> {
@@ -22,13 +24,17 @@ pub fn lower(events: Vec<Event>) -> Result<Document, Error> {
         ops: Vec::new(),
         next: 1,
         warnings: Vec::new(),
-        rules: Vec::new(),
+        sheet: css::Sheet::default(),
+        style_work: css::MAX_STYLE_WORK,
         elements: 0,
         text: false,
+        fonts: Vec::new(),
+        font_ids: HashMap::new(),
+        named: None,
     };
     // The sheet applies to every element, those before it too: read the
     // whole document's `style` elements first.
-    l.read_sheets(&events);
+    l.read_sheets(&events)?;
     let mut i = 0;
     let mut root = None;
     while i < events.len() {
@@ -46,7 +52,7 @@ pub fn lower(events: Vec<Event>) -> Result<Document, Error> {
                     ));
                 }
                 let natural = Natural::read(attrs);
-                let id = l.element(&events, &mut i, None, 0)?;
+                let (id, _) = l.element(&events, &mut i, None, 1, 400)?;
                 root = Some((id, natural));
             }
             Event::End { line, .. } => return Err(Error::at(*line, "an end tag at the root")),
@@ -74,6 +80,7 @@ pub fn lower(events: Vec<Event>) -> Result<Document, Error> {
         natural,
         warnings: l.warnings,
         text: l.text,
+        fonts: l.fonts,
     })
 }
 
@@ -91,9 +98,131 @@ struct Lowerer {
     ops: Vec<Op>,
     next: u32,
     warnings: Vec<String>,
-    rules: Vec<css::Rule>,
+    sheet: css::Sheet,
+    style_work: usize,
     elements: usize,
     text: bool,
+    fonts: Vec<Vec<(bool, String)>>,
+    font_ids: HashMap<Vec<(bool, String)>, u16>,
+    /// [`named`], once a `switch` bypasses a child.
+    named: Option<Vec<bool>>,
+}
+
+/// The element's `id`, trimmed as `attribute` trims a value. An empty one
+/// names nothing.
+fn element_id(attrs: &[(String, String)]) -> Option<&str> {
+    attrs
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "id")
+        .and_then(|(_, value)| {
+            let id = value.trim();
+            (!id.is_empty()).then_some(id)
+        })
+}
+
+/// For each start event, whether its element or one below it makes a node
+/// with a non-empty `id`, the only name a reference takes.
+fn named(events: &[Event]) -> Vec<bool> {
+    fn close(open: &mut Vec<usize>, named: &mut [bool]) {
+        if let (Some(at), Some(&parent)) = (open.pop(), open.last()) {
+            named[parent] |= named[at];
+        }
+    }
+    let mut named = vec![false; events.len()];
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < events.len() {
+        match &events[i] {
+            Event::Start {
+                name, attrs, empty, ..
+            } => {
+                let nested = !open.is_empty();
+                // As `element` skips it, with what it holds.
+                let Ok((node_type, excluded)) = lowered_type(local(name), attrs, nested) else {
+                    Lowerer::skip(events, &mut i);
+                    continue;
+                };
+                named[i] = element_id(attrs).is_some();
+                // Nothing below a root whose conditions fail, or below a
+                // node that holds no children, makes a node.
+                if (excluded && !nested) || !node_type.can_hold_children() {
+                    if let Some(&parent) = open.last() {
+                        named[parent] |= named[i];
+                    }
+                    Lowerer::skip(events, &mut i);
+                    continue;
+                }
+                open.push(i);
+                if *empty {
+                    close(&mut open, &mut named);
+                }
+            }
+            Event::End { .. } => close(&mut open, &mut named),
+            Event::Text(_) => {}
+        }
+        i += 1;
+    }
+    debug_assert!(open.is_empty(), "the tokenizer closes every element");
+    named
+}
+
+/// Whether an element's conditional-processing attributes exclude it.
+/// No user languages reach this loader, so `systemLanguage` cannot match.
+fn is_excluded(node_type: NodeType, attrs: &[(String, String)]) -> bool {
+    let conditional = matches!(
+        node_type,
+        NodeType::Svg
+            | NodeType::SvgViewport
+            | NodeType::SvgGroup
+            | NodeType::SvgPath
+            | NodeType::SvgPolyline
+            | NodeType::SvgPolygon
+            | NodeType::SvgCircle
+            | NodeType::SvgEllipse
+            | NodeType::SvgLine
+            | NodeType::SvgRect
+            | NodeType::SvgText
+            | NodeType::SvgTSpan
+            | NodeType::SvgDefs
+            | NodeType::SvgUse
+            | NodeType::SvgMask
+            | NodeType::SvgPattern
+            | NodeType::SvgSymbol
+    );
+    conditional
+        && attrs
+            .iter()
+            .any(|(name, _)| matches!(name.as_str(), "requiredExtensions" | "systemLanguage"))
+}
+
+/// The node type an element lowers to and whether its conditions fail.
+/// An excluded non-root element lowers to `SvgDefs` so its descendants stay
+/// reference targets without inheriting the ancestor's condition.
+fn lowered_type(
+    tag: &str,
+    attrs: &[(String, String)],
+    nested: bool,
+) -> Result<(NodeType, bool), Option<&'static str>> {
+    let base = node_type(tag, nested)?;
+    let excluded = is_excluded(base, attrs);
+    let lowered = if excluded && nested {
+        NodeType::SvgDefs
+    } else {
+        base
+    };
+    Ok((lowered, excluded))
+}
+
+/// Refuse a node at a level past [`MAX_DEPTH`].
+fn check_depth(depth: usize, line: usize) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return Err(Error::at(
+            line,
+            format!("elements nested deeper than {MAX_DEPTH}"),
+        ));
+    }
+    Ok(())
 }
 
 /// The node type an element lowers to; `None` for one that is skipped
@@ -157,26 +286,60 @@ fn node_type(tag: &str, nested_svg: bool) -> Result<NodeType, Option<&'static st
 }
 
 impl Lowerer {
-    fn read_sheets(&mut self, events: &[Event]) {
+    fn warn(&mut self, message: impl FnOnce() -> String) {
+        if self.warnings.len() < css::MAX_WARNINGS {
+            self.warnings.push(message());
+        }
+    }
+
+    fn read_sheets(&mut self, events: &[Event]) -> Result<(), Error> {
+        let mut total_bytes = 0usize;
         let mut i = 0;
         while i < events.len() {
-            if let Event::Start { name, empty, .. } = &events[i] {
+            if let Event::Start {
+                name, empty, line, ..
+            } = &events[i]
+            {
                 if local(name) == "style" && !*empty {
                     let mut text = String::new();
                     let mut j = i + 1;
                     while let Some(Event::Text(t)) = events.get(j) {
+                        total_bytes = total_bytes.saturating_add(t.len());
+                        if total_bytes > css::MAX_STYLE_BYTES {
+                            return Err(Error::at(*line, css::Limit::Bytes.to_string()));
+                        }
                         text.push_str(t);
                         j += 1;
                     }
                     let mut dropped = Vec::new();
-                    self.rules.extend(css::rules(&text, &mut dropped));
+                    self.sheet
+                        .parse(&text, &mut dropped)
+                        .map_err(|limit| Error::at(*line, limit.to_string()))?;
                     for selector in dropped {
-                        self.warnings.push(format!("the stylesheet's `{selector}` is not read: an SVG image takes type, class and id selectors with no combinators"));
+                        self.warn(|| {
+                            format!(
+                                "the stylesheet's `{selector}` is not read: an SVG image takes type, class and id selectors with no combinators"
+                            )
+                        });
                     }
                 }
             }
             i += 1;
         }
+        Ok(())
+    }
+
+    /// Charge an element, or a node the lowerer adds, against
+    /// [`MAX_ELEMENTS`].
+    fn count(&mut self, line: usize) -> Result<(), Error> {
+        self.elements += 1;
+        if self.elements > MAX_ELEMENTS {
+            return Err(Error::at(
+                line,
+                format!("more than {MAX_ELEMENTS} elements"),
+            ));
+        }
+        Ok(())
     }
 
     /// Skip the subtree from the start event at `*i`, leaving `*i` past it.
@@ -203,14 +366,16 @@ impl Lowerer {
     }
 
     /// Lower the element whose start event is at `*i`, leaving `*i` past
-    /// its end; its node id.
+    /// its end; its node id and whether its conditions pass. `depth` is the
+    /// level its node takes.
     fn element(
         &mut self,
         events: &[Event],
         i: &mut usize,
-        parent: Option<&str>,
+        parent: Option<(&str, NodeType)>,
         depth: usize,
-    ) -> Result<u32, Error> {
+        inherited_weight: u16,
+    ) -> Result<(u32, bool), Error> {
         let Event::Start {
             name,
             attrs,
@@ -220,40 +385,46 @@ impl Lowerer {
         else {
             unreachable!("element starts at a start event");
         };
-        if depth > MAX_DEPTH {
-            return Err(Error::at(
-                *line,
-                format!("elements nested deeper than {MAX_DEPTH}"),
-            ));
-        }
-        self.elements += 1;
-        if self.elements > MAX_ELEMENTS {
-            return Err(Error::at(
-                *line,
-                format!("more than {MAX_ELEMENTS} elements"),
-            ));
-        }
+        self.count(*line)?;
         let tag = local(name).to_string();
-        let nested_svg = tag == "svg" && parent.is_some();
-        let node_type = match node_type(&tag, nested_svg) {
-            Ok(t) => t,
+        let (node_type, excluded) = match lowered_type(&tag, attrs, parent.is_some()) {
+            Ok(resolved) => resolved,
             Err(why) => {
                 if let Some(why) = why {
-                    self.warnings.push(format!("line {line}: `<{name}>` {why}"));
+                    self.warn(|| format!("line {line}: `<{name}>` {why}"));
                 }
                 Self::skip(events, i);
-                return Ok(0);
+                return Ok((0, false));
             }
         };
+        if let Some((parent_tag, parent_type)) = parent {
+            // The kernel's shapes, `use` and `stop` hold no children, where
+            // SVG 2 lets a shape hold a paint server.
+            if !parent_type.can_hold_children() {
+                self.warn(|| {
+                    format!(
+                        "line {line}: `<{name}>` inside `<{parent_tag}>` is not read, so a reference to it finds nothing: move it out of `<{parent_tag}>`"
+                    )
+                });
+                Self::skip(events, i);
+                return Ok((0, false));
+            }
+        }
+        check_depth(depth, *line)?;
         let id = self.next;
         self.next += 1;
         self.ops.push(Op::CreateView { id, node_type });
+        if excluded && parent.is_none() {
+            // Nothing in this image can draw, but its natural size still applies.
+            Self::skip(events, i);
+            return Ok((id, false));
+        }
         if tag == "text" || tag == "tspan" {
             self.text = true;
         }
         let in_text = tag == "text" || tag == "tspan";
         let is_fe = tag.starts_with("fe");
-        self.attributes(id, &tag, attrs, in_text, is_fe);
+        let weight = self.attributes(id, &tag, attrs, inherited_weight, *line)?;
         if is_fe {
             self.ops.push(Op::SetProp {
                 id,
@@ -280,43 +451,121 @@ impl Lowerer {
                         }
                         *i += 1;
                     }
-                    Event::Start { attrs, .. } => {
+                    Event::Start {
+                        name: child_name,
+                        attrs,
+                        line: child_line,
+                        ..
+                    } => {
                         // `switch`: the first child whose conditions pass
-                        // draws; the rest are not read (SVG 2 §5.8).
-                        if switched
-                            && (taken
-                                || attrs.iter().any(|(k, _)| {
-                                    k == "requiredExtensions" || k == "requiredFeatures"
-                                }))
-                        {
+                        // draws (SVG 2 §5.6). Feature requirements cannot be
+                        // evaluated here, so they select the fallback.
+                        let bypassed = switched
+                            && (taken || attrs.iter().any(|(name, _)| name == "requiredFeatures"));
+                        // A bypassed child draws only through a reference,
+                        // and none reaches a subtree that names no node.
+                        if bypassed && !self.named.get_or_insert_with(|| named(events))[*i] {
                             Self::skip(events, i);
                             continue;
                         }
-                        let child = self.element(events, i, Some(&tag), depth + 1)?;
-                        if child != 0 {
+                        if !text.is_empty() {
+                            children.push(self.text_child(
+                                std::mem::take(&mut text),
+                                depth + 1,
+                                *line,
+                            )?);
+                        }
+                        // A bypassed child that would draw where it stands
+                        // goes under a `defs` of its own. Any other draws only
+                        // through a reference as it is.
+                        let wrap = if bypassed {
+                            let Ok((child_type, _)) = lowered_type(local(child_name), attrs, true)
+                            else {
+                                unreachable!("a bypassed child that names a node lowers to one");
+                            };
+                            child_type.renders()
+                        } else {
+                            false
+                        };
+                        let (child, passes) = self.element(
+                            events,
+                            i,
+                            Some((&tag, node_type)),
+                            depth + 1 + usize::from(wrap),
+                            weight,
+                        )?;
+                        if child == 0 {
+                            debug_assert!(
+                                !bypassed,
+                                "a bypassed child that names a node makes one"
+                            );
+                            continue;
+                        }
+                        if wrap {
+                            // Under a `defs` of its own it keeps its place
+                            // among its siblings, which decides between two
+                            // elements of one `id`.
+                            assert!(
+                                depth < MAX_DEPTH,
+                                "the `defs` is above a child within the bound"
+                            );
+                            self.count(*child_line)?;
+                            let defs = self.next;
+                            self.next += 1;
+                            self.ops.push(Op::CreateView {
+                                id: defs,
+                                node_type: NodeType::SvgDefs,
+                            });
+                            self.ops.push(Op::SetChildren {
+                                id: defs,
+                                children: vec![child],
+                            });
+                            children.push(defs);
+                        } else {
                             children.push(child);
-                            taken = true;
+                            if !bypassed {
+                                taken |= passes;
+                            }
                         }
                     }
                 }
             }
         }
-        if in_text {
-            // Character data as the compiler's positional text (LLP
-            // 1055.000 D11); a run of white space collapses, as the
-            // default `xml:space` collapses it.
-            let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !collapsed.is_empty() {
+        if !text.is_empty() {
+            if children.is_empty() {
                 self.ops.push(Op::SetProp {
                     id,
-                    prop: PropId::from_name("text").expect("the kernel has the text prop"),
-                    value: PropValue::Str(collapsed.as_str().into()),
+                    prop: PropId::Text,
+                    value: PropValue::Str(text.into()),
                 });
+            } else {
+                children.push(self.text_child(text, depth + 1, *line)?);
             }
         }
         if !children.is_empty() {
+            assert!(
+                node_type.can_hold_children(),
+                "{node_type:?} cannot hold children"
+            );
             self.ops.push(Op::SetChildren { id, children });
         }
+        Ok((id, !excluded))
+    }
+
+    fn text_child(&mut self, text: String, depth: usize, line: usize) -> Result<u32, Error> {
+        self.count(line)?;
+        check_depth(depth, line)?;
+        let id = self.next;
+        self.next += 1;
+        self.ops.push(Op::CreateView {
+            id,
+            node_type: NodeType::SvgTSpan,
+        });
+        self.ops.push(Op::SetProp {
+            id,
+            prop: PropId::Text,
+            value: PropValue::Str(text.into()),
+        });
         Ok(id)
     }
 
@@ -327,22 +576,39 @@ impl Lowerer {
         id: u32,
         tag: &str,
         attrs: &[(String, String)],
-        in_text: bool,
-        is_fe: bool,
-    ) {
+        inherited_weight: u16,
+        line: usize,
+    ) -> Result<u16, Error> {
         let mut merged: Vec<(String, String)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
         let mut put = |name: String, value: String| {
-            if let Some(slot) = merged.iter_mut().find(|(n, _)| *n == name) {
+            if !index.is_empty() {
+                if let Some(&at) = index.get(&name) {
+                    merged[at].1 = value;
+                } else {
+                    let at = merged.len();
+                    index.insert(name.clone(), at);
+                    merged.push((name, value));
+                }
+            } else if let Some(slot) = merged.iter_mut().find(|(n, _)| *n == name) {
                 slot.1 = value;
             } else {
                 merged.push((name, value));
+                if merged.len() == 16 {
+                    index.reserve(32);
+                    for (at, (k, _)) in merged.iter().enumerate() {
+                        index.insert(k.clone(), at);
+                    }
+                }
             }
         };
         let mut style_attr = None;
         let mut class = None;
-        let mut element_id = None;
+        // SVG 2 (the `href` attribute): a plain `href` wins over `xlink:href`.
+        let has_href = attrs.iter().any(|(name, _)| name == "href");
         for (name, value) in attrs {
             let key = match name.as_str() {
+                "xlink:href" if has_href => continue,
                 "xlink:href" => "href",
                 n if n.starts_with("xmlns") => continue,
                 "xml:space" | "xml:lang" | "xml:base" => continue,
@@ -356,29 +622,84 @@ impl Lowerer {
             match key {
                 "style" => style_attr = Some(value.clone()),
                 "class" => class = Some(value.clone()),
-                "id" => {
-                    element_id = Some(value.clone());
-                    put("id".into(), value.clone());
-                }
+                "id" => {}
                 _ => put(key.into(), value.clone()),
             }
+        }
+        let element_id = element_id(attrs);
+        if let Some(id) = element_id {
+            put("id".into(), id.to_string());
         }
         let classes: Vec<&str> = class
             .as_deref()
             .map(|c| c.split_whitespace().collect())
             .unwrap_or_default();
-        for (name, value) in css::matching(&self.rules, tag, element_id.as_deref(), &classes) {
-            put(name.clone(), value.clone());
+        // CSS has no `id` property. Only the attribute names the element,
+        // which is what `named` reads.
+        let mut declare = |name: String, value: String| {
+            if name != "id" {
+                put(name, value);
+            }
+        };
+        for (name, value) in self
+            .sheet
+            .matching(tag, element_id, &classes, &mut self.style_work)
+            .map_err(|limit| Error::at(line, limit.to_string()))?
+        {
+            declare(name.clone(), value.clone());
         }
         if let Some(style) = &style_attr {
-            for (name, value) in css::declarations(style) {
-                put(name, value);
+            for (name, value) in css::declarations_bounded(style, &mut self.style_work)
+                .map_err(|limit| Error::at(line, limit.to_string()))?
+            {
+                declare(name, value);
             }
         }
         let mut patch = StyleProps::default();
         let mut styled = false;
         for (name, value) in merged {
-            match self.attribute(tag, &name, &value, in_text, is_fe) {
+            if name == "font-weight" {
+                let keyword = value.trim().to_ascii_lowercase();
+                if matches!(keyword.as_str(), "bolder" | "lighter") {
+                    self.ops.push(Op::SetProp {
+                        id,
+                        prop: PropId::SvgRelativeFontWeight,
+                        value: PropValue::Str(keyword.into()),
+                    });
+                }
+            }
+            let value = crate::values::presentation(&name, &value, inherited_weight);
+            if name == "font-family" {
+                if let Some(family) = crate::values::families(&value) {
+                    let index = *self.font_ids.entry(family.clone()).or_insert_with(|| {
+                        let index = (self.fonts.len() + 8) as u16;
+                        self.fonts.push(family);
+                        index
+                    });
+                    let _ = patch
+                        .set_dynamic(StyleId::FontFamily, &StyleValue::Number(f64::from(index)));
+                    styled = true;
+                    continue;
+                }
+                if !StyleValue::text_unsets(&value, StyleId::FontFamily)
+                    && !value.eq_ignore_ascii_case("initial")
+                {
+                    self.warn(|| {
+                        format!(
+                            "`font-family=\"{}\"` on `<{tag}>` is not a font family list",
+                            clip(&StyleValue::Text(value.clone()))
+                        )
+                    });
+                    continue;
+                }
+            }
+            match self.attribute(
+                tag,
+                &name,
+                &value,
+                matches!(tag, "text" | "tspan"),
+                tag.starts_with("fe"),
+            ) {
                 Attr::Prop(prop, value) => self.ops.push(Op::SetProp { id, prop, value }),
                 Attr::Style(row, value) => match patch.set_dynamic(row, &value) {
                     Ok(()) => styled = true,
@@ -397,15 +718,22 @@ impl Lowerer {
                     {
                         styled = true
                     }
-                    Err(_) => self.warnings.push(format!(
-                        "`{name}=\"{}\"` on `<{tag}>` is not a value the row takes",
-                        clip(&value)
-                    )),
+                    Err(_) => self.warn(|| {
+                        format!(
+                            "`{name}=\"{}\"` on `<{tag}>` is not a value the row takes",
+                            clip(&value)
+                        )
+                    }),
                 },
                 Attr::Ignored => {}
-                Attr::Unknown => self.warnings.push(format!(
-                    "`{name}` on `<{tag}>` is not an attribute this host draws"
-                )),
+                Attr::ExternalReference => self.warn(|| {
+                    format!(
+                        "`{name}` on `<{tag}>` is an external reference and is dropped from an SVG image"
+                    )
+                }),
+                Attr::Unknown => self.warn(|| {
+                    format!("`{name}` on `<{tag}>` is not an attribute this host draws")
+                }),
             }
         }
         if tag == "svg" || tag == "symbol" || tag == "marker" {
@@ -419,12 +747,18 @@ impl Lowerer {
             }
             styled = true;
         }
+        let weight = if patch.mask.has(StyleId::FontWeight) {
+            patch.font_weight
+        } else {
+            inherited_weight
+        };
         if styled {
             self.ops.push(Op::SetStyle {
                 id,
                 patch: Box::new(patch),
             });
         }
+        Ok(weight)
     }
 
     /// One attribute as the kernel takes it.
@@ -477,18 +811,25 @@ impl Lowerer {
             return Attr::Ignored;
         }
         if name == "href" {
-            // A reference into this file; anything else is external and
-            // dropped, as a browser drops it from a picture.
-            return if value.starts_with('#') {
+            // A reference into this file; an empty fragment names nothing,
+            // and anything else is external and dropped, as a browser drops
+            // it from a picture.
+            return if value.is_empty() || value == "#" {
+                Attr::Ignored
+            } else if value.starts_with('#') {
                 Attr::Prop(
                     PropId::from_name("href").expect("href"),
                     PropValue::Str(value.into()),
                 )
             } else {
-                Attr::Ignored
+                Attr::ExternalReference
             };
         }
         if let Some(prop) = PropId::from_name(name) {
+            debug_assert!(
+                prop != PropId::Id || !value.is_empty(),
+                "an empty `id` names no node"
+            );
             let value = match prop.kind() {
                 PropKind::Str => PropValue::Str(value.into()),
                 PropKind::Float => match exact_num::parse_f64(value) {
@@ -538,6 +879,7 @@ enum Attr {
     Prop(PropId, PropValue),
     Style(StyleId, StyleValue<'static>),
     Ignored,
+    ExternalReference,
     Unknown,
 }
 
@@ -556,9 +898,10 @@ fn clip(value: &StyleValue<'_>) -> String {
         StyleValue::Auto => "auto".into(),
         StyleValue::Vec2(a, b) => format!("{a} {b}"),
     };
-    if text.len() > 40 {
-        format!("{}…", &text[..40])
-    } else {
-        text
+    // By characters: a byte slice inside one (a CJK family name) panicked,
+    // and the release profile aborts on a panic.
+    match text.char_indices().nth(40) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
     }
 }

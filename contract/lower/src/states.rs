@@ -9,10 +9,11 @@
 //!   four sides, a side a `border` writes its component), so a state row
 //!   overrides each side the base wrote, longhand or not.
 //! - `:active` lowers to the press paint (LLP 1061 D7, D8 as amended
-//!   2026-10-18): its `background-color`, `color` and `-exact-press-scale` to
-//!   the node's `-exact-press-` rows, its `opacity` to the press's absolute
-//!   target (`-exact-press-opacity-to`, lowering's alone), each row keeping
-//!   its `:active` span; the host's one press shows them.
+//!   2026-10-18, 2026-12-05): its `background-color`, `color`, `translate`,
+//!   `-exact-press-scale` and `transition` (the press going in) to the node's
+//!   press rows, its `opacity` to the press's absolute target
+//!   (`-exact-press-opacity-to`, lowering's alone), each row keeping its
+//!   `:active` span; the host's one press shows them.
 //! - `:hover` and `:focus-visible` are recorded for the hosts to apply on
 //!   their own tracking: their rows by longhand ([`Folded::looks`]).
 //! - Hover and focus looks are literal; active targets may compute.
@@ -34,19 +35,36 @@ const RUNNER_ROWS: [&str; 6] = [
     "-exact-tint-color",
 ];
 
-/// The rows `:hover` and `:focus-visible` take: none that inherits.
-const HOST_ROWS: [&str; 4] = ["background-color", "border-color", "opacity", "box-shadow"];
+/// The rows `:hover` and `:focus-visible` take. Their `color` reaches the
+/// subtree as the node's own does (a descendant that writes its own keeps
+/// it); the web and Apple show it, and Linux's looks paint the box alone.
+const HOST_ROWS: [&str; 6] = [
+    "scale",
+    "background-color",
+    "color",
+    "border-color",
+    "opacity",
+    "box-shadow",
+];
 
 /// The rows `:active` takes, and the press paint's row each lowers to: the
 /// press's colour reaches the subtree, so `color` is one (LLP 1061 D7).
-const ACTIVE_ROWS: [(&str, &[exact_kernel::StyleId]); 4] = [
+const ACTIVE_ROWS: [(&str, &[exact_kernel::StyleId]); 6] = [
     (
         "background-color",
         &[exact_kernel::StyleId::PressBackgroundColor],
     ),
+    (
+        "translate",
+        &[
+            exact_kernel::StyleId::PressTranslate,
+            exact_kernel::StyleId::PressTranslatePercent,
+        ],
+    ),
     ("color", &[exact_kernel::StyleId::PressColor]),
     ("opacity", &[exact_kernel::StyleId::PressOpacityTo]),
     ("-exact-press-scale", &[exact_kernel::StyleId::PressScale]),
+    ("transition", &[exact_kernel::StyleId::PressTransition]),
 ];
 
 /// Nodes whose platform state handling restricts authored parts.
@@ -61,6 +79,19 @@ pub(crate) enum StateTarget {
 pub(crate) fn active_target(row: &str) -> Option<tags::AttrTarget> {
     let (_, rows) = ACTIVE_ROWS.iter().find(|(name, _)| *name == row)?;
     Some(tags::AttrTarget::Styles(rows))
+}
+
+pub(crate) fn transition_shorthand_hint(state: &str, row: &str) -> Option<&'static str> {
+    (state == "active"
+        && matches!(
+            row,
+            "transition-property"
+                | "transition-duration"
+                | "transition-timing-function"
+                | "transition-delay"
+                | "transition-behavior"
+        ))
+    .then_some("; write the `transition` shorthand in `:active`")
 }
 
 /// The press's absolute opacity, lowering's row for `:active`'s `opacity`
@@ -95,6 +126,9 @@ pub(crate) struct Folded {
     pub by_class: Vec<bool>,
     /// Each fold's sources, parallel to `by_class`, for the map.
     pub folds: Vec<Fold>,
+    /// Whether each folded `:disabled`/`:checked` row (`base_len..pressed`)
+    /// has an absent base arm and must keep an earlier implied row underneath.
+    pub fallbacks: Vec<bool>,
 }
 
 /// Where a folded row's value comes from (LLP 1122's queue item (2)):
@@ -141,25 +175,38 @@ pub(crate) fn refusal(state: &str, row: &Attr, values: bool) -> Option<LowerErro
                     .to_string()
             }
             (_, "-exact-press-scale") => " and a press scale is `:active`'s".to_string(),
-            ("active", _) => " and is the host's press (LLP 1061 D7)".to_string(),
-            _ if host => " and never changes what a child inherits".to_string(),
+            ("active", name) => format!(
+                " and is the host's press (LLP 1061 D7){}",
+                transition_shorthand_hint(state, name).unwrap_or_default()
+            ),
             _ => String::new(),
         };
         return Some(LowerError {
             id: "lower-state-row",
             message: format!(
-                "`{}` in `:{state}`: a state part takes paint rows only, so a state never lays out{why}; `:{state}` takes {}",
+                "`{}` in `:{state}`: a state part takes supported paint rows only, so a state never lays out{why}; `:{state}` takes {}",
                 row.name,
                 rows.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ")
             ),
             span: row.span,
         });
     }
-    if values
-        && host
-        && state != "active"
-        && !matches!(row.value, Expr::Str(..) | Expr::Number(..) | Expr::Bool(..))
-    {
+    // A look's colour stands in for the node's own, which its subtree takes,
+    // so `inherit` and `currentcolor` say nothing there; `:active` refuses
+    // them too.
+    let look = host && state != "active";
+    if look && row.name == "color" {
+        if let Expr::Str(value, span) = &row.value {
+            if ["inherit", "currentcolor"].contains(&value.trim().to_ascii_lowercase().as_str()) {
+                return Some(LowerError {
+                    id: "lower-attr-value",
+                    message: format!("`:{state} color=\"{value}\"`: a look's colour stands in for the node's own, so it names a colour or a token's name; write the value"),
+                    span: *span,
+                });
+            }
+        }
+    }
+    if values && look && !matches!(row.value, Expr::Str(..) | Expr::Number(..) | Expr::Bool(..)) {
         return Some(LowerError {
             id: "lower-state-literal",
             message: format!("`{}` in `:{state}` is computed: the host applies its state on its own, with no round trip to the runner, so its rows are literals (a token's name is one)", row.name),
@@ -196,12 +243,16 @@ fn longhands(row: &Attr) -> Result<Vec<(String, Expr)>, LowerError> {
         .collect())
 }
 
-/// The base's value for longhand `l`: the last of `base` that writes it,
-/// a shorthand's part for it (`border-color`, `border`, `border-top` …),
-/// with that attribute's index; `None` where none does.
+/// The authored base's value for longhand `l`: the last written attribute of
+/// `base` that writes it, a shorthand's part for it (`border-color`,
+/// `border`, `border-top` …), with that attribute's index; `None` where no
+/// authored row writes it (leaving any implied sheet or tag row underneath).
 fn base_of(base: &[Attr], l: &str) -> Result<Option<(Expr, usize)>, LowerError> {
     let mut out = None;
     for (i, a) in base.iter().enumerate() {
+        if !a.written {
+            continue;
+        }
         if a.name == l {
             out = Some((a.value.clone(), i));
             continue;
@@ -291,18 +342,6 @@ fn over(value: Expr, under: &Expr) -> Expr {
 /// The name a state's base is bound to where a `match` arm would hide it.
 const BASE: &str = "$state-base";
 
-/// Whether `e` names a metric the compiler writes anywhere in it (a grouped
-/// list's ground), which no author's row may.
-fn metric_in(e: &Expr) -> bool {
-    match e {
-        Expr::Str(t, _) => exact_kernel::style::metrics::named(t).is_some(),
-        Expr::Ternary(_, a, b, _) => metric_in(a) || metric_in(b),
-        Expr::Match { some, none, .. } => metric_in(some) || metric_in(none),
-        Expr::Let { body, .. } => metric_in(body),
-        _ => false,
-    }
-}
-
 /// Whether `e` is a choice with no value somewhere in it.
 fn unset_in(e: &Expr) -> bool {
     match e {
@@ -323,7 +362,7 @@ fn cases(
     out: &mut Vec<(Option<Expr>, Expr)>,
 ) -> bool {
     let and = |a: &Option<Expr>, b: Expr| match a {
-        Some(a) => Expr::Binary(BinOp::And, Box::new(a.clone()), Box::new(b), span),
+        Some(a) => Expr::Binary(BinOp::And, a.clone().into(), b.into(), span),
         None => b,
     };
     match value {
@@ -371,37 +410,17 @@ fn choose(condition: Expr, value: Expr, under: Expr, span: Span) -> Result<Expr,
         }))
 }
 
-/// The CSS name of a row a state takes, for a tag's fixed row.
-pub(crate) fn row_name(id: exact_kernel::StyleId) -> Option<&'static str> {
-    use exact_kernel::StyleId::*;
-    Some(match id {
-        TextColor => "color",
-        BackgroundColor => "background-color",
-        Opacity => "opacity",
-        BoxShadow => "box-shadow",
-        TintColor => "-exact-tint-color",
-        PressScale => "-exact-press-scale",
-        BorderColorTop => SIDES[0],
-        BorderColorRight => SIDES[1],
-        BorderColorBottom => SIDES[2],
-        BorderColorLeft => SIDES[3],
-        _ => return None,
-    })
-}
-
 impl Lowerer<'_> {
     /// Fold `expanded`'s state parts; `None` when it has none. `target` is
     /// which states the platform alone handles (all on other native controls,
-    /// non-press states on a native button or list row); `implied`
-    /// the rows the node takes when its author writes none (a link's text
-    /// colour), a base a state's row falls back to; `class_len` how many of
-    /// `expanded` are its sheet's and class's.
+    /// non-press states on a native button or list row); `class_len` how many
+    /// of `expanded` are its sheet's and class's.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fold_states(
         &mut self,
         expanded: &[Attr],
         target: Option<StateTarget>,
-        implied: &[(&str, Expr)],
+        class_fallbacks: &std::collections::BTreeSet<(String, Span)>,
         class_len: usize,
         scope: &Scope,
         locals: u16,
@@ -448,8 +467,7 @@ impl Lowerer<'_> {
             .collect();
         for (state, row, _) in &parts {
             if row.name == "border-color" {
-                let fns = &self.fns;
-                shorthands::computed_list(&row.name, &row.value, &|f| fns.get(f).map(|(_, b)| *b))?;
+                shorthands::computed_list(self, scope, &row.name, &row.value)?;
             }
             if let Some(e) = refusal(state, row, true) {
                 return Err(e);
@@ -484,6 +502,12 @@ impl Lowerer<'_> {
         let mut checked: Option<Expr> = None;
         for name in ["checked", "aria-checked", "aria-selected", "aria-pressed"] {
             let Some(v) = written(name) else { continue };
+            let v = match tags::attr(name) {
+                Some(tags::AttrTarget::Prop(prop)) => {
+                    values::aria_bool_literal(name, prop, &v).unwrap_or(v)
+                }
+                _ => v,
+            };
             let v = match (name, &v) {
                 ("aria-pressed", Expr::Str(s, sp)) => Expr::Bool(s == "true", *sp),
                 ("aria-pressed", Expr::Bool(..)) => v,
@@ -494,8 +518,8 @@ impl Lowerer<'_> {
                         Ty::Bool => v,
                         _ => Expr::Binary(
                             BinOp::Eq,
-                            Box::new(v.clone()),
-                            Box::new(Expr::Str("true".into(), v.span())),
+                            v.clone().into(),
+                            Expr::Str("true".into(), v.span()).into(),
                             v.span(),
                         ),
                     }
@@ -503,13 +527,14 @@ impl Lowerer<'_> {
                 _ => v,
             };
             checked = Some(match checked {
-                Some(c) => Expr::Binary(BinOp::Or, Box::new(c), Box::new(v), span),
+                Some(c) => Expr::Binary(BinOp::Or, c.into(), v.into(), span),
                 None => v,
             });
         }
-        // Each folded longhand: its value, where, written, and whether its
-        // class wrote every state row in it.
-        let mut folded: Vec<(String, Expr, Span, bool, bool, Fold)> = Vec::new();
+        // Each folded longhand: its value, where, written, whether its class
+        // wrote every state row in it, its sources, and whether its base may
+        // evaluate to `none` over an implied row.
+        let mut folded: Vec<(String, Expr, Span, bool, bool, Fold, bool)> = Vec::new();
         let mut looks: Vec<(String, Vec<Attr>)> = Vec::new();
         for (state, row, _) in &parts {
             if !matches!(*state, "disabled" | "checked" | "active") {
@@ -540,45 +565,34 @@ impl Lowerer<'_> {
             let Some(condition) = condition else { continue };
             for (_, row, class) in parts.iter().filter(|(s, ..)| *s == state) {
                 for (l, v) in longhands(row)? {
-                    let (under, by_class, mut fold) =
+                    let (under, by_class, mut fold, fallback) =
                         match folded.iter().rposition(|(n, ..)| *n == l) {
                             Some(i) => {
                                 let f = folded.remove(i);
-                                (f.1, f.4 && *class, f.5)
+                                (f.1, f.4 && *class, f.5, f.6)
                             }
-                            // The base's, else what the node takes unwritten (a
-                            // link's colour), else no row.
+                            // The authored base's, else `none` so any earlier
+                            // implied row (a link's colour, a grouped sheet)
+                            // stays underneath with `written = false`.
                             None => match base_of(&base, &l)? {
                                 Some((value, i)) => {
                                     let a = &base[i];
                                     let fold = Fold {
-                                        base: a.written.then(|| (a.span, a.name.clone())),
+                                        base: Some((a.span, a.name.clone())),
                                         parts: Vec::new(),
                                     };
-                                    (value, *class, fold)
+                                    let fallback =
+                                        class_fallbacks.contains(&(a.name.clone(), a.span));
+                                    (value, *class, fold, fallback)
                                 }
-                                None => {
-                                    let base = implied
-                                        .iter()
-                                        .rfind(|(n, _)| *n == l)
-                                        .map(|(_, e)| e.clone())
-                                        .unwrap_or(Expr::None(row.span));
-                                    (base, *class, Fold::default())
-                                }
+                                None => (Expr::None(row.span), *class, Fold::default(), true),
                             },
                         };
-                    // The author's row owns what it folds, unless its base is
-                    // a metric the compiler writes, which no author may (a
-                    // grouped list's ground): then the fold stays implied.
-                    let metric = metric_in(&under);
-                    if metric {
-                        fold.base = None;
-                    }
                     // (Two parts of one state each stay: a later one with a
                     // `none` arm, or over fewer sides, leaves the earlier's.)
                     fold.parts.push((state, row.span));
                     let value = choose(condition.clone(), v, under, row.span)?;
-                    folded.push((l, value, row.span, row.written && !metric, by_class, fold));
+                    folded.push((l, value, row.span, row.written, by_class, fold, fallback));
                 }
             }
         }
@@ -590,8 +604,8 @@ impl Lowerer<'_> {
             .count();
         let mut attrs = base;
         let base_len = attrs.len();
-        let (mut by_class, mut folds) = (Vec::new(), Vec::new());
-        for (name, value, span, written, class, fold) in folded {
+        let (mut by_class, mut folds, mut fallbacks) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, value, span, written, class, fold, fallback) in folded {
             attrs.push(Attr {
                 name,
                 value,
@@ -600,6 +614,7 @@ impl Lowerer<'_> {
             });
             by_class.push(class);
             folds.push(fold);
+            fallbacks.push(fallback);
         }
         // `:active`'s rows as the press paint's, the class's then the
         // node's (the node's wins), each at its `:active` row's span.
@@ -625,6 +640,7 @@ impl Lowerer<'_> {
             pressed,
             by_class,
             folds,
+            fallbacks,
         }))
     }
 }

@@ -16,7 +16,7 @@ mod arity;
 mod calls;
 mod gates;
 mod properties;
-pub use properties::check_properties;
+pub use properties::{check_properties, resolve_actions};
 mod suggestions;
 pub use suggestions::{check_suggestions, SuggestionCheck};
 mod rereads;
@@ -29,6 +29,7 @@ pub use shortcuts::{
 
 pub use contract_types::handler_arity_message;
 
+use contract_checking::{Checking, Visit};
 use contract_syntax::{Component, Expr, File, Node, Span};
 use contract_types::{Checked, Ref, Scope, Shapes, Ty};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,64 +91,44 @@ pub fn check_surface_arguments(
         }
     }
     fn walk(nodes: &[Node], declared: &BTreeMap<String, Vec<String>>, out: &mut Vec<AnalyzeError>) {
-        for node in nodes {
-            match node {
-                Node::Element {
-                    tag,
-                    attrs,
-                    children,
-                    ..
-                } => {
-                    for attr in attrs
-                        .iter()
-                        .filter(|a| tag == "canvas" && a.name == "surface")
-                    {
-                        let Expr::Call(name, args, span) = &attr.value else {
-                            continue;
-                        };
-                        let Some(fields) = declared.get(name) else {
-                            out.push(finding(format!("unknown surface `{name}`"), *span));
-                            continue;
-                        };
-                        for arg in args {
-                            if let Expr::NamedArg(field, _, span) = arg {
-                                if !fields.contains(field) {
-                                    out.push(finding(
+        for node in Node::walk(nodes) {
+            let Node::Element { tag, attrs, .. } = node else {
+                continue;
+            };
+            for attr in attrs
+                .iter()
+                .filter(|a| tag == "canvas" && a.name == "surface")
+            {
+                let Expr::Call(name, args, span) = &attr.value else {
+                    continue;
+                };
+                let Some(fields) = declared.get(name) else {
+                    out.push(finding(format!("unknown surface `{name}`"), *span));
+                    continue;
+                };
+                for arg in args {
+                    if let Expr::NamedArg(field, _, span) = arg {
+                        if !fields.contains(field) {
+                            out.push(finding(
                                         format!("unknown surface argument `{field}` for `{name}`; the game declares: {} (.shells/surfaces.json, from its last GPU build)", fields.join(", ")),
                                         *span,
                                     ));
-                                }
-                            }
-                        }
-                        if !args.iter().any(|a| matches!(a, Expr::NamedArg(..)))
-                            && args.len() > fields.len()
-                        {
-                            out.push(finding(
-                                format!(
-                                    "surface `{name}` expected at most {} arguments ({}), got {}",
-                                    fields.len(),
-                                    fields.join(", "),
-                                    args.len()
-                                ),
-                                *span,
-                            ));
                         }
                     }
-                    walk(children, declared, out);
                 }
-                Node::Use { children, .. } => walk(children, declared, out),
-                Node::Each { body, .. } => walk(body, declared, out),
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    walk(then, declared, out);
-                    walk(otherwise, declared, out);
+                if !args.iter().any(|a| matches!(a, Expr::NamedArg(..)))
+                    && args.len() > fields.len()
+                {
+                    out.push(finding(
+                        format!(
+                            "surface `{name}` expected at most {} arguments ({}), got {}",
+                            fields.len(),
+                            fields.join(", "),
+                            args.len()
+                        ),
+                        *span,
+                    ));
                 }
-                Node::Match { some, none, .. } => {
-                    walk(&some.1, declared, out);
-                    walk(none, declared, out);
-                }
-                Node::Children { .. } => {}
             }
         }
     }
@@ -171,10 +152,17 @@ pub struct Analysis {}
 /// the app's root slot. @ref LLP 1038 D2/D3.
 pub fn check_routes_root(file: &File, root_file: bool) -> Result<(), AnalyzeError> {
     if let Some(routes) = &file.routes {
-        if !root_file || file.components.is_empty() {
+        if !root_file {
             return err(
                 "analyze-routes-not-root",
                 "`routes` belongs to the app's root file",
+                routes.span,
+            );
+        }
+        if file.components.is_empty() {
+            return err(
+                "analyze-routes-not-root",
+                "`routes` belongs in the app's root file beside a `component` declaration (importing a component with `use` alone does not define the root component)",
                 routes.span,
             );
         }
@@ -210,7 +198,7 @@ pub fn read_after_assign(checked: &Checked<'_>) -> Vec<AnalyzeError> {
 }
 
 /// `analyze-send-assigned` (@ref LLP 1035.005.002 C1): each action that both
-/// sends a nonqueued mutation and assigns it on one path, in either order.
+/// sends a newest-wins mutation and assigns it on one path, in either order.
 /// Lowering reports them as warnings.
 pub fn send_assigned(checked: &Checked<'_>) -> Vec<AnalyzeError> {
     sends::send_assigned(&checked.expanded.root)
@@ -235,9 +223,10 @@ pub fn check(checked: &Checked<'_>) -> Result<Analysis, AnalyzeError> {
 pub fn check_all(checked: &Checked<'_>) -> Result<Analysis, Vec<AnalyzeError>> {
     let Checked {
         file,
-        types,
         expanded,
+        types,
     } = checked;
+    let checking = Checking::new(checked);
     let mut errors = Vec::new();
     if let Err(e) = check_routes_root(file, true) {
         errors.push(e);
@@ -251,38 +240,47 @@ pub fn check_all(checked: &Checked<'_>) -> Result<Analysis, Vec<AnalyzeError>> {
         }]);
     };
     if !root.props.is_empty() {
+        // A helper written above the root becomes the root (LLP 1156.002 D9).
+        let below = if file.components.len() > 1 {
+            format!(
+                "; if `{}` is a helper, move it below the component the app starts from",
+                root.name
+            )
+        } else {
+            String::new()
+        };
         errors.push(AnalyzeError {
             id: "analyze-root-props",
-            message: "the root component (the first in the file) takes no props".into(),
+            message: format!("the root component (the first in the file) takes no props{below}"),
             span: root.span,
             related: Vec::new(),
         });
     }
-    // A child may own `state`, `derive`, and `action` (LLP 1017 P4c); that it
-    // owns no `resource`, `mutation`, or `task` is the type pass's refusal
-    // (`type-child-resource`), made before its view is checked.
     for (ci, c) in file.components.iter().enumerate() {
-        let ct = &types.components[ci];
         let scoped = if ci == 0 { &expanded.root } else { c };
-        let scope = types.component_scope(scoped, ct);
+        let checked_view = checking.authored(ci);
         errors.extend(check_tasks(c));
         // The root's actions with every call expanded: a caller's sends and
         // writes and its callees' are one commit (LLP 1088 D8, LLP 1089 D3,
         // D5, D6).
-        errors.extend(check_mutation_then(scoped));
+        errors.extend(check_mutation_then(scoped, &types.components[ci].mutations));
         errors.extend(sends::check(scoped));
         if ci == 0 {
             errors.extend(gates::check(scoped, &file.fns));
         }
         let view = View {
-            file,
-            actions: scoped,
-            shapes: &types.shapes,
+            checking: &checking,
+            actions: checking.actions(ci),
+            shapes: checking.shapes(),
         };
-        errors.extend(check_view(&c.view, &scope, &view));
+        errors.extend(check_view(&checked_view, &view));
     }
-    errors.extend(check_controls(&expanded.root.view, false).err());
-    errors.extend(arity::check(file, types, &expanded.root).err());
+    errors.extend(check_controls(&checking.expanded()).err());
+    errors.extend(arity::check(&checking).err());
+    // A used child is read twice, lifted into the expanded root and as
+    // authored: one mistake is one refusal.
+    let mut seen = BTreeSet::new();
+    errors.retain(|e| seen.insert((e.id, e.span)));
     if errors.is_empty() {
         Ok(Analysis {})
     } else {
@@ -290,11 +288,10 @@ pub fn check_all(checked: &Checked<'_>) -> Result<Analysis, Vec<AnalyzeError>> {
     }
 }
 
-/// `mutation m as shape T then action` names an action that takes nothing:
-/// it reads the answer from `m`, as the view does (LLP 1016.001).
-fn check_mutation_then(c: &Component) -> Vec<AnalyzeError> {
+/// A mutation's `then` takes nothing or one reply (LLP 1016.001 D2).
+fn check_mutation_then(c: &Component, answers: &[Ty]) -> Vec<AnalyzeError> {
     let mut errors = Vec::new();
-    for m in &c.mutations {
+    for (m, answer) in c.mutations.iter().zip(answers) {
         let result = (|| -> Result<(), AnalyzeError> {
             let Some((name, span)) = &m.then else {
                 return Ok(());
@@ -306,15 +303,13 @@ fn check_mutation_then(c: &Component) -> Vec<AnalyzeError> {
                     *span,
                 );
             };
-            if !a.params.is_empty() {
+            // A child's lifted action takes its captured props (`@capture:…`),
+            // which its `then` passes (LLP 1035.005.004 D6).
+            let declared = a.params.iter().filter(|p| !p.name.starts_with('@')).count();
+            if declared > 1 {
                 return err(
                     "analyze-handler-arity",
-                    format!(
-                        "`{}` takes {} parameter(s); an answer passes none (read it from `{}`)",
-                        a.name,
-                        a.params.len(),
-                        m.name
-                    ),
+                    contract_types::mutations::then_arity_message(&a.name, declared, answer),
                     *span,
                 );
             }
@@ -335,8 +330,9 @@ fn check_mutation_then(c: &Component) -> Vec<AnalyzeError> {
                 return err(
                 "analyze-then-self-send",
                 format!(
-                    "`{}` cannot send `{}`{through}: it runs when that mutation answers. To repeat while a condition holds, declare a root task: `task NAME when COND`, with `every(ms, action)` on the next indented line",
-                    a.name, m.name
+                    "`{}` cannot send `{}`{through}: it runs when that mutation answers. To repeat while a condition holds, declare a task: `task NAME when COND`, with `every(ms, action)` on the next indented line",
+                    contract_syntax::inline::calls::shown(&a.name),
+                    contract_syntax::inline::calls::shown(&m.name)
                 ),
                 send.span,
             );
@@ -387,7 +383,7 @@ fn check_tasks(c: &Component) -> Vec<AnalyzeError> {
 
 /// The handler attributes (the web's events, LLP 1005 §3): `press`,
 /// `change`, `input`, `hover`, `focus`, `blur`, `key`, `submit`, `load`, `message`.
-pub const HANDLERS: [&str; 83] = [
+pub const HANDLERS: [&str; 97] = [
     "press",
     "change",
     "input",
@@ -404,7 +400,7 @@ pub const HANDLERS: [&str; 83] = [
     "key",
     "keycapture",
     // DOM's `keyup`: the key's release, a modifier's included, bubbling as
-    // `key` (keydown) does, with the same name and `KeyboardEvent` (#140).
+    // `key` (keydown) does, with the same name and `KeyboardEvent`.
     "keyup",
     "submit",
     "load",
@@ -420,6 +416,7 @@ pub const HANDLERS: [&str; 83] = [
     // hand its action a `PointerEvent`.
     "pointerdown",
     "pointerup",
+    "pointercancel",
     "pointermove",
     // DOM's clipboard events at the focused node (spreadsheet F4, F14);
     // each may hand its action a `ClipboardEvent`.
@@ -433,6 +430,8 @@ pub const HANDLERS: [&str; 83] = [
     // quitting; an action calling `preventDefault()` keeps it open.
     "beforeunload",
     "beforeinput",
+    "compositionstart",
+    "compositionend",
     // `MIDIInput`'s event (LLP 1125 D8), heard as `beforeunload` is: by every
     // mounted element that declares it; it may hand its action a
     // `MIDIMessageEvent`.
@@ -442,22 +441,38 @@ pub const HANDLERS: [&str; 83] = [
     "wheel",
     // DOM's `drop` of files from outside (studio diary R19): each a `doc:`
     // handle in the `DragEvent` its action may take. `dragenter` and
-    // `dragleave` bracket a file drag over the node, with the same record.
+    // `dragleave` bracket a file drag over the node, with the same record,
+    // `dragover` tells it where the drag is (LLP 1094.000 D18), and
+    // `dragstart` and `dragend` bracket a drag of the node itself (D16).
     "drop",
     "dragenter",
+    "dragover",
     "dragleave",
+    "dragstart",
+    "dragend",
     // A press on an inline atom of a Markdown text or field (LLP 1045.000
     // D7); it may hand its action an `AtomEvent`.
     "atompress",
     "swiperight",
+    // Its mirror (Charlie, 2026-11-10).
+    "swipeleft",
+    // The platform's discrete swipe in the node's `swipe-flick` direction (LLP
+    // 1057.001 §8); no payload.
+    "swipe",
     "refresh",
     "scroll",
     // DOM's `scrollend`: a scroll finished, its momentum or animation
     // included; no payload.
     "scrollend",
+    // A drag of a scroller began, and let go (Charlie, 2026-11-10): the
+    // release may hand its action a `ScrollDragEvent`.
+    "scrolldragstart",
+    "scrolldragend",
     "pan",
     // A pan that began ended (LLP 1057 §10.6 phase 2): release velocity.
     "panrelease",
+    "pinch",
+    "pinchrelease",
     "loadedmetadata",
     "durationchange",
     "fullscreenchange",
@@ -488,6 +503,9 @@ pub const HANDLERS: [&str; 83] = [
     // The platform's history swipe as it tracks it (LLP 1115.000 D5.5),
     // on the navigation root: a `HistorySwipeEvent` to take or leave.
     "historyswipe",
+    // @ref LLP 1039 D11 — the software keyboard's resting overlap changed on
+    // the root `main`: a `KeyboardGeometryEvent` to take or leave.
+    "keyboardgeometrychange",
     // An iframe's guest, by the Navigation API's names (LLP 1020.002 D2):
     // each may hand its action a `FrameNavigation`.
     "currententrychange",
@@ -507,6 +525,7 @@ pub const HANDLERS: [&str; 83] = [
     "transformgeometry",
     "transformrelease",
     "reorderdrop",
+    "reordertargetchange",
     "reachstart",
     "reachend",
     // The element resize event, ResizeObserver's: an action given to
@@ -534,6 +553,8 @@ pub fn handler_payload(attr: &str) -> Option<&'static str> {
     match attr {
         "change"
         | "input"
+        | "compositionstart"
+        | "compositionend"
         | "key"
         | "keycapture"
         | "keyup"
@@ -542,7 +563,7 @@ pub fn handler_payload(attr: &str) -> Option<&'static str> {
         | "error"
         | "pictureinpictureerror" => Some("string"),
         "timeupdate" | "durationchange" => Some("number"),
-        "hover" | "fullscreenchange" => Some("bool"),
+        "hover" | "fullscreenchange" | "reordertargetchange" => Some("bool"),
         "select" => Some("MarkdownSelection"),
         _ => None,
     }
@@ -558,6 +579,7 @@ pub fn handler_arity(attr: &str, given: usize) -> Option<std::ops::RangeInclusiv
         return (given == 0).then_some(0..=1);
     }
     let payload = match attr {
+        "pinch" | "pinchrelease" => 3,
         "transformgeometry" => 4,
         "transformrelease" => 6,
         "scroll" | "pan" | "panrelease" | "heightrelease" | "reorderdrop" | "resize" => 2,
@@ -590,37 +612,29 @@ pub fn handler_accepts(attr: &str, given: usize, params: &[Ty]) -> bool {
     }
 }
 
-/// What the view check reads besides the scope: the file's components, the
-/// component whose actions the scope's `Ref::Action`s index, and the shapes.
+/// Declaration facts and action signatures, without a second route to the view tree.
 struct View<'a> {
-    file: &'a File,
-    actions: &'a Component,
+    checking: &'a Checking<'a>,
+    actions: &'a [contract_syntax::Action],
     shapes: &'a Shapes,
 }
 
-fn check_view(nodes: &[Node], scope: &Scope, view: &View<'_>) -> Vec<AnalyzeError> {
+fn check_view(nodes: &contract_checking::View<'_>, view: &View<'_>) -> Vec<AnalyzeError> {
     let mut errors = Vec::new();
-    for n in nodes {
-        check_node(n, scope, view, &mut errors);
+    for (n, scope) in nodes.scoped() {
+        check_node(n, &scope, view, &mut errors);
     }
     errors
 }
 
-fn check_node(n: &Node, scope: &Scope, view: &View<'_>, errors: &mut Vec<AnalyzeError>) {
-    let file = view.file;
+fn check_node(n: Visit<'_>, scope: &Scope, view: &View<'_>, errors: &mut Vec<AnalyzeError>) {
+    let checking = view.checking;
     let result = (|| -> Result<(), AnalyzeError> {
-        match n {
-            Node::Children { .. } => {}
-            Node::Element {
-                tag,
-                attrs,
-                children,
-                ..
-            } => {
-                let control = contract_syntax::payload_control(tag, attrs);
-                for a in attrs {
-                    if is_handler(&a.name, &a.value) {
-                        errors.extend(check_handler(&a.name, &a.value, scope, a.span, control, view).map_err(
+        if let Some((tag, _, attrs)) = n.element() {
+            let control = contract_syntax::payload_control(tag, attrs);
+            for a in attrs {
+                if is_handler(&a.name, &a.value) {
+                    errors.extend(check_handler(&a.name, &a.value, scope, a.span, control, view).map_err(
                             |mut e| {
                                 // A hyphenated tag is a native module's (LLP 1024 D1): an
                                 // event's name there is the box's handler, never a prop.
@@ -630,64 +644,26 @@ fn check_node(n: &Node, scope: &Scope, view: &View<'_>, errors: &mut Vec<Analyze
                                 e
                             },
                         ).err());
-                    }
                 }
-                errors.extend(check_view(children, scope, view));
             }
-            Node::Use {
-                name,
-                args,
-                children,
-                span,
-            } => {
-                errors.extend(check_view(children, scope, view));
-                if !file.components.iter().any(|x| &x.name == name) {
+        } else if let Some((declaration, name, args)) = n.component_use() {
+            let span = n.span();
+            if declaration.is_none() {
+                return err(
+                    "analyze-unknown-component",
+                    checking.unknown_component_message(name),
+                    span,
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for a in args {
+                if !seen.insert(a.name.clone()) {
                     return err(
-                        "analyze-unknown-component",
-                        file.unknown_component_message(name),
-                        *span,
+                        "analyze-duplicate-arg",
+                        format!("`{}` given twice", a.name),
+                        a.span,
                     );
                 }
-                let mut seen = BTreeSet::new();
-                for a in args {
-                    if !seen.insert(a.name.clone()) {
-                        return err(
-                            "analyze-duplicate-arg",
-                            format!("`{}` given twice", a.name),
-                            a.span,
-                        );
-                    }
-                }
-            }
-            Node::When {
-                then, otherwise, ..
-            } => {
-                errors.extend(check_view(then, scope, view));
-                errors.extend(check_view(otherwise, scope, view));
-            }
-            Node::Each {
-                var,
-                index,
-                list,
-                body,
-                ..
-            } => {
-                let t = contract_types::infer(list, scope, view.shapes).ok();
-                let item = match t {
-                    Some(Ty::List(item)) => *item,
-                    _ => Ty::Unknown,
-                };
-                let mut inner = scope.clone();
-                inner.push_each(var, index.as_deref(), item);
-                errors.extend(check_view(body, &inner, view));
-            }
-            Node::Match { some, none, .. } => {
-                let mut inner = scope.clone();
-                inner.push_region(Some((some.0.clone(), Ref::Bound(0), Ty::Unknown)));
-                errors.extend(check_view(&some.1, &inner, view));
-                let mut none_scope = scope.clone();
-                none_scope.push_region(None);
-                errors.extend(check_view(none, &none_scope, view));
             }
         }
         Ok(())
@@ -706,6 +682,14 @@ fn check_handler(
     let (name, args) = match value {
         Expr::Ident(n, _) => (n.as_str(), &[][..]),
         Expr::Call(n, args, _) => (n.as_str(), args.as_slice()),
+        // A handler chosen by a condition is one action that chooses (LLP 1156.002 D8).
+        Expr::Ternary(..) => {
+            return err(
+                "analyze-handler-shape",
+                format!("`{attr}=` needs an action name or `action(args)`, not a condition: write one action that chooses, `action pick {{ if cond {{ a() }} else {{ b() }} }}`, and `{attr}=pick`"),
+                span,
+            )
+        }
         _ => {
             return err(
                 "analyze-handler-shape",
@@ -741,7 +725,7 @@ fn check_handler(
         let checked_attr = contract_syntax::typed_event(attr, control);
         let valid = handler_accepts(checked_attr, given, params);
         if !valid {
-            let declared = view.actions.actions.get(index as usize);
+            let declared = view.actions.get(index as usize);
             let params: Vec<(String, Ty)> = declared
                 .map(|a| {
                     a.params
@@ -776,7 +760,13 @@ fn check_handler(
         }
         if matches!(
             attr,
-            "pan" | "panrelease" | "heightrelease" | "transformgeometry" | "transformrelease"
+            "pan"
+                | "panrelease"
+                | "pinch"
+                | "pinchrelease"
+                | "heightrelease"
+                | "transformgeometry"
+                | "transformrelease"
         ) && params[given..].iter().any(|ty| *ty != Ty::Number)
         {
             return err(
@@ -790,39 +780,20 @@ fn check_handler(
 }
 
 // Check the expanded tree: a component can supply a canvas's controls.
-fn check_controls(nodes: &[Node], in_canvas: bool) -> Result<(), AnalyzeError> {
-    for node in nodes {
-        match node {
-            Node::Element {
-                tag,
-                attrs,
-                children,
-                ..
-            } => {
-                for attr in attrs.iter().filter(|a| a.name == "action") {
-                    if !in_canvas || tag != "button" {
-                        return err(
-                            "analyze-control-parent",
-                            "`action` requires a button inside a canvas",
-                            attr.span,
-                        );
-                    }
+fn check_controls(view: &contract_checking::View<'_>) -> Result<(), AnalyzeError> {
+    for (node, in_canvas) in view.walk_with(false, |node, in_canvas| {
+        *in_canvas || node.element().is_some_and(|(tag, _, _)| tag == "canvas")
+    }) {
+        if let Some((tag, _, attrs)) = node.element() {
+            for attr in attrs.iter().filter(|a| a.name == "action") {
+                if !in_canvas || tag != "button" {
+                    return err(
+                        "analyze-control-parent",
+                        "`action` requires a button inside a canvas",
+                        attr.span,
+                    );
                 }
-                check_controls(children, in_canvas || tag == "canvas")?;
             }
-            Node::Each { body, .. } => check_controls(body, in_canvas)?,
-            Node::When {
-                then, otherwise, ..
-            } => {
-                check_controls(then, in_canvas)?;
-                check_controls(otherwise, in_canvas)?;
-            }
-            Node::Match { some, none, .. } => {
-                check_controls(&some.1, in_canvas)?;
-                check_controls(none, in_canvas)?;
-            }
-            Node::Use { children, .. } => check_controls(children, in_canvas)?,
-            Node::Children { .. } => {}
         }
     }
     Ok(())
@@ -832,63 +803,34 @@ fn check_controls(nodes: &[Node], in_canvas: bool) -> Result<(), AnalyzeError> {
 /// State stops the dependency walk: an action samples it once, rather than every frame.
 /// @ref LLP 1086 D12 — EX7 resource freshness diagnostics.
 pub fn resource_clock_warnings(file: &File) -> Vec<AnalyzeError> {
-    fn live(expr: &Expr, names: &BTreeMap<String, bool>) -> bool {
-        use contract_syntax::TemplatePart;
+    fn live(expr: &Expr, names: &dyn Fn(&str) -> bool) -> bool {
         match expr {
-            Expr::Call(name, args, _) => {
-                name == "performanceNow"
-                    || names.get(name) == Some(&true)
-                    || args.iter().any(|e| live(e, names))
-            }
-            Expr::Ident(name, _) => names.get(name) == Some(&true),
-            Expr::List(args, _) => args.iter().any(|e| live(e, names)),
-            Expr::Template(parts, _) => parts
-                .iter()
-                .any(|p| matches!(p, TemplatePart::Expr(e) if live(e, names))),
-            Expr::Some(e, _)
-            | Expr::Unary(_, e, _)
-            | Expr::Member(e, _, _)
-            | Expr::NamedArg(_, e, _)
-            | Expr::Typed(e, _, _) => live(e, names),
-            Expr::Binary(_, a, b, _) => live(a, names) || live(b, names),
-            Expr::Ternary(a, b, c, _) => live(a, names) || live(b, names) || live(c, names),
-            Expr::Match {
-                subject,
-                var,
-                some,
-                none,
-                ..
-            } => {
-                let mut inner = names.clone();
-                inner.remove(var);
-                live(subject, names) || live(some, &inner) || live(none, names)
-            }
-            Expr::Arrow { params, body, .. } => {
-                let mut inner = names.clone();
-                for p in params {
-                    inner.remove(p);
-                }
-                live(body, &inner)
-            }
+            Expr::Call(name, _, _) if name == "performanceNow" || names(name) => true,
+            Expr::Ident(name, _) => names(name),
+            // A `let`'s name is live exactly when its value is.
             Expr::Let {
                 name, value, body, ..
             } => {
-                let mut inner = names.clone();
-                inner.insert(name.clone(), live(value, names));
-                live(body, &inner)
+                let value = live(value, names);
+                live(body, &|n| if n == name { value } else { names(n) })
             }
-            Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(..) => false,
+            _ => expr
+                .scoped_operands()
+                .any(|(e, binds)| live(e, &|name| !binds.contains(name) && names(name))),
         }
     }
     let mut functions = BTreeMap::new();
-    // Forward function references and derives settle in at most one pass per declaration.
+    // Forward references can need one round per declaration; stop once they settle.
     for _ in 0..=file.fns.len() {
+        let mut changed = false;
         for f in &file.fns {
-            let mut scope = functions.clone();
-            for param in &f.params {
-                scope.remove(&param.name);
-            }
-            functions.insert(f.name.clone(), live(&f.body, &scope));
+            let value = live(&f.body, &|name| {
+                !f.params.iter().any(|p| p.name == name) && functions.get(name) == Some(&true)
+            });
+            changed |= functions.insert(f.name.clone(), value).unwrap_or(false) != value;
+        }
+        if !changed {
+            break;
         }
     }
     let mut out = Vec::new();
@@ -898,16 +840,103 @@ pub fn resource_clock_warnings(file: &File) -> Vec<AnalyzeError> {
             scope.insert(binding.name.clone(), false);
         }
         for _ in 0..=c.derives.len() {
+            let mut changed = false;
             for binding in &c.derives {
-                scope.insert(binding.name.clone(), live(&binding.expr, &scope));
+                let value = live(&binding.expr, &|name| scope.get(name) == Some(&true));
+                changed |= scope.insert(binding.name.clone(), value).unwrap_or(false) != value;
+            }
+            if !changed {
+                break;
             }
         }
         for r in &c.resources {
-            if r.args.iter().any(|e| live(e, &scope)) {
+            if r.args
+                .iter()
+                .any(|e| live(e, &|name| scope.get(name) == Some(&true)))
+            {
                 out.push(AnalyzeError { id: "analyze-resource-clock", span: r.span, related: Vec::new(),
                     message: format!("resource `{}`: performanceNow() changes its arguments every frame and re-requests data; sample the clock into state in an action, then pass that state (or refresh on one shared timer)", r.name) });
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod routes_root_tests {
+    use super::*;
+
+    #[test]
+    fn root_routes_without_component_explains_use_import() {
+        let file = contract_syntax::parse("routes nav\n  home \"/\"\n").unwrap();
+        let err = check_routes_root(&file, true).unwrap_err();
+        assert_eq!(err.id, "analyze-routes-not-root", "{err:?}");
+        assert!(
+            err.message.contains("beside a `component` declaration"),
+            "{err:?}"
+        );
+        let imported = check_routes_root(&file, false).unwrap_err();
+        assert_eq!(imported.id, "analyze-routes-not-root");
+        assert_eq!(imported.message, "`routes` belongs to the app's root file");
+    }
+}
+
+#[cfg(test)]
+mod lifted_child_tests {
+    use super::*;
+
+    /// A child used once and the same declarations at the root.
+    fn child(body: &str) -> String {
+        format!(
+            "component App\n  view\n    Child()\ncomponent Child\n{body}  view\n    text \"x\"\n"
+        )
+    }
+
+    fn analyzed(src: &str) -> (Vec<AnalyzeError>, Vec<AnalyzeError>) {
+        let file = contract_syntax::parse(src).unwrap();
+        let checked = contract_types::check(&file, |_| false).unwrap();
+        (
+            check_all(&checked).err().unwrap_or_default(),
+            warnings(&checked),
+        )
+    }
+
+    /// A child's declarations are lifted into the root as `name#hash`; the
+    /// diagnostics on them name what the author wrote.
+    #[test]
+    fn a_lifted_childs_diagnostics_name_what_it_wrote() {
+        let cases = [
+            ("analyze-send-twice", "  mutation m as shape string\n  action go\n    send m = command(\"x\", \"a\")\n    send m = command(\"x\", \"b\")\n"),
+            ("analyze-then-self-send", "  mutation m as shape string then after\n  action after\n    send m = command(\"x\", \"a\")\n"),
+            ("analyze-send-assigned", "  mutation m as shape string\n  action go\n    send m = command(\"x\", \"a\")\n    m = some(\"b\")\n"),
+            ("analyze-task-gate-clock", "  state toast = \"\"\n  action hide\n    toast = \"\"\n  task hider when performanceNow() > 5\n    after(5000, hide)\n"),
+            ("analyze-change-cycle", "  state n = 0\n  action bump\n    n = n + 1\n  task t key=n\n    change(bump)\n"),
+        ];
+        for (id, body) in cases {
+            let (errors, warnings) = analyzed(&child(body));
+            let found: Vec<_> = errors
+                .iter()
+                .chain(&warnings)
+                .filter(|e| e.id == id)
+                .collect();
+            assert!(!found.is_empty(), "{id}: {errors:?} {warnings:?}");
+            for e in found {
+                assert!(!e.to_string().contains('#'), "{id}: {e}");
+            }
+        }
+    }
+
+    /// One mistake in a used child is one refusal, not one per reading.
+    #[test]
+    fn a_used_childs_refusal_is_reported_once() {
+        for (id, body) in [
+            ("analyze-handler-arity", "  state n = 0\n  mutation m as shape number then after\n  action after(x: number, y: number)\n    n = x + y\n"),
+            ("analyze-send-twice", "  mutation m as shape string\n  action go\n    send m = command(\"x\", \"a\")\n    send m = command(\"x\", \"b\")\n"),
+            ("analyze-then-self-send", "  mutation m as shape string then after\n  action after\n    send m = command(\"x\", \"a\")\n"),
+        ] {
+            let (errors, _) = analyzed(&child(body));
+            let found = errors.iter().filter(|e| e.id == id).count();
+            assert_eq!(found, 1, "{id}: {errors:#?}");
+        }
+    }
 }

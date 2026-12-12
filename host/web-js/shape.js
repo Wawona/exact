@@ -1,3 +1,16 @@
+/** A typed refusal: the commit rolls back (LLP 1005 §6 atomicity). */
+export class Refusal extends Error {}
+/** A data or shape refusal (the runner's `RunnerError::Data` or `Shape`), carrying the source's failure details. */
+export class Failed extends Refusal { constructor(message, code = "error", reason = "") { super(message); this.code = code; this.reason = reason; } } // `code`, `reason`: failure(x)'s (shape.js `failureCode`, `failureReason`)
+/** Contract records and lists are arrays; a present option is its value. */
+const finiteValue = v => typeof v === "number" ? Number.isFinite(v) : !Array.isArray(v) || v.every(finiteValue);
+/** Whether no argument holds a non-finite number (`checkArguments` refuses the others). */
+export const finiteArguments = args => args.every(finiteValue);
+export function checkArguments(name, args) {
+  const i = args.findIndex(v => !finiteValue(v));
+  if (i >= 0) throw new Failed(`${name}: argument ${i + 1} contains a non-finite number`);
+}
+
 // A value's shape check by the plan's type codes (LLP 1005 §3), for rt.js.
 /** Whether `v` conforms to type code `t` (`n N b s u ?T [T {T…}`), from `i`;
  * numbers are finite (`N`: any number), as the runner's checks require. `o` is a value
@@ -37,6 +50,13 @@ export function equal(a, b) {
   for (let i = 0; i < a.length; i++) if (!equal(a[i], b[i])) return false;
   return true;
 }
+/** Resource failures follow argument equality, with NaNs unchanged too. */
+export function unchangedArguments(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return a === b || typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (!unchangedArguments(a[i], b[i])) return false;
+  return true;
+}
 /** Plan value identity, for change detection (an equal value keeps its old
  * object): signed zero told apart, NaN the same as itself, and recursively
  * equal lists. Not Contract's `==`, which is `equal`. */
@@ -47,19 +67,22 @@ export function eq(a, b) {
   for (let i = 0; i < a.length; i++) if (!eq(a[i], b[i])) return false;
   return true;
 }
-/** `failure(x)`'s code for what a source let through (LLP 1109 D3), as js/src/prelude.js `failureCode` and
+/** `failure(x)`'s code for what a source let through (LLP 1109 D3), as js/src/reply.js `failureCode` and
  * runner/src/failure.rs read it: a fetch's rejection by its kind, a coded storage refusal, an answer ts-data.js
  * found outside its shape (`Shaped`), else the source's own error. */
 export const Shaped = Symbol("shape");
+/** The class a Rust module's coded failure names across the logic ABI (rust-data.js, result tag 18). */
+export const FailureClass = Symbol.for("exact.failure-class");
 const FETCH_FAILURE = { Network: "offline", Timeout: "timeout", Refused: "refused" };
 export function failureCode(e) {
   if (!e || typeof e !== "object") return "error";
   if (e[Shaped]) return "shape";
-  if (e.name === "FetchError") return FETCH_FAILURE[e.kind] ?? "error";
+  if (typeof e[FailureClass] === "string") return e[FailureClass];
+  if (e.name === "FetchError") return Object.hasOwn(FETCH_FAILURE, e.kind) ? FETCH_FAILURE[e.kind] : "error";
   return e.kind === "Unavailable" && typeof e.code === "string" ? "storage" : "error";
 }
 /** `failure(x).reason`: a string the thrown value carries as `reason` (the snapback4 driver's refusal code, `SLOT_FULL`),
- * else empty; as js/src/prelude.js `fail` reads it (the author's ruling of 2026-10-12). */
+ * else empty; as js/src/reply.js `fail` reads it (the author's ruling of 2026-10-12). */
 export const failureReason = e => e && typeof e === "object" && typeof e.reason === "string" ? e.reason : "";
 
 /** `atomFaces`' `AtomFace` records as the named JSON the runner's bridge writes (LLP 1045.000 D2), each face's colours
@@ -82,7 +105,8 @@ const unescaped = c => c.replace(/\r\n?|\f/g, "\n").replace(/\\(?:([0-9a-f]{1,6}
 });
 // The kernel's `str::trim` and `split_whitespace` (Unicode's White_Space) and `to_ascii_lowercase`.
 const WS = "\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000";
-const EDGES = new RegExp(`^[${WS}]+|[${WS}]+$`, "g"), SPACES = new RegExp(`[${WS}]+`, "g");
+const EDGES = /* @__PURE__ */ new RegExp(`^[${WS}]+|[${WS}]+$`, "g");
+const SPACES = /* @__PURE__ */ new RegExp(`[${WS}]+`, "g");
 const ascii = s => s.replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));
 /** The index in `roles` (`[name, alias, a CSS system colour, drawn in the accent, the name a bound colour gives it]`
  * in the kernel's order) of the role `text` names, read as `roles::role` reads one; -1 for none. */
@@ -90,10 +114,14 @@ export function roleIndex(text, roles) {
   const t = text.replace(EDGES, ""), lower = ascii(t);
   // The tint as the web writes it, `var(--exact-accent, <role>)`, is that role if it is drawn in the accent.
   if (lower.startsWith("var(--exact-accent,") && lower.endsWith(")")) {
-    const i = roleIndex(lower.slice("var(--exact-accent,".length, -1), roles);
+    const i = roleFlat(lower.slice("var(--exact-accent,".length, -1), roles);
     return i >= 0 && roles[i][3] ? i : -1;
   }
-  if (lower.replace(SPACES, "") === "var(--exact-accent-text,accentcolortext)") return roleIndex("AccentColorText", roles);
+  if (lower.replace(SPACES, "") === "var(--exact-accent-text,accentcolortext)") return roleFlat("AccentColorText", roles);
+  return roleFlat(t, roles);
+}
+function roleFlat(text, roles) {
+  const lower = ascii(text.replace(EDGES, ""));
   const v = lower.startsWith("var(--exact-") ? lower.slice("var(--exact-".length) : null;
   const end = v?.search(/[,)]/);
   if (end < 0) return -1;

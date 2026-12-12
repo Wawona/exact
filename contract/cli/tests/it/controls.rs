@@ -2,16 +2,9 @@
 //! kernel's `Control`, controlled like HTML, its `input`/`change` carrying a
 //! bool; a text field's `input` is per keystroke and `change` is commit.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, NodeType, PropId};
 use exact_runner::{ControlValue, DataError, DataSource, Event, Runner, RunnerError, Value};
-
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _args: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.to_string()))
-    }
-}
 
 const SETTINGS: &str = r#"component App
   state muted = false
@@ -36,10 +29,10 @@ const SETTINGS: &str = r#"component App
       text sent testId="sent"
 "#;
 
-fn boot(src: &str) -> Runner<NoData> {
+fn boot(src: &str) -> Runner<Source> {
     Runner::boot(
         contract::compile(src).unwrap_or_else(|e| panic!("{e}")),
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -47,12 +40,12 @@ fn boot(src: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn view_of(r: &Runner<NoData>, test_id: &str) -> u32 {
+fn view_of(r: &Runner<Source>, test_id: &str) -> u32 {
     let key = r.kernel().find_by_test_id(test_id)[0];
     r.kernel().node_by_key(key).unwrap().id
 }
 
-fn checked(r: &Runner<NoData>, test_id: &str) -> (Option<bool>, Option<bool>) {
+fn checked(r: &Runner<Source>, test_id: &str) -> (Option<bool>, Option<bool>) {
     let node = r.kernel().node(view_of(r, test_id)).unwrap();
     (
         node.props.bool(PropId::Checked),
@@ -75,6 +68,60 @@ fn a_checkbox_is_a_control_with_a_role() {
     let draft = r.kernel().node(view_of(&r, "draft")).unwrap();
     assert_eq!(draft.node_type, NodeType::TextInput);
     assert_eq!(checked(&r, "muted"), (Some(false), Some(false)));
+}
+
+#[test]
+fn view_binders_preserve_positional_words() {
+    let mut compiled = Vec::new();
+    let mut errors = Vec::new();
+    for (tag, word, attrs, prop, expected) in [
+        (
+            "input",
+            "switch",
+            "type=\"checkbox\" checked=true",
+            PropId::AccessibilityRole,
+            exact_kernel::PropValue::Str("switch".into()),
+        ),
+        (
+            "input",
+            "multiple",
+            "type=\"file\"",
+            PropId::Multiple,
+            exact_kernel::PropValue::Bool(true),
+        ),
+        (
+            "scroll",
+            "document",
+            "height=10",
+            PropId::ScrollDocument,
+            exact_kernel::PropValue::Bool(true),
+        ),
+    ] {
+        for prefix in ["", "component App\n  view\n    Child()\n"] {
+            let source = format!(
+                "{prefix}component Child\n  state {word} = 0\n  view\n    column\n      for {word} in [\"a\"] key={word}\n        {tag} {word} {attrs} testId={word}\n        text {word} testId=\"value\"\n"
+            );
+            match contract::compile(&source) {
+                Ok(plan) => compiled.push((plan, prop, expected.clone())),
+                Err(error) => errors.push(format!("{word} ({prefix:?}): {error}")),
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    for (plan, prop, expected) in compiled {
+        let r = Runner::boot(
+            plan,
+            boxed(NoData),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let node = r.kernel().node(view_of(&r, "a")).unwrap();
+        assert_eq!(node.props.get(prop), Some(&expected));
+        let value = r.kernel().node(view_of(&r, "value")).unwrap();
+        assert_eq!(value.props.str(PropId::Text), Some("a"));
+    }
 }
 
 /// LLP 1115.000 D10.1: a checkbox, a radio and a range have no margin of
@@ -220,6 +267,37 @@ fn the_compiler_names_what_a_control_takes() {
     assert!(contract::compile(&app("input type=\"CHECKBOX\" checked=on change=set")).is_ok());
 }
 
+/// A prop read twice in one attribute is evaluated once, under a `let`
+/// around the attribute's choice; the choice is still the one the compiler
+/// classifies: a text field's kind, a style row's length or keyword, an
+/// enum prop's members.
+#[test]
+fn a_choice_reading_a_prop_twice_is_classified_as_the_choice() {
+    let app = |line: &str| {
+        format!(
+            "component App\n  state n = 1\n  view\n    Probe(shown=n > 0)\n\
+             component Probe\n  props\n    shown: bool\n  view\n    {line}\n\
+             component Kind\n  props\n    kind: enum<\"a\", \"b\">\n  view\n    text kind\n"
+        )
+    };
+    for line in [
+        "input type=(shown && shown ? \"text\" : \"password\")",
+        "row margin=(shown && shown ? 8 : \"auto\")",
+        "Kind(kind=(shown && shown ? \"a\" : \"b\"))",
+    ] {
+        if let Err(e) = contract::compile(&app(line)) {
+            panic!("{line}: {e}");
+        }
+    }
+    let e = contract::compile(&app("input type=(shown && shown ? \"text\" : \"submit\")"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("lower-input-type") && e.contains("non-text control"),
+        "{e}"
+    );
+}
+
 const RADIOS: &str = r#"component App
   state color = "red"
   state tries = 0
@@ -323,7 +401,7 @@ fn a_text_fields_type_is_a_choice_between_text_fields_types() {
         )
     };
     let mut r = boot(&field("shown ? \"text\" : \"password\""));
-    let kind = |r: &Runner<NoData>| {
+    let kind = |r: &Runner<Source>| {
         let node = r.kernel().node(view_of(r, "secret")).unwrap();
         assert_eq!(node.node_type, NodeType::TextInput);
         node.props.str(PropId::Type).map(str::to_string)
@@ -396,10 +474,10 @@ component App
       text `${moves}` testId="moves"
 "#;
 
-fn themed() -> Runner<Themes> {
+fn themed() -> Runner<Source> {
     Runner::boot(
         contract::compile(THEME).unwrap_or_else(|e| panic!("{e}")),
-        Themes,
+        boxed(Themes),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -696,7 +774,7 @@ fn a_date_carries_htmls_value_format_within_min_and_max() {
     assert_eq!(node.props.str(PropId::Type), Some("date"));
     assert_eq!(node.props.str(PropId::Min), Some("2026-01-01"));
     r.dispatch(due, Event::Change("2026-11-05".into())).unwrap();
-    let value = |r: &Runner<NoData>, id| {
+    let value = |r: &Runner<Source>, id| {
         r.kernel()
             .node(id)
             .unwrap()
@@ -728,32 +806,144 @@ fn a_date_carries_htmls_value_format_within_min_and_max() {
     assert!(r.dispatch(at, Event::Change(true.into())).is_err());
 }
 
+#[test]
+fn date_and_time_bounds_compare_values_across_precisions() {
+    let mut failures = Vec::new();
+    for (kind, min, max, accepted, refused) in [
+        (
+            "time",
+            "09:00:00",
+            "17:00",
+            vec!["09:00", "09:00:00.000", "17:00:00", "17:00:00.0", ""],
+            vec!["08:59", "08:59:59.999", "17:00:00.001", "17:01"],
+        ),
+        (
+            "datetime-local",
+            "2026-01-01T09:00:00",
+            "2026-12-31T17:00",
+            vec!["2026-01-01T09:00", "2026-12-31T17:00:00", ""],
+            vec!["2026-01-01T08:59", "2026-12-31T17:00:00.001"],
+        ),
+        (
+            "time",
+            "09:00:00.1",
+            "09:00:00.12",
+            vec!["09:00:00.10", "09:00:00.100", "09:00:00.120"],
+            vec!["09:00:00.099", "09:00:00.121"],
+        ),
+        (
+            "time",
+            "22:00",
+            "06:00:00",
+            vec!["23:00", "05:00", "22:00:00", "06:00", "00:00", ""],
+            vec!["12:00", "06:00:00.001", "21:59:59.999"],
+        ),
+        (
+            "time",
+            "09:00:00",
+            "09:00",
+            vec!["09:00", "09:00:00", "09:00:00.000", ""],
+            vec!["08:59:59.999", "09:00:00.001", "12:00"],
+        ),
+        (
+            "date",
+            "9999-12-31",
+            "10000-01-02",
+            vec!["9999-12-31", "10000-01-01", "10000-01-02"],
+            vec!["9999-12-30", "10000-01-03"],
+        ),
+        (
+            "datetime-local",
+            "2026-12-31T22:00",
+            "2026-01-01T06:00",
+            vec![""],
+            vec!["2026-12-31T23:00", "2026-01-01T05:00"],
+        ),
+        (
+            "time",
+            "invalid",
+            "17:00",
+            vec!["00:00", "17:00:00", ""],
+            vec!["17:00:00.001"],
+        ),
+        (
+            "time",
+            "09:00:00",
+            "",
+            vec!["09:00", "23:59", ""],
+            vec!["08:59:59.999"],
+        ),
+    ] {
+        let mut r = boot(&format!(
+            "component App\n  state chosen = \"\"\n  action set(value: string)\n    chosen = value\n  view\n    input type=\"{kind}\" value=chosen min=\"{min}\" max=\"{max}\" input=set change=set testId=\"control\"\n"
+        ));
+        let view = view_of(&r, "control");
+        for event in [Event::Input, Event::Change] {
+            for text in &accepted {
+                if let Err(error) = r.dispatch(view, event((*text).into())) {
+                    failures.push(format!("{kind} {min}..{max} refused {text:?}: {error:?}"));
+                    continue;
+                }
+                assert_eq!(
+                    r.kernel().node(view).unwrap().props.str(PropId::Value),
+                    Some(*text)
+                );
+            }
+            for text in &refused {
+                let previous = r.kernel().node(view).unwrap().props.clone();
+                let result = r.dispatch(view, event((*text).into()));
+                if !matches!(result, Err(RunnerError::InvalidValue { .. })) {
+                    failures.push(format!("{kind} {min}..{max} allowed {text:?}: {result:?}"));
+                }
+                assert_eq!(
+                    r.kernel().node(view).unwrap().props.str(PropId::Value),
+                    previous.str(PropId::Value)
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `spellcheck` and `autocorrect` are HTML's enumerated attributes whose IDL
 /// attributes are bools: a bool is written as their words, a string as
 /// itself (shop diary F7: `spellcheck=false` was refused as no string).
 #[test]
 fn spellcheck_and_autocorrect_take_a_bool_as_their_words() {
     let mut r = boot(
-        "component App\n  state on = false\n  action flip\n    on = not on\n  view\n    column\n      input spellcheck=false autocorrect=false testId=\"off\"\n      input spellcheck=on autocorrect=on testId=\"bound\"\n      input spellcheck=\"true\" autocorrect=\"on\" testId=\"words\"\n      button press=flip testId=\"flip\"\n        text \"Flip\"\n",
+        "component App\n  state on = false\n  action flip\n    on = not on\n  view\n    column\n      input spellcheck=false autocorrect=false writingsuggestions=false testId=\"off\"\n      input spellcheck=on autocorrect=on writingsuggestions=on testId=\"bound\"\n      input spellcheck=\"true\" autocorrect=\"on\" writingsuggestions=\"true\" testId=\"words\"\n      button press=flip testId=\"flip\"\n        text \"Flip\"\n",
     );
-    let words = |r: &Runner<NoData>, id: &str| {
+    let words = |r: &Runner<Source>, id: &str| {
         let node = r.kernel().node(view_of(r, id)).unwrap();
         (
             node.props.str(PropId::Spellcheck).map(str::to_string),
             node.props.str(PropId::Autocorrect).map(str::to_string),
+            node.props
+                .str(PropId::WritingSuggestions)
+                .map(str::to_string),
         )
     };
-    let pair = |a: &str, b: &str| (Some(a.to_string()), Some(b.to_string()));
-    assert_eq!(words(&r, "off"), pair("false", "off"));
-    assert_eq!(words(&r, "bound"), pair("false", "off"));
-    assert_eq!(words(&r, "words"), pair("true", "on"));
+    let triple = |a: &str, b: &str, c: &str| {
+        (
+            Some(a.to_string()),
+            Some(b.to_string()),
+            Some(c.to_string()),
+        )
+    };
+    assert_eq!(words(&r, "off"), triple("false", "off", "false"));
+    assert_eq!(words(&r, "bound"), triple("false", "off", "false"));
+    assert_eq!(words(&r, "words"), triple("true", "on", "true"));
     let flip = view_of(&r, "flip");
     r.dispatch(flip, Event::Press).unwrap();
-    assert_eq!(words(&r, "bound"), pair("true", "on"));
+    assert_eq!(words(&r, "bound"), triple("true", "on", "true"));
     let e = contract::compile("component App\n  view\n    input spellcheck=3\n")
         .unwrap_err()
         .to_string();
     assert!(e.contains("`spellcheck` takes a string"), "{e}");
+    let e = contract::compile("component App\n  view\n    textarea writingsuggestions=3\n")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`writingsuggestions` takes a string"), "{e}");
 }
 
 const EDITOR: &str = r#"component App
@@ -919,7 +1109,7 @@ fn an_indeterminate_progress_is_a_busy_control_of_twenty_points() {
     r.kernel_mut()
         .compute_layout(root, exact_kernel::Offer::definite(320.0, 480.0))
         .unwrap();
-    let size = |r: &Runner<NoData>, t: &str| {
+    let size = |r: &Runner<Source>, t: &str| {
         let f = r.kernel().node(view_of(r, t)).unwrap().frame;
         (f.width, f.height)
     };
@@ -965,7 +1155,7 @@ fn a_progress_with_a_value_is_the_determinate_bar() {
     r.kernel_mut()
         .compute_layout(root, exact_kernel::Offer::definite(320.0, 480.0))
         .unwrap();
-    let size = |r: &Runner<NoData>, t: &str| {
+    let size = |r: &Runner<Source>, t: &str| {
         let f = r.kernel().node(view_of(r, t)).unwrap().frame;
         (f.width, f.height)
     };
@@ -1001,10 +1191,13 @@ fn a_range_and_a_determinate_progress_are_full_width_by_an_implied_row() {
           input type="range" testId="fit-range"
 "#,
     );
-    let row = |r: &Runner<NoData>, id: &str| {
+    let row = |r: &Runner<Source>, id: &str| {
         let style = r.kernel().node(view_of(r, id)).unwrap().style;
         (
-            style.mask.has(StyleId::Width).then_some(style.width),
+            style
+                .mask
+                .has(StyleId::Width)
+                .then_some(style.width.clone()),
             style.written.has(StyleId::Width),
         )
     };
@@ -1018,7 +1211,7 @@ fn a_range_and_a_determinate_progress_are_full_width_by_an_implied_row() {
     r.kernel_mut()
         .compute_layout(root, exact_kernel::Offer::definite(320.0, 480.0))
         .unwrap();
-    let width = |r: &Runner<NoData>, id: &str| r.kernel().node(view_of(r, id)).unwrap().frame.width;
+    let width = |r: &Runner<Source>, id: &str| r.kernel().node(view_of(r, id)).unwrap().frame.width;
     assert_eq!(width(&r, "range"), 300.0);
     assert_eq!(width(&r, "bar"), 300.0);
     assert_eq!(width(&r, "narrow"), 90.0);
@@ -1028,6 +1221,38 @@ fn a_range_and_a_determinate_progress_are_full_width_by_an_implied_row() {
     // Where the percentage has nothing to resolve against, its own 129.
     assert_eq!(width(&r, "fit"), 129.0);
     assert_eq!(width(&r, "fit-range"), 129.0);
+}
+
+/// LLP 1115.000 D10.4 (expo/exact#395): a `select` is no wider than what
+/// holds it, by a row lowering implies, `max-width: 100%`; one its author
+/// writes replaces it. Its longest option no longer runs it past a phone.
+#[test]
+fn a_select_is_no_wider_than_what_holds_it() {
+    use exact_kernel::{Dimension, StyleId};
+    let long = "option \"All Sources\" value=\"all\"\n        option \"Commentaries and Dictionaries\" value=\"library\"";
+    let mut r = boot(&format!(
+        "component App\n  state v = \"all\"\n  action pick(s: string)\n    v = s\n  view\n    column width=30 testId=\"root\"\n      select value=v change=pick aria-label=\"Scope\" align-self=\"flex-start\" testId=\"held\"\n        {long}\n      select value=v change=pick aria-label=\"Scope\" align-self=\"flex-start\" max-width=\"none\" testId=\"free\"\n        {long}\n"
+    ));
+    let row = |r: &Runner<Source>, id: &str| {
+        let style = r.kernel().node(view_of(r, id)).unwrap().style;
+        (
+            style
+                .mask
+                .has(StyleId::MaxWidth)
+                .then_some(style.max_width.clone()),
+            style.written.has(StyleId::MaxWidth),
+        )
+    };
+    assert_eq!(row(&r, "held"), (Some(Dimension::Percent(100.0)), false));
+    assert!(row(&r, "free").1, "an authored maximum is written");
+    let root = view_of(&r, "root");
+    r.kernel_mut()
+        .compute_layout(root, exact_kernel::Offer::definite(320.0, 480.0))
+        .unwrap();
+    let width = |r: &Runner<Source>, id: &str| r.kernel().node(view_of(r, id)).unwrap().frame.width;
+    // Its own width here is the 46 a select with no host to measure it has.
+    assert_eq!(width(&r, "free"), 46.0);
+    assert_eq!(width(&r, "held"), 30.0);
 }
 
 #[test]
@@ -1144,4 +1369,38 @@ fn beforeinput_carries_the_proposed_edit_and_input_carries_the_applied_edit() {
             Some(expected)
         );
     }
+}
+
+#[test]
+fn compositionstart_and_compositionend_admit_plain_fields_and_refuse_other_tags() {
+    use exact_plan::EventKind::{Compositionend as End, Compositionstart as Start};
+    let ok = "component App\n  state s = true\n  action a(tag: string, value)\n    let x = `${tag}:${value}`\n  view\n    column\n      input type=(s ? \"search\" : \"text\") value=\"a\" compositionstart=a(\"in\") compositionend=a(\"in\")\n      textarea value=\"b\" compositionstart=a(\"ta\") compositionend=a(\"ta\")\n";
+    let events: Vec<_> = contract::compile(ok)
+        .unwrap()
+        .handlers
+        .iter()
+        .map(|h| h.event)
+        .collect();
+    assert_eq!(events, [Start, End, Start, End]);
+    for line in [
+        r#"input type="checkbox" checked=false compositionstart=a"#,
+        r#"input type="range" value=0 compositionend=a"#,
+        r#"input type="password" value="" compositionstart=a"#,
+        r#"input type="COLOR" compositionend=a"#,
+        r#"input type=(true ? "text" : "color") compositionstart=a"#,
+        r#"input type="hidden" compositionstart=a"#,
+        r#"textarea value="" markup="markdown" compositionend=a"#,
+        r#"button "go" compositionstart=a"#,
+    ] {
+        let src = format!("component App\n  action a(v: string)\n    let x = v\n  view\n    column\n      {line}\n");
+        let e = contract::compile(&src).unwrap_err().to_string();
+        assert!(e.contains("lower-attr-tag"), "{line}: {e}");
+    }
+    let bad =
+        "component App\n  action a\n    let x = 1\n  view\n    input value=\"\" compositionend=a\n";
+    let e = contract::compile(bad).unwrap_err().to_string();
+    assert!(
+        e.contains("analyze-handler-arity") && e.contains("string"),
+        "{e}"
+    );
 }

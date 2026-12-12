@@ -1,4 +1,4 @@
-//! Keep scheduled work alive in Windows' menu and move/resize loops.
+//! Keep scheduled work alive in Windows' native modal loops.
 #![allow(unsafe_code)]
 use std::{cell::Cell, rc::Rc, time::Instant};
 use windows_sys::Win32::{
@@ -15,8 +15,20 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::accessibility::Event;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Schedule(Option<Rc<State>>);
+
+pub(super) struct Entered(Option<Rc<State>>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            state.depth.set(state.depth.get().saturating_sub(1));
+            state.arm();
+            state.wake();
+        }
+    }
+}
 
 struct State {
     window: Cell<HWND>,
@@ -27,6 +39,14 @@ struct State {
 }
 
 impl Schedule {
+    /// Common item dialogs do not emit WM_ENTERMENULOOP or WM_ENTERSIZEMOVE.
+    pub fn enter(&self) -> Entered {
+        if let Some(state) = &self.0 {
+            state.depth.set(state.depth.get().saturating_add(1));
+            state.arm();
+        }
+        Entered(self.0.clone())
+    }
     pub fn install(&mut self, window: isize, proxy: EventLoopProxy<Event>) {
         let state = Rc::new(State {
             window: Cell::new(window as HWND),
@@ -209,6 +229,16 @@ mod tests {
             schedule.wait_until(Some(future));
             assert!(!schedule.active());
             assert_eq!(state.armed.get(), None);
+            {
+                let _dialog = schedule.enter();
+                assert!(schedule.active());
+                assert_eq!(state.armed.get(), Some(future));
+                let nested = schedule.enter();
+                drop(nested);
+                assert!(schedule.active());
+            }
+            assert!(!schedule.active());
+            assert_eq!(state.armed.get(), None);
             SendMessageW(window, WM_ENTERMENULOOP, 0, 0);
             SendMessageW(window, WM_ENTERSIZEMOVE, 0, 0);
             assert!(schedule.active());
@@ -233,9 +263,7 @@ mod tests {
             assert!(state.window.get().is_null());
             assert_eq!(Rc::strong_count(state), 1);
         }
-        // Winit permits one event loop per process; both deadline paths use this one.
-        crate::window::tests::about_to_wait_honors_retry_pending_redraw_and_earlier_timer(
-            event_loop,
-        );
+        // Winit permits one event loop per process.
+        crate::window::tests::run_carrier_tests(event_loop);
     }
 }

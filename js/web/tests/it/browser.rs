@@ -151,8 +151,8 @@ fn grant_sets() -> String {
         "net.fetch https://fixture.exact.test\n",
         "secret.keep dpop\n",
         "net.fetch https://api.castle.xyz\nsecret.keep castle.session\n",
-        // js/tests/fixtures/storage.ts's, as it declares them (its widget cache writes since 5363e50241).
-        "fs.read app:/data\nfs.write app:/data\nfs.write app:/cache/widget-hidden\nfs.write app:/cache/widget-copy\nfs.read doc:/\nfs.write doc:/\ndoc.keep\nsqlite.open app:/data/notes.db\nnet.fetch https://example.test\nsecret.keep session\n",
+        // js/tests/fixtures/storage.ts's declared grants.
+        "fs.read app:/data\nfs.write app:/data\nfs.write app:/cache/widget-hidden\nfs.write app:/cache/widget-copy\nfs.read doc:/\nfs.write doc:/\ndoc.keep\nsqlite.open app:/data/notes.db\nnet.fetch https://example.test\nsecret.keep session\nfs.read bundle:/Resources/shipped\n",
         "fs.read app:/\nfs.write app:/\nsqlite.open app:/data",
         "fs.read app:/data/move\nfs.write app:/data/move",
         "fs.read app:/data",
@@ -182,6 +182,8 @@ import { chromium } from './scripts/agent-launch.mjs';
 const { executable: browserExecutable, unavailable: browserMissing } = chromium();
 if (browserMissing) { console.log(`missing chrome: ${browserMissing}`); process.exit(0); }
 import { webHostFiles } from './scripts/app.mjs';
+import { buildHostGlue } from './host/web-js/glue.mjs';
+await buildHostGlue(process.cwd());
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -220,7 +222,7 @@ const startupStub=()=>{
       exact_compat:()=>out({inputs:{app:'test.startup'}}),exact_logic:()=>out(rustOnly?null:{appId:'test.startup',grants:''}),
       ...(rustOnly?{}:{exact_module_artifact:()=>0}),
       exact_plan:()=>out([]),exact_plan_fonts:()=>out([]),exact_boot:()=>out(batch),exact_boot_plan:()=>out(batch),
-      exact_agent:()=>out({nodes:[]}),
+      exact_set_screen_reader:()=>{},exact_agent:()=>out({nodes:[]}),
       exact_data_ready:()=>{startup.activations++;startup.activated=true;startup.painted=!!document.getElementById('exact-root').dataset.frameCallbackMs;return out({ops:[
         {op:'props',id:7,set:{disabled:'true'},clear:[]},
         {op:'props',id:8,set:{},clear:['disabled']}
@@ -254,7 +256,7 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 // @ref LLP 1043.000 §3 D7/D8 — exercise the actual fixture server without Chrome.
 if(process.env.EXACT_MODULE_ROUTES_ONLY==='1'){
   try {
-    const glue=readFileSync('host/web/glue.js','utf8');
+    const glue=readFileSync(webHostFiles()['glue.js'],'utf8');
     const requested=[...glue.matchAll(/loadAfterPaint\(['"]\.\/([^'"]+)['"]/g)].map(match=>match[1]);
     assert(requested.length>0,'negative control: the loader inventory cannot be empty');
     const problems=[];
@@ -345,8 +347,9 @@ try {
     const answer=(source,args=[])=>call({op:'answer',id:module.id,source,args,store:[['token','old']],grants:['token']});
     const results=[];
     for(const name of ['alias','random','constructor','intl'])results.push(await checkpoint(answer(name)));
-    // Each refused with its way out (Math.random's names crypto.getRandomValues since 24bf4fc341).
-    if(!results.every(r=>r.kind==='Unavailable'&&r.message?.includes('is unavailable in data sources')&&/pass (time or )?a (random )?seed/.test(r.message)))throw new Error(JSON.stringify(results));
+    // Virtualized clock and Math.random() succeed and report clock/entropy taint (LLP 1195.000 D2).
+    if(!results.every(r=>r.tag===0))throw new Error(JSON.stringify(results));
+    if(!results[0].clockRead||!results[1].entropy||!results[2].clockRead||!results[3].clockRead)throw new Error('missing taint flags: '+JSON.stringify(results));
     if((await checkpoint(answer('explicit',[0]))).value!==1970)throw new Error('explicit date arithmetic changed');
     const written=await checkpoint(answer('write'));
     if(written.value!=='old'||written.reads[0]!=='token'||written.writes[0][1]!=='next')throw new Error('store seam changed');
@@ -361,21 +364,72 @@ try {
     module.dispose();
     if(!call({op:'answer',id:module.id,source:'explicit',args:[0]}).error)throw new Error('disposed environment is callable');
 
+    for(const placement of ['main','worker'])for(const hasOverlay of [false,true]){
+      const overlaySource=`let reads=0, present=${hasOverlay};
+        globalThis.exact={abi:1,appId:'test.browser.module',grants:'secret.keep token',
+          get overlay(){reads++;return present?()=>{throw new Error('worker overlay ran');}:undefined;},
+          answer(source){if(source==='toggle')present=!present;return reads;}};`;
+      const realm=await prepare(await payload(overlaySource),{...identity,placement});
+      try{
+        for(const source of ['reads','toggle','reads']){
+          const probe=call({op:'has-overlay',id:realm.id});
+          if(probe.has!==hasOverlay)throw new Error(`${placement}: overlay at load was ${hasOverlay}, probe answered ${JSON.stringify(probe)}`);
+          const started=call({op:'answer',id:realm.id,source,args:[],store:[],grants:[]});
+          if((await checkpoint(started)).value!==1)throw new Error(`${placement}: overlay was not read exactly once at load`);
+        }
+        if(placement==='worker'&&hasOverlay){
+          const overlay=call({op:'overlay',id:realm.id,source:'reads',args:[],answer:1,writes:[]});
+          if(overlay.tag!==4||overlay.worker!==true)throw new Error('worker overlay no longer shows the answer');
+        }
+      }finally{realm.dispose();}
+      if(!call({op:'has-overlay',id:realm.id}).error)throw new Error('disposed realm retained its overlay decision');
+      const bad=overlaySource.replace("appId:'test.browser.module'","appId:'another.app'");
+      let refused=false;try{await prepare(await payload(bad),{...identity,placement});}catch{refused=true;}
+      if(!refused)throw new Error(`${placement}: invalid module admitted`);
+      const throwing=await prepare(await payload(overlaySource.replace('reads++;return present?',
+        "throw new Error('overlay getter failed');return present?")),{...identity,placement});
+      try{if(call({op:'has-overlay',id:throwing.id}).has!==true)throw new Error(`${placement}: throwing overlay getter treated as absent`);}
+      finally{throwing.dispose();}
+    }
+
     const inputsIdentity=admit({appId:'test.explicit-inputs',grants:'net.fetch https://fixture.exact.test\n'});
     const inputs=await prepare(await payload(fixtures.inputs,inputsIdentity),inputsIdentity);
     const invoke=(realm,source,args=[],store=[],grants=[],outcome)=>checkpoint(call({id:realm.id,op:outcome?'resume':'answer',source,args,store,grants,outcome}));
     const response=(body='',status=200)=>({response:{status,headers:[],body,bodyBase64:btoa(body)}});
-    const forms=['now','new','call','call-with-arg','random','alias-now','alias-random','alias-date','prototype-constructor','computed-now','computed-random','bound-now','bound-new','reflect','intl-format','intl-format-undefined','intl-parts','intl-parts-undefined','intl-format-alias','intl-format-alias-undefined','intl-parts-alias','intl-parts-alias-undefined','intl-format-getter','intl-format-computed','intl-parts-prototype'];
-    for(const form of forms){
+    for (const placement of ['main', 'worker']) {
+      const realm = await prepare(await payload(fixtures.inputs, inputsIdentity), {...inputsIdentity, placement});
+      try {
+        for (const source of ['host', 'hostLater']) {
+          const result = await invoke(realm, source);
+          if (result.value !== 'web' || !result.externalRead) throw new Error(`${placement}: runtime host ${JSON.stringify(result)}`);
+        }
+        const init = await invoke(realm, 'atInit', ['host']);
+        if (!init.value?.includes('during module initialization')) throw new Error(`${placement}: host read during initialization`);
+      } finally { realm.dispose(); }
+    }
+    const virtualForms=['now','new','call','call-with-arg','random','alias-now','alias-random','alias-date','prototype-constructor','computed-now','computed-random','bound-now','bound-new','reflect','intl-format','intl-format-undefined','intl-parts','intl-parts-undefined','intl-format-alias','intl-format-alias-undefined','intl-parts-alias','intl-parts-alias-undefined','intl-format-getter','intl-format-computed','intl-parts-prototype'];
+    for(const form of virtualForms){
       const initial=await invoke(inputs,'atInit',[form]);
       const direct=await invoke(inputs,'ambient',[form]);
       const pending=await invoke(inputs,'ambientLater',[form]);
       if(pending.request?.url!=='https://fixture.exact.test/value')throw new Error('missing ambient request');
       const resumed=await invoke(inputs,'ambientLater',[form],[],[],response());
-      if(!initial.value?.includes('as an argument')||direct.tag!==2||direct.message!==initial.value||resumed.tag!==2||resumed.message!==initial.value)throw new Error(`guard parity ${form}: ${JSON.stringify({initial,direct,resumed})}`);
+      if(!initial.value?.startsWith('UNGUARDED: ')||direct.tag!==0||resumed.tag!==0)throw new Error(`virtualized parity ${form}: ${JSON.stringify({initial,direct,resumed})}`);
     }
-    let initRefused=false;try{await prepare(await payload(fixtures['ambient-init'],inputsIdentity),inputsIdentity);}catch{initRefused=true;}
-    if(!initRefused)throw new Error('uncaught init did not refuse');
+    for(const form of ['interval','computed-interval','frame']){
+      const initial=await invoke(inputs,'atInit',[form]);
+      const direct=await invoke(inputs,'ambient',[form]);
+      const pending=await invoke(inputs,'ambientLater',[form]);
+      if(pending.request?.url!=='https://fixture.exact.test/value')throw new Error('missing ambient request');
+      const resumed=await invoke(inputs,'ambientLater',[form],[],[],response());
+      if(!initial.value?.includes('as an argument')||direct.tag!==2||direct.message!==initial.value||resumed.tag!==2||resumed.message!==initial.value)throw new Error(`timer guard parity ${form}: ${JSON.stringify({initial,direct,resumed})}`);
+    }
+    // Module-level Date.now() loads cleanly and latches moduleClock taint (LLP 1195.000 D2.5).
+    const ambientInit=await prepare(await payload(fixtures['ambient-init'],inputsIdentity),inputsIdentity);
+    try {
+      const check=await invoke(ambientInit,'explicit',[0,7]);
+      if(check.tag!==0||!check.moduleClock)throw new Error(`expected moduleClock taint: ${JSON.stringify(check)}`);
+    } finally { ambientInit.dispose(); }
     for(const [ms,year] of [[0,'1970'],[1709210096789,'2024'],[-1,'1969']])if((await invoke(inputs,'intl',[ms])).value!==Array(4).fill(year).join('/'))throw new Error('Intl explicit parity');
     if((await invoke(inputs,'utc')).value!=='2024-02-29T12:34:56.789Z/12/1709210096789/true')throw new Error('UTC parity');
     const argumentsList=[[0,7],[1000,8]];
@@ -561,7 +615,7 @@ try {
     const wrote=await run(turn.continuation);
     if(wrote.value!=='committed'||wrote.reads[0]!=='token'||wrote.writes[0][1]!=='next')throw new Error(`worker turn read the answer-time store: ${JSON.stringify(wrote)}`);
     const guarded=await checkpoint(call({op:'answer',id:placed.id,source:'alias',args:[],store:[],grants:[]}));
-    if(!guarded.message?.includes('pass time or a random seed'))throw new Error('worker realm lost the ambient guards');
+    if(guarded.tag!==0||!guarded.clockRead)throw new Error('worker realm lost the virtual clock: '+JSON.stringify(guarded));
     const discarded=call({op:'answer',id:placed.id,source:'write',args:[],store:[],grants:['token']});
     call({op:'discard',id:placed.id,token:discarded.continuation});
     let gone=false;try{await run(discarded.continuation);}catch{gone=true;}
@@ -578,7 +632,7 @@ try {
     };
     // The fixture's own grants (js/tests/fixtures/storage.ts, js/tests/it/storage.rs GRANTS): its module declares
     // them, and admission refuses a module whose declaration differs from the admitted one.
-    const storageIdentity=admit({appId:'dev.exact.storage-test',grants:'fs.read app:/data\nfs.write app:/data\nfs.write app:/cache/widget-hidden\nfs.write app:/cache/widget-copy\nfs.read doc:/\nfs.write doc:/\ndoc.keep\nsqlite.open app:/data/notes.db\nnet.fetch https://example.test\nsecret.keep session\n'});
+    const storageIdentity=admit({appId:'dev.exact.storage-test',grants:'fs.read app:/data\nfs.write app:/data\nfs.write app:/cache/widget-hidden\nfs.write app:/cache/widget-copy\nfs.read doc:/\nfs.write doc:/\ndoc.keep\nsqlite.open app:/data/notes.db\nnet.fetch https://example.test\nsecret.keep session\nfs.read bundle:/Resources/shipped\n'});
     const beforeStorage=(await indexedDB.databases()).length;
     let storage=await prepare(await payload(fixtures.storage,storageIdentity),storageIdentity);
     if((await indexedDB.databases()).length!==beforeStorage)throw new Error('prepare opened storage');
@@ -605,6 +659,15 @@ try {
     if(await storageCall('refused')!=='denied')throw new Error('filesystem grant');
     if(await storageCall('types')!=='9223372036854775807/-9223372036854775808/1.25/0,255')throw new Error('SQLite value parity');
     if(await storageCall('sql-refusals')!=='Unavailable/Unavailable/Unavailable/Unavailable')throw new Error('SQLite policy parity');
+    const batchRefused=await storageCall('sql-batch-refused');
+    if(!batchRefused.includes('statement 2 of 2 (PRAGMA foreign_keys=OFF): not authorized: PRAGMA foreign_keys: ')||!batchRefused.includes('app SQL may run only PRAGMA user_version'))throw new Error(`SQLite refusal message parity: ${batchRefused}`);
+    const longRefused=await storageCall('sql-batch-long');
+    if(!longRefused.includes(`statement 1 of 1 (INSERT INTO missing VALUES ('${'\u{1F600}'.repeat(171)}…): `))throw new Error(`SQLite statement shown by code points: ${longRefused}`);
+    if(await storageCall('sql-code-words')!=='failed/failed/failed/failed')throw new Error('SQL text decided a storage code');
+    const vacuumRefused=await storageCall('sql-vacuum-refused');
+    if(!vacuumRefused.includes('not authorized: ATTACH and DETACH')||!vacuumRefused.includes('not authorized: PRAGMA foreign_keys: '))throw new Error(`SQLite step-time refusal parity: ${vacuumRefused}`);
+    const migration=await storageCall('sql-migration');
+    if(migration!=='ok|10:1,20:1,30:1,40:2|enforced|foreign key check failed, the batch is rolled back: 3 foreign-key violations: fk_gone row 20 (references fk_t), fk_nulled row 30 (references fk_t), fk_plain row 10 (references fk_t)|10:1,20:1,30:1,40:2|enforced|refused|failed|enforced|mismatch|enforced|ok|ok|unwritable|foreign key check failed, the batch is rolled back: 1 foreign-key violation: fk_tc row 1 (references fk_tp)|counted|enforced|enforced|enforced|Error/Unavailable/failed/SQLite transaction options: unknown option busy; the one option is foreignKeys|Error/Unavailable/failed/SQLite transaction options: unknown option foreignKey; the one option is foreignKeys|Error/Unavailable/failed/SQLite transaction options must be an object|Error/Unavailable/failed/SQLite transaction options: foreignKeys is "check" or absent|failed/foreign key check failed, the batch is rolled back: 2 foreign-key violations: fk_big row 1 (references fk_t), fk_big row 9007199254740993 (references fk_t)|failed/foreign key check failed, the batch is rolled back: 1 foreign-key violation: a fk_wr row (references fk_t)|failed/foreign key check failed, the batch is rolled back: 4 foreign-key violations: fk_\u{E000}1 row 1 (references fk_t), fk_\u{E000}2 row 1 (references fk_t), fk_\u{E000}3 row 1 (references fk_t), and 1 more|failed/foreign key check failed, the batch is rolled back: 2 foreign-key violations: busy row 1 (references fk_t), database is locked row 1 (references fk_t)|failed/foreign key check failed, the batch is rolled back: 2 foreign-key violations: fk_two row 1 (references fk_q), fk_two row 1 (references fk_t)|kept|kept|kept|kept|1/1|failed/SQLite transaction options: unknown option __proto__; the one option is foreignKeys|failed/SQLite transaction options: unknown option constructor; the one option is foreignKeys|kept|failed/SQLite transaction options: foreignKeys is "check" or absent|failed/SQLite transaction options: unknown option other; the one option is foreignKeys|failed/SQLite transaction options must be an object')throw new Error(`SQLite foreignKeys check parity: ${migration}`);
     const fetchStart=await invoke(storage,'work',['fetch','a'],[],['session']);
     if(fetchStart.request?.url!=='https://example.test/a')throw new Error('storage to fetch continuation');
     const fetchEnd=await invoke(storage,'work',['fetch','a'],[],['session'],response('reply'));
@@ -649,22 +712,32 @@ try {
       // A picked file's entry is the browser's own File (LLP 1069.002 D5).
       await files.putBlob('app:/data/picked.jpg',new File([photo],'picked.jpg',{type:'image/jpeg'}));
       files.close();
-      const sent=[], fetchBefore=globalThis.fetch;
-      globalThis.fetch=async(url,init)=>{sent.push({url:String(url),body:init.body,headers:init.headers});return new Response('stored');};
+      const sent=[], fetchBefore=globalThis.fetch, RequestBefore=globalThis.Request;
+      // Fetch exposes a stream on the constructed request. Keep the input to check that the host passed a Blob.
+      globalThis.Request=class extends RequestBefore {
+        constructor(input,init){super(input,init);this.sourceInit=init;}
+      };
+      globalThis.fetch=async request=>{
+        sent.push(request);
+        return Object.defineProperty(new Response('stored'),'url',{value:request.url});
+      };
       try {
         const host={grantSet:storageIdentity.grantSet,controllers:new Set(),bodyFile:(path,grants)=>requestBody(storageIdentity.appId,grants,path)};
         const op=(path,headers=[])=>({op:'request',ticket:1,method:'POST',url:'https://example.test/upload',headers,body:'',bodyFrom:path,cache:'default',scope:null});
         const typed=await runRequest(op('app:/data/photo.jpg',[['content-type','image/jpeg']]),host);
         const picked=await runRequest(op('app:/data/picked.jpg'),host);
-        if(typed.kind!==0||picked.kind!==0||sent.length!==2)throw new Error(`exactBodyFrom on the page: ${typed.kind} ${picked.kind} ${sent.length}`);
+        for(const reply of [typed,picked])if(reply.kind!==0)throw new Error(`exactBodyFrom on the page: kind ${reply.kind}: ${new TextDecoder().decode(reply.body)}`);
+        if(sent.length!==2)throw new Error(`exactBodyFrom on the page: ${sent.length} fetches`);
+        for(const reply of [typed,picked])if(reply.status!==200||new TextDecoder().decode(reply.body)!=='stored')throw new Error('exactBodyFrom: the upload reply changed');
         // The file's bytes as a Blob with no type, so the browser adds no Content-Type; the author's headers as they were.
-        for(const one of sent)if(!(one.body instanceof Blob)||one.body.type!==''||await hash(await one.body.arrayBuffer())!==await hash(photo))throw new Error('exactBodyFrom: the body is not the file as an untyped Blob');
-        if(JSON.stringify(sent[0].headers)!=='[["content-type","image/jpeg"]]'||sent[1].headers.length)throw new Error('exactBodyFrom: the headers changed');
+        for(const one of sent)if(!(one.sourceInit.body instanceof Blob)||one.sourceInit.body.type!==''||await hash(await one.arrayBuffer())!==await hash(photo))throw new Error('exactBodyFrom: the body is not the file as an untyped Blob');
+        if(JSON.stringify(sent[0].sourceInit.headers)!=='[["content-type","image/jpeg"]]'||sent[1].sourceInit.headers.length)throw new Error('exactBodyFrom: the author headers changed before fetch');
+        if(JSON.stringify([...sent[0].headers])!=='[["content-type","image/jpeg"]]'||[...sent[1].headers].length)throw new Error('exactBodyFrom: the headers changed');
         const refusal=async path=>{const r=await runRequest(op(path),host);return r.kind+' '+new TextDecoder().decode(r.body);};
         const denied=await refusal('app:/tmp/photo.jpg'), missing=await refusal('app:/data/absent.jpg');
         if(!denied.startsWith('2 exactBodyFrom app:/tmp/photo.jpg: denied: fs.read')||!missing.startsWith('2 exactBodyFrom app:/data/absent.jpg: no such file')||sent.length!==2)
           throw new Error(`exactBodyFrom's refusals on the page: ${denied} / ${missing}`);
-      } finally {globalThis.fetch=fetchBefore;}
+      } finally {globalThis.fetch=fetchBefore;globalThis.Request=RequestBefore;}
     }
     onWorker.dispose();
     const workerCount=workersCreated;
@@ -710,7 +783,7 @@ try {
     // has no store) while the close still runs, and the next open finds the database free.
     const openChain=close=>`let invocation=0;globalThis.exact={abi:1,appId:'dev.exact.storage-test',grants:${JSON.stringify(storageIdentity.grants)},answer(source,args,store,storage){
       if(invocation++===1){void storage.sqlite.open('app:/data/notes.db').then(${close?"async db=>{try{store.set('session','orphan');}finally{await db.close();}}":"db=>{store.set('session','orphan');return db.close();}"});throw new Error('abandoned open');}
-      return storage.sqlite.open('app:/data/notes.db').then(db=>db.close()).then(()=>({text:'current'}),()=>({text:'busy'}));}};`;
+      return storage.sqlite.open('app:/data/notes.db').then(db=>db.close()).then(()=>({text:'current'}),e=>({text:e.code}));}};`;
     const abandonedOpen=await prepare(await payload(openChain(true),storageIdentity),storageIdentity);
     await invoke(abandonedOpen,'work',[],[],['session']);
     if((await invoke(abandonedOpen,'work',[],[],['session'])).tag!==2)throw new Error('open abandonment fixture');
@@ -729,8 +802,10 @@ try {
     const leakingOpen=await prepare(await payload(openChain(false),storageIdentity),storageIdentity);
     await invoke(leakingOpen,'work',[],[],['session']);
     await invoke(leakingOpen,'work',[],[],['session']);
-    let leakLines=[];
-    for(let attempt=0;attempt<20&&!leakLines.some(l=>/is still open/.test(l));attempt++){await drained(leakingOpen,'work',[],[],['session']);leakLines=leakLines.concat(leakingOpen.journal());}
+    let leakLines=[];const leakAnswers=[];
+    for(let attempt=0;attempt<20&&!leakLines.some(l=>/is still open/.test(l));attempt++){leakAnswers.push((await drained(leakingOpen,'work',[],[],['session'])).value?.text);leakLines=leakLines.concat(leakingOpen.journal());}
+    // The open the leaked one holds back is refused as busy, the code its lock gives.
+    if(!leakAnswers.includes('EBUSY')||leakAnswers.some(t=>t!=='EBUSY'&&t!=='current'&&t!==undefined))throw new Error(`a held database's open is EBUSY: ${JSON.stringify(leakAnswers)}`);
     if(!leakLines.some(l=>l.includes('app:/data/notes.db is still open')&&l.includes('finally { db.close() }')))throw new Error(`a let-go chain's open database was not journaled: ${JSON.stringify(leakLines)}`);
     leakingOpen.dispose();
     const {createFileSystem}=await import('/storage-fs.js');
@@ -881,6 +956,25 @@ try {
     if((await copied.query('SELECT value FROM t')).rows[0][0]!==42n)throw new Error('copied database contents');
     const prepared=await copied.prepare('SELECT value FROM t');await copied.close();
     await refused(prepared.query());
+    // OR FAIL keeps, and outside a transaction commits, the rows the statement
+    // changed before its error (https://www.sqlite.org/lang_conflict.html).
+    const failing=await sql.open('app:/data/fail.db');
+    await failing.execute('CREATE TABLE t (x INTEGER UNIQUE)');
+    await failing.execute('INSERT INTO t VALUES (1)');
+    await refused(failing.execute('INSERT OR FAIL INTO t VALUES (2),(1)'));
+    await failing.close();
+    const reopened=await sql.open('app:/data/fail.db');
+    const kept=(await reopened.query('SELECT x FROM t ORDER BY x')).rows.map(r=>r[0]).join();await reopened.close();
+    if(kept!=='1,2')throw new Error(`rows a failing OR FAIL statement kept were not saved: ${kept}`);
+    // A statement counts only its own rows, and `changed` says it changed a row or the schema (ibex2-sqlite `execute`).
+    const counted=await sql.open('app:/data/counted.db'),seen=[];
+    for(const statement of ['CREATE TABLE t (x)','INSERT INTO t VALUES (1)','CREATE TABLE IF NOT EXISTS t (x)','UPDATE t SET x=2 WHERE x=0','DELETE FROM t WHERE x=0','ALTER TABLE t ADD COLUMN y','DROP TABLE t']){
+      const r=await counted.execute(statement);seen.push(`${r.changes} ${r.changed}`);
+    }
+    for(const r of await counted.transaction([{sql:'CREATE TABLE u (x)'},{sql:'INSERT INTO u VALUES (1)'},{sql:'CREATE TABLE IF NOT EXISTS u (x)'}]))seen.push(`${r.changes} ${r.changed}`);
+    await refused(counted.execute('PRAGMA schema_version = 1'));await refused(counted.query('PRAGMA schema_version'));
+    await counted.close();
+    if(seen.join()!=='0 true,1 true,0 false,0 false,0 false,0 true,0 true,0 true,1 true,0 false')throw new Error(`what statements changed: ${seen.join()}`);
     const reloadApp='test.browser.sqlite-overlap';
     let current=createSqlite(reloadApp,fsSet);
     const coldStart=performance.now();
@@ -918,7 +1012,7 @@ try {
       if(canonical(actual)!==canonical(test.expected))throw new Error(`Caltrain parity ${test.source}: ${JSON.stringify({actual,expected:test.expected})}`);
     }
     train.dispose();
-    return {ecdsa:globalThis.ecdsaResult,guards:forms.length,caltrain:fixtures.oracle.length,store:true,isolated:true,refusals:true,async:true,storage:true,sqliteReload:{coldMs,warmMs}};
+    return {ecdsa:globalThis.ecdsaResult,guards:virtualForms.length,caltrain:fixtures.oracle.length,store:true,isolated:true,refusals:true,async:true,storage:true,sqliteReload:{coldMs,warmMs}};
   };
   // Its busy-storage steps each wait out a lock's 10 s bound (storage-fs.js `lockPaths`, since 837ecf4360): past CDP's 15 s.
   const result=await cdp.send('Runtime.evaluate',{expression:`(${probe.toString()})(${JSON.stringify(fixtures)})`,returnByValue:true,awaitPromise:true},sessionId,240000);
@@ -1105,6 +1199,8 @@ import { chromium } from './scripts/agent-launch.mjs';
 const { executable: browserExecutable, unavailable: browserMissing } = chromium();
 if (browserMissing) { console.log(`missing chrome: ${browserMissing}`); process.exit(0); }
 import { webHostFiles } from './scripts/app.mjs';
+import { buildHostGlue } from './host/web-js/glue.mjs';
+await buildHostGlue(process.cwd());
 import { moduleBinding, moduleInterfaces } from './js/bake/src/typescript.mjs';
 import { rolldown } from 'rolldown';
 import { spawn } from 'node:child_process';
@@ -1118,7 +1214,7 @@ const routes=Object.fromEntries(Object.entries(webHostFiles()).map(([name,source
 const interfaces=new Map(moduleInterfaces(resolve('apps/fieldnotes')).map(i=>[i.name,i]));
 const bindings={name:'exact-modules',resolveId:id=>interfaces.has(id)?'\0exact-module:'+id:null,
   load(id){const i=id.startsWith('\0exact-module:')&&interfaces.get(id.slice(14));return i?{code:moduleBinding(i.name,i.declaration,i.implementations.map(m=>m.json)),moduleType:'ts'}:null;}};
-const bundled=await rolldown({input:'apps/fieldnotes/app.ts',platform:'browser',plugins:[bindings]});
+const bundled=await rolldown({input:'apps/fieldnotes/app.ts',tsconfig:false,platform:'browser',plugins:[bindings]});
 const app=(await bundled.generate({format:'iife',name:'fieldnotes'})).output[0].code+'\nglobalThis.exact={...fieldnotes,abi:1};';
 await bundled.close();
 const server=createServer((req,res)=>{

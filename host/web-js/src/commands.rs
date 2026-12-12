@@ -1,11 +1,126 @@
 //! What a compiled plan links only because it uses it (LLP 1047.002 D1): the
-//! host commands its actions name, imported from commands.js by name, and the
-//! dialog glue its dialogs, alerts, menus and popovers need on the page.
+//! host commands its actions name, imported from commands.js by name, the
+//! dialog glue its dialogs, alerts, menus and popovers need on the page, and
+//! the pieces its links, iframes, lists and buttons need.
 use crate::code::Uses;
 use crate::style;
-use exact_kernel::PropId;
+use exact_kernel::{NodeType, PropId};
 use exact_plan::{BindingKind, NodesId, Plan};
+use exact_web::host::template::Parts;
 use std::collections::BTreeSet;
+
+/// Whether a link binds its `href`, `rel` or `target`: its `rel` and `target`
+/// then follow them (links.js). A static link's the template wrote whole
+/// (element.rs `props_of`).
+pub(super) fn links(plan: &Plan, parts: &[Option<Parts>]) -> bool {
+    parts
+        .iter()
+        .zip(plan.nodes.iter())
+        .any(|(p, n)| p.as_ref().is_some_and(|p| p.tag == "a") && binds_link(plan, &n))
+}
+
+/// A link that binds its `href`, `rel` or `target` carries its author's own
+/// `rel` and `target`, in place of what element.rs `props_of` wrote for the
+/// static ones alone: links.js writes what the three need as the bound ones
+/// arrive.
+pub(crate) fn authored_link(
+    plan: &Plan,
+    node: &exact_plan::NodesRow,
+    authored: Option<exact_kernel::NodeRef<'_>>,
+    parts: &mut Parts,
+) {
+    if parts.tag != "a" || !binds_link(plan, node) {
+        return;
+    }
+    // A tab's `rel` is no attribute (element.rs `props_of`).
+    let tab = authored
+        .as_ref()
+        .is_some_and(|n| n.props.str(PropId::AccessibilityRole) == Some("tab"));
+    for (name, id) in [("rel", PropId::Rel), ("target", PropId::Target)] {
+        let said = authored.as_ref().and_then(|n| n.props.str(id));
+        match said.filter(|_| !(tab && id == PropId::Rel)) {
+            Some(v) => parts.props.insert(name.into(), v.into()),
+            None => parts.props.remove(name),
+        };
+    }
+}
+
+/// Whether links.js writes the `role="link"` the author wrote on a link that
+/// binds its `href`, while the link has none (expo/exact#2782). `props_of`
+/// leaves that role off an anchor with an `href`, whose own it is (HTML-AAM),
+/// and the template was projected with a sampled one (style.rs `sample`); an
+/// `a` with no `href` has no role. A route the page may present as a dialog
+/// and a reorder grip are left as they were: the page gives each a role where
+/// it finds none (input-glue.js `dialog`, group-glue.js `bind`), and one
+/// written first would take its place.
+pub(crate) fn link_role(plan: &Plan, node: &exact_plan::NodesRow, parts: &Parts) -> bool {
+    let said = |id: PropId| {
+        (node.bindings.iter().map(|b| plan.binding(b)))
+            .filter(move |b| b.kind == BindingKind::Prop && b.id == id as u16)
+    };
+    let word = |b: &exact_plan::BindingsRow| style::literal(plan, plan.code(b.expr));
+    let link = |b: exact_plan::BindingsRow| {
+        b.written && word(&b).is_some_and(|v| v.as_str() == Some("link"))
+    };
+    let dialog = |b: exact_plan::BindingsRow| {
+        word(&b).is_none_or(|v| matches!(v.as_str(), Some("modal" | "fullscreen" | "popover")))
+    };
+    parts.tag == "a"
+        && said(PropId::AccessibilityRole).last().is_some_and(link)
+        && !said(PropId::NavigationPresentation).any(dialog)
+        && said(PropId::ReorderFor).next().is_none()
+}
+
+/// Whether the node binds `href`, `rel` or `target` to other than a literal.
+fn binds_link(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
+    node.bindings.iter().map(|b| plan.binding(b)).any(|b| {
+        b.kind == BindingKind::Prop
+            && [PropId::Href, PropId::Rel, PropId::Target]
+                .iter()
+                .any(|id| b.id == *id as u16)
+            && style::literal(plan, plan.code(b.expr)).is_none()
+    })
+}
+
+/// Whether the view has an iframe, whose guest origin, sources and app files
+/// iframes.js keeps.
+pub(super) fn iframes(parts: &[Option<Parts>]) -> bool {
+    parts.iter().flatten().any(|p| p.tag == "iframe")
+}
+
+/// Whether any node may say `prop`, literal or bound. The plan's nodes include deferred arms and component mounts.
+pub(super) fn has_prop(plan: &Plan, prop: PropId) -> bool {
+    plan.nodes.iter().any(|n| {
+        n.bindings
+            .iter()
+            .map(|b| plan.binding(b))
+            .any(|b| b.kind == BindingKind::Prop && b.id == prop as u16)
+    })
+}
+
+/// Whether the view has a List, whose rows list-items.js keeps as list items
+/// (navigation.js `listItem`).
+pub(super) fn lists(plan: &Plan) -> bool {
+    plan.nodes
+        .iter()
+        .any(|n| n.node_type == NodeType::List as u8)
+}
+
+/// Whether a `button` may be other than a platform control (one without
+/// `data-button-style`), whose bound fill is read on the page (button-fill.js).
+/// The style is a static attribute (element.rs `props_of`) unless it is bound.
+pub(super) fn button_fills(plan: &Plan, parts: &[Option<Parts>]) -> bool {
+    parts.iter().zip(plan.nodes.iter()).any(|(p, n)| {
+        p.as_ref().is_some_and(|p| {
+            p.tag == "button"
+                && (!p.props.contains_key("data-button-style")
+                    || n.bindings
+                        .iter()
+                        .map(|b| plan.binding(b))
+                        .any(|b| b.kind == BindingKind::Prop && b.id == PropId::ButtonStyle as u16))
+        })
+    })
+}
 
 /// The names host/web-js/commands.js exports: the host commands a compiled
 /// plan imports from it by name. Read from the file as the compiler is built,
@@ -37,15 +152,20 @@ pub(super) fn linked(uses: &Uses) -> Vec<String> {
         .collect()
 }
 
-/// The import of each, as `$c_<name>`.
+/// The import of each, as `$c_<name>`, and a haptic's lifecycle watcher.
 pub(super) fn import(commands: &[String]) -> String {
     format!(
-        "import{{{}}}from\"./commands.js\";",
+        "import{{{}}}from\"./commands.js\";{}",
         commands
             .iter()
             .map(|c| format!("{c} as $c_{c}"))
             .collect::<Vec<_>>()
-            .join(",")
+            .join(","),
+        if commands.iter().any(|c| c == "haptic") {
+            "import{watchOutput as $watchOutput}from\"./output.js\";"
+        } else {
+            ""
+        }
     )
 }
 
@@ -53,7 +173,15 @@ pub(super) fn import(commands: &[String]) -> String {
 /// that function as the module imported it.
 pub(super) fn install(slot: &str, commands: &[String]) -> String {
     let table: Vec<String> = commands.iter().map(|c| format!("{c}:$c_{c}")).collect();
-    format!("{slot}({{{}}});", table.join(","))
+    format!(
+        "{}{slot}({{{}}});",
+        if commands.iter().any(|c| c == "haptic") {
+            "$watchOutput();"
+        } else {
+            ""
+        },
+        table.join(",")
+    )
 }
 
 /// Whether the node is a dialog, an alertdialog, a menu or a popover, literal
@@ -84,4 +212,139 @@ pub(super) fn dialog_glue(
                                 None => true,
                             })
             })
+}
+
+/// Hands the locale slot `s_<slot>` to chosen.js, for a plan that calls
+/// `setLocale`: its choice is written there before the state initializers run.
+pub(super) fn locale_slot(plan: &Plan, body: &mut String, slot: impl std::fmt::Display) {
+    use std::fmt::Write as _;
+    if exact_runner::uses::chooses_locale(plan) {
+        let _ = write!(body, "$localeSlot(s_{slot});");
+    }
+}
+
+/// The format slot `s_<format>`, for a plan whose tables carry format data
+/// (LLP 1054.000.003 D6): format-locale.js takes each table's record and
+/// makes the slot from the locale slot `s_<locale>`, before any initializer,
+/// which may format.
+pub(super) fn format_slot(plan: &Plan, body: &mut String, locale: u32) {
+    use std::fmt::Write as _;
+    let Some(format) = plan.format else {
+        return;
+    };
+    let records: Vec<String> = plan
+        .locales
+        .iter()
+        .map(|row| serde_json::to_string(&[plan.str(row.name), plan.str(row.format)]).unwrap())
+        .collect();
+    let _ = write!(
+        body,
+        "$formats([{}]);const s_{}=$formatSlot(s_{locale});",
+        records.join(","),
+        format.0
+    );
+}
+
+/// The surfaces the app's GPU modules draw, as the build read them from
+/// their compiled registries (`EXACT_JS_GPU_SURFACES`, comma-separated;
+/// host/web-js/build.mjs).
+pub(super) fn gpu_surfaces() -> Vec<String> {
+    surface_list("EXACT_JS_GPU_SURFACES")
+}
+
+/// The surfaces of packages whose GPU `targets` omit the web that nothing
+/// else draws, neither a GPU module of the app nor a data source on
+/// Canvas 2D (`EXACT_JS_UNREGISTERED_SURFACES`; LLP 1153.003 D5.8).
+pub(super) fn unregistered_surfaces() -> Vec<String> {
+    surface_list("EXACT_JS_UNREGISTERED_SURFACES")
+}
+
+fn surface_list(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    fn emitted(view: &str) -> String {
+        let source = format!(
+            "component App\n  state on = false\n  action go\n    on = not on\n  view\n    column\n{view}"
+        );
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+            .unwrap()
+            .js
+    }
+
+    /// @ref LLP 1047.002 D1 — list-items.js (a List's rows kept as list
+    /// items) is linked only by a plan with a List.
+    #[test]
+    fn list_items_link_only_where_a_plan_has_a_list() {
+        let js = emitted("      list\n        for x in [1, 2] key=x\n          text `${x}`\n");
+        assert!(js.contains("import\"./list-items.js\";"), "{js}");
+        let js = emitted("      for x in [1, 2] key=x\n        text `${x}`\n");
+        assert!(!js.contains("list-items.js"), "{js}");
+    }
+
+    #[test]
+    fn page_scrolling_links_where_a_plan_can_make_a_page_scroller() {
+        let root = "component App\n  view\n    main navigationKey=\"home\" navigationBack=\"back\"\n      column navigationKey=\"home\"\n        text \"Page\"\n";
+        let root = crate::emit::emit(&contract::compile(root).unwrap(), false, false)
+            .unwrap()
+            .js;
+        for js in [
+            emitted("      scroll document height=100\n        text \"Page\"\n"),
+            emitted("      if on\n        scroll document=(not on) height=100\n          text \"Page\"\n"),
+            root,
+        ] {
+            let install = js.find("$installDocumentScroll();");
+            assert!(js.contains("from\"./document-scroll.js\";"), "{js}");
+            assert!(install.is_some() && install < js.find("mount($R=>"), "{js}");
+        }
+        let js = emitted("      scroll height=100\n        text \"Page\"\n");
+        assert!(!js.contains("document-scroll.js"), "{js}");
+    }
+
+    /// expo/exact#2782 — links.js is handed `role="link"` only for a link
+    /// whose author wrote it and bound its `href`, and that is no route the
+    /// page may present as a dialog and no reorder grip.
+    #[test]
+    fn an_authored_link_role_goes_with_a_bound_href() {
+        let handed = |said: &str| {
+            let link = "      link href=(on ? \"/docs\" : \"\")";
+            emitted(&format!("{link}{said}\n        text \"Docs\"\n")).contains(",\"link\");")
+        };
+        assert!(handed(" role=\"link\""));
+        assert!(handed(
+            " role=\"link\" navigationKey=\"docs\" navigationPresentation=\"push\""
+        ));
+        for said in [
+            "",
+            " role=\"button\"",
+            " role=(on ? \"link\" : \"button\")",
+            " role=\"link\" navigationKey=\"docs\" navigationPresentation=\"modal\"",
+            " role=\"link\" navigationKey=\"docs\" navigationPresentation=(on ? \"modal\" : \"push\")",
+            " role=\"link\" reorderFor=\"rows\"",
+        ] {
+            assert!(!handed(said), "{said}");
+        }
+    }
+
+    /// @ref LLP 1047.002 D1 — button-fill.js (a bound fill on a button that is
+    /// not a platform control) is linked only by a plan with such a button, or
+    /// one whose style is bound.
+    #[test]
+    fn button_fill_links_only_where_a_button_may_not_be_a_platform_control() {
+        for view in [
+            "      button press=go appearance=\"none\"\n        text \"Go\"\n",
+            "      button press=go buttonStyle=(on ? \"filled\" : \"bordered\")\n        text \"Go\"\n",
+        ] {
+            assert!(emitted(view).contains("import\"./button-fill.js\";"), "{view}");
+        }
+        let js = emitted("      button press=go\n        text \"Go\"\n");
+        assert!(!js.contains("button-fill.js"), "{js}");
+    }
 }

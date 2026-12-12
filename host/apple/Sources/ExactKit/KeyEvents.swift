@@ -6,14 +6,13 @@
 // key, printable or not, on every host: calc F3 (macOS's field editor ate
 // printable keys) and minesweeper F7 (no way to claim a key) in the
 // x2apps diaries. A keyup goes the same way to the `keyup` handlers, a
-// modifier's release included, and each carries DOM's `code` and `repeat`
-// (#140).
+// modifier's release included, and each carries DOM's `code` and `repeat`.
 #if canImport(AppKit)
 import AppKit
-typealias KeyPlatformView = NSView
+package typealias KeyPlatformView = NSView
 #else
 import UIKit
-typealias KeyPlatformView = UIView
+package typealias KeyPlatformView = UIView
 #endif
 
 extension NodeView {
@@ -23,7 +22,7 @@ extension NodeView {
     /// 2026-10-04). A pressable with an `href` is the web's `<a>`, which
     /// `disabled` does not touch either. A press is still refused on any
     /// disabled node.
-    var formDisabled: Bool {
+    package var formDisabled: Bool {
         disabled && ["button", "input", "textarea", "control"].contains(kind)
             && !(kind == "button" && props["href"] != nil)
     }
@@ -43,11 +42,11 @@ extension KeyCodes {
     }
 }
 
-/// A key event for the runner (#140): DOM's `keydown` (`key`, ABI kind 6)
+/// A key event for the runner: DOM's `keydown` (`key`, ABI kind 6)
 /// or `keyup` (43), or a capture keydown (44): its chord (`Shift+Meta+b`, `Event::key`), its
 /// `KeyboardEvent.code` ("" when the host cannot tell), `repeat` and
 /// `isComposing`. It prints as its chord, which the hosts' tests read.
-struct KeyPress: ExpressibleByStringLiteral, CustomStringConvertible {
+package struct KeyPress: ExpressibleByStringLiteral, CustomStringConvertible {
     var chord: String
     var code = ""
     var repeats = false
@@ -57,15 +56,15 @@ struct KeyPress: ExpressibleByStringLiteral, CustomStringConvertible {
     /// (`passesComposition`), which only a modifier's own press and release
     /// do with the text still marked.
     var composing = false
-    init(_ chord: String, code: String = "", repeats: Bool = false, up: Bool = false, composing: Bool = false) {
+    package init(_ chord: String, code: String = "", repeats: Bool = false, up: Bool = false, composing: Bool = false) {
         self.chord = chord
         self.code = code == "Unidentified" || !code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) ? "" : code
         self.repeats = repeats && !up
         self.up = up
         self.composing = composing
     }
-    init(stringLiteral chord: String) { self.init(chord) }
-    var description: String { chord }
+    package init(stringLiteral chord: String) { self.init(chord) }
+    package var description: String { chord }
     /// The payload `KeyboardEvent::parse` reads.
     var payload: String {
         composing ? "\(chord)\n\(code)\n\(repeats)\ntrue" : code.isEmpty && !repeats ? chord : "\(chord)\n\(code)\n\(repeats)"
@@ -103,7 +102,7 @@ extension Presenter {
         supersedePress()
         #endif
         let prevented = keyEvent("key", at: target, KeyPress(held + name, code: code, repeats: repeats, composing: composing))
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         if !prevented, (name == "ContextMenu" && held.isEmpty || name == "F10" && held == "Shift+"), contextMenuKey() { return true }
         #endif
         #if canImport(UIKit)
@@ -112,7 +111,7 @@ extension Presenter {
         return prevented
     }
     /// The `keyup` handlers at `target` and above hear a key's release, in
-    /// the same order (#140). True when one called `preventDefault()`.
+    /// the same order. True when one called `preventDefault()`.
     @discardableResult
     func keyUp(at target: NodeView?, _ name: String, held: String = "", code: String = "", composing: Bool = false) -> Bool {
         keyEvent("keyup", at: target, KeyPress(held + name, code: code, up: true, composing: composing))
@@ -134,16 +133,37 @@ extension Presenter {
     /// (BlockHostMac.swift); on iOS a route to its tab panel or the routes'
     /// owner (LLP 1123 D2). Never the page under a popover or a dialog that
     /// is not its ancestor.
-    func eventParent(of view: KeyPlatformView) -> KeyPlatformView? {
+    package func eventParent(of view: KeyPlatformView) -> KeyPlatformView? {
         #if os(macOS)
-        if let node = view as? NodeView { return menus.authoredParent(of: node) ?? dialogs.authoredParent(of: node) ?? blocks.parent(of: node) }
+        if let node = view as? NodeView {
+            let parent = fixedOverlay.authoredParent(of: node) ?? menus.authoredParent(of: node) ?? dialogs.authoredParent(of: node) ?? blocks.parent(of: node)
+            return (parent as? TableRowCell)?.sectionParent?.container ?? parent
+        }
         #else
-        if let node = view as? NodeView, navigation.controllers[node.id]?.node === node,
-           let parent = navigation.logicalParent(of: node) ?? navigation.container {
-            return parent
+        // A node lifted over the tab container bubbles to its parent (LLP 1083.000 D4)
+        if let parent = navigation.searchResultsParent(of: view) ?? navigation.lifted?.parent(of: view) { return parent }
+        if let node = view as? NodeView {
+            if let parent = fixedOverlay.authoredParent(of: node) { return parent }
+            if navigation.routeSurfaces[node.id]?.node === node,
+               let parent = navigation.logicalParent(of: node) ?? navigation.container {
+                return parent
+            }
         }
         #endif
         return view.superview
+    }
+    /// A `portal` mover's declaration parent (LLP 1013.002 D1): where an
+    /// event Exact delivers bubbles from it. Layout, hit-testing, inertness,
+    /// focus order and accessibility keep the parent it is shown in
+    /// (`eventParent`).
+    package func declaredParent(of view: KeyPlatformView) -> KeyPlatformView? {
+        guard let node = view as? NodeView, let raw = node.props["declaredParent"], let id = UInt32(raw) else { return nil }
+        #if os(iOS) || os(tvOS)
+        // A box left empty may be a layer (a flat leaf, which hears nothing): its host.
+        return views[id] ?? flats.host(of: id)
+        #else
+        return views[id]
+        #endif
     }
     /// Whether `view` is `ancestor` or under it through authored parents
     /// (`eventParent`), a presented route's content under its route's logical
@@ -152,7 +172,7 @@ extension Presenter {
         logicalAncestry(of: view).contains { $0 === ancestor }
     }
     /// `view` and its authored ancestors (`eventParent`).
-    func logicalAncestry(of view: KeyPlatformView) -> UnfoldFirstSequence<KeyPlatformView> {
+    package func logicalAncestry(of view: KeyPlatformView) -> UnfoldFirstSequence<KeyPlatformView> {
         sequence(first: view, next: { self.eventParent(of: $0) })
     }
     private func keyEvent(_ handler: String, at target: NodeView?, _ press: KeyPress, inline: UInt32? = nil) -> Bool {
@@ -165,18 +185,19 @@ extension Presenter {
         }
         var next: KeyPlatformView? = target
         while let view = next {
+            let node = view as? NodeView
             // An event out of a presentation still reaches the document's
             // ancestors, which only an authored `inert` silences.
-            let silenced = (view as? NodeView)?.authoredInert == true
-            if let node = view as? NodeView, views[node.id] === node, !node.formDisabled, !silenced {
+            if let node, views[node.id] === node, !node.formDisabled, !node.authoredInert {
                 path.append((node.id, node.handlers))
             }
-            #if os(iOS) || os(tvOS)
+            #if os(iOS) || os(visionOS) || os(tvOS)
             // Keys leave the sheet; eventParent's inertness walks stay inside it.
-            if let node = view as? NodeView, let parent = menus.sheets.authoredParent(of: node) { next = parent }
+            if let parent = declaredParent(of: view) { next = parent }
+            else if let node, let parent = dialogs.authoredParent(of: node) { next = parent }
             else { next = menus.logicalParent(of: view) ?? eventParent(of: view) }
             #else
-            next = eventParent(of: view)
+            next = declaredParent(of: view) ?? eventParent(of: view)
             #endif
         }
         var prevented = false
@@ -212,7 +233,7 @@ extension Presenter {
     /// A key event's route, for the session's local monitor and the agent
     /// alike, in the web's order: the shortcuts (input-glue's capture
     /// listener), the focus's `key` handlers, then the key's defaults here —
-    /// Escape closing a popover or dialog, a dialog's Tab, Tab from a window
+    /// Escape closing a popover, dialog or full-screen route, a dialog's Tab, Tab from a window
     /// that is its own first responder — which a prevented key never
     /// reaches. True when taken. `focused`: the window's focus is in this
     /// session (the shortcuts and handlers are its).
@@ -221,7 +242,7 @@ extension Presenter {
         if event.type == .keyDown || event.type == .flagsChanged && KeyCodes.pressed(event) { heldKey(at: keyTarget((window ?? event.window)?.firstResponder)) }
         if focused {
             keyboardUsed(event, in: window)
-            // A keyup's handlers (#140); AppKit gets the event either way.
+            // A keyup's handlers; AppKit gets the event either way.
             keyUp(event, in: window)
             if event.type == .keyDown && shortcuts.perform(event) { return true }
             if keyDown(event, in: window) { return true }
@@ -233,7 +254,8 @@ extension Presenter {
                let node = keyTarget(source?.firstResponder), alerts.fieldReturned(node, keyHeard: true) { return true }
             if contextMenuKey(event, in: window) { return true }
         }
-        return menus.key(event) || dialogs.key(event) || tabFromStart(event, focused: focused, in: window)
+        return menus.key(event) || dialogs.key(event) || navigation.closeFullscreen(event, in: window ?? event.window)
+            || tabFromStart(event, focused: focused, in: window)
     }
     /// A keydown at the window's first responder, before AppKit delivers
     /// it: true when a handler prevented its default, and the caller drops
@@ -248,7 +270,7 @@ extension Presenter {
                         code: KeyCodes.code(event), repeats: event.type == .keyDown && event.isARepeat, composing: composing), inline: (responder as? InlineKeyView)?.id)
     }
     /// A keyup at the window's first responder, a modifier's (a flags change
-    /// that released it) included (#140): the `keyup` handlers there and
+    /// that released it) included: the `keyup` handlers there and
     /// above. A keyup has no default here, so nothing is dropped. An input
     /// method's composition keeps its keyups but a modifier's own
     /// (`passesComposition`).
@@ -260,15 +282,15 @@ extension Presenter {
                      code: KeyCodes.code(event), up: true, composing: composes(event, at: responder)), inline: (responder as? InlineKeyView)?.id)
     }
     /// A key's `isComposing`: a modifier's own press or release while an
-    /// input method composes text at `responder`, as Chrome reports one
-    /// (#140). A ⌘ chord's keydown commits the composition before its
+    /// input method composes text at `responder`, as Chrome reports one.
+    /// A ⌘ chord's keydown commits the composition before its
     /// handlers run (`passesComposition`), so it is not composing; no other
     /// key reaches them during one.
     func composes(_ event: NSEvent, at responder: NSResponder?) -> Bool {
         event.type == .flagsChanged && (responder as? NSTextInputClient)?.hasMarkedText() == true
     }
     /// Whether a key reaches the handlers while an input method composes
-    /// text at `responder` (#140). Without a composition, every key. During
+    /// text at `responder`. Without a composition, every key. During
     /// one, a modifier's own press and release, which are never the input
     /// method's (Chrome forwards every flags change to the page, so a Shift
     /// let go mid-syllable is still a keyup), and a ⌘ chord's keydown, which
@@ -327,7 +349,7 @@ extension Presenter {
     /// (and the field editor editing it), textarea, native button or date/select control. Any other view a node
     /// holds (a web view, a native module's) keeps its keys, as an iframe's
     /// never reach the page.
-    func keyTarget(_ responder: NSResponder?) -> NodeView? {
+    package func keyTarget(_ responder: NSResponder?) -> NodeView? {
         if let run = responder as? InlineKeyView { return run.owner }
         guard let view = responder as? NSView else { return nil }
         var next: NSView? = view
@@ -354,7 +376,7 @@ extension Presenter {
 extension KeyCodes {
     /// A flags change that pressed a modifier key, not one that released it.
     static func pressed(_ event: NSEvent) -> Bool { modifierDown(event) == true }
-    /// A flags change that released a modifier key (#140).
+    /// A flags change that released a modifier key.
     static func released(_ event: NSEvent) -> Bool { modifierDown(event) == false }
     /// Whether a flags change pressed (true) or released (false) its
     /// modifier key; nil for any other key (Caps Lock, fn). The NX_DEVICE*
@@ -398,6 +420,22 @@ extension NodeView {
         return KeyCodes.typed(option: event.modifierFlags.contains(.option), characters: event.characters,
                               ignoringModifiers: event.charactersIgnoringModifiers ?? "")
     }
+    /// The key a Command chord names, lowercased. A layout can change while
+    /// Command is held (Dvorak - QWERTY ⌘): `characters` keeps that change
+    /// and `charactersIgnoringModifiers` loses it. Option and Control change
+    /// `characters` too, so with either the layout is asked for Command's
+    /// character alone.
+    package static func commandKey(_ event: NSEvent) -> String? {
+        let typed = event.modifierFlags.isDisjoint(with: [.control, .option])
+            ? event.characters : event.characters(byApplyingModifiers: .command)
+        return (typed ?? event.charactersIgnoringModifiers)?.lowercased()
+    }
+    /// Whether Command is the only modifier held, as the Edit menu's ⌘A and
+    /// ⌘C have it, ignoring Caps Lock, the numeric pad and Fn: a chord with
+    /// another (⇧⌘C) is a different command.
+    package static func isCommandAlone(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]) == .command
+    }
 }
 #else
 extension KeyCodes {
@@ -425,19 +463,19 @@ extension NodeView {
         guard passesComposition(code, command: key.modifierFlags.contains(.command), down: true) else { return false }
         return hardwareKey(key, down: true, composing: composing)
     }
-    /// A hardware key's release at this node's field or textarea (#140).
+    /// A hardware key's release at this node's field or textarea.
     func editorKeyUp(_ presses: Set<UIPress>) {
         guard !formDisabled, let key = presses.first?.key else { return }
         let code = KeyCodes.hid(key.keyCode.rawValue), composing = composes(code)
         guard passesComposition(code, command: key.modifierFlags.contains(.command), down: false) else { return }
         _ = hardwareKey(key, down: false, composing: composing)
     }
-    /// macOS's `composes` (#140): a modifier's own key while an input
+    /// macOS's `composes`: a modifier's own key while an input
     /// method composes text here is `isComposing`.
     func composes(_ code: String) -> Bool {
         KeyCodes.modifier(code) && (selectionField?.markedTextRange ?? textArea?.markedTextRange) != nil
     }
-    /// macOS's `passesComposition` (#140): while an input method composes
+    /// macOS's `passesComposition`: while an input method composes
     /// text here, a modifier's own press and release still reach the
     /// handlers, and a ⌘ chord's keydown does once it has committed the
     /// composition (the app has heard the composed text as `input` as it

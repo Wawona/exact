@@ -12,16 +12,16 @@ import UIKit
 /// ASCII case-insensitively and untrimmed; an invalid `popovertargetaction`
 /// toggles. (HTML: the button element's activation behaviour, and the popover
 /// target attribute activation behaviour.)
-struct Invocation {
-    enum Action { case show, hide, toggle, showModal, close }
-    let target: NodeView
-    let action: Action
+package struct Invocation {
+    package enum Action { case show, hide, toggle, showModal, close }
+    package let target: NodeView
+    package let action: Action
 
     /// Whether it can put its target up (`show`, `toggle`, `show-modal`)
-    var opens: Bool { action != .hide && action != .close }
+    package var opens: Bool { action != .hide && action != .close }
     /// Whether it opens a popover, as a header's menu button does:
     /// `show-modal` on a `dialog` that is also a popover is no menu
-    var opensPopover: Bool { action == .show || action == .toggle }
+    package var opensPopover: Bool { action == .show || action == .toggle }
     /// Whether it closes `target` while that shows modally or as a popover:
     /// HTML's dialog `close` closes a modal dialog, and `hide-popover` a popover.
     func closes(_ target: NodeView, modally: Bool) -> Bool {
@@ -69,7 +69,7 @@ extension Presenter {
     /// What `source` invokes now, resolving names among this session's views
     /// (the lowest id among several with one `id`, as `aria-*` references do)
     /// and then its paragraphs' named runs.
-    func invocation(of source: NodeView) -> Invocation? {
+    package func invocation(of source: NodeView) -> Invocation? {
         Invocation(of: source, element: invocationElement)
     }
 
@@ -136,10 +136,12 @@ extension Presenter {
     }
 
     /// A button's click reaches a handler above it even when the button owns
-    /// its invocation. Invocation ownership stays with the originating button.
+    /// its invocation, through a `portal` mover's declaration (LLP 1013.002
+    /// D1). Invocation ownership stays with the originating button.
     func buttonPressListener(above source: NodeView, at point: CGPoint? = nil) -> NodeView? {
-        var child: KeyPlatformView = source, crossed = false
+        var child: KeyPlatformView = source, crossed = false, declared = false
         func parent(of view: KeyPlatformView) -> KeyPlatformView? {
+            if let parent = declaredParent(of: view) { declared = true; return parent }
             #if os(macOS)
             return eventParent(of: view)
             #else
@@ -150,7 +152,8 @@ extension Presenter {
             crossed = crossed || view !== child.superview
             child = view
             guard let node = view as? NodeView else { continue }
-            guard !node.disabled, !node.authoredInert else { return nil }
+            // Past a declaration, inertness is the shown tree's, which the hit read (LLP 1013.002 D1).
+            guard !node.disabled, declared || !node.authoredInert else { return nil }
             if node.handlers.contains("press") {
                 if let point, !crossed, !node.bounds.contains(node.local(point)) { return nil }
                 return node
@@ -161,17 +164,194 @@ extension Presenter {
 }
 
 extension ExactSession {
+    func wireFieldAndKeyEvents() {
+        presenter.fieldSelections.onChange = { [unowned self] id, value, selection in admit(id) {
+            withRevealSource(.textInput) {
+                let batch = runtime.fieldEvent(id, 52, selection.payload(value), now: now())
+                #if os(macOS)
+                if presenter.views[id]?.fieldComposing != true {
+                    applyAppKitEvent(batch)
+                    return
+                }
+                #endif
+                apply(batch)
+            }
+        } }
+        presenter.onInput = { [unowned self] id, value in admit(id) { resumeAct(presenter.fieldSelections.takeEditAct(id)) {
+            withRevealSource(.textInput) {
+                if let edit = presenter.fieldSelections.input(id), let selection = presenter.fieldSelections.reported(id, value) {
+                    #if os(macOS)
+                    let unlessEmpty = clock == nil && !ExactEnv.agentFreezes && stage == nil
+                        && !edit.isComposing && presenter.views[id]?.fieldComposing == false
+                    #else
+                    let unlessEmpty = false
+                    #endif
+                    applyInput(runtime.fieldEvent(id, 54, edit.payload(value, selection), now: now()), unlessEmpty: unlessEmpty)
+                } else { applyInput(runtime.input(id, value, selection: presenter.fieldSelections.reported(id, value), now: now())) }
+            }
+        } } }
+        presenter.fieldSelections.onBeforeInput = { [unowned self] id, value, selection, edit in
+            withRevealSource(.textInput) {
+                applyInput(runtime.fieldEvent(id, 53, edit.payload(value, selection), now: now()), at: id, unlessEmpty: true)
+            }
+        }
+        presenter.onKey = { [unowned self] id, press in
+            withRevealSource(.key) {
+                applyInput(runtime.key(id, press.payload, up: press.up, capture: press.capture, now: now()), at: id, unlessEmpty: !press.up)
+            }
+        }
+    }
+
     /// Applies a batch a person's input caused: a press, an edit, a key, a
-    /// pointer's hover, press or drag. The batch carries when it was marked,
-    /// so on iOS a glass it adds to a group in the window materializes, as
+    /// pointer's hover, press or drag, the platform's Back, a followed link.
+    /// The batch carries when the input happened, so a navigation it makes
+    /// is the person's and timed from then, and on iOS a glass it adds to a
+    /// group in the window materializes, as
     /// UIKit's does when an app sets it in an animation. What `apply` lands
     /// before it (a published reply or tick) and a timer due after it carry
     /// none: their glass is drawn at once. So do events the app's own script
     /// can cause as well as a person: focus, a selection, a scroll, a
-    /// dialog's close and a popover's `toggle`.
-    func applyInput(_ batch: Batch) {
-        var batch = batch
-        batch.input = CACurrentMediaTime()
+    /// dialog's close and a popover's `toggle`. Beside a staged batch the
+    /// input on `id` is admitted as `admit` says (LLP 1072 T13).
+    /// A text event can skip presentation when AppKit already reflects the edit
+    /// and the app produced no view changes or commands.
+    // Input without a touch hit test still installs ownership before its runner call.
+    package func applyInput(_ input: @autoclosure () -> Batch, at id: UInt32? = nil, unlessEmpty: Bool = false) {
+        applyInput(at: id, unlessEmpty: unlessEmpty) { input() }
+    }
+
+    /// `applyInput` of a runner call that can refuse (`nil`), which applies
+    /// nothing; the batch applied, if any.
+    @discardableResult
+    package func applyInput(at id: UInt32? = nil, unlessEmpty: Bool = false, _ input: () -> Batch?) -> Batch? {
+        // The window's dispatch of the person's key, wheel or pointer event makes it their act (`WindowActs`)
+        #if os(iOS)
+        if currentAct == nil, !NavigationMarks.shared.actingForProgram, let window = WindowActs.current {
+            var applied: Batch?
+            within(window.act(for: self)) { applied = applyInput(at: id, unlessEmpty: unlessEmpty, input) }
+            return applied
+        }
+        #endif
+        guard admits(id) else { refuseAct(); return nil }
+        showBudgetWarning(nil)
+        #if os(iOS)
+        presenter.navigation.finishBootOwner()
+        #endif
+        if clock == nil { followOffset() } // (the input reads the date: after a sleep, a press can come before any frame)
+        let happened = NavigationMarks.shared.inputHappened(taken: CACurrentMediaTime())
+        guard var batch = input() else { return nil }
+        batch.input = happened
+        #if os(macOS)
+        if unlessEmpty { applyAppKitEvent(batch); return batch }
+        #endif
         apply(batch)
+        return batch
+    }
+
+    /// The row of a split's list the press being sent is, which its batch carries (`Batch.splitPress`,
+    /// SplitMac.swift); iOS's split leaves its selection to UIKit.
+    var pressSplitRow: (row: UInt32, list: UInt32)? {
+        #if os(macOS)
+        presenter.pressSplitRow
+        #else
+        nil
+        #endif
     }
 }
+
+#if os(iOS) || os(tvOS)
+import UIKit
+
+/// Deferred presses from native navigation bar controls (`BarPress`,
+/// `SegmentPress`, `HeaderTitleView`): queued onto the next main-queue turn so
+/// UIKit finishes its control dispatch before Exact applies a batch, without
+/// depending on `ExactNativeViews` (which release apps without native modules
+/// do not link).
+final class DeferredPresses {
+    /// Each press and what a reset that drops it releases (`ExactSession.releaseAct`).
+    private var queue: [(work: () -> Void, dropped: () -> Void)] = []
+    private var scheduled = false
+    var inFlight: Int { queue.count }
+
+    func enqueue(_ work: @escaping () -> Void, dropped: @escaping () -> Void = {}) {
+        queue.append((work, dropped))
+        guard !scheduled else { return }
+        scheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.scheduled = false
+            self?.drain()
+        }
+    }
+
+    func drain() {
+        guard !queue.isEmpty else { return }
+        let batch = queue
+        queue.removeAll(keepingCapacity: true)
+        for press in batch { press.work() }
+    }
+
+    func reset() {
+        let dropped = queue
+        queue.removeAll()
+        for press in dropped { press.dropped() }
+    }
+}
+
+extension Presenter {
+    /// Enqueue `work` on the next main-queue turn as a native bar control's tap,
+    /// preserving the person's input origin across the turn (LLP 1132 D1). It is
+    /// part of the person's act it is enqueued in, or else, when the person made
+    /// it, an act of its own: a bar button's action (LLP 1123 D6).
+    package func enqueueBarWork(origin: NavigationMarks.Origin = NavigationMarks.shared.personNow(), _ work: @escaping () -> Void) {
+        let act = session?.carryAct()
+        deferredPresses.enqueue({ [weak self] in
+            NavigationMarks.shared.acting(origin) {
+                guard let session = self?.session else { return work() }
+                if act == nil, case .person = origin { session.personAct(work) } else { session.resumeAct(act, work) }
+            }
+        }, dropped: { [weak self] in self?.session?.releaseAct(act) })
+    }
+
+    /// Press `id` on the next main-queue turn as a native bar control's tap:
+    /// carries the person's input origin across the turn (LLP 1132 D1) and works
+    /// whether or not `ExactNativeViews` is linked.
+    package func pressFromBar(_ id: UInt32, origin: NavigationMarks.Origin = NavigationMarks.shared.personNow()) {
+        guard let node = views[id], node.handlers.contains("press"), !node.disabled, !node.inert else { return }
+        enqueueBarWork(origin: origin) { [weak self, weak node] in
+            guard let self, let node, self.views[id] === node,
+                  node.handlers.contains("press"), !node.disabled, !node.inert else { return }
+            self.press(id)
+        }
+    }
+
+    /// A hatch's act on an authored element, as the DOM's: `click()` presses
+    /// it as a tap does, `focus()` and `blur()` follow the focus rules. Each
+    /// is queued (`ElementHatches.later`) and runs on a later turn. False when refused.
+    package func hatchAct(_ id: UInt32, _ action: UInt32, _ origin: NavigationMarks.Origin = .program) -> Bool {
+        guard let node = views[id] else { return false }
+        switch action {
+        case 0:
+            guard node.handlers.contains("press"), !node.disabled else { return false }
+            // Still the node it was when asked: a reload restarts node ids.
+            return elements.later(id, "click") { [weak self, weak node] in
+                guard let self, let node, self.views[id] === node else { return }
+                self.session?.log("hatch \(node.props["hatch"].map { "element \($0) #\(id)" } ?? "node #\(id)"): click (delivery: hatch)")
+                NavigationMarks.shared.acting(origin) { self.press(id) }
+            }
+        case 1:
+            return elements.later(id, "focus") { [weak self, weak node] in
+                if let self, let node, self.views[id] === node { self.focusNode(node) }
+            }
+        case 2:
+            return elements.later(id, "blur") { [weak self, weak node] in
+                guard let self, let node, self.views[id] === node else { return }
+                #if os(iOS)
+                self.cancelFocusForTabMove(of: node)
+                #endif
+                _ = (node.textArea ?? node.field ?? node).resignFirstResponder()
+            }
+        default: return false
+        }
+    }
+}
+#endif

@@ -1,0 +1,57 @@
+// NamedWindowsTests (LLP 1030.004): links whose `target` names a window, in
+// every form a press reads it, the Settings… link, the page's `name`, and a
+// route whose header is its window's toolbar.
+routes nav
+  tab inbox "/"
+    compose "/compose"
+    keys "/keys"
+  tab settings "/settings"
+
+shape Page
+  name: string
+
+component NamedWindows
+  state odd = "_inspector"
+  resource page = exactPage() as shape Page
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` navigationPresentation=(e.name == "compose" ? "modal" : "push") testId=`route-${e.name}`
+          if e.name == "keys"
+            header
+              text "Keys" role="heading" aria-level=1
+          text e.name
+          if e.name == "compose"
+            input testId="filter"
+      text page.name testId="name"
+      link href="/compose" target="shortcuts" windowKind="panel" testId="hud"
+        text "Shortcuts"
+      link href="/compose" target="compose" testId="named"
+        text "New Message"
+      link href="/compose" target="_blank" testId="blank"
+        text "New Window"
+      link href="/compose" target=odd testId="odd"
+        text "Unnamed"
+      link href="/compose" target="_TOP" testId="top"
+        text "Here"
+      link href="https://example.com/" target="compose" testId="out"
+        text "Out"
+      button href="/settings" target="settings" testId="button"
+        text "Settings"
+      link href="/settings" aria-keyshortcuts="Meta+," testId="settings-item"
+        text "Settings"
+      link href="#keys" target="other" testId="fragment"
+        text "Keys"
+      button href="#keys" target="other" testId="fragment-button"
+        text "Keys"
+      text
+        text "Compose " href="/compose" target="compose" testId="inline"
+        text "Keys" href="#keys" target="other" testId="fragment-inline"
+        text inert=true
+          text "Off" href="/compose" target="compose" testId="inert-inline"
+        text href="/compose" target="compose"
+          text "Idle" inert=true testId="inert-in-link"
+      text "Keys" href="#keys" target="other" testId="fragment-text"
+      text "[Compose](/compose)" markup="markdown" target="other" testId="markdown"

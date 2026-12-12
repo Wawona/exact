@@ -1,5 +1,169 @@
 use super::*;
 
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
+#[test]
+fn a_module_store_obeys_the_hosts_scope_in_answers_and_parses() {
+    struct Scoped;
+    impl DataSource for Scoped {
+        fn grants(&self) -> &str {
+            "secret.keep token"
+        }
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, store: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            let set = store.set("token", "private");
+            let seen = store.get("token").unwrap_or("empty").to_string();
+            let forget = store.forget("token");
+            Ok(Answer::Now(Value::record(vec![
+                Value::Bool(set.is_err()),
+                Value::str(&seen),
+                Value::Bool(forget.is_err()),
+                Value::str(store.get("token").unwrap_or("empty")),
+            ])))
+        }
+        fn parse(
+            &mut self,
+            store: &mut Store,
+            source: &str,
+            args: &[Value],
+            _: Outcome,
+        ) -> Result<Answer, DataError> {
+            self.answer(store, source, args)
+        }
+    }
+    let mut module = Session::new(Scoped);
+    for granted in [false, true, false] {
+        let mut store = Store::new(
+            if granted {
+                "secret.keep token"
+            } else {
+                "secret.keep other"
+            },
+            [],
+        );
+        for outcome in [None, Some(Outcome::Storage(vec![]))] {
+            module
+                .dispatch(&call_request(None, &store, "scope", &[], outcome.as_ref()).unwrap())
+                .unwrap();
+            assert_eq!(
+                call_reply(module.output(), &mut store).unwrap(),
+                Answer::Now(Value::record(vec![
+                    Value::Bool(!granted),
+                    Value::str(if granted { "private" } else { "empty" }),
+                    Value::Bool(!granted),
+                    Value::str("empty"),
+                ]))
+            );
+            assert_eq!(store.take_writes().len(), if granted { 2 } else { 0 });
+        }
+    }
+}
+
+/// A draw of randomness is no read of what the store holds (LLP 1069.005
+/// D2): across the seam, an answer that only drew reads as one in process
+/// does, so a store write asks it nothing again.
+#[test]
+fn a_draw_crosses_the_seam_as_a_draw_not_a_read_of_the_store() {
+    struct Reads;
+    impl DataSource for Reads {
+        fn grants(&self) -> &str {
+            "secret.keep token"
+        }
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(
+            &mut self,
+            store: &mut Store,
+            source: &str,
+            _: &[Value],
+        ) -> Result<Answer, DataError> {
+            match source {
+                "draw" => store.observe_entropy(),
+                "readAndDraw" => {
+                    let _ = store.get("token");
+                    store.observe_entropy();
+                }
+                _ => store.observe_topic("contacts"),
+            }
+            Ok(Answer::Now(Value::Unit))
+        }
+    }
+    // Whether it read beyond its draws (what a store write asks again), and its draws
+    let read = |store: &Store| (store.reads() > store.entropy_draws(), store.entropy_draws());
+    let store = || Store::new("secret.keep token", [("token".into(), b"t".to_vec())]);
+    for source in ["draw", "readAndDraw", "watch"] {
+        let mut embedded = store();
+        Reads.answer(&mut embedded, source, &[]).unwrap();
+        let (mut module, mut host) = (Session::new(Reads), store());
+        module
+            .dispatch(&call_request(None, &host, source, &[], None).unwrap())
+            .unwrap();
+        call_reply(module.output(), &mut host).unwrap();
+        assert_eq!((source, read(&host)), (source, read(&embedded)));
+    }
+}
+
+/// What an answer watched, drew and persisted under a lease crosses the
+/// seam to the host's store, as an embedded source's store records it: its
+/// topics, its draws of randomness, and each write's `durable`.
+#[test]
+fn topics_entropy_and_durable_writes_reach_the_host_store() {
+    struct Effects;
+    impl DataSource for Effects {
+        fn grants(&self) -> &str {
+            "secret.keep token\nsecret.keep lease"
+        }
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, store: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            store.observe_topic("contacts");
+            store.observe_topic("calendar");
+            store.observe_entropy();
+            store.set_durable("lease", "held")?;
+            store.forget_durable("token")?;
+            store.set("token", "plain")?;
+            Ok(Answer::Now(Value::Unit))
+        }
+    }
+    let mut module = Session::new(Effects);
+    let mut store = Store::new(
+        "secret.keep token\nsecret.keep lease",
+        [("token".into(), b"old".to_vec())],
+    );
+    module
+        .dispatch(&call_request(None, &store, "effects", &[], None).unwrap())
+        .unwrap();
+    assert_eq!(
+        call_reply(module.output(), &mut store).unwrap(),
+        Answer::Now(Value::Unit)
+    );
+    assert_eq!(store.take_topics(), ["contacts", "calendar"]);
+    assert_eq!(store.entropy_draws(), 1);
+    let writes: Vec<_> = (store.take_writes().into_iter())
+        .map(|w| {
+            (
+                w.name,
+                w.value.map(|v| String::from_utf8(v).unwrap()),
+                w.durable,
+            )
+        })
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            ("lease".into(), Some("held".into()), true),
+            ("token".into(), None, true),
+            ("token".into(), Some("plain".into()), false),
+        ]
+    );
+}
+
 struct Fixture(u32);
 impl DataSource for Fixture {
     fn app_id(&self) -> &str {
@@ -27,7 +191,7 @@ impl DataSource for Fixture {
                 "https://example.com/",
                 &old,
             ))),
-            "continuation" => Ok(Answer::Later(Request::continuation(1))),
+            "continuation" => Ok(Answer::Later(Request::continuation::<TestWork>(1))),
             "storage" | "storage-empty-scope" | "storage-scoped" => {
                 let mut request = Request::storage(
                     br#"{"version":1,"op":"fs.readFile","args":{"path":"app:/data/note"}}"#
@@ -41,6 +205,16 @@ impl DataSource for Fixture {
                 Ok(Answer::Later(request))
             }
             "surface-capture" => Ok(Answer::Later(Request::capture_surface("world"))),
+            "canvas-capture" => Ok(Answer::Later(Request::capture_canvas(
+                "sketch",
+                "app:/tmp/sketch.png",
+            ))),
+            "canvas-capture-jpeg" => Ok(Answer::Later(Request::capture_canvas_as(
+                "sketch",
+                "app:/tmp/sketch.jpg",
+                "image/jpeg",
+                Some(0.5),
+            ))),
             "surface-restore" => Ok(Answer::Later(Request::restore_surface(
                 "world",
                 vec![0, 128, 255],
@@ -60,8 +234,11 @@ impl DataSource for Fixture {
     ) -> Result<Answer, DataError> {
         store.observe_external_read();
         match outcome {
-            Outcome::Message(_) | Outcome::Closed { .. } => {
+            Outcome::Message(_) | Outcome::Messages(_) | Outcome::Closed { .. } => {
                 unreachable!("no stream in this fixture")
+            }
+            Outcome::FetchBody(_) => {
+                unreachable!("native fetch bodies are refused at the Wasm ABI")
             }
             Outcome::Response(r) => Ok(Answer::Now(Value::Number(r.status.into()))),
             Outcome::Storage(bytes) => Ok(Answer::Now(Value::list(
@@ -92,12 +269,20 @@ fn surface_requests_and_outcomes_round_trip_without_becoming_storage_or_http() {
     for (source, expected) in [
         ("surface-capture", Request::capture_surface("world")),
         (
+            "canvas-capture",
+            Request::capture_canvas("sketch", "app:/tmp/sketch.png"),
+        ),
+        (
+            "canvas-capture-jpeg",
+            Request::capture_canvas_as("sketch", "app:/tmp/sketch.jpg", "image/jpeg", Some(0.5)),
+        ),
+        (
             "surface-restore",
             Request::restore_surface("world", vec![0, 128, 255]),
         ),
     ] {
         module
-            .dispatch(&call_request(&store, source, &[], None).unwrap())
+            .dispatch(&call_request(None, &store, source, &[], None).unwrap())
             .unwrap();
         let Answer::Later(request) = call_reply(module.output(), &mut store).unwrap() else {
             panic!("expected surface request")
@@ -118,7 +303,7 @@ fn surface_requests_and_outcomes_round_trip_without_becoming_storage_or_http() {
         (Outcome::Surface(SurfaceOutcome::Restored), Value::Unit),
     ] {
         module
-            .dispatch(&call_request(&store, "surface-capture", &[], Some(&outcome)).unwrap())
+            .dispatch(&call_request(None, &store, "surface-capture", &[], Some(&outcome)).unwrap())
             .unwrap();
         assert_eq!(
             call_reply(module.output(), &mut store).unwrap(),
@@ -137,7 +322,7 @@ fn portable_storage_and_empty_scopes_round_trip_without_becoming_http() {
         ("storage-scoped", Some("fs.read app:/data/note")),
     ] {
         module
-            .dispatch(&call_request(&store, source, &[], None).unwrap())
+            .dispatch(&call_request(None, &store, source, &[], None).unwrap())
             .unwrap();
         let Answer::Later(request) = call_reply(module.output(), &mut store).unwrap() else {
             panic!("expected storage request")
@@ -151,7 +336,7 @@ fn portable_storage_and_empty_scopes_round_trip_without_becoming_http() {
     }
     let outcome = Outcome::Storage(vec![0, 128, 255]);
     module
-        .dispatch(&call_request(&store, "storage", &[], Some(&outcome)).unwrap())
+        .dispatch(&call_request(None, &store, "storage", &[], Some(&outcome)).unwrap())
         .unwrap();
     assert_eq!(
         call_reply(module.output(), &mut store).unwrap(),
@@ -227,6 +412,7 @@ fn a_long_poll_round_trips_and_bad_terms_are_refused() {
     w.string("https://example.com/changes");
     pairs(&mut w, &[]);
     bytes(&mut w, &[]);
+    w.u32(0); // no WebSocket protocols
     w.string("since");
     w.string("a.b.c");
     w.u8(0);
@@ -254,6 +440,7 @@ fn storage_unknown_tags_truncation_and_oversize_are_refused_before_effects() {
     let oversized = vec![0; MAX_MESSAGE + 1];
     assert!(module.dispatch(&oversized).is_err());
     assert!(call_request(
+        None,
         &Store::default(),
         "storage",
         &[],
@@ -274,6 +461,8 @@ fn storage_unknown_tags_truncation_and_oversize_are_refused_before_effects() {
 fn reserved_store_writes_are_refused_before_any_other_write_is_applied() {
     let mut encoded = header(2);
     encoded.u8(1);
+    encoded.u32(0);
+    encoded.u32(0);
     encoded.u32(2);
     for (name, value) in [("token", "first"), ("exact.kept.hidden", "not allowed")] {
         encoded.string(name);
@@ -297,7 +486,7 @@ fn preserves_session_store_read_marker_and_write_order() {
             ("exact.kept.hidden".into(), "private".into()),
         ],
     );
-    let input = call_request(&store, "answer", &[], None).unwrap();
+    let input = call_request(None, &store, "answer", &[], None).unwrap();
     assert!(!input.windows(7).any(|x| x == b"private"));
     module.dispatch(&input).unwrap();
     assert_eq!(
@@ -314,7 +503,7 @@ fn preserves_session_store_read_marker_and_write_order() {
         [Some(&b"first"[..]), None, Some(&b"last"[..])]
     );
     module
-        .dispatch(&call_request(&store, "answer", &[], None).unwrap())
+        .dispatch(&call_request(None, &store, "answer", &[], None).unwrap())
         .unwrap();
     assert_eq!(
         call_reply(module.output(), &mut store).unwrap(),
@@ -323,11 +512,28 @@ fn preserves_session_store_read_marker_and_write_order() {
 }
 
 #[test]
+fn a_native_fetch_body_crosses_the_wasm_abi_as_an_unsupported_failure() {
+    let body = exact_runner::response_body::BodyDelivery::Chunk(vec![0, 128, 255]);
+    let mut encoded = Writer::default();
+    encode_outcome(&mut encoded, &Outcome::FetchBody(body));
+    let bytes = encoded.into_vec();
+    let mut decoded = Reader::new(&bytes);
+    assert_eq!(
+        read_outcome(&mut decoded).unwrap(),
+        Outcome::Failed {
+            kind: FailureKind::Unsupported,
+            message: "a native response reader cannot cross the Wasm ABI".into(),
+        }
+    );
+    end(&decoded).unwrap();
+}
+
+#[test]
 fn request_outcome_and_continuation_refusal_cross_the_seam() {
     let mut module = Session::new(Fixture(0));
     let mut store = Store::new("secret.keep token", []);
     module
-        .dispatch(&call_request(&store, "network", &[], None).unwrap())
+        .dispatch(&call_request(None, &store, "network", &[], None).unwrap())
         .unwrap();
     assert_eq!(
         call_reply(module.output(), &mut store).unwrap(),
@@ -350,15 +556,15 @@ fn request_outcome_and_continuation_refusal_cross_the_seam() {
             Err(DataError::Unavailable("refused".into()))
         };
         module
-            .dispatch(&call_request(&store, "network", &[], Some(&outcome)).unwrap())
+            .dispatch(&call_request(None, &store, "network", &[], Some(&outcome)).unwrap())
             .unwrap();
         assert_eq!(call_reply(module.output(), &mut store), expected);
     }
     module
-        .dispatch(&call_request(&store, "continuation", &[], None).unwrap())
+        .dispatch(&call_request(None, &store, "continuation", &[], None).unwrap())
         .unwrap();
     assert!(
-        matches!(call_reply(module.output(),&mut store),Err(DataError::Unavailable(s)) if s.contains("continuations"))
+        matches!(call_reply(module.output(),&mut store),Err(DataError::Unavailable(s)) if s.contains("continuations") && s.contains("docs/recipes/web-rust-data.md"))
     );
 }
 
@@ -367,7 +573,7 @@ fn malformed_reply_cannot_partially_write_the_host_store() {
     let mut module = Session::new(Fixture(0));
     let mut store = Store::new("secret.keep token", []);
     module
-        .dispatch(&call_request(&store, "answer", &[], None).unwrap())
+        .dispatch(&call_request(None, &store, "answer", &[], None).unwrap())
         .unwrap();
     let mut reply = module.output().to_vec();
     reply.push(0);
@@ -456,101 +662,138 @@ fn a_body_to_a_file_is_refused_at_the_module_seam() {
     ));
 }
 
-/// A held mark (LLP 1016.000 D9) has no encoding at the seam: refused, never
-/// silently turned into a request a clock waits on.
 #[test]
-fn a_held_request_is_refused_at_the_module_seam() {
-    let mut encoded = Writer::default();
+fn a_held_request_crosses_the_module_seam() {
+    let url = "https://example.test/changes";
+    for mut request in [
+        Request::get(url),
+        Request::post_json(url, "body"),
+        Request::get(url).independent_http(4096),
+        Request {
+            stream: true,
+            ..Request::get(url).independent_http(4096)
+        },
+        Request {
+            stream: true,
+            ..Request::get(url)
+                .independent_http(4096)
+                .long_poll("since", "seq")
+        },
+        Request::socket("wss://example.test/changes")
+            .protocols(["chat.v1"])
+            .unwrap(),
+    ] {
+        request.grants = Some("net.fetch https://example.test".into());
+        request
+            .headers
+            .push(("Authorization".into(), "Bearer token".into()));
+        for held in [false, true] {
+            request.held = held;
+            for cache in [CacheMode::Unspecified, CacheMode::Reload] {
+                if request.socket && cache != CacheMode::Unspecified {
+                    continue;
+                }
+                request.cache = cache;
+                let mut encoded = Writer::default();
+                encode_result(&mut encoded, Ok(Answer::Later(request.clone())));
+                let bytes = encoded.into_vec();
+                assert_eq!(bytes[0] == 15, held);
+                let mut reader = Reader::new(&bytes);
+                let Ok(Answer::Later(decoded)) = read_result(&mut reader).unwrap() else {
+                    panic!("an HTTP request");
+                };
+                assert_eq!(decoded, request);
+                assert_eq!(decoded.is_held(), held && !request.stream);
+                assert_eq!(decoded.has_effects(), request.method == "POST" && !held);
+                end(&reader).unwrap();
+            }
+        }
+    }
+    // The held mark wraps prefetch and preload, which wrap the cache mode.
+    for prefetch in [false, true] {
+        for named in [false, true] {
+            let mut request = Request::get(url).held().cache(CacheMode::ForceCache);
+            if prefetch {
+                request = request.prefetch();
+            }
+            if named {
+                request = request.preload("feed").unwrap();
+            }
+            let mut encoded = Writer::default();
+            encode_result(&mut encoded, Ok(Answer::Later(request.clone())));
+            let bytes = encoded.into_vec();
+            assert_eq!(bytes[0], 15);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                read_result(&mut reader).unwrap(),
+                Ok(Answer::Later(request))
+            );
+            end(&reader).unwrap();
+        }
+    }
+}
+
+#[test]
+fn invalid_held_results_are_refused_before_effects() {
+    let prefix = || {
+        let mut w = header(2);
+        w.u8(1);
+        w.u32(0); // topics
+        w.u32(0); // draws of randomness
+        w.u32(1);
+        w.string("token");
+        w.u8(1);
+        w.string("private");
+        w.u32(0); // socket operations
+        w.u8(0);
+        w.string("");
+        w
+    };
+    let check = |data: &[u8]| {
+        let mut store = Store::new("secret.keep token", []);
+        assert!(call_reply(data, &mut store).is_err());
+        assert!(store.take_writes().is_empty());
+        assert_eq!(store.reads(), 0);
+    };
+    let mut w = prefix();
+    let offset = w.len();
     encode_result(
-        &mut encoded,
+        &mut w,
         Ok(Answer::Later(
-            Request::get("https://example.test/changes").held(),
+            Request::get("https://example.test")
+                .held()
+                .cache(CacheMode::Reload),
         )),
     );
-    let bytes = encoded.into_vec();
-    let mut reader = Reader::new(&bytes);
-    assert!(matches!(
-        read_result(&mut reader).unwrap(),
-        Err(DataError::Unavailable(s)) if s == "a held request cannot cross the Rust module seam yet"
-    ));
-}
-
-/// A source that draws one surface, `dot`, translating once per draw: the
-/// transform persists within a generation, as a canvas's state does.
-struct Painter;
-impl DataSource for Painter {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
+    let mut data = w.into_vec();
+    for len in 0..data.len() {
+        check(&data[..len]);
     }
-    fn draw_2d(
-        &mut self,
-        surface: &str,
-        args: &[Value],
-        ctx: &exact_runner::exact_canvas::Context2d,
-        frame: &exact_runner::exact_canvas::Frame,
-    ) -> Result<bool, exact_runner::exact_canvas::DrawError> {
-        if surface != "dot" {
-            return Err("no such surface".into());
-        }
-        ctx.translate(1.0, 0.0)?;
-        ctx.set_fill_style_str("#2980e6");
-        ctx.fill_rect(0.0, 0.0, frame.width, args.len() as f64);
-        Ok(true)
+    let mut store = Store::new("secret.keep token", []);
+    assert!(matches!(call_reply(&data, &mut store), Ok(Answer::Later(r)) if r.is_held()));
+    assert_eq!(store.get("token"), Some("private"));
+    data[offset] = 255;
+    check(&data);
+    for tag in [0, 2, 3, 4, 5, 7, 8, 15, 255] {
+        let mut w = prefix();
+        w.u8(15);
+        w.u8(tag);
+        check(&w.into_vec());
     }
-}
-
-#[test]
-fn a_draw_crosses_the_seam_and_its_recorder_lives_for_its_generation() {
-    use exact_runner::exact_canvas::{list, Causes, Frame};
-    use exact_runner::{DrawReply, DrawRequest};
-    let mut session = Session::new(Painter);
-    let mut recorders = draw::Recorders::default();
-    let args = [Value::Number(1.0), Value::str("a")];
-    let mut draw = |session: &mut Session<Painter>, generation: u32, surface: &str| {
-        let request = DrawRequest {
-            canvas: 7,
-            generation,
-            seq: 1,
-            surface,
-            args: &args,
-            names: &[],
-            frame: Frame {
-                time: 0.0,
-                mounted: 0.0,
-                cause: Causes::MOUNT,
-                width: 40.0,
-                height: 20.0,
-                pixel_width: 80,
-                pixel_height: 40,
-                scale: 2.0,
-            },
-            current_color: None,
-            rtl: false,
-            p3: false,
-        };
-        session
-            .draw(&mut recorders, &draw::draw_request(&request).unwrap())
-            .unwrap();
-        draw::read_draw_reply(session.output()).unwrap()
-    };
-    let first = draw(&mut session, 0, "dot");
-    assert!(first.wants_frame && first.error.is_none());
-    let transforms = |reply: &DrawReply| {
-        reply
-            .lists
-            .iter()
-            .flat_map(|l| list::records(l).unwrap())
-            .filter(|r| r.op == list::Op::SetTransform)
-            .map(|r| r.at(4))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(transforms(&first), [1.0]);
-    // The same generation keeps the context's transform; a new one starts afresh.
-    assert_eq!(transforms(&draw(&mut session, 0, "dot")), [2.0]);
-    assert_eq!(transforms(&draw(&mut session, 1, "dot")), [1.0]);
-    let thrown = draw(&mut session, 1, "square");
-    assert_eq!(thrown.error.as_deref(), Some("no such surface"));
-    assert!(!thrown.wants_frame);
+    for request in [
+        Request::get("https://example.test").held().timeout(1000),
+        Request::get("https://example.test")
+            .held()
+            .idle_timeout(1000),
+        Request::storage(vec![]).held(),
+    ] {
+        let mut w = Writer::default();
+        encode_result(&mut w, Ok(Answer::Later(request)));
+        assert!(matches!(
+            read_result(&mut Reader::new(&w.into_vec())),
+            Ok(Err(DataError::Unavailable(_)))
+        ));
+    }
 }
 
 /// Exercise the browser's actual encoder against a native Rust session,
@@ -596,14 +839,17 @@ fn web_wire_enum_strings_cross_calls_and_nested_overlay_replies() {
     for overlay in [false, true] {
         let js = r#"
 const src = await Bun.file(process.argv[1]).text();
-const api = new Function(src.replace(/^import .*;$/gm, '').replace(/^export /gm, '') + ';return {writer,encode};')();
+const api = new Function(src.replace(/^import [^;]*;.*$/gm, '').replace(/^export /gm, '') + ';return {writer,encode};')();
 const w = api.writer(), value = ['a|b', 'n🥳', ['a|b']];
 w.u32(Number(process.argv[3])); w.u8(process.argv[2] === 'true' ? 5 : 3); w.str('echo');
 w.u8(6); w.u32(2); api.encode(w, 'a|b', 's'); api.encode(w, value, '{s?s[s}');
 if (process.argv[2] === 'true') {
   api.encode(w, value, '{s?s[s}'); w.u32(1); w.u64(7); w.str('save'); w.str('save');
   w.u8(6); w.u32(1); api.encode(w, 'a|b', 's'); w.u8(1); api.encode(w, value, '{s?s[s}'); w.u8(1);
-} else w.u32(0);
+} else {
+  // No target, secret names or store pairs; no socket call or open socket.
+  w.u8(0); w.u32(0); w.u32(0); w.u8(0); w.u32(0);
+}
 process.stdout.write(w.done());
 "#;
         let out = std::process::Command::new("bun")
@@ -685,7 +931,7 @@ fn a_locked_name_crosses_the_seam_as_occupancy_alone() {
         ],
     );
     let mut module = Session::new(Locked);
-    let input = call_request(&store, "read", &[], None).unwrap();
+    let input = call_request(None, &store, "read", &[], None).unwrap();
     assert!(!input.windows(6).any(|x| x == b"secret"));
     assert!(input.windows(6).any(|x| x == b"locked"));
     module.dispatch(&input).unwrap();
@@ -695,7 +941,7 @@ fn a_locked_name_crosses_the_seam_as_occupancy_alone() {
         "{refused}"
     );
     module
-        .dispatch(&call_request(&store, "write", &[], None).unwrap())
+        .dispatch(&call_request(None, &store, "write", &[], None).unwrap())
         .unwrap();
     assert_eq!(
         call_reply(module.output(), &mut store).unwrap(),
@@ -712,4 +958,363 @@ fn a_locked_name_crosses_the_seam_as_occupancy_alone() {
         Some(&b"secret-2"[..]),
         "for the host's backend"
     );
+}
+
+#[test]
+fn cache_modes_cross_the_rust_module_seam() {
+    assert_eq!(ABI, 13);
+    let mut old = header(0).into_vec();
+    old[..4].copy_from_slice(&(ABI - 1).to_le_bytes());
+    assert!(matches!(reader(&old), Err(e) if e == "logic ABI version differs"));
+    for word in [
+        "unspecified",
+        "default",
+        "no-store",
+        "reload",
+        "no-cache",
+        "force-cache",
+        "only-if-cached",
+    ] {
+        let mode = CacheMode::parse((word != "unspecified").then_some(word)).unwrap();
+        for mut request in [
+            Request::get("https://example.test"),
+            Request::get("https://example.test").independent_http(4096),
+            Request {
+                stream: true,
+                ..Request::get("https://example.test").independent_http(4096)
+            },
+            Request {
+                stream: true,
+                ..Request::get("https://example.test")
+                    .independent_http(4096)
+                    .long_poll("cursor", "next")
+            },
+        ] {
+            request.cache = mode;
+            let mut encoded = Writer::default();
+            encode_result(&mut encoded, Ok(Answer::Later(request.clone())));
+            let bytes = encoded.into_vec();
+            assert_eq!(
+                bytes[0],
+                if mode == CacheMode::Unspecified {
+                    if request.long_poll.is_some() {
+                        10
+                    } else if request.stream {
+                        9
+                    } else if request.http == HttpScheduling::Ordered {
+                        1
+                    } else {
+                        6
+                    }
+                } else {
+                    12
+                }
+            );
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                read_result(&mut reader).unwrap(),
+                Ok(Answer::Later(request))
+            );
+            end(&reader).unwrap();
+        }
+    }
+}
+
+#[test]
+fn invalid_call_targets_are_refused_before_dispatch() {
+    struct Uncalled;
+    impl DataSource for Uncalled {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            panic!("invalid targets must not reach the source")
+        }
+    }
+    let mut module = Session::new(Uncalled);
+    let prefix = || {
+        let mut w = header(3);
+        w.string("read");
+        Value::list(vec![]).encode(&mut w);
+        w
+    };
+    for tag in [1, 2, 3, 255] {
+        let mut w = prefix();
+        w.u8(tag);
+        let bytes = w.into_vec();
+        assert!(module.dispatch(&bytes).is_err());
+    }
+    let mut w = prefix();
+    w.u8(255);
+    w.u32(0);
+    w.u32(0);
+    w.u8(0);
+    w.u32(0);
+    assert_eq!(
+        module.dispatch(&w.into_vec()),
+        Err("invalid call target tag".into())
+    );
+    if usize::BITS > 32 {
+        for target in [
+            Target::Resource(usize::MAX),
+            Target::Mutation(usize::MAX),
+            Target::Sent(usize::MAX, 1),
+        ] {
+            assert!(call_request(Some(target), &Store::default(), "read", &[], None).is_err());
+        }
+    }
+}
+
+#[test]
+fn socket_protocols_and_selection_cross_the_module_seam() {
+    let request = Request::get("wss://example.test")
+        .protocols(["chat.v2", "chat.v1"])
+        .unwrap();
+    let answer = Answer::stream(request);
+    let mut encoded = Writer::default();
+    encode_result(&mut encoded, Ok(answer.clone()));
+    assert_eq!(
+        read_result(&mut Reader::new(&encoded.into_vec())).unwrap(),
+        Ok(answer)
+    );
+    let message = Outcome::Message(exact_runner::Message {
+        event: "open".into(),
+        protocol: "chat.v1".into(),
+        ..Default::default()
+    });
+    let mut encoded = Writer::default();
+    encode_outcome(&mut encoded, &message);
+    assert_eq!(
+        read_outcome(&mut Reader::new(&encoded.into_vec())).unwrap(),
+        message
+    );
+}
+
+#[test]
+fn preload_names_cross_the_rust_module_seam_with_or_without_cache() {
+    for cache in [CacheMode::Unspecified, CacheMode::ForceCache] {
+        let request = Request::post_json("https://example.test/feed", "query")
+            .cache(cache)
+            .preload("feed-2")
+            .unwrap();
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::Later(request.clone())));
+        let bytes = encoded.into_vec();
+        assert_eq!(bytes[0], 13);
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(
+            read_result(&mut reader).unwrap(),
+            Ok(Answer::Later(request))
+        );
+        end(&reader).unwrap();
+    }
+    let mut request = Request::get("https://example.test");
+    request.preload = Some("Bad".into());
+    let mut encoded = Writer::default();
+    encode_result(&mut encoded, Ok(Answer::Later(request)));
+    assert!(
+        matches!(read_result(&mut Reader::new(&encoded.into_vec())).unwrap(), Err(DataError::Unavailable(why)) if why.contains("exactPreload"))
+    );
+    for tag in [0, 1, 5, 12, 13] {
+        let mut encoded = Writer::default();
+        encoded.u8(13);
+        encoded.string("Bad");
+        encoded.u8(tag);
+        if tag == 12 {
+            encoded.string("default");
+            encoded.u8(1);
+        }
+        if matches!(tag, 1 | 12) {
+            encoded.u8(0);
+            encoded.string("");
+            encoded.string("GET");
+            encoded.string("https://example.test");
+            encoded.u32(0);
+            encoded.u32(0);
+        }
+        assert!(read_result(&mut Reader::new(&encoded.into_vec())).is_err());
+    }
+}
+
+#[test]
+fn prefetch_crosses_the_rust_module_seam_beside_cache_and_preload() {
+    for cached in [false, true] {
+        for named in [false, true] {
+            let mut request = Request::post_json("https://example.test/feed", "query").prefetch();
+            if cached {
+                request.cache = CacheMode::ForceCache;
+            }
+            if named {
+                request = request.preload("feed").unwrap();
+            }
+            let mut encoded = Writer::default();
+            encode_result(&mut encoded, Ok(Answer::Later(request.clone())));
+            let bytes = encoded.into_vec();
+            assert_eq!(bytes[0], 14);
+            let mut reader = Reader::new(&bytes);
+            assert_eq!(
+                read_result(&mut reader).unwrap(),
+                Ok(Answer::Later(request))
+            );
+            end(&reader).unwrap();
+        }
+    }
+    let mut stream = Request::get("https://example.test").prefetch();
+    stream.stream = true;
+    let mut independent = Request::get("https://example.test").prefetch();
+    independent.http = HttpScheduling::Independent {
+        max_response_bytes: 1024,
+    };
+    for request in [stream, independent] {
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::Later(request)));
+        assert!(
+            matches!(read_result(&mut Reader::new(&encoded.into_vec())).unwrap(),
+            Err(DataError::Unavailable(why)) if why.contains("exactPrefetch"))
+        );
+    }
+    for tag in [0, 5, 6, 9, 10, 11, 14] {
+        let bytes = [14, tag];
+        assert!(read_result(&mut Reader::new(&bytes)).is_err());
+    }
+}
+
+/// A listener (LLP 1133.005) and a byte stream have no encoding at the seam:
+/// each is refused, never sent as a stream to its URL.
+#[test]
+fn a_listener_and_a_byte_stream_are_refused_at_the_module_seam() {
+    let listener = || Request::listen("unix:/tmp/probe.sock", Default::default());
+    let refused = |request: Request| {
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::stream(request)));
+        match read_result(&mut Reader::new(&encoded.into_vec())).unwrap() {
+            Err(DataError::Unavailable(why)) => why,
+            other => panic!("crossed: {other:?}"),
+        }
+    };
+    let listening = "a listener's or a child's socket cannot cross the Rust module seam";
+    assert_eq!(refused(listener()), listening);
+    let unmarked = Request {
+        socket: false,
+        ..listener()
+    };
+    assert_eq!(refused(unmarked), listening);
+    let bytes = Request {
+        bytes: true,
+        ..Request::get("https://example.test/screen.avcc").independent_http(4096)
+    };
+    assert_eq!(
+        refused(bytes),
+        "a byte stream cannot cross the Rust module seam yet"
+    );
+    let open = Request::get("https://example.test/events")
+        .independent_http(4096)
+        .stream_open();
+    assert_eq!(
+        refused(open),
+        "exactStreamOpen cannot cross the Rust module seam"
+    );
+}
+
+/// Protocols on work other than a WebSocket stream are refused at the seam
+/// (LLP 1016.000), as the host refuses them in process, never dropped so the
+/// host admits the request without them.
+#[test]
+fn protocols_off_a_websocket_stream_are_refused_at_the_module_seam() {
+    let why = "exactProtocols: only a WebSocket stream takes protocols";
+    let socket = Request::get("wss://example.test")
+        .protocols(["chat"])
+        .unwrap();
+    for request in [socket.clone(), socket.independent_http(4096)] {
+        assert_eq!(request.protocols_refusal(), Some(why));
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::Later(request)));
+        let bytes = encoded.into_vec();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(
+            read_result(&mut reader).unwrap(),
+            Err(DataError::Unavailable(why.into()))
+        );
+        end(&reader).unwrap();
+    }
+}
+
+/// A stream still on the ordered lane (a `Later` that says `stream`, LLP
+/// 1016.000) has no encoding at the seam, whose streams are independent: it
+/// is refused before it crosses, never written as an ordered HTTP result
+/// followed by a protocol list that result's reader does not read.
+#[test]
+fn an_ordered_stream_is_refused_at_the_module_seam() {
+    for url in ["https://example.test/events", "wss://example.test"] {
+        let request = Request {
+            stream: true,
+            ..Request::get(url)
+        };
+        assert_eq!(request.http, HttpScheduling::Ordered);
+        let mut encoded = Writer::default();
+        encode_result(&mut encoded, Ok(Answer::Later(request)));
+        let bytes = encoded.into_vec();
+        let mut reader = Reader::new(&bytes);
+        let read = read_result(&mut reader).unwrap();
+        assert!(
+            matches!(&read, Err(DataError::Unavailable(_))),
+            "{url}: crossed as {read:?}"
+        );
+        end(&reader).unwrap();
+    }
+}
+
+#[test]
+fn a_coded_failure_keeps_its_class_and_reason_across_the_seam() {
+    struct Failing(DataError);
+    impl DataSource for Failing {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(self.0.clone())
+        }
+    }
+    // A host's call into a module whose source fails, as every host makes it.
+    let round_trip = |e: DataError| {
+        let mut module = Session::new(Failing(e));
+        let mut store = Store::default();
+        module
+            .dispatch(&call_request(None, &store, "session", &[], None).unwrap())
+            .unwrap();
+        call_reply(module.output(), &mut store)
+    };
+    assert_eq!(
+        round_trip(DataError::Failed(
+            FailureCode::Error,
+            "x".into(),
+            "MY_CODE".into()
+        )),
+        Err(DataError::Failed(
+            FailureCode::Error,
+            "x".into(),
+            "MY_CODE".into()
+        ))
+    );
+    assert_eq!(
+        round_trip(DataError::Failed(
+            FailureCode::Storage,
+            "full".into(),
+            String::new()
+        )),
+        Err(DataError::Failed(
+            FailureCode::Storage,
+            "full".into(),
+            String::new()
+        ))
+    );
+    // Neither class nor reason: the tag an older host reads.
+    assert_eq!(
+        round_trip(DataError::Failed(
+            FailureCode::Error,
+            "x".into(),
+            String::new()
+        )),
+        Err(DataError::Unavailable("x".into()))
+    );
+    let mut unknown = Writer::default();
+    unknown.u8(18);
+    unknown.string("nonsense");
+    unknown.string("x");
+    unknown.string("");
+    assert!(read_result(&mut Reader::new(&unknown.into_vec())).is_err());
 }

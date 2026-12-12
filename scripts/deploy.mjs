@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { APK_COMMAND, binaryCommand, defaultRelease, headChanges, publishedModule, publishStream, readBinaryInputFile, streamCandidates, streams, sunsetFor } from './publisher.mjs';
 import { requireReleasePins } from '../game/inputs.mjs';
 // `exact deploy` — the publisher (LLP 1030.000 D3 the verb, D4 the policies,
 // D5 one library in its own process, D7 where things live; LLP 1030 D3 the
@@ -6,7 +7,7 @@ import { requireReleasePins } from '../game/inputs.mjs';
 // The repo has no `exact` binary; this script is the verb:
 //
 //   bun scripts/deploy.mjs <app> [--origin <dir|url>] [--channel <name>]
-//       [--only bundle|origin] [--platform <p>]… [--snapshot <sha>] [--dirty]
+//       [--only bundle|origin] [--platform <p>]… [--variant <name>] [--snapshot <sha>] [--dirty]
 //       [--release <id>] [--keys <dir>] [--json] [--yes]
 //   bun scripts/deploy.mjs keygen <id> [--keys <dir>] [--json]
 //
@@ -14,15 +15,16 @@ import { requireReleasePins } from '../game/inputs.mjs';
 // (`--dirty` publishes the working tree and says so loudly) and the snapshot
 // is `HEAD` of the repository holding the app; **bake** into a run-specific
 // directory, `target/deploy/<release>/web`, never the dev server's shared
-// `dist/`, then the actual target build receipts and dependency graphs;
+// `dist/`; existing streams need only bundle candidates from their signed
+// cohorts (LLP 1030.003 §6 Q2), while new streams need target build receipts;
 // **classify** against the live heads on the origin — the origin row (which
 // root files change), one row per stream (what changed against that head:
 // the plan, each asset; a `.wgsl` whose interface digest is the cohort's is
 // an asset), and an independent binary row when compiled inputs change; **print** the table, which is the whole output of a dry run,
 // the default; and with `--yes` **publish** through the origin adapter
-// (`scripts/origin.mjs`): blobs first, each read back and its digest checked,
-// then an immutable release record and the signed head as a conditional put
-// with `seq` read under the stream's lock — never from a local file. The head
+// (`scripts/origin.mjs`): `seq` reserved durably in this machine's local mark
+// above the origin's history and signed before blobs are written and read back,
+// then an immutable release record and the signed head as a conditional put. The head
 // points directly at the blobs, so no live payload path is overwritten; the
 // web root's immutable release comes first and its one pointer last. A failed step
 // leaves the previous head and every URL it names.
@@ -40,27 +42,36 @@ import { requireReleasePins } from '../game/inputs.mjs';
 // the repository. `update/tests/it/publisher.rs` reads a head this script
 // produced and proves the client verifies it.
 import { spawnSync } from 'node:child_process';
-import { randomBytes, verify } from 'node:crypto';
-import { Refusal, refuse, canonicalBytes, canonicalJson, publicKeyFromRaw, loadSigner, keygen, validateRawIntegers } from './deploy-signing.mjs';
-export { canonicalBytes, publicKeyFromRaw, loadSigner } from './deploy-signing.mjs';
+import { Refusal, refuse, canonicalBytes, canonicalJson, loadSigner, keygen, readAssetIndex, envelopeReport } from './deploy-signing.mjs';
+export { canonicalBytes, portableAssetNames, publicKeyFromRaw, loadSigner, readAssetIndex, sealEnvelope } from './deploy-signing.mjs';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { homedir, hostname, tmpdir, userInfo } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildRust, publishedSignature, rustBundle, rustPackage, tieredNative } from './rust.mjs';
-import { assertOwnTarget, cargoReproducibilityFlags, readManifest, buildBake, bakeTarget, readBuilds, cohortReceipt, classifyArtifacts, resolveApp, shaderWatchRoots } from './app.mjs';
-import { gameShells } from "../game/app/shells.mjs";
-import { blobPath, channelOrigin, openOrigin, OriginUnavailable, sha256, streamPath, parseWebRoot, webRootPath, webRootStream, webReleasePath, validateChannel } from './origin.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkoutOf } from './paths.mjs';
+import { buildRust, publishedSignature, rustBundle, rustPackage } from './rust.mjs';
+import { appleProduction } from '../host/apple/link.mjs';
+import { androidProduction } from './android-abi.mjs';
+import { assertOwnTarget, bakedEntryAssets, bakeOutput, cargoReproducibilityFlags, readManifest, buildBake, bakeTarget, readBake, readBuilds, classifyArtifacts, resolveApp, shaderWatchRoots } from './app.mjs';
+import { BESIDE_APP_MARKER, gpuModules, packageGpuDir, packageGpuRoot } from './app-shells.mjs';
+import { gpuShellsDir, shellsDir } from './cargo-check.mjs';
+import { writeAppleBatchReader } from '../kernel/build/apple-batch.mjs';
+import { streamBundle, unbundledTextures } from './texture-families.mjs';
+import { channelOf, channelOrigin, openOrigin, OriginUnavailable, sha256, streamPath, parseWebRoot, webRootPath, webRootStream, webReleasePath, validateChannel } from './origin.mjs';
+import { admitHead, cohortReceipt, originFloor, recoverCohort } from './deploy-heads.mjs';
+import { allocateSeq, behindMarkNotice, readMark, resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
+export { admitHead, cohortReceipt, inspectHead } from './deploy-heads.mjs';
 import { filesystemLock, removePrivateTree } from './filesystem.mjs';
-import { entryPlans, listBuildFiles, listPublicFiles, readStaticCandidate } from '../host/web/serve.mjs';
+import { listBuildFiles, listPublicFiles, readStaticCandidate } from '../host/web/serve.mjs';
 import { BESIDE, STAGE } from '../host/web/beside.mjs';
-const ROOT = resolve(new URL('..', import.meta.url).pathname);
-const PLATFORMS = ['web', 'ios', 'macos', 'linux'];
-const USAGE = 'usage: bun scripts/deploy.mjs <app> [--origin <dir|url>] [--channel <name>] [--only bundle|origin] [--platform <web|ios|macos|linux>]... [--snapshot <sha>] [--dirty] [--release <id>] [--keys <dir>] [--json] [--yes]\n       bun scripts/deploy.mjs keygen <id> [--keys <dir>] [--json]';
+import { withVendorReach } from './install-page.mjs';
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const PLATFORMS = ['web', 'ios', 'macos', 'linux', 'android'];
+const USAGE = 'usage: bun scripts/deploy.mjs <app> [--origin <dir|url>] [--channel <name>] [--only bundle|origin] [--platform <web|ios|macos|linux|android>]... [--variant <name>] [--snapshot <sha>] [--dirty] [--release <id>] [--keys <dir>] [--json] [--yes]\n       bun scripts/deploy.mjs keygen <id> [--keys <dir>] [--json]';
 // ------------------------------------------------------------------ arguments
 function parseArgs(argv) {
   const opts = { platform: [], _: [] };
-  const valued = new Set(['--origin', '--channel', '--only', '--platform', '--snapshot', '--release', '--keys']);
+  const valued = new Set(['--origin', '--channel', '--only', '--platform', '--variant', '--snapshot', '--release', '--keys']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') opts.json = true;
@@ -77,8 +88,9 @@ function parseArgs(argv) {
   }
   for (const p of opts.platform) if (!PLATFORMS.includes(p)) refuse(`--platform ${p}: one of ${PLATFORMS.join(', ')}`);
   if (opts.only && opts.only !== 'bundle' && opts.only !== 'origin') refuse(`--only ${opts.only}: bundle or origin`);
+  // As EXACT_VARIANT, which the flag replaces; resolveApp scopes it to the app (LLP 1030.008 D3).
+  if (opts.variant) { process.env.EXACT_VARIANT = opts.variant; delete process.env.EXACT_VARIANT_APP; }
   if (opts.release && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(opts.release)) refuse(`--release ${opts.release}: start with a letter or digit, then use letters, digits, . _ - only (it names a directory and a file)`);
-  opts.keys = resolve(opts.keys ?? process.env.EXACT_SIGNING_KEY_DIR ?? resolve(homedir(), '.config/exact/keys'));
   return opts;
 }
 // -------------------------------------------------------------- the snapshot
@@ -95,17 +107,39 @@ function canonicalPath(path) {
     return parent === absolute ? absolute : resolve(canonicalPath(parent), basename(absolute));
   }
 }
-/** Only actual build outputs are absent from a source snapshot: explicit root paths, not recursive basename patterns
- * (`assets/dist/a.png` and `fixtures/target/input.rs` remain inputs when the app carries them). */
-export function sourcePathspec(repo, app, exactRoot) {
+/** What Exact writes at an app's root that no bake reads, so a deploy snapshot leaves it out (LLP 1156.006.000 D18):
+ * `app.contract.d.ts`, the Windows package in `dist-windows`, and these records of its own runs under `.exact/`. Any
+ * other name there is source, as `backend-origin` and `metal/` are, so a new log or cache is added here. */
+const APP_RECORDS = new Set(['commands.jsonl', 'diary', 'nudged', 'sent.json', 'runs.jsonl', 'receipts', 'verify', 'test', 'api-test',
+  'traces', 'agent', 'agent-server', 'typescript-inputs.json', 'cargo-check.json', 'web-builds', 'duo', 'simulator', 'simulator-tv',
+  'appdrop.json', 'share', 'exact-build.json', 'status.json', 'art-bake.lock', 'windows-build.log', 'ios-plan-bake.log',
+  ...['web', 'windows', 'ios', 'macos'].map(host => `warnings-${host}.txt`), 'ios-plan.log', 'macos-plan.log',
+  ...['ios', 'macos', 'tvos'].flatMap(host => [`${host}-build.log`, `${host}-prebuild.json`, `${host}-prebuild-failed.log`]),
+  ...['js', 'wasm'].flatMap(target => [`web-${target}-loop.json`, `web-${target}-loop.json.lock`])]);
+
+/** The Cargo files Exact generates beside the app.json in `dir` (`besideApp`), while each is still the generated one. */
+const generatedBesideApp = (dir) => ['rust-toolchain.toml', '.cargo/config.toml'].map(file => resolve(dir, file))
+  .filter((path) => { try { return readFileSync(path, 'utf8').startsWith(BESIDE_APP_MARKER); } catch { return false; } });
+
+/** A source snapshot omits build outputs, Exact's records at each app root (`APP_RECORDS`) and its design corpus, at
+ * explicit roots, not recursive basename patterns (`assets/dist/a.png` and `fixtures/target/input.rs` remain inputs
+ * when the app carries them). */
+export function sourcePaths(repo, app, exactRoot) {
   const workspace = canonicalPath(app.workspace ?? app.dir);
   const dist = ['dist', ...BESIDE.map((name) => `dist.${name}`), `dist.${STAGE}*`]; // what `dist` keeps beside it: beside.mjs
   const outputs = [resolve(repo, 'target'), resolve(repo, 'node_modules'),
     resolve(repo, '.agent-skill-sources'), resolve(repo, '.agent-skill-backups'), resolve(repo, '.llp/ship-runs'),
     canonicalPath(app.target ?? resolve(workspace, 'target')), resolve(workspace, 'target'), resolve(workspace, 'node_modules'), resolve(workspace, '.shells'), resolve(app.dir, '.shells'),
-    resolve(exactRoot, 'target'), resolve(exactRoot, 'node_modules'), ...dist.map((name) => resolve(exactRoot, 'host/web', name)),
-    resolve(exactRoot, 'host/apple/.build'),
-    resolve(exactRoot, 'host/apple/macos/.build'), resolve(exactRoot, '.claude/worktrees')];
+    resolve(exactRoot, 'target'), resolve(exactRoot, 'node_modules'), resolve(exactRoot, 'llp'), ...dist.map((name) => resolve(exactRoot, 'host/web', name)),
+    resolve(exactRoot, 'host/apple/.build'), resolve(exactRoot, 'host/apple/macos/.build'), resolve(exactRoot, '.claude/worktrees'),
+    // What a build of any app writes into the checkout: the Apple batch reader, and Lake's products for `verify`.
+    resolve(exactRoot, 'host/apple/Sources/ExactCore/GeneratedBatch.swift'), resolve(exactRoot, 'semantics/.lake')];
+  // The app being deployed builds in workspaces Exact generates for it, which the captured checkout writes again
+  // (materializeSnapshot; LLP 1030.007 D3): one for each package GPU module, and, when the app authored no workspace,
+  // its host's and its GPU crates', with the Cargo files beside app.json while their first line is the generator's.
+  // Another app's generated workspace is not written again, so it stays source.
+  outputs.push(packageGpuRoot(app.dir));
+  if (app.generated) outputs.push(shellsDir(app.dir), gpuShellsDir(app.dir), ...generatedBesideApp(app.dir));
   // Each game owns generated products. A sibling app's cache is no more
   // source than the selected app's cache; its captured Cargo.lock is source.
   outputs.push(resolve(exactRoot, 'game/target'), resolve(exactRoot, 'game/.shells'), resolve(exactRoot, 'game/render/target'));
@@ -119,13 +153,46 @@ export function sourcePathspec(repo, app, exactRoot) {
     }
   }
   for (const output of [...app.manifest?.game ? ['target', '.shells', 'artifacts'] : [], ...dist]) outputs.push(resolve(app.dir, output));
+  const android = resolve(exactRoot, 'host/android');
+  outputs.push(...['build', '.gradle', '.kotlin', 'settings-gradle.lockfile'].map(name => resolve(android, name)));
+  const crashes = [];
+  if (existsSync(android)) for (const entry of readdirSync(android, {withFileTypes:true})) {
+    const path = resolve(android, entry.name);
+    if (entry.isDirectory() && existsSync(resolve(path, 'build.gradle.kts'))) outputs.push(resolve(path, 'build'));
+    // A failed Gradle JVM writes crash reports beside the root project.
+    if (entry.isFile() && /^(?:hs_err_pid.*\.(?:log|mdmp)|replay_pid.*\.log)$/.test(entry.name)) crashes.push(path);
+  }
   // Keep the lexical path as well as its canonical alias. In particular,
   // `target -> /shared/cache` is still the declared in-repo output root; if
   // we realpath it first, the symlink itself re-enters the source inventory.
-  const candidates = outputs.flatMap((path) => [resolve(path), canonicalPath(path)]);
-  const excluded = [...new Set(candidates.filter((path) => path !== repo && inside(repo, path))
+  const roots = (paths) => [...new Set(paths.flatMap((path) => [resolve(path), canonicalPath(path)])
+    .filter((path) => path !== repo && inside(repo, path))
     .map((path) => unixPath(relative(repo, path))))];
-  return ['.', ...excluded.flatMap((path) => [`:(exclude,top,literal)${path}`, `:(exclude,top,glob)${path}/**`])];
+  // A fixed set of patterns keeps accumulated crash reports off Git's command line.
+  const crashPatterns = roots(['hs_err_pid*.log', 'hs_err_pid*.mdmp', 'replay_pid*.log'].map(name => resolve(android, name)));
+  const pathspec = ['.', ...roots(outputs).flatMap((path) => [`:(exclude,top,literal)${path}`, `:(exclude,top,glob)${path}/**`]),
+    ...crashPatterns.map(path => `:(exclude,top,glob)${path}`)];
+  // Standalone tools build beside their manifests, and each app root holds Exact's records. Keep these roots in
+  // memory: passing each to Git exceeds Windows' command-line limit.
+  const inventory = gitText(repo, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
+    'Cargo.toml', '**/Cargo.toml', 'app.contract', '**/app.contract'], 'could not inventory Cargo and app output roots').split('\0').filter(Boolean);
+  const appRoots = new Set([resolve(app.dir), canonicalPath(app.dir)].filter(dir => inside(repo, dir))), cargoOutputs = [];
+  for (const file of inventory) {
+    const dir = resolve(repo, dirname(file));
+    if (basename(file) === 'app.contract') appRoots.add(dir);
+    else cargoOutputs.push(resolve(dir, 'target'));
+  }
+  const appOutputs = [];
+  for (const dir of appRoots) {
+    appOutputs.push(resolve(dir, 'app.contract.d.ts'), resolve(dir, 'dist-windows'));
+    const state = resolve(dir, '.exact');
+    let names = [];
+    try { names = readdirSync(state); } catch { /* the app has run nothing */ }
+    for (const name of names) if (APP_RECORDS.has(name)) appOutputs.push(resolve(state, name));
+  }
+  const excluded = new Set([...roots([...outputs, ...crashes, ...cargoOutputs]),
+    ...appOutputs.map(path => unixPath(relative(repo, path)))]);
+  return { pathspec, excluded: [...excluded] };
 }
 const SOURCE_MAX_BUFFER = 512 * 1024 * 1024;
 function gitResult(repo, args, what, options = {}) {
@@ -150,9 +217,9 @@ function repoTop(cwd, what = 'source') {
 function cargoDependencyRoots(app, exactRoot) {
   const owned = new Set([repoTop(app.dir, 'app source'), repoTop(exactRoot, 'Exact source')]);
   const repos = new Set();
-  // Materialization validates both workspaces. Capture both local dependency
+  // Materialization validates the app's workspaces and Exact's. Capture their local dependency
   // closures too, even when the app belongs to a separate enclosing workspace.
-  for (const workspace of new Set([canonicalPath(app.workspace ?? app.dir), canonicalPath(exactRoot)])) {
+  for (const workspace of new Set([app.workspace ?? app.dir, app.gpuWorkspace ?? exactRoot, exactRoot].map(canonicalPath))) {
     if (!existsSync(resolve(workspace, 'Cargo.toml'))) continue;
     const result = spawnSync('cargo', ['metadata', '--format-version', '1', ...cargoReproducibilityFlags(app, workspace)], {
       cwd: workspace, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
@@ -196,8 +263,10 @@ export function contractCompiler(exactRoot) {
 }
 
 function contractSources(appDir, exactRoot, env = process.env, compiler = contractCompiler(exactRoot)) {
+  // A compiler built into a private CARGO_TARGET_DIR is outside the checkout it reads (LLP 1174 D1), so it is named.
+  const root = existsSync(resolve(exactRoot, 'contract/cli/Cargo.toml')) ? { EXACT_ROOT: canonicalPath(exactRoot) } : {};
   const result = spawnSync(compiler, ['sources', resolve(appDir, 'app.contract')], {
-    cwd: exactRoot, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    cwd: exactRoot, env: { ...env, ...root }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
   });
   let graph;
   try { graph = JSON.parse(result.stdout); }
@@ -230,16 +299,47 @@ export function assertCapturedContractSources(graph, sourceRoot) {
   }
 }
 
+function packageDependencies(root) {
+  const manifest = resolve(root, 'package.json');
+  if (!existsSync(manifest)) return [];
+  const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
+  return Object.entries({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.optionalDependencies });
+}
+
+export function assertCapturedPackageDependencies(root, sourceRoot) {
+  const captured = realpathSync.native(sourceRoot), visited = new Set();
+  const checked = path => {
+    const file = realpathSync.native(path);
+    if (!inside(captured, file) || resolve(captured, relative(captured, file)) !== file)
+      refuse(`${path}: a local package dependency outside the captured snapshot`);
+    return file;
+  };
+  const walk = path => {
+    const file = checked(path);
+    if (visited.has(file)) return;
+    visited.add(file);
+    // Bun can link individual files while the package directory stays inside.
+    if (statSync(file).isDirectory()) for (const name of readdirSync(file)) walk(resolve(file, name));
+  };
+  for (const [name, spec] of packageDependencies(root)) {
+    if (typeof spec !== 'string' || !/^(file|link):/.test(spec)) continue;
+    for (let at = root; inside(captured, at); at = dirname(at)) {
+      const installed = resolve(at, 'node_modules', name);
+      if (!existsSync(installed)) continue;
+      if (spec.startsWith('file:')) checked(resolve(root, spec.slice(5)));
+      walk(installed);
+      break;
+    }
+  }
+}
+
 function contractPackageRoots(app, exactRoot, compiler) {
-  // A library installed by an absolute `file:` path or a `link:` would be
-  // reinstalled from the live tree after capture: only a relative `file:`
-  // path moves with the snapshot.
-  const manifest = resolve(app.workspace ?? app.dir, 'package.json');
-  if (existsSync(manifest)) {
-    const pkg = JSON.parse(readFileSync(manifest, 'utf8'));
-    for (const [name, spec] of Object.entries({ ...pkg.dependencies, ...pkg.devDependencies })) {
+  // Only relative file: paths move with the snapshot. Check every manifest
+  // whose lockfile materializeSnapshot can install before reading packages.
+  for (const root of new Set([exactRoot, app.workspace ?? app.dir, app.dir])) {
+    for (const [name, spec] of packageDependencies(root)) {
       if (unrelocatableContractDependency(spec))
-        refuse(`${manifest}: "${name}": "${spec}" would be read live after the snapshot; use a relative \`file:\` path`);
+        refuse(`${resolve(root, 'package.json')}: "${name}": "${spec}" would be read live after the snapshot; use a relative \`file:\` path`);
     }
   }
   const owned = new Set([repoTop(app.dir, 'app source'), repoTop(exactRoot, 'Exact source')]);
@@ -288,7 +388,12 @@ function validateCapturedTree(source, sources, env, tree) {
     }
     if (isAbsolute(target)) absoluteLinks.push({ name: entry.name, originalTarget });
   }
-  return absoluteLinks;
+  const files = new Set(entries.filter(entry => entry.mode === '100644' || entry.mode === '100755').map(entry => entry.name));
+  const checkoutLinks = new Set(entries.filter(entry => entry.mode === '120000'
+    && /(?:^|\/)\.exact\/checkout$/.test(entry.name)
+    && ['app.json', 'exact.mjs', 'app.contract'].some(file => files.has(entry.name.replace(/\.exact\/checkout$/, file))))
+    .map(entry => entry.name));
+  return { absoluteLinks, checkoutLinks };
 }
 
 function addCapturedPaths(repo, env, paths, force, what) {
@@ -310,20 +415,26 @@ function captureRepository(source, sources, captureRoot, stagedRoot, common, app
   env.GIT_OBJECT_DIRECTORY = objects;
   env.GIT_ALTERNATE_OBJECT_DIRECTORIES = [originalObjects, process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES].filter(Boolean).join(delimiter);
   try {
-    const pathspec = sourcePathspec(source.repo, app, exactRoot);
-    const excluded = pathspec.slice(1).filter((path) => path.startsWith(':(exclude,top,literal)'))
-      .map((path) => path.slice(':(exclude,top,literal)'.length));
+    const { pathspec, excluded } = sourcePaths(source.repo, app, exactRoot);
+    const outputRoots = new Set(excluded);
+    const isOutput = (path) => {
+      for (let at = path; ; ) {
+        if (outputRoots.has(at)) return true;
+        const slash = at.lastIndexOf('/');
+        if (slash === -1) return false;
+        at = at.slice(0, slash);
+      }
+    };
+    // A file under an output root is refused whether the index or HEAD tracks it: the capture would drop it unseen.
     const tracked = gitText(source.repo, ['ls-files', '-z', '--cached'], 'could not inventory tracked output conflicts').split('\0');
-    const hidden = tracked.find(path => excluded.some(root => path === root || path.startsWith(`${root}/`)));
+    const head = gitText(source.repo, ['ls-tree', '-rz', '--name-only', source.commit], 'could not inventory committed source').split('\0');
+    const hidden = [...tracked, ...head].find(isOutput);
     if (hidden) refuse(`${source.repo}: tracked source ${hidden} lies beneath an inferred output root; move the source or declare a different output root`);
     gitResult(source.repo, ['read-tree', source.commit], 'could not start the captured Git tree', { env });
-    if (excluded.length) gitResult(source.repo, ['--literal-pathspecs', 'rm', '-r', '-f', '--cached', '--ignore-unmatch', '--', ...excluded],
-      'could not remove generated outputs from the captured tree', { env });
-    const allowed = (path) => !excluded.some((root) => path === root || path.startsWith(`${root}/`));
-    const committed = gitText(source.repo, ['ls-tree', '-rz', '--name-only', source.commit],
-      'could not inventory committed source').split('\0').filter((path) => path && allowed(path));
+    const allowed = (path) => path !== '' && !isOutput(path);
+    const committed = head.filter(allowed);
     const ordinary = gitText(source.repo, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...pathspec],
-      'could not inventory tracked and untracked source').split('\0').filter((path) => path && allowed(path));
+      'could not inventory tracked and untracked source').split('\0').filter(allowed);
     // Keep committed deletions so git add removes them from the private index.
     // A staged addition absent from disk is in neither HEAD nor this capture.
     // lstat preserves dangling symlinks; other filesystem errors still fail.
@@ -335,9 +446,9 @@ function captureRepository(source, sources, captureRoot, stagedRoot, common, app
     addCapturedPaths(source.repo, env, [...committed, ...present], true, 'could not capture tracked and untracked source');
     // Gitignore is not a source/output declaration: build.rs or another
     // committed tool can read beneath an ignored directory. Capture every
-    // ignored file except the precise generated roots in sourcePathspec.
+    // ignored file except the precise roots in sourcePaths.
     const ignored = gitText(source.repo, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--',
-      ...pathspec], 'could not inventory ignored source inputs').split('\0').filter((path) => path && allowed(path));
+      ...pathspec], 'could not inventory ignored source inputs').split('\0').filter(allowed);
     addCapturedPaths(source.repo, env, ignored, true, 'could not capture ignored source inputs');
     const tree = gitText(source.repo, ['write-tree'], 'could not freeze the captured source tree', { env }).trim();
     const status = gitText(source.repo,
@@ -345,11 +456,14 @@ function captureRepository(source, sources, captureRoot, stagedRoot, common, app
       'could not inventory captured changes', { env }).split('\0').filter(Boolean);
     if (status.length % 2 !== 0) refuse(`${source.repo}: malformed captured change inventory`);
     const changes = [];
-    for (let index = 0; index < status.length; index += 2) changes.push(`${status[index].padEnd(2)} ${status[index + 1]}`);
+    const { absoluteLinks, checkoutLinks } = validateCapturedTree(source, sources, env, tree);
+    for (let index = 0; index < status.length; index += 2) {
+      // The bootstrap link is captured and relocated, but its machine-local target is not an authored edit.
+      if (!checkoutLinks.has(status[index + 1])) changes.push(`${status[index].padEnd(2)} ${status[index + 1]}`);
+    }
     const destination = resolve(stagedRoot, relative(common, source.repo));
     if (!inside(stagedRoot, destination)) refuse(`${source.repo}: cannot be placed under the private source root`);
     mkdirSync(destination, { recursive: true });
-    const absoluteLinks = validateCapturedTree(source, sources, env, tree);
     gitResult(source.repo, ['checkout-index', '--all', '--force', `--prefix=${destination}${sep}`],
       'could not materialize the captured source tree', { env });
     // An absolute link into a captured repository has safe source semantics,
@@ -368,10 +482,11 @@ function captureRepository(source, sources, captureRoot, stagedRoot, common, app
 }
 
 /** The snapshot (LLP 1030.000 D3 item 1): capture every repository and every
- * dirty source byte the bake can read. Ignored files are source too unless
- * they are under a precise generated-output root. */
-export function snapshotOf(app, opts, exactRoot = ROOT) {
+ * dirty source byte the bake can read. Ignored files are source too, outside
+ * the precise roots sourcePaths excludes. */
+export function snapshotOf(app, opts, exactRoot) {
   app.prepare?.(true);
+  exactRoot ??= existsSync(resolve(app.dir, 'exact.mjs')) ? checkoutOf(app.dir) : ROOT;
   const compiler = opts.compiler ? resolve(opts.compiler) : contractCompiler(exactRoot);
   const sourceRoots = [
     { role: 'app', cwd: canonicalPath(app.dir) },
@@ -419,13 +534,13 @@ export function snapshotOf(app, opts, exactRoot = ROOT) {
     // checks (rerun-if-changed) then see only real edits between runs.
     if (stable) for (const source of sourceList) keepLiveMtimes(source.repo, resolve(stagedSourceRoot, relative(common, source.repo)));
     const changes = captured.flatMap((source) => source.changes.map((change) => `${source.roles.join('+')} ${change}`));
-    if (changes.length && !opts.dirty) refuse(`the source repository${captured.length === 1 ? '' : 'ies'} this bake reads ${captured.length === 1 ? 'has' : 'have'} uncommitted or ignored source files:\n  ${changes.join('\n  ')}\ncommit them, or pass --dirty to publish those captured bytes (the table says so loudly)`);
+    if (changes.length && !opts.dirty) refuse(`the source ${captured.length === 1 ? 'repository this bake reads has' : 'repositories this bake reads have'} uncommitted or ignored source files:\n  ${changes.join('\n  ')}\ncommit them, or pass --dirty to publish those captured bytes (the table says so loudly)`);
     const id = captured.length === 1 && changes.length === 0 ? captured[0].commit
       : sha256(Buffer.from(`exact2 source snapshot v3\n${captured.map((source) => `${source.roles.join('+')} ${source.commit} ${source.workingSha256}`).join('\n')}\n`)).slice(0, 40);
     if (opts.snapshot && !id.startsWith(opts.snapshot.toLowerCase())) refuse(`the source snapshot is ${id}, not --snapshot ${opts.snapshot}: the dry run and its --yes must name the same complete source set (LLP 1030.000 D3)`);
     const sources = captured.map(({ repo, roles, commit, workingSha256, changes: sourceChanges }) => ({ repo, roles, commit, workingSha256, changes: sourceChanges }));
     const snapshot = { id, commit: sources[0].commit, dirty: changes.length > 0, changes, repo: sources[0].repo, sources };
-    snapshotCaptures.set(snapshot, { sources: captured, common, captureRoot, stagedSourceRoot, compiler,
+    snapshotCaptures.set(snapshot, { sources: captured, common, captureRoot, stagedSourceRoot, compiler, stable: !!stable,
       compilerTarget: resolve(exactRoot, process.env.CARGO_TARGET_DIR ?? 'target'),
       appDir: canonicalPath(app.dir), appWorkspace: canonicalPath(app.workspace ?? app.dir), exactRoot: canonicalPath(exactRoot) });
     return snapshot;
@@ -476,8 +591,9 @@ function stableCaptureRoot(sources, at) {
 }
 
 /** Directories too, each after its entries: Cargo's scan of a watched
- * directory (`rerun-if-changed=shaders`) reads the directories' own mtimes. */
-function keepLiveMtimes(repo, staged) {
+ * directory (`rerun-if-changed=shaders`) reads the directories' own mtimes.
+ * `written`: the staged files were generated, so one keeps the live time only with the live bytes. */
+function keepLiveMtimes(repo, staged, written = false) {
   if (!existsSync(staged)) return;
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -485,18 +601,20 @@ function keepLiveMtimes(repo, staged) {
       const path = resolve(dir, entry.name);
       if (entry.isDirectory()) walk(path);
       try {
-        const live = statSync(resolve(repo, relative(staged, path)));
-        if (entry.isDirectory() ? live.isDirectory() : live.isFile()) utimesSync(path, live.atime, live.mtime);
+        const from = resolve(repo, relative(staged, path)), live = statSync(from);
+        if (entry.isDirectory() ? live.isDirectory() : live.isFile() && (!written || readFileSync(from).equals(readFileSync(path)))) utimesSync(path, live.atime, live.mtime);
       } catch { /* staged only */ }
     }
   };
   walk(staged);
 }
 
-/** Keep Git discovery and process state inside the private snapshot boundary;
+/** Keep Git discovery and compiler paths inside the private snapshot boundary;
  * shipping bakes ignore a proof profile inherited from the caller's shell. */
 function sealedSourceEnv(sourceRoot, extra = {}) {
-  const env = { ...process.env, ...extra, EXACT_GAME_PROOF_PROFILE: 'release' };
+  const env = { ...process.env, ...extra, EXACT_GAME_PROOF_PROFILE: 'release', EXACT_SOURCE_ROOT: sourceRoot };
+  // A selected variant names the live app's directory; the captured process resolves the captured one.
+  delete env.EXACT_VARIANT_APP;
   for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete env[name];
   env.GIT_CEILING_DIRECTORIES = sourceRoot;
@@ -562,25 +680,47 @@ export function materializeSnapshot(snapshot, run, app, cache = null) {
   // own). Otherwise keep absolute source paths out of the live target by
   // giving this materialized generation its own cache.
   const target = cache ?? (process.env.CARGO_TARGET_DIR ? canonicalPath(process.env.CARGO_TARGET_DIR) : resolve(run, 'cargo-target'));
-  const manifest = readManifest(dir, app.name);
-  // A game without its own Cargo.lock resolves against the captured SDK lock
-  // (game/app/shells.lock), still locked and offline.
-  if (manifest.game) gameShells(dir, manifest.game, resolve(exactRoot, 'game'));
   // node_modules is an output, never captured: a TypeScript app's bake runs Rolldown from it, ships SQLite WASM out of it,
   // and a module package's crate is under it (LLP 1133.001 D9). Install exactly what the captured bun.lock pins, from
   // Bun's cache, into the captured tree, before the Cargo closure is asserted.
-  for (const root of new Set([exactRoot, workspace])) {
+  for (const root of new Set([exactRoot, workspace, dir])) {
     if (!existsSync(resolve(root, 'package.json')) || !existsSync(resolve(root, 'bun.lock'))) continue;
     const installed = spawnSync(process.execPath, ['install', '--frozen-lockfile', '--prefer-offline'], {
       cwd: root, env: sealedSourceEnv(sourceRoot), stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
     if (installed.status !== 0) refuse(`${root}: bun install --frozen-lockfile failed in the captured source: ${(installed.stderr || installed.stdout || installed.error?.message || '').trim()}`);
   }
-  assertMaterializedCargoClosure([workspace, exactRoot], sourceRoot, target, {workspace, manifest});
+  for (const root of new Set([exactRoot, workspace, dir])) assertCapturedPackageDependencies(root, sourceRoot);
+  // Read after the install: a package declares its GPU module in node_modules.
+  const manifest = readManifest(dir, app.name);
+  const packageGpu = gpuModules(manifest).filter(module => module.package).map(module => packageGpuDir({ dir }, module));
+  const workspaces = [...(app.generated ? [workspace, gpuShellsDir(dir)] : []), ...packageGpu];
+  // A generated workspace is an output, so the capture holds none. The captured checkout writes it, as the
+  // publisher run from it will: its paths lead to that checkout, and the closure asserted next is the bake's.
+  const inCapture = (script, call, failure) => {
+    const code = `import * as captured from ${JSON.stringify(pathToFileURL(resolve(exactRoot, script)).href)};
+      try { captured.${call}; } catch (error) { console.error(error.message); process.exit(1); }`;
+    const child = spawnSync(process.execPath, ['--eval', code], {
+      cwd: exactRoot, env: sealedSourceEnv(sourceRoot, { CARGO_TARGET_DIR: target }), encoding: 'utf8',
+    });
+    if (child.status !== 0) refuse(`${failure} in the captured source: ${(child.stderr || child.error?.message || '').trim()}`);
+  };
+  if (app.generated) inCapture('scripts/app-shells.mjs', `settleShells(${JSON.stringify(dir)}, undefined, ${JSON.stringify(app.name)})`, `${workspace}: could not generate the app's workspace`);
+  if (packageGpu.length) inCapture('scripts/app-shells.mjs', `settlePackageGpu(${JSON.stringify(dir)}, ${JSON.stringify(app.name)})`, `${dir}: could not generate the app's package GPU workspaces`);
+  // The closure check passes over a directory with no manifest, so a package workspace the capture did not write is refused.
+  for (const made of packageGpu) if (!existsSync(resolve(made, 'Cargo.toml'))) refuse(`${made}: the captured source generated no package GPU workspace there`);
+  // At a stable path, a file written with the live workspace's bytes keeps its time, as a captured file does.
+  if (capture.stable) for (const made of workspaces) keepLiveMtimes(resolve(capture.appDir, relative(dir, made)), made, true);
+  // A game's workspace is one too, written after the install because its graph can name a module package's crate.
+  // Preparing it leaves the lock the bake reads: the game's captured lock, or its subset of the captured SDK lock.
+  if (manifest.game) inCapture('game/app/shells.mjs', `prepareGame(${JSON.stringify(dir)}, ${JSON.stringify(manifest.game)})`, `${dir}: could not prepare the game's workspace`);
+  assertMaterializedCargoClosure([workspace, ...workspaces, exactRoot], sourceRoot, target, {workspace, manifest});
   // Every Contract file the bake will read is in the captured tree: an
   // installed library that still leads outside it is live bytes (LLP 1091 D10).
   assertCapturedContractSources(contractSources(dir, exactRoot, sealedSourceEnv(sourceRoot, { CARGO_TARGET_DIR: capture.compilerTarget }), capture.compiler), sourceRoot);
   return {
     exactRoot, sourceRoot,
+    // What the captured checkout wrote into the capture, which is no more source there than in the live tree.
+    generated: [...workspaces, ...(app.generated ? generatedBesideApp(dir) : [])],
     // Identity and policy are deliberately not copied from the launcher's
     // already-loaded module graph. The captured deploy process resolves them.
     app: { name: app.name, dir, workspace, target,
@@ -596,13 +736,6 @@ export function disposeSnapshot(snapshot) {
   snapshotCaptures.delete(snapshot);
 }
 
-/** A human correlation id with millisecond UTC time, snapshot prefix, and a
- * random run nonce. Two publishers of the same commit in one clock tick do
- * not share the receipt namespace. */
-export function defaultRelease(commit, now = new Date(), nonce = randomBytes(8).toString('hex')) {
-  return `r-${now.toISOString().replace(/[-:]/g, '')}-${commit.slice(0, 7)}-${nonce}`;
-}
-
 /** A private bake directory independent of the correlation id. Explicitly
  * reusing `--release` can never make one process remove another's stage. */
 export function deployRun(target, release) {
@@ -613,13 +746,48 @@ export function deployRun(target, release) {
 
 // ------------------------------------------------------------------ the bake
 
+// The output path is watched by the bake. Keep it with the owning Cargo cache;
+// only completed, validated receipts enter a publication's private directory.
+function deployBakeEnv(app, sourceRoot) {
+  return sealedSourceEnv(sourceRoot, { CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'production',
+    EXACT_BAKE_OUTPUT: bakeOutput(app, { EXACT_UPDATE_TRUST: 'production' }) });
+}
+
+export function copyBake(app, run, build, directory) {
+  cohortReceipt(build);
+  const { platform } = build.compat.inputs, target = build.compat.target;
+  const stem = `${platform}-${target}`, receipt = readBake(app, platform, target, directory);
+  if (build.trust !== 'production' || canonicalJson(receipt) !== canonicalJson(build.compat)) refuse('the completed deploy bake does not match its production receipt');
+  const plan = readFileSync(resolve(directory, `${stem}.plan`));
+  const graph = readFileSync(resolve(directory, `${stem}.artifacts.json`));
+  if (sha256(plan) !== receipt.embedded.plan.sha256 || plan.length !== receipt.embedded.plan.bytes
+    || canonicalJson(JSON.parse(graph)) !== canonicalJson(build.graph)) refuse('the completed deploy bake does not match its plan or graph');
+  for (const product of build.products) {
+    const bytes = readFileSync(product.path);
+    if (bytes.length !== product.bytes || sha256(bytes) !== product.sha256) refuse(`${product.path}: the completed deploy product changed; build again`);
+  }
+  const entries = bakedEntryAssets(directory, build, name => /^(plans|typescript|activities)\//.test(name));
+  const destination = resolve(run, 'bake');
+  mkdirSync(destination, { recursive: true });
+  for (const [suffix, bytes] of [['.json', JSON.stringify(receipt)], ['.plan', plan], ['.artifacts.json', graph]]) writeFileSync(resolve(destination, stem + suffix), bytes);
+  const entryRoot = resolve(destination, `${stem}.entries`);
+  rmSync(entryRoot, { recursive: true, force: true });
+  for (const { name, bytes } of entries) {
+    const path = resolve(entryRoot, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, bytes);
+  }
+  writeFileSync(resolve(destination, `${stem}.build.json`), JSON.stringify(build) + '\n');
+}
+
 /** The web root on the JS target (LLP 1071 §7): the wasm bake's plan compiled into `<run>/web-js` (`host/web-js/build.mjs
  * --production`) with the bake's origin files, so the root and every stream share one plan; with no bake (`web` null,
  * LLP 1153 D3.6), the app's own Contract, with no envelope. The directory; a JS build that fails refuses the deploy. */
 function bakeJs(app, run, web, exactRoot, sourceRoot) {
   const out = resolve(run, 'web-js');
   const env = sealedSourceEnv(sourceRoot, { CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'production', EXACT_APP_DIR: app.dir });
-  const r = spawnSync(process.execPath, [resolve(exactRoot, 'host/web-js/build.mjs'), app.name, ...(web ? ['--plan', resolve(web, 'app.plan')] : []), '--out', out, '--production'], {
+  const r = spawnSync(process.execPath, [resolve(exactRoot, 'host/web-js/build.mjs'), app.name, ...(web ? ['--plan', resolve(web, 'app.plan')] : []),
+    '--out', out, '--production', '--resolved-app-id', app.id], {
     cwd: exactRoot, env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
   });
   if (r.status === 0) { process.stderr.write(`web root: the JS target (${out})\n`); return out; }
@@ -631,7 +799,7 @@ function bakeJs(app, run, web, exactRoot, sourceRoot) {
 export function bake(app, run, exactRoot, sourceRoot) {
   mkdirSync(run, { recursive: true });
   const web = resolve(run, 'web');
-  const env = sealedSourceEnv(sourceRoot, { EXACT_WEB_DIST: web, CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'production', EXACT_BAKE_OUTPUT:resolve(run,'bake') });
+  const env = { ...deployBakeEnv(app, sourceRoot), EXACT_WEB_DIST: web };
   if (app.workspace === exactRoot) delete env.EXACT_APP_DIR;
   else env.EXACT_APP_DIR = app.dir;
   // An app's bake needs no wasm (`--bake`: the build script's outputs and the
@@ -643,10 +811,15 @@ export function bake(app, run, exactRoot, sourceRoot) {
   if (r.stdout) process.stderr.write(r.stdout);
   if (r.status !== 0) refuse(`the bake failed: host/web/build.mjs ${app.crate('web')} exited ${r.status ?? r.signal}`);
   if (!existsSync(resolve(web, 'exact.json'))) refuse(`the bake wrote no exact.json under ${web}`);
+  const receipt = resolve(env.EXACT_BAKE_OUTPUT, 'web-wasm32-unknown-unknown.build.json');
+  if (!existsSync(receipt)) refuse('the web build emitted no completed graph receipt');
+  const build = JSON.parse(readFileSync(receipt, 'utf8'));
+  if (build?.compat?.inputs?.platform !== 'web' || build.compat.target !== 'wasm32-unknown-unknown') refuse('the completed web receipt names another platform or target');
+  copyBake(app, run, build, env.EXACT_BAKE_OUTPUT);
   return web;
 }
 
-/** The bundle the bake produced (LLP 1023 D2's cards with their bytes): the plan and every asset `exact.json` lists — the same bytes for every platform in v1. */
+/** The bundle the bake produced (LLP 1023 D2's cards with their bytes): the plan and every asset its asset index lists — the same bytes for every platform in v1. */
 function readBundle(web, app) {
   const envelope = JSON.parse(readFileSync(resolve(web, 'exact.json'), 'utf8'));
   if (envelope.app?.id !== app.id || envelope.app?.name !== app.displayName) {
@@ -654,7 +827,8 @@ function readBundle(web, app) {
   }
   const plan = readFileSync(resolve(web, 'app.plan'));
   if (sha256(plan) !== envelope.plan.sha256) refuse(`${web}/app.plan is not the plan exact.json names`);
-  const assets = (envelope.assets ?? []).map((card) => {
+  const listed = envelope.assets ? readAssetIndex(envelope.assets, readFileSync(resolve(web, 'assets.json'))) : [];
+  const assets = listed.map((card) => {
     const bytes = readFileSync(resolve(web, card.name));
     if (sha256(bytes) !== card.sha256) refuse(`${web}/${card.name} is not the asset exact.json names`);
     return { name: card.name, sha256: card.sha256, bytes };
@@ -662,12 +836,29 @@ function readBundle(web, app) {
   return { envelope, plan: { sha256: envelope.plan.sha256, bytes: plan, formatVersion: envelope.plan.formatVersion, kernelSchema: envelope.plan.kernelSchema }, assets };
 }
 
+/** Hold each platform's bake graph to the bundle its stream publishes. A TypeScript app's widget and activity
+ * generation lists its module pair (`typescript/`, bake/src/widgets.rs), which the web bundle carries as its own
+ * module instead: that platform's bundle (`bundle.platforms`) adds the pair its bake made, and leaves out the
+ * texture families its devices do not read (scripts/texture-families.mjs). Any other difference refuses. */
+export function holdBundles(bundle, builds, directory) {
+  const cards = (b) => canonicalJson([{ name: 'app.plan', sha256: b.plan.sha256, bytes: b.plan.bytes.length },
+    ...b.assets.map((a) => ({ name: a.name, sha256: a.sha256, bytes: a.bytes.length }))].sort((a, c) => a.name.localeCompare(c.name)));
+  const { platforms, ...base } = bundle;
+  for (const [platform, build] of Object.entries(builds)) {
+    const pair = bakedEntryAssets(directory, build, (name) => name.startsWith('typescript/'));
+    const unbundled = unbundledTextures(base.assets.map((a) => a.name), build.compat.inputs?.textureFamily);
+    if (pair.length || unbundled.size) bundle.platforms = { ...bundle.platforms, [platform]: { ...base, assets: [...base.assets.filter((a) => !unbundled.has(a.name)), ...pair], thinned: base.assets.filter((a) => unbundled.has(a.name)) } };
+    const graph = build.graph.artifacts.map(({ name, sha256, bytes }) => ({ name, sha256, bytes })).sort((a, c) => a.name.localeCompare(c.name));
+    if (canonicalJson(graph) !== cards(bundle.platforms?.[platform] ?? base)) refuse(`${platform} bake graph differs from the packaged bundle`);
+  }
+}
+
 /** Compile the actual target/grants producer. Analysis artifacts have no
  * launchable production sequence; publication returns the receipt for a
  * subsequent strict release bake. */
-function buildFor(app, platform, sourceRoot, run) {
+export function buildFor(app, platform, sourceRoot, run) {
   const target = bakeTarget(platform);
-  const env = sealedSourceEnv(sourceRoot, { CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'production', EXACT_BAKE_OUTPUT:resolve(run,'bake') });
+  const env = deployBakeEnv(app, sourceRoot);
   // By target, not platform: on a Mac the Linux host builds for this Mac's
   // own triple, and with another deployment target it and the macOS bake
   // rebuilt each other's crates (objc2 records MACOSX_DEPLOYMENT_TARGET).
@@ -675,280 +866,34 @@ function buildFor(app, platform, sourceRoot, run) {
   if (apple) {
     const sdk = spawnSync('xcrun', ['--sdk', apple === 'ios' ? 'iphoneos' : 'macosx', '--show-sdk-path'], {encoding:'utf8'});
     if (sdk.status !== 0) refuse(`the ${apple} SDK is unavailable: ${sdk.stderr}`);
-    env.SDKROOT = sdk.stdout.trim();
     env[apple === 'ios' ? 'IPHONEOS_DEPLOYMENT_TARGET' : 'MACOSX_DEPLOYMENT_TARGET'] = apple === 'ios' ? '17.0' : '14.0';
     env.EXACT_APPLE_LINK = 'plan'; // a compatibility input: link as the production archive does (host/apple/link.mjs)
-    if (apple === 'ios') env.HOST_CXXFLAGS = `${process.env.HOST_CXXFLAGS ?? ''} -isysroot ${spawnSync('xcrun', ['--sdk', 'macosx', '--show-sdk-path'], {encoding:'utf8'}).stdout.trim()}`; // the build scripts' Objective-C++ for the Mac takes the Mac SDK, not SDKROOT's (cc-rs inherits it), as host/apple/build.mjs gives it
   }
-  return buildBake(app, platform, target, {env, analysis:true});
+  const profile = ['ios', 'macos'].includes(platform) ? appleProduction(app, platform).profile : platform === 'android' ? androidProduction(app).profile : 'release';
+  const build = buildBake(app, platform, target, {env, analysis:true, profile});
+  copyBake(app, run, build, env.EXACT_BAKE_OUTPUT);
+  return build;
 }
 
-export { classifyArtifacts, cohortReceipt } from './app.mjs';
+export { classifyArtifacts } from './app.mjs';
 
 // --------------------------------------------------------------- classifying
 
-/** The channel the manifest bakes in: `deploy.channel`, else the only key of `deploy.channels`, else `prod` — the same rule as `bake/src/compat.rs`. */
-function channelOf(manifest) {
-  const deploy = manifest.deploy ?? {};
-  if (deploy.channel) return deploy.channel;
-  const names = Object.keys(deploy.channels ?? {});
-  return names.length === 1 ? names[0] : 'prod';
-}
-
-/** Native deployment targets, including binary-only L=0: what `deploy.store` and `deploy.binaries` name, else what `host` names (LLP 1153 D1.1). Classification decides the carrier before touching a stream. */
-export function nativePlatforms(manifest) {
+/** Native deployment targets, including binary-only L=0: what `deploy.store` and `deploy.binaries` name, else what `host` names (LLP 1153 D1.1). An explicit selection omits unselected targets before validation. */
+export function nativePlatforms(manifest, selection = []) {
   const deploy = manifest.deploy ?? {};
   const named = [...new Set([...Object.keys(deploy.store ?? {}), ...Object.keys(deploy.binaries ?? {})])].filter((p) => p !== 'web');
-  const unknown = named.filter((p) => !PLATFORMS.includes(p));
+  const candidates = named.length ? named : Object.keys(manifest.host ?? {});
+  const selected = candidates.filter((p) => !selection.length || selection.includes(p));
+  const unknown = named.filter((p) => selected.includes(p) && !PLATFORMS.includes(p));
   if (unknown.length) refuse(`app.json names the platform${unknown.length > 1 ? 's' : ''} ${unknown.join(', ')} under deploy; this repo builds ${PLATFORMS.join(', ')}`);
-  return PLATFORMS.filter((p) => p !== 'web' && (named.length ? named : Object.keys(manifest.host ?? {})).includes(p));
+  return PLATFORMS.filter((p) => p !== 'web' && selected.includes(p));
 }
 /** Whether the manifest names a native platform, under `host` or `deploy`; one that names none ships the web root alone, with no stream and no envelope, and its deploy bakes nothing (LLP 1153 D1.5, D3.6). */
 export const namesNative = (manifest) => [manifest.host, manifest.deploy?.store, manifest.deploy?.binaries].some((table) => Object.keys(table ?? {}).some((p) => p !== 'web'));
 
-function sunsetFor(app, stream) {
-  const cards = app.manifest.deploy?.sunset;
-  const key = `${stream.channel}/${stream.compatibilityId}`;
-  return cards && Object.hasOwn(cards, key) ? cards[key] : cards?.[stream.compatibilityId] ?? null;
-}
-
-/** Plan and asset changes by digest, plus the stream's advisory card. */
-function changesAgainst(bundle, head, sunset = null) {
-  const changes = [];
-  const card = (value) => value ? [value.message, value.store || null] : null;
-  if (JSON.stringify(card(sunset)) !== JSON.stringify(card(head?.sunset))) changes.push({ name: 'sunset', change: !sunset ? 'removed' : !head?.sunset ? 'new' : 'changed' });
-  if (!head) {
-    changes.push({ name: 'app.plan', change: 'new' });
-    for (const a of bundle.assets) changes.push({ name: a.name, change: 'new' });
-    return changes;
-  }
-  const plan = head.plan;
-  if (plan?.sha256 !== bundle.plan.sha256 || plan?.bytes !== bundle.plan.bytes.length
-    || plan?.url !== `../../blobs/${bundle.plan.sha256}` || plan?.formatVersion !== bundle.plan.formatVersion
-    || plan?.kernelSchema !== bundle.plan.kernelSchema) changes.push({ name: 'app.plan', change: 'changed' });
-  const before = new Map((head.assets ?? []).map((a) => [a.name, a]));
-  for (const a of bundle.assets) {
-    const had = before.get(a.name);
-    if (had === undefined) changes.push({ name: a.name, change: 'new' });
-    else if (had.sha256 !== a.sha256 || had.bytes !== a.bytes.length || had.url !== `../../blobs/${a.sha256}`) {
-      changes.push({ name: a.name, change: 'changed', note: a.name.endsWith('.wgsl') ? 'interface unchanged: asset' : undefined });
-    }
-    before.delete(a.name);
-  }
-  for (const name of before.keys()) changes.push({ name, change: 'removed' });
-  return changes;
-}
-
-/** The unsigned stream head. One producer keeps its identity/name and blob
- * pointers identical across classification fixtures and publication. */
-export function streamHead({ app, bundle, stream, seq, release, sunset = null }) {
-  portableAssetNames(bundle.assets.map((asset) => asset.name));
-  const head = {
-    exact: 1,
-    app: { id: app.id, name: app.displayName },
-    plan: { url: `../../blobs/${bundle.plan.sha256}`, sha256: bundle.plan.sha256, bytes: bundle.plan.bytes.length,
-      formatVersion: bundle.plan.formatVersion, kernelSchema: bundle.plan.kernelSchema },
-    assets: bundle.assets.map((asset) => ({ name: asset.name, url: `../../blobs/${asset.sha256}`,
-      sha256: asset.sha256, bytes: asset.bytes.length })),
-    stream: { app: app.id, channel: stream.channel, compatibilityId: stream.compatibilityId, seq },
-    release,
-  };
-  Object.assign(head, entryPlans(head.assets));
-  if (sunset) head.sunset = sunset.store ? { message: sunset.message, store: sunset.store } : { message: sunset.message };
-  return head;
-}
-
-function strictBase64(text, length, label) {
-  if (typeof text !== 'string') throw new Error(`${label} is not base64 text`);
-  const decoded = Buffer.from(text, 'base64');
-  if (decoded.length !== length || decoded.toString('base64') !== text) throw new Error(`${label} is not canonical base64 of ${length} bytes`);
-  return decoded;
-}
-
-function fileCard(object, name) {
-  if (!object || typeof object !== 'object' || Array.isArray(object)) throw new Error(`the envelope names no ${name}`);
-  if (typeof object.url !== 'string') throw new Error(`${name} has no url`);
-  if (typeof object.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(object.sha256)) throw new Error(`${name}'s sha256 is not 64 lowercase hex digits`);
-  if (!Number.isSafeInteger(object.bytes) || object.bytes < 0) throw new Error(`${name} has no exact nonnegative byte count`);
-}
-
-/** exact-update's `safe_name`: a relative path whose segments use only the
- * POSIX portable filename characters and `@` (`photo@2x.png`), so no
- * filesystem can fold or normalize two names into one file. */
-function safeAssetName(name) {
-  if (typeof name !== 'string' || !name) throw new Error('an asset has no nonempty name');
-  for (const part of name.split('/')) {
-    if (!part || part === '.' || part === '..') throw new Error(`the asset name ${name} is not a relative path`);
-    if (!/^[A-Za-z0-9._@-]+$/.test(part)) throw new Error(`the asset name ${name} is not portable: segments use A-Z, a-z, 0-9, '.', '_', '-' and '@'`);
-  }
-}
-
-/** exact-update's `check_asset_names`: a roster stages as distinct files on a
- * case-insensitive filesystem (APFS's default), so no two names differ only
- * by case and none is a file where another needs a directory. The bake and
- * every client refuse the same rosters, and name every refused name at once. */
-export function portableAssetNames(names) {
-  const files = new Map(), directories = new Map(), problems = [];
-  for (const name of names) {
-    try { safeAssetName(name); } catch (error) { problems.push(error.message); continue; }
-    const folded = name.toLowerCase(), other = files.get(folded); // ASCII after safeAssetName
-    if (other !== undefined) { problems.push(other === name ? `the envelope names the asset ${name} twice` : `the assets ${other} and ${name} differ only by case, one file on a case-insensitive filesystem`); continue; }
-    if (directories.has(folded)) { problems.push(`the asset ${name} is a file where ${directories.get(folded)} needs a directory`); continue; }
-    for (let end = folded.indexOf('/'); end !== -1; end = folded.indexOf('/', end + 1)) {
-      const directory = folded.slice(0, end);
-      if (files.has(directory)) problems.push(`the asset ${files.get(directory)} is a file where ${name} needs a directory`);
-      if (!directories.has(directory)) directories.set(directory, name);
-    }
-    files.set(folded, name);
-  }
-  if (problems.length) throw new Error(problems.join('\n'));
-}
-
-/** Parse and authenticate one origin head by the same pre-download rules as
- * exact-update. An unusable head contributes no sequence: even a syntactically
- * valid number is attacker-controlled until its signature has verified. */
-/** The signed native Rust module of the stream's last published release: its
- * head authenticated, its blob the one the head names. Else null. */
-async function publishedModule(origin, app, stream) {
-  try {
-    const admission = inspectHead(await origin.head(stream), app, stream);
-    const card = admission.usable && admission.authenticated ? admission.head.assets?.find((a) => /^rust\/app\.module\.(dylib|bin)$/.test(a.name)) : null;
-    const bytes = card ? await origin.get(blobPath(card.sha256)) : null;
-    if (!bytes || sha256(bytes) !== card.sha256) return null;
-    return card.name.endsWith('.bin') ? tieredNative(bytes) : bytes;
-  } catch { return null; }
-}
-
-export function inspectHead(found, app, stream) {
-  try {
-    if (!Buffer.isBuffer(found?.bytes)) throw new Error('the origin returned no head bytes');
-    if (found.bytes.length > 64 * 1024) throw new Error(`the envelope is ${found.bytes.length} bytes; the most is ${64 * 1024}`);
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(found.bytes);
-    validateRawIntegers(text);
-    const head = JSON.parse(text);
-    if (!head || typeof head !== 'object' || Array.isArray(head)) throw new Error('the envelope is not a JSON object');
-    canonicalBytes(head); // recursively rejects every inexact JSON number
-    if (head.exact !== 1) throw new Error(`the envelope is exact ${head.exact ?? '(missing)'}; this binary reads exact 1`);
-    if (!head.app || typeof head.app !== 'object' || Array.isArray(head.app)) throw new Error('the envelope names no app');
-    if (typeof head.app.id !== 'string' || !head.app.id) throw new Error('the envelope names no nonempty app id');
-    fileCard(head.plan, 'app.plan');
-    if (!head.stream || typeof head.stream !== 'object' || Array.isArray(head.stream)) throw new Error('the envelope names no stream');
-    if (typeof head.stream.channel !== 'string') throw new Error('the stream names no channel');
-    if (typeof head.stream.compatibilityId !== 'string') throw new Error('the stream names no compatibility id');
-    if (!Number.isSafeInteger(head.stream.seq) || head.stream.seq < 0) throw new Error('the stream names no exact nonnegative seq');
-    if (head.assets !== undefined && !Array.isArray(head.assets)) throw new Error("the envelope's assets are not a list");
-    for (const asset of head.assets ?? []) {
-      if (!asset || typeof asset !== 'object' || Array.isArray(asset)) throw new Error('an asset is not an object');
-      if (typeof asset.name !== 'string' || !asset.name) throw new Error('an asset has no nonempty name');
-      fileCard(asset, asset.name);
-    }
-    portableAssetNames((head.assets ?? []).map((asset) => asset.name));
-    if (head.plans !== undefined && canonicalJson(head.plans) !== canonicalJson(entryPlans(head.assets ?? []).plans ?? {})) throw new Error("the envelope's plans must index its authenticated plan assets");
-    if (head.sunset !== undefined) {
-      if (!head.sunset || typeof head.sunset !== 'object' || Array.isArray(head.sunset)) throw new Error('the sunset card is not an object');
-      if (typeof head.sunset.message !== 'string') throw new Error('the sunset card has no message');
-    }
-    let signature = null;
-    if (head.signature !== undefined) {
-      if (!head.signature || typeof head.signature !== 'object' || Array.isArray(head.signature)) throw new Error('the signature is not an object');
-      if (typeof head.signature.keyId !== 'string') throw new Error('the signature names no key id');
-      signature = strictBase64(head.signature.ed25519, 64, 'the signature');
-    }
-    if (head.app.id !== app.id) throw new Error(`the head is for ${head.app.id}; this binary is ${app.id}`);
-    if (head.app.name !== app.displayName) throw new Error(`the head calls ${app.id} ${JSON.stringify(head.app.name)}, not ${JSON.stringify(app.displayName)}`);
-    if (typeof head.stream.app === 'string' && head.stream.app !== app.id) throw new Error(`the head's stream is for ${head.stream.app}; this binary is ${app.id}`);
-    if (head.stream.channel !== stream.channel) throw new Error(`the head is for channel ${head.stream.channel}; this binary is ${stream.channel}`);
-    if (head.stream.compatibilityId !== stream.compatibilityId) throw new Error(`the head is for cohort ${head.stream.compatibilityId}; this binary is ${stream.compatibilityId}`);
-    const keys = app.manifest.deploy?.signing?.keys ?? {};
-    let authenticated = false;
-    if (Object.keys(keys).length) {
-      if (!signature) throw new Error('the head is unsigned and this binary carries keys');
-      if (!Object.hasOwn(keys, head.signature.keyId)) throw new Error(`the head is signed by ${head.signature.keyId}, which this binary does not carry`);
-      const key = strictBase64(keys[head.signature.keyId], 32, `the embedded key ${head.signature.keyId}`);
-      if (!verify(null, canonicalBytes(head), publicKeyFromRaw(key), signature)) throw new Error(`the head's signature by ${head.signature.keyId} does not verify`);
-      authenticated = true;
-    }
-    return { usable: true, authenticated, head, seq: head.stream.seq, problem: null };
-  } catch (error) {
-    return { usable: false, authenticated: false, head: found?.json ?? null, seq: null, problem: error.message || String(error) };
-  }
-}
-
-/** The largest sequence authenticated inside an immutable release record.
- * The record wrapper is audit metadata; only its embedded signed envelope is
- * authority for a client's rollback floor. Malformed, foreign, and unsigned
- * records do not contribute a number. */
-async function authenticatedReleaseFloor(origin, app, stream) {
-  // Hidden names were accepted by older publishers. Include them while
-  // recovering the rollback floor even though new release ids cannot begin
-  // with a dot.
-  const names = await origin.list(`${streamPath(stream)}/releases`, { includeHidden: true });
-  // A missing directory on the writable filesystem origin is authoritative
-  // emptiness. Other adapters use null when they cannot enumerate history;
-  // that is not evidence that no client has observed a higher sequence.
-  if (names === null && origin.kind !== 'directory') return { known: false, empty: false, floor: null };
-  if (names === null || names.length === 0) return { known: true, empty: true, floor: null };
-  let floor = null;
-  for (const name of names.filter((entry) => entry.endsWith('.json'))) {
-    const bytes = await origin.get(`${streamPath(stream)}/releases/${name}`);
-    if (!bytes) throw new OriginUnavailable(`the listed release record ${origin.describe()}/${streamPath(stream)}/releases/${name} disappeared while establishing the authenticated sequence floor`);
-    try {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      const record = JSON.parse(text);
-      if (!record.envelope || typeof record.envelope !== 'object' || Array.isArray(record.envelope)) continue;
-      const recordApp = { ...app, displayName: record.envelope.app?.name };
-      const envelopeBytes = Buffer.from(JSON.stringify(record.envelope), 'utf8');
-      const admission = inspectHead({ bytes: envelopeBytes, json: record.envelope, sha256: sha256(envelopeBytes) }, recordApp, stream);
-      if (admission.usable && admission.authenticated) floor = Math.max(floor ?? 0, admission.seq);
-    } catch { /* an unauthenticated audit record has no say in the floor */ }
-  }
-  return { known: true, empty: false, floor };
-}
-
-/** Allocate above everything the stream has authenticated: an admitted head
- * and the maximum signed immutable history. A head rolled back on the origin
- * (a restored backup, a stale replica) would otherwise hand out a seq that
- * clients already hold for another bundle. Repairing an unusable head uses
- * the history alone; if none exists, overwriting would guess at the clients'
- * rollback floor and is refused. */
-async function nextSeq(origin, app, stream, admission, at, above = 0) {
-  return Math.max(above + 1, await nextOriginSeq(origin, app, stream, admission, at));
-}
-
-async function nextOriginSeq(origin, app, stream, admission, at) {
-  const history = await authenticatedReleaseFloor(origin, app, stream);
-  let floor;
-  if (admission?.usable) floor = Math.max(admission.seq, history.floor ?? 0);
-  else {
-    if (!history.known) throw new OriginUnavailable(`${at} ${admission ? `is unusable (${admission.problem})` : 'is missing'}, but ${origin.describe()} cannot enumerate its authenticated release history; a rollback-safe sequence cannot be allocated`);
-    floor = history.floor;
-    if (floor === null && !admission && history.empty) return 1;
-    if (floor === null) refuse(`${at} ${admission ? `is unusable (${admission.problem}) and its` : 'is missing, and its nonempty'} release history has no authenticated sequence floor; restore a signed release record before repairing it`);
-  }
-  if (floor === Number.MAX_SAFE_INTEGER) refuse(`${at} is at the largest exact JavaScript seq; a higher repair seq cannot be allocated safely`);
-  return floor + 1;
-}
-
-/** The latest release record under a stream, when the origin has any: it names the platform and carries the cohort's inputs, so two ids that differ are explained field by field. */
-async function latestRecord(origin, app, stream) {
-  const names = await origin.list(`${streamPath(stream)}/releases`, { includeHidden: true });
-  if (!names?.length) return null;
-  const records = [];
-  for (const name of names.filter((n) => n.endsWith('.json'))) {
-    const bytes = await origin.get(`${streamPath(stream)}/releases/${name}`);
-    try {
-      const record = JSON.parse(bytes.toString('utf8'));
-      const recordApp = {...app, displayName:record.envelope?.app?.name};
-      const admission = inspectHead({bytes:Buffer.from(JSON.stringify(record.envelope))}, recordApp, stream);
-      if(admission.usable && admission.authenticated) records.push(record);
-    } catch { /* unauthenticated audit metadata has no capability authority */ }
-  }
-  records.sort((a,b)=>a.envelope.stream.seq-b.envelope.stream.seq);
-  return records.at(-1) ?? null;
-}
-
 /** The table (LLP 1030 D3; 1030.000 D3 item 3): the origin row, a row per stream, a binary row per stream whose cohort this snapshot is not. Nothing is written. */
-export async function classify({ app, opts, origin, channel, snapshot, release, web, bundle, compat, builds, platforms, wantOrigin }) {
+export async function classify({ app, opts, origin, channel, snapshot, release, web, bundle, compat, builds, platforms, wantOrigin, candidates = new Map(), knownStreams = [], anchors = new Map() }) {
   const notes = [];
   if (snapshot.dirty) {
     const shown = snapshot.changes.slice(0, 20);
@@ -985,10 +930,12 @@ export async function classify({ app, opts, origin, channel, snapshot, release, 
       ...(unavailable ? { reason: unavailable } : {}) });
   }
 
-  const own = platforms.map(platform=>({platform,compatibilityId:compat[platform].id}));
+  // This snapshot's own cohorts, and a stream a production receipt starts (an Android APK's, LLP 1030.007 D4).
+  const own = [...platforms.filter(platform => compat[platform]).map(platform=>({platform,compatibilityId:compat[platform].id})),
+    ...knownStreams.filter(s=>s.build&&!s.head&&!compat[s.platform]).map(s=>({platform:s.platform,compatibilityId:s.stream.compatibilityId}))];
   const declared = app.manifest.deploy?.streams?.filter(s=>s.channel===channel) ?? null;
   let others=[];
-  if(platforms.some(p=>compat[p].inputs?.store?.L!=='0')) {
+  if(platforms.some(p=>compat[p]?.inputs?.store?.L!=='0')) {
     try {
       const listed=declared?.map(s=>s.compatibilityId) ?? await origin.list(`.exact/${channel}`);
       if(listed===null && origin.kind==='https') notes.push('stream discovery is unavailable; name deploy.streams to classify older cohorts');
@@ -1001,37 +948,77 @@ export async function classify({ app, opts, origin, channel, snapshot, release, 
   for(const item of [...own,...others.map(compatibilityId=>({platform:null,compatibilityId}))]) {
     let {platform,compatibilityId}=item;
     const stream={channel,compatibilityId};
-    if(platform && compat[platform].inputs?.store?.L==='0') {binary.set(platform,'store.L=0: links no update store; deliver changes in the platform binary');continue;}
-    let head,record;
-    try { head=await origin.head(stream); record=await latestRecord(origin,app,stream); }
+    if(platform && compat[platform]?.inputs?.store?.L==='0') {binary.set(platform,{compatibilityId,reason:'store.L=0: links no update store; deliver changes in the platform binary'});continue;}
+    const known = knownStreams.find(s => s.stream.compatibilityId === compatibilityId);
+    let head,record,admission;
+    try {
+      head=await origin.head(stream);
+      admission=head?await admitHead(origin,head,app,stream):null;
+      if (!(admission?.usable && admission.authenticated && admission.cohort)) {
+        record = await recoverCohort(origin, app, stream, admission, known?.build ?? builds?.[platform]);
+      }
+    }
     catch(error) {
       if(!(error instanceof OriginUnavailable))throw error;
       rows.push({kind:'stream',platform,channel,compatibilityId,cohort:null,head:null,action:'unavailable',changes:[],reason:error.message});continue;
     }
     if(!head&&!record&&!platform&&!declared)continue;
-    const admission=head?inspectHead(head,app,stream):null;
-    const signed=admission?.usable&&admission.authenticated?admission.head:record?.envelope;
-    const frozen=signed?.cohort?.version===1 && signed.cohort.compat?.id===compatibilityId ? signed.cohort : null;
-    platform ??= frozen?.compat?.inputs?.platform ?? record?.platform ?? null;
+    const frozen=(admission?.authenticated ? admission.cohort : null) ?? record?.cohort;
+    platform ??= frozen?.compat?.inputs?.platform ?? record?.platform ?? known?.platform ?? null;
     if(opts.platform?.length&&platform&&!opts.platform.includes(platform))continue;
     if(platform&&compat[platform]?.inputs?.store?.L==='0')continue;
-    const candidate=builds?.[platform];
+    const update = candidates.get(compatibilityId);
+    if (update?.note) notes.push(update.note);
+    const candidate=update?.build ?? builds?.[platform];
     // No stream yet: the build that will embed the initial publication owns
     // the capabilities. Existing streams require their signed frozen receipt.
-    const installed=frozen ?? (!head&&!record&&candidate?cohortReceipt(candidate):null);
-    const check=classifyArtifacts(candidate,installed,signingKey);
+    // A stream a production receipt starts is that binary's cohort.
+    const started=!head&&!record&&known?.build?known:null;
+    const installed=frozen ?? started?.cohort ?? (!head&&!record&&candidate?cohortReceipt(candidate):null);
+    if(started) notes.push(`${platform} stream ${compatibilityId.slice(0,8)} starts from the production build receipt ${anchors.get(compatibilityId) ?? '(its path not given)'}: binary ${started.cohort.binary.slice(0,12)}`);
     const inputs=installed?.compat.inputs ?? compat[platform]?.inputs;
-    const selectedBundle=bundle.platforms?.[platform] ?? bundle;
-    const changes=admission?.usable?changesAgainst(selectedBundle,admission.head,sunsetFor(app,stream)):head?[{name:'exact.json',change:'repair',note:admission.problem}]:changesAgainst(selectedBundle,null,sunsetFor(app,stream));
+    const selectedBundle=update?.bundle ?? streamBundle(bundle,platform,inputs);
+    const check=classifyArtifacts(candidate,installed,signingKey,selectedBundle.assets);
+    if (update?.reason) { check.bundle = false; check.missing = [update.reason]; }
+    if (!update && check.bundle && installed.binaryInputs && (head || record)) {
+      try { await readBinaryInputFile(origin, installed, known?.build ?? builds?.[platform]); }
+      catch (error) {
+        if (!(error instanceof Refusal)) throw error;
+        check.bundle = false;
+        check.missing = [error.message];
+      }
+    }
+    // A plan whose first frame the binary's own data crate baked is for the binary built from that crate (LLP 1030.007
+    // D5): an older binary keeps its bundle, and only a new binary carries the change.
+    if (update?.nativeData?.length) { check.bundle = false; check.warnings = []; check.missing = [`its binary predates these native sources: ${update.nativeData.join(', ')}`]; }
+    const changes = headChanges(admission, selectedBundle, sunsetFor(app, stream), {
+      hasHead: Boolean(head),
+      requireCohort: Boolean(installed),
+    });
+    const mark = check.bundle ? readMark(resolveKeysDir(opts?.keys), app, stream) : null;
+    const above = opts?.seqAbove ?? 0;
+    if (check.bundle && admission?.usable && !changes.length && ((mark !== null && admission.seq < mark) || (above > 0 && admission.seq <= above))) {
+      const note = mark !== null && admission.seq < mark ? `origin seq ${admission.seq} is below local mark ${mark}` : `origin seq ${admission.seq} is at or below --seq-above ${above}`;
+      changes.push({ name: 'exact.json', change: 'advance', note });
+    }
     let seq=admission?.seq;
     if(changes.length && (check.bundle || item.platform)) {
-      try {seq=await nextSeq(origin,app,stream,admission,`the head at ${origin.describe()}/${streamPath(stream)}/exact.json`);}
+      const at = `the head at ${origin.describe()}/${streamPath(stream)}/exact.json`;
+      try {
+        const originSeq = await originFloor(origin, app, stream, admission, at);
+        if (check.bundle) {
+          seq = allocateSeq(originSeq, above, mark, at);
+          if (!opts?.yes && mark !== null && originSeq < mark) notes.push(behindMarkNotice(stream, originSeq, mark, seq));
+        } else {
+          seq = originSeq + 1;
+        }
+      }
       catch(error) {
         if(!(error instanceof OriginUnavailable))throw error;
         rows.push({kind:'stream',platform,channel,compatibilityId,cohort:null,head:null,action:'unavailable',changes:[],reason:error.message});continue;
       }
     }
-    if(admission&&!admission.usable)notes.push(`the head of ${streamPath(stream)} is unusable: ${admission.problem}; authenticated history determines repair`);
+    if(admission&&!admission.usable)notes.push(`the head of ${streamPath(stream)} is unusable: ${admission.problem}`);
     notes.push(...check.warnings);
     rows.push({kind:'stream',platform,channel,compatibilityId,
       cohort:inputs?{L:inputs.store?.L??'?',E:inputs.executors??[]}:null,
@@ -1039,15 +1026,27 @@ export async function classify({ app, opts, origin, channel, snapshot, release, 
       action:check.bundle?(changes.length?'bundle':'current'):'binary',seq,changes:check.bundle?changes:[],
       ...(check.bundle?{receipt:installed}:{reason:check.missing.join('; ')}),
     });
-    if(candidate&&(check.binary||!head&&!record)) binary.set(platform,`binary inputs ${installed?.binary===candidate.binary.sha256?'have no previous release':'changed'}; compatibility id ${installed?.compat.id===candidate.compat.id?'unchanged':`moves to ${candidate.compat.id}`}`);
+    const pending=candidate?.pendingInputs ?? [], listed=pending.length>12?`${pending.slice(0,12).join(', ')} and ${pending.length-12} more (all are in --json)`:pending.join(', ');
+    if (pending.length) binary.set(platform, { compatibilityId, pendingInputs: pending, reason: platform==='android'
+      ? `native inputs differ from the APK's: ${listed}; ${binaryCommand(app,'android')}`
+      : `binary inputs changed: ${listed}; a native bake determines the new compatibility id` });
+    else if(candidate&&compat[platform]&&(check.binary||!head&&!record)) binary.set(platform,{compatibilityId:compat[platform].id,reason:`binary inputs ${installed?.binary===candidate.binary.sha256?'have no previous release':'changed'}; compatibility id ${installed?.compat.id===candidate.compat.id?'unchanged':`moves to ${candidate.compat.id}`}`});
   }
-  for(const [platform,reason] of binary) rows.push({kind:'binary',platform,compatibilityId:compat[platform].id,action:'binary',reason});
+  // Android's binary is the APK, which its own verb builds (LLP 1030.006 D6, LLP 1030.007 D5).
+  if(platforms.includes('android')) {
+    const apk=binaryCommand(app,'android');
+    const android=rows.filter(r=>r.kind==='stream'&&r.platform==='android');
+    if(app.manifest.deploy?.store?.android!=='A') binary.set('android',{compatibilityId:null,reason:`deploy.store.android is "0": the APK links no update store; deliver changes in ${apk}`});
+    else if(!android.length) binary.set('android',{compatibilityId:null,reason:`no Android stream on ${channel} and no production APK receipt to start one: ${apk}, with EXACT_UPDATE_GENESIS=1 for a new stream; then deploy or push publishes its first update`});
+    else for(const row of android.filter(r=>r.action==='binary')) row.reason=`${row.reason}; ${apk}`;
+  }
+  for(const [platform,card] of binary) rows.push({kind:'binary',platform,action:'binary',...card});
 
   return { release, snapshot: { id: snapshot.id ?? snapshot.commit, commit: snapshot.commit, dirty: snapshot.dirty, changes: snapshot.changes,
     ...(snapshot.sources ? { sources: snapshot.sources.map(({ roles, commit, workingSha256 }) => ({ roles, commit, workingSha256 })) } : {}) },
   app: { id: app.id, name: app.displayName }, channel, origin: { kind: origin.kind, location: origin.describe() }, dryRun: !opts.yes, notes, rows,
-  // What the app can reach (LLP 1069.008 D7): the bake's rows, the same union on every platform.
-  reach: (compat.web ?? Object.values(compat).find((c) => c?.reach))?.reach?.rows ?? null };
+  // What the app can reach (LLP 1069.008 D7): the bake's rows, the same union on every platform, and the vendor keys.
+  reach: withVendorReach((compat.web ?? Object.values(compat).find((c) => c?.reach))?.reach?.rows ?? null, app.manifest) };
 }
 
 /** The reach table (LLP 1069.008 D7): each grant line, its purpose in the
@@ -1093,83 +1092,15 @@ export function renderTable(table) {
       : row.changes.map((c) => `${c.name} ${c.change}${c.note ? ` (${c.note})` : ''}`).join(', ');
     out.push(line('', detail, `bundle seq ${row.seq}`));
   }
-  const binaries = table.rows.filter((r) => r.action === 'binary');
-  if (binaries.length) out.push(`binary needed: ${binaries.map((r) => `${r.platform ?? '?'} ${r.compatibilityId.slice(0, 8)}`).join(', ')} — a later verb (LLP 1030.000 §6); independently safe bundle rows still publish`);
+  const binaries = table.rows.filter((r) => r.action === 'binary'), names = (rows) => [...new Set(rows.map((r) => [r.platform ?? '?', r.compatibilityId?.slice(0, 8)].filter(Boolean).join(' ')))].join(', ');
+  const apks = binaries.filter((r) => r.platform === 'android'), later = binaries.filter((r) => r.platform !== 'android');
+  if (later.length) out.push(`binary needed: ${names(later)} — a later verb (LLP 1030.000 §6); independently safe bundle rows still publish`);
+  if (apks.length) out.push(`new APK needed: ${names(apks)} — ${APK_COMMAND}; independently safe bundle rows still publish`);
   out.push(...renderReach(table.reach));
   return out.join('\n');
 }
 
 // ---------------------------------------------------------------- publishing
-
-/** Publish one stream (LLP 1030.000 D3 item 5): under its lock, refuse a
- * reused immutable receipt, read the head and allocate seq, put and verify
- * content-addressed blobs, prepare the immutable release record, then swap
- * the signed head conditionally. A failure before that last operation leaves
- * every URL in the prior head untouched and its bytes still retrievable. */
-export async function publishStream({ origin, row, bundle, compat, app, signer, release, snapshot, opts, log, build }) {
-  const stream = { channel: row.channel, compatibilityId: row.compatibilityId };
-  const base = streamPath(stream);
-  const recordPath = `${base}/releases/${release}.json`;
-  const files = [{ name: 'app.plan', sha256: bundle.plan.sha256, bytes: bundle.plan.bytes }, ...bundle.assets];
-  if (await origin.get(recordPath)) refuse(`release ${release} already has an immutable record at ${origin.describe()}/${recordPath}; choose another --release`);
-  return origin.withLock(stream, async () => {
-    if (await origin.get(recordPath)) refuse(`release ${release} already has an immutable record at ${origin.describe()}/${recordPath}; choose another --release`);
-    const current = await origin.head(stream);
-    const previousDigest = current?.sha256 ?? null;
-    const admission = current ? inspectHead(current, app, stream) : null;
-    let installed = null;
-    if (build) {
-      const frozen = admission?.usable && admission.authenticated ? admission.head.cohort : row.receipt;
-      installed = frozen ?? (!current ? cohortReceipt(build) : null);
-      const checked = classifyArtifacts(build, installed, {id:signer.keyId,public:app.manifest.deploy?.signing?.keys?.[signer.keyId]});
-      if (!checked.bundle || installed.compat.id !== stream.compatibilityId) refuse(`the locked cohort rejects the candidate: ${checked.missing.join('; ')}`);
-    }
-    const changes = admission?.usable
-      ? changesAgainst(bundle, admission.head, sunsetFor(app, stream))
-      : current ? [{ name: 'exact.json', change: 'repair', note: admission.problem }] : changesAgainst(bundle, null, sunsetFor(app, stream));
-    if (admission?.usable && !changes.length && admission.seq > (opts.seqAbove ?? 0)) return { ...row, action: 'current', seq: admission.seq, note: 'the head is admissible and already names this bundle (published meanwhile)' };
-    // `seqAbove`: a stream moving to a new origin starts above every seq its clients accepted from the old one.
-    const seq = await nextSeq(origin, app, stream, admission, `the locked head at ${origin.describe()}/${base}/exact.json`, opts.seqAbove ?? 0);
-    let written = 0;
-    for (const file of files) {
-      if (await origin.put(blobPath(file.sha256), file.bytes, { immutable: true }) === 'written') written++;
-      const back = await origin.get(blobPath(file.sha256));
-      if (!back || sha256(back) !== file.sha256) refuse(`the blob ${file.sha256} (${file.name}) read back from ${origin.describe()} is not what was written`);
-    }
-    log(`  ${row.platform} ${row.compatibilityId.slice(0, 8)}: ${files.length} blobs on the origin (${written} written, ${files.length - written} present), each read back and checked`);
-    const sunset = sunsetFor(app, stream);
-    const head = streamHead({ app, bundle, stream, seq, release, sunset });
-    if (installed) head.cohort = installed;
-    head.signature = signer.sign(head);
-    const bytes = Buffer.from(JSON.stringify(head) + '\n', 'utf8');
-    if(bytes.length>64*1024)refuse(`the signed envelope is ${bytes.length} bytes; clients accept at most 65536`);
-    const originDigest = sha256(bytes);
-    const entryDigest = sha256(canonicalBytes(head));
-    const record = {
-      release, at: new Date().toISOString(), by: userInfo().username, host: hostname(),
-      platform: row.platform, stream: head.stream, seq, snapshot,
-      head: { entryDigest, originDigest, bytes: bytes.length, keyId: signer.keyId }, previous: previousDigest,
-      compat: { id: compat.id, inputs: compat.inputs }, row: { action: row.action, changes },
-      envelope: head,
-    };
-    await origin.put(recordPath, Buffer.from(JSON.stringify(record, null, 2) + '\n', 'utf8'), { immutable: true });
-    try {
-      await origin.putHead(stream, bytes, { previousDigest });
-    } catch (error) {
-      let observed;
-      try {
-        observed = await origin.head(stream);
-      } catch (readError) {
-        const unknown = new Error(`the head write failed (${error.message}) and its outcome could not be read back (${readError.message})`);
-        unknown.headOutcomeUnknown = true;
-        throw unknown;
-      }
-      if (!observed?.bytes.equals(bytes)) throw error;
-      log(`  ${row.platform} ${row.compatibilityId.slice(0, 8)}: the head write response failed, but readback confirms seq ${seq}`);
-    }
-    return { ...row, action: 'published', seq, changes, head: { seq, sha256: originDigest, entryDigest, release }, previous: previousDigest };
-  });
-}
 
 /** A web root's public files: the wasm build's allowlist, and a JS-target
  * root's whole tree besides (its content-named chunks and rendered pages;
@@ -1189,6 +1120,7 @@ export function webRelease(web) {
   const source = files.map(({ name, body }) => ({ name, sha256: sha256(body) }));
   const id = sha256(canonicalBytes({ webRoot: 1, source }));
   const prefix = `/${webReleasePath(id)}/`;
+  let report = null;
   for (const file of files) {
     file.sourceSha256 = sha256(file.body);
     if (file.name === 'index.html') {
@@ -1202,8 +1134,7 @@ export function webRelease(web) {
       if (!file.body.toString('utf8').includes('<base ')) file.body = Buffer.from(`<base href="${prefix}">\n${html}`);
       file.body = Buffer.from(file.body.toString().replace('href="./exact.json"', `href="${prefix}exact.json"`));
     } else if (file.name.endsWith('.html') && /<base\s+href=["']\/["']\s*\/?\s*>/i.test(file.body.toString('utf8'))) {
-      // A JS-target root's other documents (its rendered pages, the shell)
-      // anchor in the release as index.html does.
+      // The shell and rendered pages resolve their assets within the release.
       file.body = Buffer.from(file.body.toString('utf8').replace(/<base\s+href=["']\/["']\s*\/?\s*>/i, `<base href="${prefix}">`));
     } else if (file.name === 'manifest.json') {
       const manifest = JSON.parse(file.body.toString('utf8'));
@@ -1234,24 +1165,30 @@ export function webRelease(web) {
       for (const row of manifest.file_handlers ?? []) row.action = canonical(row.action);
       file.body = Buffer.from(JSON.stringify(manifest));
     } else if (file.name === 'exact.json') {
+      // The index is published as built: its cards resolve against its own URL.
       const envelope = JSON.parse(file.body.toString('utf8'));
-      for (const card of [envelope.plan, ...(envelope.assets ?? [])]) {
+      const index = envelope.assets && files.find((f) => f.name === 'assets.json');
+      if (envelope.assets && !index) refuse('web envelope names an asset index the build does not hold');
+      for (const card of [envelope.plan, ...(index ? readAssetIndex(envelope.assets, index.body, { bounded: false }) : [])]) {
         const name = card === envelope.plan ? 'app.plan' : card.name;
         const captured = files.find((f) => f.name === name);
         if (!captured || card.sha256 !== sha256(captured.body) || card.bytes !== captured.body.length) refuse(`web envelope does not bind ${name}`);
-        card.url = prefix + name.split('/').map(encodeURIComponent).join('/');
       }
+      envelope.plan.url = prefix + 'app.plan';
+      if (envelope.assets) envelope.assets.url = prefix + 'assets.json';
       file.body = canonicalBytes(envelope);
+      // Said, never refused: a browser loads a root whatever its envelope weighs.
+      report = `the web root's ${envelopeReport(file.body.length, index ? index.body.length : null, envelope.assets?.count ?? 0)}`;
     }
   }
   const pointer = { webRoot: 1, id, files: files.map(({ name, body, sourceSha256 }) => ({ name, sourceSha256, sha256: sha256(body), bytes: body.length })) };
-  return { pointer, files };
+  return { pointer, files, report };
 }
 
 /** Every payload lands immutably and is read back before the only mutable
  * pointer moves. A failed or concurrent publish cannot damage the prior graph. */
 export async function publishRoot({ origin, row, web, log = () => {} }) {
-  const { pointer, files } = webRelease(web);
+  const { pointer, files, report } = webRelease(web);
   return origin.withLock(webRootStream, async () => {
     const before = await origin.get(webRootPath);
     if (before && parseWebRoot(before).id === pointer.id) {
@@ -1274,7 +1211,7 @@ export async function publishRoot({ origin, row, web, log = () => {} }) {
       // proves this pointer won; otherwise preserve the original refusal.
       if (!(await origin.get(webRootPath))?.equals(bytes)) throw error;
     }
-    log(`  origin: ${files.length} immutable files verified; atomic web root ${pointer.id.slice(0, 12)}`);
+    log(`  origin: ${files.length} immutable files verified; atomic web root ${pointer.id.slice(0, 12)}${report ? `; ${report}` : ''}`);
     return { ...row, action: 'published', root: pointer.id, written: files.map((f) => f.name) };
   });
 }
@@ -1301,12 +1238,16 @@ async function deployCaptured(opts, capsule) {
   process.env.CARGO_TARGET_DIR = canonicalPath(capsule.app.target);
   if (capsule.app.external) process.env.EXACT_APP_DIR = canonicalPath(capsule.app.dir);
   else delete process.env.EXACT_APP_DIR;
-  const app = resolveApp(opts._[0]);
+  // A path names the live tree; a name must retain the caller's crate identity.
+  const selector = opts._[0];
+  const app = resolveApp(/[\\/]|^\.\.?$/.test(selector ?? '') ? capsule.app.dir : selector);
   requireReleasePins(app);
   if (canonicalPath(app.dir) !== canonicalPath(capsule.app.dir)
     || canonicalPath(app.workspace) !== canonicalPath(capsule.app.workspace)) {
     refuse('the captured app resolver does not select the app and workspace frozen by the launcher');
   }
+  // An Apple build writes this Swift source into its checkout, and a receipt's evidence lists it (swiftTargetInputs).
+  writeAppleBatchReader();
   const snapshot = capsule.snapshot;
   const release = capsule.release;
   const channel = opts.channel ?? channelOf(app.manifest);
@@ -1316,17 +1257,32 @@ async function deployCaptured(opts, capsule) {
   const origin = openOrigin(originSpec);
   // An origin that holds only update streams (AppDrop) publishes no web root.
   if (origin.servesWeb === false && (opts.only === 'origin' || opts.platform.includes('web'))) refuse(`${origin.describe()} holds update streams, not a web app: publish the web root to another origin`);
-  const wantOrigin = origin.servesWeb !== false && opts.only !== 'bundle' && (!opts.platform.length || opts.platform.includes('web'));
-  const platforms = opts.only === 'origin' ? [] : nativePlatforms(app.manifest).filter((p) => !opts.platform.length || opts.platform.includes(p));
+  // Nor does a variant, on any origin: it would replace the site with the variant's build (LLP 1030.008 D7).
+  const variant = app.manifest.variant?.name;
+  if (variant && (opts.only === 'origin' || opts.platform.includes('web'))) refuse(`variant ${variant} publishes no web root or association files (LLP 1030.008 D7): deploy its native streams, or the app without --variant`);
+  const wantOrigin = !variant && origin.servesWeb !== false && opts.only !== 'bundle' && (!opts.platform.length || opts.platform.includes('web'));
+  const platforms = opts.only === 'origin' ? [] : nativePlatforms(app.manifest, opts.platform);
   if (!wantOrigin && !platforms.length) refuse(`nothing to classify: ${opts.only ? `--only ${opts.only}` : ''} ${opts.platform.length ? `--platform ${opts.platform.join(',')}` : ''} leaves no row`);
   const log = (text) => process.stderr.write(`${text}\n`);
 
   // Refuse before the bake what the bake cannot fix: a read-only origin, a missing or mismatched key.
+  const keysDir = opts.yes && platforms.length ? resolveKeysDir(opts.keys, null, process.env) : null;
   if (opts.yes && !origin.writable) refuse(`${origin.describe()} is an https origin, read-only in v1: point --origin at the directory the host serves (an object-store adapter with a conditional put is owed)`);
-  const signer = opts.yes && platforms.length ? loadSigner(app, opts.keys) : null;
+  const signer = opts.yes && platforms.length ? loadSigner(app, keysDir) : null;
   if (signer) log(`signing as ${signer.keyId} (${signer.path})`);
   if (signer) origin.useSigner?.(signer);
 
+  const env = sealedSourceEnv(sourceRoot, { CARGO_TARGET_DIR: app.target, EXACT_UPDATE_TRUST: 'production' });
+  // The live app's production receipts can restore a missing cohort. An Android receipt
+  // also starts its stream (LLP 1030.006 D6, LLP 1030.007 D4).
+  const receipts = capsule.receipts;
+  if (!Array.isArray(receipts) || receipts.some((r) => typeof r?.path !== 'string' || r.build?.version !== 1 || r.build.compat?.inputs?.app !== app.id)) refuse('the private deploy capsule names malformed production receipts');
+  const knownStreams = platforms.length ? await streams(origin, app, channel, { deploying: true, platforms, builds: receipts.map((r) => r.build) }) : [];
+  const anchors = new Map(receipts.map((r) => [r.build.compat.id, r.path]));
+  const nativeBakes = platforms.filter(platform => platform !== 'android' && (
+    !knownStreams.some(s => s.platform === platform && s.cohort)
+    || knownStreams.some(s => (s.platform === platform || s.platform === null) && (s.needsEvidenceBake || s.needsCohortBake))
+  ));
   const webOnly = app.manifest.game === undefined && !namesNative(app.manifest);
   log(`snapshot ${snapshot.id}${snapshot.sources.length > 1 ? ` (${snapshot.sources.map((source) => `${source.roles.join('+')} ${source.commit.slice(0, 7)}`).join(', ')})` : ''}${snapshot.dirty ? ' + uncommitted changes (--dirty)' : ''}; ${webOnly ? 'building the web root, no stream named,' : 'baking'} into ${run}`);
   const web = webOnly ? null : bake(app, run, exactRoot, sourceRoot);
@@ -1334,19 +1290,17 @@ async function deployCaptured(opts, capsule) {
   const bundle = webOnly ? null : readBundle(web, app);
   const builds = webOnly ? {} : {web:readBuilds(app,{EXACT_UPDATE_TRUST:'production',EXACT_BAKE_OUTPUT:resolve(run,'bake')}).find(r=>r.compat.inputs.platform==='web')};
   if(!webOnly&&!builds.web)refuse('the web build emitted no completed graph receipt');
-  for(const platform of platforms)builds[platform]=buildFor(app,platform,sourceRoot,run);
+  for(const platform of nativeBakes)builds[platform]=buildFor(app,platform,sourceRoot,run);
   const compat=Object.fromEntries(Object.entries(builds).map(([p,r])=>[p,r.compat]));
-  for(const [platform,build] of Object.entries(builds)) {
-    const cards=[{name:'app.plan',sha256:bundle.plan.sha256,bytes:bundle.plan.bytes.length},...bundle.assets.map(a=>({name:a.name,sha256:a.sha256,bytes:a.bytes.length}))];
-    if(canonicalJson(build.graph.artifacts.map(({name,sha256,bytes})=>({name,sha256,bytes})).sort((a,b)=>a.name.localeCompare(b.name)))!==canonicalJson(cards.sort((a,b)=>a.name.localeCompare(b.name))))refuse(`${platform} bake graph differs from the packaged bundle`);
-  }
-  if (!webOnly && rustPackage(app)) {
+  if (!webOnly) holdBundles(bundle, builds, resolve(run, 'bake'));
+  if (!webOnly && rustPackage(app) && nativeBakes.length) {
+    const held = bundle.platforms ?? {};
     bundle.platforms = {};
     const env = sealedSourceEnv(sourceRoot, {CARGO_TARGET_DIR:app.target,EXACT_UPDATE_TRUST:'production'});
-    const nativeTargets = [...new Set(platforms.filter(p=>['native','tiered'].includes(builds[p].compat.inputs.rustMode)).map(p=>builds[p].compat.target))];
+    const nativeTargets = [...new Set(nativeBakes.filter(p=>['native','tiered'].includes(builds[p].compat.inputs.rustMode)).map(p=>builds[p].compat.target))];
     const variants = new Map();
     for (const target of nativeTargets.length ? nativeTargets : [null]) variants.set(target, await buildRust(app,{compat:builds.web.compat,env,nativeTarget:target,plan:bundle.plan.bytes,profile:'release'}));
-    for (const platform of platforms) {
+    for (const platform of nativeBakes) {
       const build=builds[platform];
       let produced=variants.get(build.compat.target) ?? variants.values().next().value;
       // The signed module of the stream's last published release stands for
@@ -1354,14 +1308,26 @@ async function deployCaptured(opts, capsule) {
       const signed=['native','tiered'].includes(build.compat.inputs.rustMode) && build.compat.target.includes('apple');
       const reused=signed && publishedSignature(produced?.variants.native?.bytes, await publishedModule(origin, app, {channel, compatibilityId:build.compat.id}));
       if (reused) { produced={...produced,variants:{...produced.variants,native:{...produced.variants.native,bytes:reused}}}; log(`  ${platform}: the published Rust module's signature stands (same code, same certificate)`); }
-      const result=rustBundle(app,bundle,build,produced);
+      const result=rustBundle(app,held[platform] ?? bundle,build,produced);
       builds[platform]=result.build; bundle.platforms[platform]=result.bundle;
     }
   }
   if (!webOnly) log(`compatibility ids: ${Object.entries(compat).map(([p, c]) => `${p} ${c.id}`).join(', ')}`);
 
-  const table = await classify({ app, opts, origin, channel, snapshot, release, web: webRoot, bundle, compat, builds, platforms, wantOrigin });
+  for (const stream of knownStreams) {
+    const baked = builds[stream.platform];
+    if (stream.needsEvidenceBake && baked?.compat.id === stream.stream.compatibilityId) stream.build = baked;
+  }
+  const updates = await streamCandidates(app, origin, knownStreams.filter(s => s.cohort), env, { snapshot: { bundle, compat: builds.web?.compat, graph: builds.web?.graph } });
+  const candidates = new Map(updates.map(update => [update.row.compatibilityId, update]));
+  const activeKeys = signer ? resolveKeysDir(keysDir, signer, process.env) : keysDir;
+  const table = await classify({ app, opts: activeKeys ? { ...opts, keys: activeKeys } : opts, origin, channel, snapshot, release, web: webRoot, bundle, compat, builds, platforms, wantOrigin, candidates, knownStreams, anchors });
   if (webOnly) table.notes.push('app.json names no native platform under host or deploy, so this publishes the web root alone: no stream, and no envelope for a native client');
+  if (opts.yes) {
+    const markStreams = table.rows.filter((row) => row.kind === 'stream' && (row.action === 'bundle' || row.action === 'current'))
+      .map((row) => ({ ...row, unchanged: row.action === 'current', headSeq: row.head?.seq ?? null, originSeq: row.action === 'bundle' && Number.isSafeInteger(row.seq) && row.seq > 0 ? Math.max(row.head?.seq ?? 0, row.seq - 1) : row.head?.seq ?? 0 }));
+    if (markStreams.length) verifyMarksWritable(activeKeys ?? resolveKeysDir(opts.keys, null, process.env), app, markStreams, { above: opts.seqAbove ?? 0, signer });
+  }
   if (!opts.json) console.log(renderTable(table));
 
   if (!opts.yes) {
@@ -1382,11 +1348,16 @@ async function deployCaptured(opts, capsule) {
       try { published.push(await publishRoot({ origin, row, web: webRoot, log })); } catch (e) { failed.push({ kind: 'origin', error: e.message }); log(`  origin: failed — ${e.message}`); }
       continue;
     }
-    const name = `${row.platform ?? '?'} ${row.kind} ${row.compatibilityId.slice(0, 8)}`;
+    const name = [row.platform ?? '?', row.kind, row.compatibilityId?.slice(0, 8)].filter(Boolean).join(' ');
     if (row.action === 'unavailable') { failed.push({ platform: row.platform, compatibilityId: row.compatibilityId, error: row.reason }); log(`  ${name}: unavailable — ${row.reason}`); continue; }
     if (row.action === 'binary') { refused.push({ platform: row.platform, compatibilityId: row.compatibilityId, reason: row.reason }); log(`  ${name}: refused — ${row.reason}`); continue; }
     try {
-      const result = await publishStream({ origin, row, bundle: bundle.platforms?.[row.platform] ?? bundle, compat: row.receipt?.compat ?? compat[row.platform], app, signer, release, snapshot: table.snapshot, opts, log, build:builds[row.platform] });
+      const update = candidates.get(row.compatibilityId);
+      const recoveryBuild = knownStreams.find(s => s.stream.compatibilityId === row.compatibilityId)?.build ?? builds[row.platform];
+      const result = await publishStream({ origin, row, bundle: update?.bundle ?? streamBundle(bundle, row.platform, (row.receipt?.compat ?? compat[row.platform])?.inputs), compat: row.receipt?.compat ?? compat[row.platform],
+        app, signer, release, snapshot: table.snapshot, opts: activeKeys ? { ...opts, keys: activeKeys } : opts, log,
+        onNotice: (note) => { log(note); if (!table.notes.includes(note)) table.notes.push(note); },
+        build: update?.build ?? builds[row.platform], recoveryBuild });
       published.push(result);
       log(result.action === 'published' ? `  ${name}: head seq ${result.seq} (${result.head.sha256.slice(0, 12)}), previous ${result.previous ? result.previous.slice(0, 12) : 'none'}` : `  ${name}: ${result.note}`);
     } catch (e) {
@@ -1413,6 +1384,7 @@ async function deployCaptured(opts, capsule) {
  * What is captured, and how it is frozen, is unchanged. */
 async function deploy(opts) {
   const locatedApp = resolveApp(opts._[0]);
+  if ((locatedApp.manifest.host?.web?.base ?? "/") !== "/") throw new Error("host.web.base: deploy and the signed update store require /; publish the web-build directory at its configured base with a static host or serve");
   requireReleasePins(locatedApp);
   const target = process.env.CARGO_TARGET_DIR ? canonicalPath(process.env.CARGO_TARGET_DIR) : null;
   if (!target || [locatedApp.dir, ROOT].some((dir) => inside(repoTop(dir), target))) return launch(locatedApp, opts);
@@ -1434,6 +1406,13 @@ async function deploy(opts) {
   }
 }
 
+/** The live app's production receipts for native binaries with an update store. */
+function productionReceipts(app) {
+  const env = { EXACT_UPDATE_TRUST: 'production' }, directory = bakeOutput(app, env);
+  return readBuilds(app, env).filter(({ trust, compat: { inputs } }) => trust === 'production' && inputs.platform !== 'web' && inputs.store?.L !== '0')
+    .map((build) => ({ path: resolve(directory, `${build.compat.inputs.platform}-${build.compat.target}.build.json`), build }));
+}
+
 /** The live module graph is only a launcher: freeze and relocate all source,
  * then execute the publisher itself from that captured Exact tree. This keeps
  * app resolution, bake, classification, signing, and publication on one
@@ -1452,6 +1431,8 @@ function launch(locatedApp, opts, cache = {}) {
         workspace: materialized.app.workspace, target: materialized.app.target,
         external: canonicalPath(locatedApp.workspace) !== canonicalPath(ROOT),
       },
+      // The captured process bakes into its own target.
+      receipts: productionReceipts(locatedApp),
     };
     const capsulePath = resolve(materialized.sourceRoot, '.deploy-capsule.json');
     writeFileSync(capsulePath, `${JSON.stringify(capsule)}\n`, { flag: 'wx', mode: 0o600 });
@@ -1475,7 +1456,7 @@ function launch(locatedApp, opts, cache = {}) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help || !opts._.length) { console.log(USAGE); return opts.help ? 0 : 2; }
-  if (opts._[0] === 'keygen') return keygen(opts, USAGE);
+  if (opts._[0] === 'keygen') { opts.keys = resolveKeysDir(opts.keys); return keygen(opts, USAGE); }
   const capsulePath = process.env.EXACT_DEPLOY_CAPSULE;
   if (capsulePath) {
     delete process.env.EXACT_DEPLOY_CAPSULE;

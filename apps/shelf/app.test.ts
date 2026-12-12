@@ -1,8 +1,13 @@
 // `bun test apps/shelf`: the recipe stays tell-free (LLP 1115), and the data
 // module keeps its store's rules. The flows are app.test.contract's, driven on
 // the web and iOS.
-import { expect, test } from 'bun:test';
+import { expect, mock, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { tells, tellsIn } from '../../scripts/no-tells.mjs';
+
+// The build generates the package's module; these tests reach no tag.
+mock.module('@exact/nfc', () => Object.fromEntries(['ndefRecords', 'write']
+  .map(name => [name, () => { throw new Error(`unexpected NFC call: ${name}`); }])));
 
 test('Shelf writes no colour, font size or weight of its own', () => {
   expect(tells(import.meta.dir)).toEqual([]);
@@ -21,6 +26,14 @@ test('no-tells finds literal colours and sizes, and lets roles and text styles b
     '      row background-color="#B5562B" // no-tells: the brand',
   ].join('\n'));
   expect(found.map(t => `${t.line} ${t.property}`)).toEqual(['3 background-color', '3 border', '4 color', '4 font-size', '4 font-weight']);
+});
+
+// AGENTS.md "Numeric typography": a value that changes in place keeps its digits' widths.
+test("the yearly goal's count and the books to go, which the steppers change in place, have tabular digits", () => {
+  const lines = readFileSync(new URL('./app.contract', import.meta.url), 'utf8').split('\n');
+  for (const id of ['goal', 'goal-left']) {
+    expect(lines.find(line => line.includes(`testId="${id}"`))).toContain('font-variant-numeric="tabular-nums"');
+  }
 });
 
 // The store's rules, through the data module's own answers.
@@ -73,13 +86,100 @@ test('the goal stays between 1 and 365, and the average counts rated finished bo
 });
 
 
-test('a fresh widget reads the same library as the app, then follows edits', async () => {
+test('a fresh widget reads the same library as the app, then follows edits and its chosen book', async () => {
   const { call, reads } = await shelf();
-  const rows = await call('widgetLibrary', 1234);
+  const rows = await call('widgetLibrary', 1234, { book: null });
   const library = await call('library');
   expect(reads()).toBe(1);
   expect(rows).toEqual([{ date: 1234, props: { count: library.books.length, latest: library.books[0].title } }]);
   expect(rows[0].props.count).toBe(3); // The gallery's preview has seven.
   await call('removeBook', 'seed-3');
-  expect(await call('widgetLibrary', 5678)).toEqual([{ date: 5678, props: { count: 2, latest: 'Piranesi' } }]);
+  const shows = async (book: string | null) => (await call('widgetLibrary', 5678, { book }))[0].props;
+  expect(await shows(null)).toEqual({ count: 2, latest: 'Piranesi' });
+  expect(await shows('seed-1')).toEqual({ count: 2, latest: 'The Left Hand of Darkness' });
+  expect(await shows('seed-3')).toEqual({ count: 2, latest: 'Piranesi' }); // A book the library no longer has.
+});
+
+// Android and the watch offer no entity row (LLP 1126.005 D2), so a widget
+// whose rows are all entities shows a book with nothing chosen.
+test('a widget with a shelf and a book row shows a book before anybody chooses one', async () => {
+  const { call } = await shelf();
+  const progress = async (shelf: string | null, book: string | null) => (await call('widgetProgress', 1, { shelf, book }))[0].props;
+  expect(await progress(null, null)).toEqual({ title: 'Piranesi', percent: 44 }); // The book being read.
+  expect(await progress('want', null)).toEqual({ title: 'The Dispossessed', percent: 0 }); // The first on the chosen shelf.
+  expect(await progress('done', 'seed-1')).toEqual({ title: 'The Left Hand of Darkness', percent: 100 });
+  expect((await call('widgetCover', 1, { shelf: null, book: null }))[0].props).toEqual({ title: 'Piranesi', author: 'Susanna Clarke' });
+  await call('removeBook', 'seed-3');
+  expect(await progress('want', null)).toEqual({ title: 'No books on Want to Read', percent: 0 });
+  await call('removeBook', 'seed-1');
+  await call('removeBook', 'seed-2');
+  expect(await progress(null, null)).toEqual({ title: 'Add your first book', percent: 0 });
+});
+
+// Open Library's subjects carry no page count, so a discovered work's length
+// is unknown, and finishing it moves no page.
+test('a discovered work is added without a length, and finishing it moves no page', async () => {
+  const { call } = await shelf();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({ works: [{ key: '/works/OL1W', title: 'Found', authors: [{ name: 'Someone' }] }] })) as unknown as typeof fetch;
+  try {
+    const [work] = (await call('subjectWorks', 'fantasy')).works;
+    expect(work.pages).toBe(0);
+    await call('addBook', work.title, work.author, work.pages, 'want', work.coverUrl, work.key, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  const found = (await call('library')).books.find((b: { sourceKey: string }) => b.sourceKey === '/works/OL1W');
+  await call('setStatus', found.id, 'done');
+  const done = (await call('library')).books.find((b: { id: string }) => b.id === found.id);
+  expect(done).toMatchObject({ pages: 0, currentPage: 0, status: 'done' });
+  expect((await call('library')).pagesRead).toBe(304 + 120);
+});
+
+// A write that fails leaves the library as stored: the screen never shows an
+// edit a relaunch would not have.
+test('a failed write leaves the library as stored', async () => {
+  let bytes = new TextEncoder().encode(JSON.stringify({ books: [{ id: 'mine', title: 'My Own Book' }], goal: 12 }));
+  let full = false;
+  const storage = { fs: {
+    readFile: async () => bytes.buffer,
+    mkdir: async () => {},
+    atomicWriteFile: async (_path: string, next: Uint8Array) => {
+      if (full) throw Object.assign(new Error('No space left on device'), { code: 'failed' });
+      bytes = next.slice();
+    },
+  } };
+  const source = await import(`./app.ts?case=${Math.random()}`);
+  const call = (name: string, ...args: unknown[]) => source.answer(name, args, {}, storage, {});
+  const titles = async () => (await call('library')).books.map((b: { title: string }) => b.title);
+  expect(await titles()).toEqual(['My Own Book']);
+  full = true;
+  expect(await call('addBook', 'Unsaved', 'Me', 100, 'want', '', '', 1)).toEqual({ ok: false });
+  expect(await call('removeBook', 'mine')).toEqual({ ok: false });
+  expect(await titles()).toEqual(['My Own Book']);
+  full = false;
+  expect(await call('addBook', 'Saved', 'Me', 100, 'want', '', '', 2)).toEqual({ ok: true });
+  expect(await titles()).toEqual(['Saved', 'My Own Book']);
+});
+
+// Only a missing file is a first launch. Any other failed read leaves the
+// library not ready and refuses every edit, so the seed never replaces it.
+test('a failed read is not a first launch, and no edit saves over the stored library', async () => {
+  const stored = new TextEncoder().encode(JSON.stringify({ books: [{ id: 'mine', title: 'My Own Book' }], goal: 12 }));
+  let failing = true, writes = 0;
+  const storage = { fs: {
+    readFile: async () => {
+      if (failing) throw Object.assign(new Error('failed filesystem: Permission denied (os error 13)'), { code: 'failed' });
+      return stored.buffer;
+    },
+    mkdir: async () => {},
+    atomicWriteFile: async () => { writes++; },
+  } };
+  const source = await import(`./app.ts?case=${Math.random()}`);
+  const call = (name: string, ...args: unknown[]) => source.answer(name, args, {}, storage, {});
+  expect((await call('library')).ready).toBe(false);
+  expect(await call('addBook', 'Second Book', 'Me', 100, 'want', '', '', 1)).toEqual({ ok: false });
+  expect(writes).toBe(0);
+  failing = false;
+  expect((await call('library')).books.map((b: { title: string }) => b.title)).toEqual(['My Own Book']);
 });

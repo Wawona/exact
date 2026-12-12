@@ -15,23 +15,30 @@
 // such menu and takes none of its chords; EXACT_DEV_MENU=0 or =1, at build
 // or launch, says otherwise for either). Native AppKit above the presenter, so it is
 // alive even when the plan is broken; reload re-fetches a live connection,
-// else restarts from the dev loop's plan when one is named (the watcher's
-// own path, state carried), else from the baked plan, fresh. Host
+// else restarts from the dev loop's plan when a development build names one
+// (the watcher's own path, state carried), else from the baked plan, fresh. Host
 // apparatus for the standalone adapter (LLP 1031 D11): an embedder installs
 // none of this.
 #if os(macOS)
 import AppKit
 import ExactCore
 
-final class DevMenuTarget: NSObject {
+final class DevMenuTarget: NSObject, NSMenuItemValidation {
     #if EXACT_WIDGET_GALLERY
     @objc func widgets(_ sender: Any?) { WidgetGallery.show() }
     #endif
     @objc func reload(_ sender: Any?) { DevMenu.reload() }
     @objc func info(_ sender: Any?) { DevMenu.showInfo() }
     @objc func saveTrace(_ sender: Any?) { DevMenu.saveTrace() }
+    @objc func recordFrames(_ sender: Any?) { if let session = DevMenu.session { DevMenu.toggleRecording(session) } }
     @objc func openProject(_ sender: Any?) { DevMenu.openProject() }
     @objc func openDocument(_ sender: Any?) { DevMenu.openDocument() }
+    /// Record Frames is checked while the key window's session records, and enabled where the build links recordings.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard item.action == #selector(recordFrames(_:)) else { return true }
+        item.state = DevMenu.session?.recordsFrames == true ? .on : .off
+        return DevMenu.session != nil && ExactSession.canRecordFrames
+    }
 }
 
 /// Select All on a focused field. A secure field editor can ignore
@@ -65,7 +72,7 @@ final class EditMenuTarget: NSObject {
 /// refuses; ruled: nothing here may make that harder; the one exception is
 /// the web arm's `openDevTools`, LLP 1020.002 D11). Choosing an entry is
 /// one more route in, to the same router as Launch Services' (LLP 1033 D3).
-final class RecentMenu: NSObject, NSMenuDelegate {
+final class RecentMenu: NSObject, NSMenuDelegate, NSMenuItemValidation {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let urls = NSDocumentController.shared.recentDocumentURLs
@@ -87,6 +94,12 @@ final class RecentMenu: NSObject, NSMenuDelegate {
     }
 
     @objc func clear(_ sender: Any?) { KeptDocuments.clear() }
+
+    /// Clear Menu while there is something to clear, a clear on its way
+    /// counted, as `NSDocumentController` refuses `clearRecentDocuments:`.
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        item.action != #selector(clear(_:)) || !KeptDocuments.recent.isEmpty
+    }
 
     @objc func open(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
@@ -131,8 +144,9 @@ public enum DevMenu {
     /// The session the menu reloads, describes and opens into: the key
     /// window's. Installing the menu follows that window's key notifications.
     nonisolated(unsafe) public static weak var session: ExactSession?
-    /// Where a reload without a connection restarts from: the dev loop's
-    /// plan file (`EXACT_DEV_PLAN`) or `EXACT_PLAN`, else the baked plan.
+    /// Where a development build's reload without a connection restarts
+    /// from: the dev loop's plan file (`EXACT_DEV_PLAN`) or `EXACT_PLAN`,
+    /// else the baked plan.
     nonisolated(unsafe) static var planPath: String?
 
     nonisolated(unsafe) private static var windowKeyObserver: NSObjectProtocol?
@@ -148,7 +162,7 @@ public enum DevMenu {
                 }
                 let owners = sessions(in: root)
                 // An embedding window with several sessions chooses its own commands.
-                if owners.count == 1 { DevMenu.select(session: owners[0]) }
+                if owners.count == 1, owners[0].acceptsRouting { DevMenu.select(session: owners[0]) }
             }
         }
         if widgetGenerationObserver == nil {
@@ -235,7 +249,7 @@ public enum DevMenu {
             item.submenu = submenu
             item.identifier = removable[id]
         }
-        // Speech, as Apple's HIG and every AppKit text app have it (#141):
+        // Speech, as Apple's HIG and every AppKit text app have it:
         // the responder chain's own actions, a field's `NSTextView` reading
         // its selection or its text, the session's view the selected text.
         let speech = NSMenu(title: "Speech")
@@ -267,6 +281,8 @@ public enum DevMenu {
         let sidebar = view.addItem(withTitle: "Show Sidebar", action: #selector(NSSplitViewController.toggleSidebar(_:)), keyEquivalent: "s")
         sidebar.keyEquivalentModifierMask = [.command, .control]
         sidebar.isHidden = true
+        let inspector = view.addItem(withTitle: "Show Inspector", action: #selector(NSSplitViewController.toggleInspector(_:)), keyEquivalent: "")
+        inspector.isHidden = true
         let fullScreen = view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.command, .control]
         bar.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = view
@@ -300,10 +316,15 @@ public enum DevMenu {
             if WidgetGallery.available { dev.addItem(withTitle: "Widgets…", action: #selector(DevMenuTarget.widgets(_:)), keyEquivalent: "").target = target }
             #endif
             dev.addItem(withTitle: "Frame Health", action: #selector(ExactView.toggleFrameHealth(_:)), keyEquivalent: "")
+            // The recording an app starts and stops (LLP 1079 D3): stopping saves its trace
+            dev.addItem(withTitle: "Record Frames", action: #selector(DevMenuTarget.recordFrames(_:)), keyEquivalent: "").target = target
             // LLP 1079 D5: the session's journal, frames and work, for the agent (`agent.mjs trace <file>`).
             let trace = dev.addItem(withTitle: "Save Trace", action: #selector(DevMenuTarget.saveTrace(_:)), keyEquivalent: "t")
             trace.keyEquivalentModifierMask = [.command, .option]
             trace.target = target
+            #if EXACT_ATTACH
+            AgentAttach.addMenuItems(to: dev) // LLP 1012.000 D1
+            #endif
             devItem.submenu = dev
         }
         // Help last, after Develop (LLP 1115 D8): AppKit puts its search
@@ -430,15 +451,21 @@ public enum DevMenu {
     }
 
     public static func reload() {
+        // The person's own act: it ends a composition and commits now (LLP 1029.000.002 D9).
+        ExactApp.shared.endCompositions()
         // A live URL session re-fetches (and clears a rebuilt stop).
         if ExactApp.shared.connectionStatus != nil { ExactApp.shared.reloadConnection(); return }
         guard let session else { return }
+        // A production build takes no development plan, and reloads the baked one.
+        #if EXACT_INSPECT
         if let path = planPath {
-            ExactDevelopmentPlan(path).apply(to: ExactApp.shared)
+            ExactDevelopmentPlan(path).apply(to: ExactApp.shared, now: true)
             return
         }
+        #endif
         let started = CACurrentMediaTime()
-        let batch = session.boot(size: session.presenter.viewportSize)
+        let batch = session.reload()
+        guard !batch.pending else { return }
         // stderr, never stdout: stdout is the agent's reply channel on macOS,
         // and a reply-shaped line there answers the driver's next request.
         fputs("exact: reloaded in \(String(format: "%.1f", (CACurrentMediaTime() - started) * 1000)) ms\(batch.error.map { " — \($0)" } ?? "")\n", stderr)
@@ -456,13 +483,13 @@ public enum DevMenu {
             lines.append("plan: baked")
         }
         lines.append("app dir: \(ExactApp.shared.assetRoot.path)")
-        if let failure = WidgetContainer.publicationFailure { lines.append("widget generation: \(failure)") }
+        if let failure = WidgetLink.publication?.publicationFailure { lines.append("widget generation: \(failure)") }
         if let session {
             let size = session.presenter.viewportSize
             lines.append("session: \(session.label) · viewport: \(Int(size.width))×\(Int(size.height)) · \(session.viewCount) views")
             lines.append("boot: \(String(format: "%.1f", session.bootMs)) ms")
             // A resource whose answers are refused keeps showing its last value (LLP 1142 D4).
-            if let state = (try? JSONSerialization.jsonObject(with: Data(session.agent("{\"op\":\"state\"}").utf8))) as? [String: Any],
+            if let state = (try? JSONSerialization.jsonObject(with: Data(session.stateReply().utf8))) as? [String: Any],
                let failed = state["failed"] as? [String: String] {
                 let counts = state["failures"] as? [String: [String: Any]] ?? [:]
                 for (name, why) in failed.sorted(by: { $0.key < $1.key }) {
@@ -505,24 +532,64 @@ public enum DevMenu {
     /// Save Trace (LLP 1079 D5), ⌥⌘T: where it went, or why not.
     static func saveTrace() {
         guard let session else { return }
-        let alert = NSAlert()
-        alert.messageText = "Trace"
         switch session.saveTrace() {
-        case .success(let url):
-            alert.informativeText = url.path
-            alert.addButton(withTitle: "OK")
-            alert.addButton(withTitle: "Show in Finder")
-            if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        case .failure(let error):
-            alert.informativeText = "Not saved: \(error)"
-            alert.runModal()
+        case .success(let url): showTrace(url, failure: "")
+        case .failure(let error): showTrace(nil, failure: "Not saved: \(error)")
         }
     }
+
+    /// Where a trace went, or `failure`: Save Trace's, or a recording's when Record Frames stops it.
+    static func showTrace(_ saved: URL?, failure: String) {
+        // Hand the outcome to a test that reads it instead of a modal alert nobody dismisses
+        if let traceShown { return traceShown(saved, failure) }
+        let alert = NSAlert()
+        alert.messageText = "Trace"
+        guard let url = saved else {
+            alert.informativeText = failure
+            alert.runModal()
+            return
+        }
+        alert.informativeText = url.path
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Show in Finder")
+        if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+
+    /// What `showTrace` would show, for a test
+    nonisolated(unsafe) static var traceShown: ((URL?, String) -> Void)?
 
     static let time: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f
     }()
+}
+
+/// Go ▸ Back ⌘[ and Forward ⌘]: the ways of the session in the key window,
+/// which the adapter that owns the windows keeps current (`DevMenu.session`);
+/// each enabled only while that session has somewhere to go.
+final class GoMenuTarget: NSObject, NSMenuItemValidation {
+    @objc func back(_ sender: Any?) { DevMenu.session?.presenter.navigation.goBack() }
+    @objc func forward(_ sender: Any?) { DevMenu.session?.presenter.navigation.goForward() }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard let navigation = DevMenu.session?.presenter.navigation else { return false }
+        return item.action == #selector(forward(_:)) ? navigation.canGoForward : navigation.canGoBack
+    }
+}
+
+extension Presenter {
+    /// A mouse's back or forward button came up (`buttonNumber` 3 or 4): Back
+    /// or Forward, after the event's `pointerup` has run, unless one of its
+    /// handlers prevented it (LLP 1115.000 D5.5). Chrome steps history at
+    /// the release and lets a `mouseup` or `pointerup` cancel it; a press, a
+    /// `pointerdown` or an `auxclick` does not.
+    func historyButton(_ event: NSEvent) {
+        guard event.type == .otherMouseUp, [3, 4].contains(event.buttonNumber) else { return }
+        // A turn later: the window dispatches the up after this monitor.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.mouseChain.upPrevented !== event else { return }
+            if event.buttonNumber == 3 { self.navigation.goBack() } else { self.navigation.goForward() }
+        }
+    }
 }
 #endif

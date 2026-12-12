@@ -69,7 +69,7 @@ pub(crate) enum Refusal {
     /// R4: a property a glue writes inline itself, or reads inline (the
     /// runtime's own `scroll-behavior` included), and a live time's widths.
     GlueWritten,
-    /// R5: a side path in `style_row` (a mark, `$ink`, `Sx`/`Sm`/`Sr`, a
+    /// R5: a side path in `style_row` (a mark, `Sx`/`Sm`/`Sr`, a
     /// press or fit hook, an SVG attribute, a painting binding); a
     /// development build's per-binding counter is not one (the key counts).
     SidePath,
@@ -104,7 +104,7 @@ pub(crate) enum Refusal {
 /// `touch-action`, `scale`, `transform`, `top` and `left` are in GLUE.
 /// Left inline on purpose, not refused: agent.js and inspect-dev.js read a
 /// lowered node's arm rule (class-aware); dom.js 116 `font-size` is the
-/// render shim's, where lowered rows are written inline; said.js 22
+/// render shim's, where lowered rows are written inline; button-fill.js 15
 /// `background-color` is read on pressable buttons only (R1);
 /// navigation.js 1042 saves and restores `width`/`flex-shrink` around one
 /// synchronous measurement; presence-glue.js 314-318 writes an exiting
@@ -213,13 +213,14 @@ impl Em<'_> {
     /// where every condition holds; otherwise `out` is left as written.
     pub(super) fn lower(
         &mut self,
+        i: u32,
         e: &str,
         class: &str,
         parts: &exact_web::host::template::Parts,
         scope: &Scope,
         seen: Vec<Seen>,
     ) -> Result<(), String> {
-        // A tinted image's source stamps its template rows inline (symbols.js `template`).
+        // A tinted image's source stamps its template rows inline (image-pass.js `template`).
         let tinted = parts.tag == "img"
             && (parts.css.contains("--exact-tint")
                 || seen.iter().any(|s| s.raw.contains("\"--exact-tint\"")));
@@ -238,7 +239,7 @@ impl Em<'_> {
             props,
         } = arms;
         let key = crate::code::expression(self.plan, &key, scope, &mut self.uses)?;
-        let site = e.trim_start_matches('e');
+        let site = self.site_number(scope, i);
         let pick: String = lits
             .iter()
             .enumerate()
@@ -255,6 +256,7 @@ impl Em<'_> {
         } else {
             format!("c{class} ")
         };
+        let statics = scope.operand(serde_json::to_string(&statics).unwrap());
         // The name is the arm set's content: its recipe, literals and every
         // module constant the recipe reads, so a build or a dev generation
         // that changes any of them names new rules (theme2 07:33 condition 7),
@@ -270,7 +272,7 @@ impl Em<'_> {
         let pc = self.uses.rt("Pc");
         let s = self.uses.rt("S");
         let text = format!(
-            "{pc}({e},{},{statics:?},\"{name}\",{values},{props},({s},$b,$e)=>{{{recipe}}});",
+            "{pc}({e},{},{statics},\"{name}\",{values},{props},({s},$b,$e)=>{{{recipe}}});",
             match self.site_attrs {
                 true => format!(
                     "{}({site},()=>(v=>{pick}{})({key}))",
@@ -282,7 +284,7 @@ impl Em<'_> {
         );
         // The one `Pc` where the rows were (contiguous: `Interleaved`
         // refuses another binding between them), then the rows' chunks out.
-        let text = match crate::reads::field_mask(&text) {
+        let text = match self.mount_templates.field_mask(scope, &text) {
             Some(m) => format!("{}({m},()=>{{{text}}});", self.uses.rt("fm")),
             None => text,
         };
@@ -330,7 +332,7 @@ impl Em<'_> {
                     .strip_prefix('"')
                     .and_then(|r| r.split('"').next())
                     .ok_or(Refusal::SidePath)?;
-                if names(rest, e) || st.contains(".$ink") {
+                if names(rest, e) {
                     return Err(Refusal::SidePath);
                 }
                 refuse_prop(prop, tinted)?;
@@ -407,17 +409,15 @@ pub(crate) fn compared(l: Lit) -> Result<Lit, Refusal> {
     }
 }
 
-/// R4 on a tinted image: what symbols.js `template` stamps inline when its
-/// source changes (symbols.js 143, 151-156).
-const TEMPLATE: [&str; 8] = [
+/// R4 on a tinted image: the fill and the offset its template's rule owns
+/// (index.html, as a symbol's is), and what symbols.js
+/// `template` and symbol-geometry.js `tintFit` write inline.
+const TEMPLATE: [&str; 5] = [
     "background-color",
+    "object-position",
     "mask-image",
     "mask-size",
-    "mask-repeat",
     "mask-position",
-    "mask-origin",
-    "mask-clip",
-    "object-position",
 ];
 
 pub(crate) fn refuse_prop(prop: &str, tinted: bool) -> Result<(), Refusal> {
@@ -606,7 +606,14 @@ fn run(
     key: &mut Option<Vec<u8>>,
     lits: &mut Vec<Lit>,
 ) -> Result<Option<Lit>, Refusal> {
-    let ins: Vec<_> = instructions(code)
+    if exact_runner::vm::transitive_instructions(plan, code).any(|i| {
+        i.is_ok_and(|i| {
+            i.op == Opcode::LoadDerive && plan.unsettled_body(i.args[0] as u32).is_some()
+        })
+    }) {
+        return Err(Refusal::SidePath);
+    }
+    let ins: Vec<_> = instructions(plan.read_code(code).0)
         .collect::<Result<_, _>>()
         .map_err(|_| Refusal::NonLiteralArm)?;
     let (mut stack, mut locals, mut at, mut steps): (Vec<V>, Vec<V>, usize, usize) =

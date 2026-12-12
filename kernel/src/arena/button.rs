@@ -2,59 +2,6 @@
 use super::*;
 use crate::{ButtonFaceStyle, ButtonImagePlacement, ControlKind, PressFace};
 
-#[derive(Clone)]
-pub(crate) struct ButtonInputs {
-    env: crate::Env,
-    neutral_tab_root: Option<f32>,
-    neutral_role_floor: bool,
-    /// A list row's inset (LLP 1138), which the face's padding takes.
-    row_inset: Option<[f32; 2]>,
-    nodes: Vec<ButtonNode>,
-}
-
-#[derive(Clone)]
-struct ButtonNode {
-    key: NodeKey,
-    kind: NodeType,
-    style: Rc<StyleProps>,
-    props: PropList,
-    // Shared, so a trial's copy of the engine tree copies a pointer.
-    inherited: std::sync::Arc<InheritedStyle>,
-    paragraph: Option<ParagraphStamp>,
-    /// Raster metadata changes the face without a prop or style write.
-    intrinsic: Option<(f32, f32)>,
-}
-
-impl ButtonInputs {
-    pub(crate) fn matches(&self, arena: &NodeArena, slot: u32) -> bool {
-        if self.env != *arena.env()
-            || self.neutral_tab_root != arena.neutral_tab_root(slot)
-            || self.neutral_role_floor != arena.neutral_role_floor(slot)
-            || self.row_inset != crate::rows::row_inset(arena, slot)
-        {
-            return false;
-        }
-        let slots = arena.subtree(slot);
-        self.nodes.len() == slots.len()
-            && self.nodes.iter().zip(slots).all(|(held, s)| {
-                held.key == arena.key(s)
-                    && held.kind == arena.node_type(s)
-                    && (Rc::ptr_eq(&held.style, &arena.styles[s as usize])
-                        || *held.style == *arena.style(s))
-                    && held.props == *arena.props(s)
-                    && held.paragraph == arena.paragraph_stamp(s)
-                    && held.intrinsic
-                        == arena
-                            .intrinsic(s)
-                            .filter(|_| arena.node_type(s) == NodeType::Image)
-                    && held
-                        .inherited
-                        .changed_mask(&arena.computed_inherited(s))
-                        .is_empty()
-            })
-    }
-}
-
 const TITLE_ROWS: &[StyleId] = &[
     StyleId::FontSize,
     StyleId::FontWeight,
@@ -73,8 +20,73 @@ fn mask(rows: &[StyleId]) -> StyleMask {
 }
 
 impl NodeArena {
+    /// Whether a slot is a `<button>` element on the web: a Pressable,
+    /// whatever its ARIA role, unless an `href` makes it an `<a>`.
+    pub(crate) fn is_button(&self, slot: u32) -> bool {
+        self.node_type(slot) == NodeType::Pressable && !self.props(slot).has_link_destination()
+    }
+
     pub(crate) fn is_native_button(&self, slot: u32) -> bool {
         ControlKind::of(self.node_type(slot), self.props(slot)) == Some(ControlKind::Button)
+    }
+
+    /// Whether `visibility` hides `slot` inside its button: a value that is
+    /// not `visible`, which keeps a box and paints nothing of it
+    /// ([CSS 2 §11.2](https://www.w3.org/TR/CSS2/visufx.html#visibility)),
+    /// set on `slot` or on a box between it and its nearest button ancestor,
+    /// or anywhere above it when it is in no button. A value the button has,
+    /// its own or inherited, hides the whole button, which is its host's or
+    /// its projection's to honour, and none of its face: a reader of a
+    /// hidden button, and a name an `aria-labelledby` takes from one, read
+    /// what it would show. A native button reads its children whatever
+    /// their `visibility`: Contract admits none on its title or image, and
+    /// its hosts measure and draw one face, a text badge's words included,
+    /// so leaving a part out would need a layout that no `visibility` change
+    /// asks for.
+    fn hidden_in_its_button(&self, slot: u32) -> bool {
+        // The nearest value set on `slot` or above it, below its button.
+        let mut set = None;
+        let mut at = slot;
+        loop {
+            if set.is_none() && self.style(at).mask.has(StyleId::Visibility) {
+                set = Some(self.style(at).visibility);
+            }
+            let Some(parent) = self.parent(at) else { break };
+            if self.is_native_button(parent) {
+                return false;
+            }
+            if self.node_type(parent) == NodeType::Pressable {
+                break;
+            }
+            at = parent;
+        }
+        set.is_some_and(|value| value != crate::Visibility::Visible)
+    }
+
+    /// Whether a face reads `child`: it has a box, which a `display: none`
+    /// child has not, and it is not a text or an image `visibility` hides
+    /// inside its button ([`Self::hidden_in_its_button`]). Any other hidden
+    /// box is read, and keeps a face from fitting, since a descendant of it
+    /// may be `visible` again.
+    fn face_child(&self, child: u32) -> bool {
+        self.style(child).display != crate::Display::None
+            && !(matches!(self.node_type(child), NodeType::Text | NodeType::Image)
+                && self.hidden_in_its_button(child))
+    }
+
+    /// The children a face reads ([`Self::face_child`]): no other is a
+    /// title, a symbol or a badge, or a bar to fitting.
+    fn face_children(&self, slot: u32) -> impl Iterator<Item = u32> + '_ {
+        self.children(slot)
+            .iter()
+            .copied()
+            .filter(|&child| self.face_child(child))
+    }
+
+    fn neutral_bar_symbol(&self, slot: u32) -> Option<(f32, f32)> {
+        self.face_children(slot)
+            .find_map(|child| self.bar_symbol_size(child))
+            .map(|size| (self.root_font_size(), size))
     }
 
     pub(crate) fn neutral_tab_root(&self, slot: u32) -> Option<f32> {
@@ -112,14 +124,114 @@ impl NodeArena {
         ) {
             return true;
         }
+        self.neutral_menu_row(slot)
+    }
+
+    fn neutral_menu_row(&self, slot: u32) -> bool {
         let mut parent = self.parent(slot);
         while let Some(at) = parent {
-            if self.props(at).str(PropId::AccessibilityRole) == Some("menu") {
+            if self.props(at).str(PropId::AccessibilityRole) == Some("menu")
+                || self.alert_state.choosers.contains(at)
+            {
                 return true;
             }
             parent = self.parent(at);
         }
         false
+    }
+
+    /// Whether a popover a shown source opens is a chooser, as the web's
+    /// `beforetoggle` handler marks `data-exact-chooser`
+    /// (navigation/popover.js): an `alertdialog` with no text of its own and
+    /// no input anywhere in it.
+    pub(crate) fn chooser_shape(&self, slot: u32) -> bool {
+        let props = self.props(slot);
+        props.str(PropId::AccessibilityRole) == Some("alertdialog")
+            && props.get(PropId::Popover).is_some()
+            && !self
+                .children(slot)
+                .iter()
+                .any(|&c| self.node_type(c) == NodeType::Text)
+            && !self
+                .subtree(slot)
+                .iter()
+                .any(|&c| match self.props(c).str(PropId::SemanticTag) {
+                    Some(tag) => tag == "input",
+                    None => {
+                        self.node_type(c) == NodeType::TextInput
+                            || (self.node_type(c) == NodeType::Control
+                                && !matches!(
+                                    self.props(c).str(PropId::Type),
+                                    Some("button" | "select" | "progress")
+                                ))
+                    }
+                })
+    }
+
+    pub(crate) fn neutral_sheet_word(&self, slot: u32) -> bool {
+        if crate::style::metrics::column() != crate::style::metrics::Column::Neutral {
+            return false;
+        }
+        let Some(face) = self.press_face(slot) else {
+            return false;
+        };
+        if face.label.is_none()
+            || face.title.is_some()
+            || face.subtitle.is_some()
+            || face.symbol.is_none()
+        {
+            return false;
+        }
+        if face.symbol.as_deref() == Some("close")
+            && self.parent(slot).is_some_and(|parent| {
+                self.children(parent)
+                    .iter()
+                    .take_while(|&&c| c != slot)
+                    .any(|&c| self.props(c).str(PropId::AccessibilityRole) == Some("heading"))
+            })
+        {
+            return false;
+        }
+        let modal = |s| {
+            self.props(s)
+                .presentation()
+                .is_some_and(crate::props::Presentation::sheet_like)
+        };
+        let mut parent = self.parent(slot);
+        while let Some(header) = parent {
+            parent = self.parent(header);
+            if self.props(header).str(PropId::SemanticTag) != Some("header") {
+                continue;
+            }
+            let Some(container) = parent else { continue };
+            let in_sheet = modal(container)
+                || self.parent(container).is_some_and(|sheet| {
+                    modal(sheet)
+                        && self.children(sheet).first() == Some(&container)
+                        && self.children(container).first() == Some(&header)
+                });
+            // Only a written `appearance: none` takes the header out of the
+            // sheet's rule (`data-exact-said~="appearance"`, element.rs).
+            let style = self.style(header);
+            let unsaid = !(style.written.has(StyleId::Appearance)
+                && style.appearance == crate::Appearance::None);
+            if in_sheet && unsaid && !crate::bars::site_header(&FaceTree(self), header) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A face's text as read ([`Self::read_runs`]), its white space collapsed
+    /// as its `white-space` has the web collapse it.
+    fn read_words(&self, text: u32) -> String {
+        let words = self.read_runs(text).concat();
+        let white_space = self
+            .computed_source(text, StyleId::WhiteSpace)
+            .white_space
+            .model();
+        exact_textflow::collapse(&[words.as_str()], white_space)
+            .map_or(words, |collapsed| collapsed.runs.concat())
     }
 
     pub(crate) fn press_face(&self, slot: u32) -> Option<PressFace> {
@@ -134,16 +246,13 @@ impl NodeArena {
             fits: true,
             ..PressFace::default()
         };
-        let (mut texts, mut images) = (0, 0);
-        for &child in self.children(slot) {
+        let (mut texts, mut images, mut badges) = (0, 0, Vec::new());
+        for child in self.face_children(slot) {
             match self.node_type(child) {
                 NodeType::Text => {
                     texts += 1;
                     if texts <= 2 {
-                        let mut runs = Vec::new();
-                        self.text_runs(child, &mut runs);
-                        let text: String = runs.iter().map(|r| &*r.text).collect();
-                        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let text = self.read_words(child);
                         let text = (!text.is_empty()).then_some(text);
                         if texts == 1 {
                             face.title = text;
@@ -160,6 +269,10 @@ impl NodeArena {
                             Some(symbol) => face.symbol = Some(symbol.to_owned()),
                             None => {
                                 face.raster = source.is_some_and(|s| !s.is_empty());
+                                face.fits &= self
+                                    .computed_source(child, StyleId::ImageRendering)
+                                    .image_rendering
+                                    == crate::ImageRendering::Auto;
                                 face.image = source.filter(|s| !s.is_empty()).map(|s| {
                                     crate::control::ButtonRasterImage {
                                         view: self.local_id(child),
@@ -172,10 +285,23 @@ impl NodeArena {
                         face.leading = face.title.is_none() && face.subtitle.is_none();
                     }
                 }
+                _ if self.is_badge_box(slot, child) => {
+                    if let Some(badge) = self.read_badge(child) {
+                        badges.push(badge);
+                    }
+                }
                 _ => face.fits = false,
             }
         }
         face.fits &= texts <= 1 && images <= 1;
+        // One badge box beside a face, or none: a box alone is a drawn face
+        // (avatar/monogram), and two badge boxes make none.
+        let has_face = face.title.is_some() || face.symbol.is_some() || face.raster;
+        if has_face && badges.len() == 1 {
+            let only = badges.pop().expect("len checked");
+            face.badge = only.text.clone();
+            face.item_badge = Some(only);
+        }
         face.placement = match (self.style(slot).flex_direction, face.leading) {
             (crate::FlexDirection::Column | crate::FlexDirection::ColumnReverse, true) => {
                 ButtonImagePlacement::Top
@@ -189,34 +315,122 @@ impl NodeArena {
         Some(face)
     }
 
-    pub(crate) fn button_inputs(&self, slot: u32) -> ButtonInputs {
-        ButtonInputs {
-            env: self.env.clone(),
-            neutral_tab_root: self.neutral_tab_root(slot),
-            neutral_role_floor: self.neutral_role_floor(slot),
-            row_inset: crate::rows::row_inset(self, slot),
-            nodes: self
-                .subtree(slot)
-                .into_iter()
-                .map(|s| ButtonNode {
-                    key: self.key(s),
-                    kind: self.node_type(s),
-                    style: self.styles[s as usize].clone(),
-                    props: self.props(s).clone(),
-                    inherited: std::sync::Arc::new(self.computed_inherited(s)),
-                    paragraph: self.paragraph_stamp(s),
-                    intrinsic: self
-                        .intrinsic(s)
-                        .filter(|_| self.node_type(s) == NodeType::Image),
+    /// Whether `slot` is inside a navigation bar or toolbar (not inside a
+    /// popover, dialog, or menu nested under that bar).
+    pub(crate) fn inside_bar(&self, slot: u32) -> bool {
+        let mut parent = self.parent(slot);
+        while let Some(p) = parent {
+            let props = self.props(p);
+            if matches!(props.str(PropId::SemanticTag), Some("header"))
+                || matches!(
+                    props.str(PropId::ToolbarPlacement),
+                    Some("bottom" | "window" | "navigation")
+                )
+            {
+                return true;
+            }
+            if matches!(props.str(PropId::SemanticTag), Some("popover" | "dialog"))
+                || props.get(PropId::Popover).is_some()
+                || props.str(PropId::AccessibilityRole) == Some("menu")
+            {
+                return false;
+            }
+            parent = self.parent(p);
+        }
+        false
+    }
+
+    /// Whether `child` is a badge box of tab or bar button `slot` (LLP 1075.003
+    /// §9.9, #2489): a box holding either nothing (indicator dot) or one text.
+    pub(crate) fn is_badge_box(&self, slot: u32, child: u32) -> bool {
+        let panel_tab = self.props(slot).str(PropId::AccessibilityRole) == Some("tab")
+            && self
+                .props(slot)
+                .get(PropId::AccessibilityControls)
+                .is_some();
+        (panel_tab || self.inside_bar(slot))
+            && self.node_type(child) == NodeType::View
+            && (self.children(child).is_empty()
+                || matches!(self.children(child), [only] if self.node_type(*only) == NodeType::Text))
+    }
+
+    /// A tab or bar button's badge box in its face ([`Self::face_children`])
+    /// when it shows: neither it nor its text is fully transparent or hidden
+    /// inside the button ([`Self::hidden_in_its_button`]), its text is not
+    /// `display: none`, its fill is visible, and if it holds text the text
+    /// is non-empty.
+    fn read_badge(&self, badge: u32) -> Option<crate::ButtonBadge> {
+        let fill = self.style(badge).background_color?;
+        if self.style(badge).opacity <= 0.0
+            || self.hidden_in_its_button(badge)
+            || (fill.resolve(false).a() == 0 && fill.resolve(true).a() == 0)
+        {
+            return None;
+        }
+        let badge_hidden =
+            self.props(badge).bool(PropId::AccessibilityElementsHidden) == Some(true);
+        let non_empty_label = |slot: u32| {
+            self.props(slot)
+                .str(PropId::AccessibilityLabel)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let badge_label = (!badge_hidden).then(|| non_empty_label(badge)).flatten();
+        match self.children(badge) {
+            [] => Some(crate::ButtonBadge {
+                view: self.local_id(badge),
+                accessibility_text: badge_label,
+                text: None,
+                background: fill,
+                foreground: None,
+            }),
+            [text] => {
+                let style = self.style(*text);
+                if style.display == crate::Display::None
+                    || style.opacity <= 0.0
+                    || self.hidden_in_its_button(*text)
+                {
+                    return None;
+                }
+                let words = self.read_words(*text);
+                let words = words.trim();
+                if words.is_empty() {
+                    return None;
+                }
+                let foreground = if self.style(*text).written.has(StyleId::TextColor) {
+                    Some(self.style(*text).text_color)
+                } else if self.style(badge).written.has(StyleId::TextColor) {
+                    Some(self.style(badge).text_color)
+                } else {
+                    None
+                };
+                let accessibility_text = if badge_hidden {
+                    None
+                } else if let Some(label) = badge_label {
+                    Some(label)
+                } else if self.props(*text).bool(PropId::AccessibilityElementsHidden) == Some(true)
+                {
+                    None
+                } else {
+                    Some(non_empty_label(*text).unwrap_or_else(|| words.to_owned()))
+                };
+                Some(crate::ButtonBadge {
+                    view: self.local_id(badge),
+                    accessibility_text,
+                    text: Some(words.to_owned()),
+                    background: fill,
+                    foreground,
                 })
-                .collect(),
+            }
+            _ => None,
         }
     }
 
     pub(crate) fn button_face_style(&self, slot: u32) -> Option<ButtonFaceStyle> {
         let mut face = self.button_face_style_unresolved(slot)?;
         face.resolve_geometry(
-            self.env(),
+            &self.env_of(slot),
             self.button_bases.get(&slot).copied().flatten(),
             self.frame(slot),
         );
@@ -228,8 +442,12 @@ impl NodeArena {
             return None;
         }
         let own = self.style(slot);
+        let mac_menu_row = self.mac_menu_part(slot) == Some(super::alert::MacMenuPart::Button);
         let neutral_tab_root = self.neutral_tab_root(slot);
-        let title_mask = mask(TITLE_ROWS);
+        let mut title_mask = mask(TITLE_ROWS);
+        if crate::style::metrics::column() == crate::style::metrics::Column::Neutral {
+            title_mask = title_mask.union(mask(&crate::TextStyle::ROWS));
+        }
         let text_style = |child: Option<u32>| {
             let at = child.unwrap_or(slot);
             let mut style = self.computed_rows(at, title_mask);
@@ -247,6 +465,15 @@ impl NodeArena {
                 }
             }
             style.mask = own.mask.union(self.style(at).mask).intersect(title_mask);
+            if mac_menu_row {
+                let align = StyleMask::of(StyleId::TextAlign);
+                style.mask = style
+                    .mask
+                    .minus(align)
+                    .union(own.written.union(self.style(at).written).intersect(align));
+                style.direction = self.computed_source(at, StyleId::Direction).direction;
+                style.mask.set(StyleId::Direction);
+            }
             // A text style's weight and leading (LLP 1115.000 D12.2) are the
             // title's as much as its own rows are.
             for row in [StyleId::FontWeight, StyleId::LineHeight] {
@@ -266,17 +493,12 @@ impl NodeArena {
             }
             style
         };
-        let texts: Vec<_> = self
-            .children(slot)
-            .iter()
-            .copied()
-            .filter(|&c| self.node_type(c) == NodeType::Text)
-            .collect();
-        let title = text_style(texts.first().copied());
+        let mut texts = self
+            .face_children(slot)
+            .filter(|&c| self.node_type(c) == NodeType::Text);
+        let title = text_style(texts.next());
         let image = self
-            .children(slot)
-            .iter()
-            .copied()
+            .face_children(slot)
             .find(|&c| self.node_type(c) == NodeType::Image);
         let mut symbol = image.map_or_else(StyleProps::default, |c| {
             self.computed_style(c, StyleMask::INHERITED)
@@ -285,6 +507,7 @@ impl NodeArena {
             .map_or(StyleMask::EMPTY, |c| self.style(c).mask)
             .intersect(mask(&[
                 StyleId::TintColor,
+                StyleId::SymbolRendering,
                 StyleId::FontSize,
                 StyleId::FontWeight,
             ]));
@@ -312,9 +535,16 @@ impl NodeArena {
             StyleId::ColumnGap,
             StyleId::FlexDirection,
         ]));
-        // A list's row inset (LLP 1138) is the padding the host measures and
-        // places the title by, at an end its author wrote none of.
-        if let Some([left, right]) = crate::rows::row_inset(self, slot) {
+        let row_inset = if mac_menu_row {
+            Some(
+                [super::alert::mac_menu_metric(crate::generated::metric::MENU_ROW_PADDING_INLINE);
+                    2],
+            )
+        } else {
+            crate::rows::row_inset(self, slot)
+        };
+        // A platform row inset is the padding the host measures and places the title by.
+        if let Some([left, right]) = row_inset {
             for (id, length) in [(StyleId::PaddingLeft, left), (StyleId::PaddingRight, right)] {
                 if !own.written.has(id) {
                     let side = match id {
@@ -341,22 +571,70 @@ impl NodeArena {
             (StyleId::ColumnGap, own.column_gap)
         };
         Some(ButtonFaceStyle {
+            root_font_size: self.root_font_size(),
+            neutral_bar_symbol: self.neutral_bar_symbol(slot),
             neutral_tab_root,
             neutral_role_floor: self.neutral_role_floor(slot),
+            neutral_menu_row: self.neutral_menu_row(slot),
+            mac_menu_row,
             title,
-            subtitle: texts.get(1).map(|&c| text_style(Some(c))),
+            subtitle: texts.next().map(|c| text_style(Some(c))),
             symbol,
             button,
             image_gap: own.mask.has(gap_row).then_some(gap),
+            segment: self.segment_place(slot),
         })
     }
 }
 
-impl crate::style::wide::Colors for ButtonInputs {
-    fn colors(&self, m: &mut crate::style::wide::WideMark) {
-        for node in &self.nodes {
-            node.style.colors(m);
-            node.inherited.colors(m);
-        }
+impl crate::NodeRef<'_> {
+    /// A direct badge box beside a bar button or link's face carries its
+    /// authored sizing rows because the bar projects it without a layout frame.
+    pub fn is_bar_badge_box(&self) -> bool {
+        self.arena.parent(self.slot).is_some_and(|parent| {
+            (self.arena.is_native_button(parent)
+                || self.arena.node_type(parent) == NodeType::Pressable)
+                && self.arena.is_badge_box(parent, self.slot)
+                && self.arena.inside_bar(parent)
+        })
+    }
+
+    /// Whether a reader of what a button shows reads this node, as
+    /// `Kernel::press_face` reads a button's children: it has a box, and it
+    /// is not a text or an image that `visibility` hides inside a custom
+    /// button, by a value on it or on a box between it and the button, or
+    /// anywhere when it is in no button. A value the button itself has
+    /// hides nothing of its face, and a native button's children are read
+    /// whatever their `visibility`. A host that reads a button's children
+    /// beside its face asks this, so that both read the same ones.
+    pub fn shows_in_face(&self) -> bool {
+        self.arena.face_child(self.slot)
+    }
+}
+
+/// The arena as the shared header rules read it (`bars::site_header`).
+struct FaceTree<'a>(&'a NodeArena);
+
+impl crate::bars::Tree for FaceTree<'_> {
+    type Node = u32;
+
+    fn facts(&self, slot: u32) -> u32 {
+        let arena = self.0;
+        let node = crate::NodeFacts {
+            id: arena.local_id(slot),
+            node_type: arena.node_type(slot),
+            style: arena.style(slot),
+            props: arena.props(slot),
+            has_looks: false,
+            is_root: arena.parent(slot).is_none(),
+            inline_run: false,
+            symbol_color: false,
+        };
+        let press = arena.is_native_button(slot) || node.node_type == NodeType::Pressable;
+        crate::bars::fact::of(&node, press, false, None)
+    }
+
+    fn children(&self, slot: u32) -> Vec<u32> {
+        self.0.children(slot).to_vec()
     }
 }

@@ -42,6 +42,7 @@ fn boot() -> Host<NoData> {
     )
     .unwrap();
     host.svg.box_motion = true;
+    host.svg.play_transitions = false;
     host.engine.set_lowered_properties(&svg::lowered(true));
     host.start_on_frame(true, 0.0);
     host
@@ -104,7 +105,7 @@ fn a_transition_shows_its_start_at_the_first_frame_then_one_interval() {
     assert!((opacity(&host) - 0.984).abs() < 1e-9, "then one interval");
 }
 
-/// LLP 1055.001 §3: iOS hands a box's opacity transition to Core Animation
+/// LLP 1055.001 §3: Apple hands a box's opacity transition to Core Animation
 /// at the frame that starts it, and takes it back when it is retargeted.
 #[test]
 fn core_animation_plays_a_started_transition_until_it_is_retargeted() {
@@ -902,7 +903,7 @@ fn box_transform_transitions_play_without_sampling_and_reclaim_for_the_agent() {
         text "Go"
       box testId="move" width=100 height=40 translate=(on ? "50% 10px" : "0px 0px") transition="translate 1s linear"
       box testId="turn" width=40 height=40 rotate=(on ? 180 : 0) transition="rotate 1s linear"
-      box testId="grow" width=40 height=40 scale=(on ? 2 : 1) transition="scale -exact-spring(200, 20, 1)"
+      box testId="grow" width=40 height=40 scale=(on ? "2 0.25" : "1 0.5") transition="scale -exact-spring(200, 20, 1)"
       box testId="hit" width=40 height=40 press=go translate=(on ? "40px 0px" : "0px 0px") transition="translate 1s linear"
       box testId="invoker-parent" width=100 height=40 translate=(on ? "40px 0px" : "0px 0px") transition="translate 1s linear"
         button popovertarget="more"
@@ -920,9 +921,6 @@ fn box_transform_transitions_play_without_sampling_and_reclaim_for_the_agent() {
         844.0,
     )
     .unwrap();
-    host.svg.box_motion = true;
-    host.svg.play_transitions = true;
-    host.engine.set_lowered_properties(&svg::lowered(true));
     host.start_on_frame(true, 0.0);
     host.dispatch_at(id(&host, "go"), Event::Press, 100.0);
     let batch = host.tick_at(112.0, 116.0);
@@ -932,20 +930,44 @@ fn box_transform_transitions_play_without_sampling_and_reclaim_for_the_agent() {
     for (name, property, path) in [
         ("move", Property::Translate, "transform.translation.x"),
         ("turn", Property::Rotate, "transform.rotation.z"),
-        ("grow", Property::Scale, "transform.scale"),
+        ("grow", Property::Scale, "transform.scale.x"),
     ] {
-        assert!(
+        // LLP 1126 D10: watchOS has no render server, so they stay sampled.
+        assert_eq!(
             host.engine.is_played(key(&host, name), property),
+            svg::render_server(),
             "{name}: {batch}"
         );
-        assert_eq!(spec(&batch, id(&host, name))["k"], path);
+        if svg::render_server() {
+            assert_eq!(spec(&batch, id(&host, name))["k"], path);
+        }
     }
-    assert_eq!(
-        spec(&batch, id(&host, "move"))["v"],
-        serde_json::json!([0, 50])
-    );
-    let radians = spec(&batch, id(&host, "turn"))["v"][1].as_f64().unwrap();
-    assert!((radians - std::f64::consts::PI).abs() < 1e-5);
+    if svg::render_server() {
+        assert_eq!(
+            spec(&batch, id(&host, "move"))["v"],
+            serde_json::json!([0, 50])
+        );
+        let ops: serde_json::Value = serde_json::from_str(&batch).unwrap();
+        let grow = id(&host, "grow");
+        let tracks = ops["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == "animations" && op["id"] == grow)
+            .unwrap()["specs"]
+            .as_array()
+            .unwrap();
+        let y = tracks
+            .iter()
+            .find(|track| track["k"] == "transform.scale.y")
+            .unwrap()["v"]
+            .as_array()
+            .unwrap();
+        assert_eq!(y.first().unwrap(), 0.5);
+        assert_eq!(y.last().unwrap(), 0.25);
+        let radians = spec(&batch, id(&host, "turn"))["v"][1].as_f64().unwrap();
+        assert!((radians - std::f64::consts::PI).abs() < 1e-5);
+    }
     for (name, property) in [
         ("hit", Property::Translate),
         ("invoker-parent", Property::Translate),
@@ -1077,4 +1099,145 @@ fn canvas_only_live_ticks_keep_drawing_without_firing_timers() {
             "duplicate clock values do not draw again"
         );
     }
+}
+
+/// A row with a native range inserted over a sibling under a layout
+/// transition (#134): the range is laid out at the look's default height,
+/// then the host measures its control and lays out again.
+const MEASURED: &str = r##"component A
+  state on = false
+  action go
+    on = not on
+  view
+    column
+      button press=go testId="go"
+        text "Go"
+      column testId="box" overflow="hidden" -exact-layout-transition="220ms linear"
+        if on
+          column testId="row"
+            input type="range" testId="slider" value=0.3 min=0 max=1 step=0.01 width="100%"
+        column testId="below" height=40 -exact-layout-transition="220ms linear"
+"##;
+
+/// `view`'s last `frame` y and `layout` offset y in a batch.
+fn placed(batch: &str, view: u32) -> (Option<f64>, Option<f64>) {
+    let v: serde_json::Value = serde_json::from_str(batch).unwrap();
+    let ops = v["ops"].as_array().unwrap();
+    let last = |pick: &dyn Fn(&serde_json::Value) -> bool| {
+        ops.iter()
+            .rev()
+            .find(|op| op["id"] == view && pick(op))
+            .map(|op| op["y"].as_f64().unwrap())
+    };
+    (
+        last(&|op| op["op"] == "frame"),
+        last(&|op| op["op"] == "present" && op["property"] == "layout"),
+    )
+}
+
+#[test]
+fn a_box_moving_when_a_control_is_measured_stays_where_it_shows() {
+    let plan = contract::compile(MEASURED).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        844.0,
+    )
+    .unwrap();
+    host.start_on_frame(true, 0.0);
+    let (go, below) = (id(&host, "go"), id(&host, "below"));
+    let on = host.dispatch_at(go, Event::Press, 100.0);
+    let (Some(laid), Some(offset)) = placed(&on, below) else {
+        panic!("the commit moves the sibling and holds it at its old place: {on}")
+    };
+    assert!(laid > 0.0, "{on}");
+    assert_eq!(laid + offset, 0.0, "shown where it was: {on}");
+    // The host measures its slider taller than the default it was laid out at.
+    let slider = id(&host, "slider");
+    let measured = host.set_intrinsics(&[(slider, Some((390.0, laid as f32 + 18.0)))]);
+    let (Some(moved), Some(offset)) = placed(&measured, below) else {
+        panic!("the new frame and the offset come in one batch: {measured}")
+    };
+    assert_eq!(moved, laid + 18.0, "{measured}");
+    assert_eq!(moved + offset, 0.0, "still shown where it was: {measured}");
+    // The display's next frame starts it from there and it ends at the measured box.
+    host.tick_at(116.0, 124.0);
+    host.tick_at(400.0, 408.0);
+    let k = host.runner.kernel();
+    let key = k.find_by_test_id("below")[0];
+    let shown = host
+        .engine
+        .value(exact_kernel::motion::motion_node(key), Property::Layout)
+        .unwrap();
+    assert_eq!(shown.y, moved, "it ends at the measured box");
+}
+
+/// LLP 1003.001 D9 on Apple: a hidden page releases what is held at its
+/// commit and holds nothing new; hiding never clears `presented`.
+#[test]
+fn a_hidden_page_releases_holds_at_their_commit_and_holds_nothing() {
+    let mut host = boot();
+    let go = id(&host, "go");
+    host.dispatch_at(go, Event::Press, 100.0);
+    assert_eq!(opacity(&host), 1.0, "held");
+    let hidden = exact_runner::Page {
+        hidden: true,
+        ..host.runner.page()
+    };
+    host.advance(400.0);
+    let out = host.set_page(hidden);
+    assert!(out.contains("\"ops\""), "{out}");
+    assert!(
+        (opacity(&host) - 0.7).abs() < 1e-9,
+        "timed from its commit: {}",
+        opacity(&host)
+    );
+    host.dispatch_at(go, Event::Press, 500.0);
+    let back = opacity(&host);
+    host.advance(600.0);
+    assert!(
+        opacity(&host) > back,
+        "a commit while hidden starts at once"
+    );
+    assert!(host.runner.presented().seen);
+}
+
+/// A native button that moves and resizes with its layout keeps its laid-out size, where the platform draws its chrome,
+/// and moves by its centre, so its face stays centred in the box the move shows (LLP 1069.011 D6).
+const NATIVE_MOVING: &str = r##"component A
+  state wide = true
+  action go
+    wide = not wide
+  view
+    column width="100%" height="100%" position="relative"
+      button testId="tab" press=go position="absolute" top=0 left=(wide ? "0px" : "100px") width=(wide ? "200px" : "100px") height=44 -exact-layout-transition="200ms linear"
+        text "Tab"
+"##;
+
+#[test]
+fn a_native_button_moves_by_its_centre_at_its_laid_out_size() {
+    let plan = contract::compile(NATIVE_MOVING).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        844.0,
+    )
+    .unwrap();
+    host.start_on_frame(true, 0.0);
+    let tab = id(&host, "tab");
+    let batch = host.dispatch_at(tab, Event::Press, 100.0);
+    let v: serde_json::Value = serde_json::from_str(&batch).unwrap();
+    let presented = v["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|op| op["id"] == tab && op["op"] == "present" && op["property"] == "layout")
+        .map(|op| ["x", "y", "w", "h"].map(|k| op[k].as_f64().unwrap()));
+    // From x 0, 200 wide, to x 100, 100 wide: its centre moves from 100 to 150, so it starts 50 left of its laid-out box
+    assert_eq!(presented, Some([-50.0, 0.0, 0.0, 0.0]), "{batch}");
 }

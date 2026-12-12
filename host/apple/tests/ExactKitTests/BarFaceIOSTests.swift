@@ -1,11 +1,13 @@
 #if os(iOS)
 import UIKit
 import XCTest
+@testable import ExactImages
 @testable import ExactKit
+@testable import ExactNavigation
 
-/// A header button's face as its author painted it (`ChipFace`, LLP 1115
-/// §2): a dot beside a label, or a label in the author's font, is the bar
-/// item's drawn image; a plain label is UIKit's title, the platform's.
+/// A header button's face in the bar: a badge (`BadgeFace`, LLP 1075.003
+/// §9.6) is the item's drawn image, and a native button's title is UIKit's,
+/// in its authored font (LLP 1141.004 D1).
 final class BarFaceIOSTests: XCTestCase {
     private func button(_ children: [[String: Any]], in p: Presenter = Presenter()) -> (Presenter, NodeView) {
         var ops: [[String: Any]] = [
@@ -47,141 +49,263 @@ final class BarFaceIOSTests: XCTestCase {
         XCTAssertLessThan(pixel.0, 15)
     }
 
-    func testADotBesideALabelIsDrawnAsPainted() throws {
-        let (p, node) = button([dot, label(["written": ["text_color"]])])
-        let face = try XCTUnwrap(ChipFace(node, engine: TextEngine(resolve: { _ in nil })))
-        withExtendedLifetime(p) {}
-        XCTAssertEqual(face.parts.count, 2)
-        guard case .dot(let size, _, _) = face.parts[0], case .text(let text, let font, let color) = face.parts[1] else { return XCTFail("\(face.parts)") }
-        XCTAssertEqual(size, CGSize(width: 14, height: 6), "the authored size the host sends (kept_geometry)")
-        XCTAssertEqual(text, "Clock")
-        XCTAssertEqual(font.pointSize, 12)
-        XCTAssertEqual(color?[0], [142, 142, 147, 255], "the colour its author wrote")
-        XCTAssertEqual(face.gap, 5)
-        let image = face.image(tint: .systemBlue)
-        XCTAssertEqual(image.renderingMode, .alwaysOriginal)
-        XCTAssertGreaterThan(image.size.width, 14 + 5)
-    }
-
-    /// A face read while UIKit dims tints takes its colours as written: UIKit keeps the image baked
-    /// from them undimmed, and after the dimming ends
-    func testAFaceReadWhileDimmedKeepsItsColours() throws {
-        let red: [Double] = [255, 59, 48, 255]
-        let (p, node) = button([dot, label(["text_color": red, "written": ["text_color"]])])
-        node.tintAdjustmentMode = .dimmed
-        let face = try XCTUnwrap(ChipFace(node, engine: TextEngine(resolve: { _ in nil })))
-        withExtendedLifetime(p) {}
-        guard case .text(_, _, let color) = face.parts[1] else { return XCTFail("\(face.parts)") }
-        XCTAssertEqual(color?[0], red, "the colour its author wrote, not its grey")
-    }
-
-    /// A dot whose fill names the tint takes its node's tint, undimmed while UIKit dims tints: the
-    /// bar item's image is baked once and kept
-    func testATintDotTakesItsNodesTintUndimmed() throws {
-        let tinted: [String: Any] = ["op": "create", "id": 3, "kind": "view", "handlers": [], "props": [:],
-                                     "style": ["background_color": ["sys": "@tint", "c": [0, 122, 255, 255]], "width": 14, "height": 6]]
-        let (p, node) = button([tinted, label(["written": ["text_color"]])])
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 300))
-        window.tintColor = UIColor(red: 1, green: 0, blue: 0, alpha: 1)
-        window.addSubview(p.viewport)
-        window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-        func fill() throws -> [Double] {
-            let face = try XCTUnwrap(ChipFace(node, engine: TextEngine(resolve: { _ in nil })))
-            guard case .dot(_, let fill, _) = face.parts[0] else { return try XCTUnwrap(nil as [Double]?, "the face's first part is its dot: \(face.parts)") }
-            return fill[0]
-        }
-        for (got, want) in zip(try fill(), [255.0, 0, 0, 255]) { XCTAssertEqual(got, want, accuracy: 2, "the node's red tint") }
-        window.tintAdjustmentMode = .dimmed
-        for (got, want) in zip(try fill(), [255.0, 0, 0, 255]) { XCTAssertEqual(got, want, accuracy: 2, "the red tint, undimmed, while dimmed") }
-        window.tintAdjustmentMode = .automatic
-        // A tint that differs under Increase Contrast resolves in the node's traits, as its text does
-        try XCTSkipIf(SystemColor.highContrast, "the system's Increased Contrast is on")
-        window.tintColor = UIColor { $0.accessibilityContrast == .high ? UIColor(red: 1, green: 0, blue: 0, alpha: 1) : UIColor(red: 0, green: 0, blue: 1, alpha: 1) }
-        node.traitOverrides.accessibilityContrast = .high
-        node.updateTraitsIfNeeded()
-        window.tintAdjustmentMode = .dimmed
-        for (got, want) in zip(try fill(), [255.0, 0, 0, 255]) { XCTAssertEqual(got, want, accuracy: 2, "the tint's high-contrast side, the node's") }
-        window.tintAdjustmentMode = .automatic
-    }
-
-    /// A colour only inherited from the page is unsaid: the bar's ink, as a
-    /// title's (LLP 1115 D4), never the page's grey or red.
-    func testAnInheritedColourIsTheBarsInk() throws {
-        let (p, node) = button([dot, label(["written": ["font_size"]])])
-        let face = try XCTUnwrap(ChipFace(node, engine: TextEngine(resolve: { _ in nil })))
-        withExtendedLifetime(p) {}
-        guard case .text(_, _, let color) = face.parts[1] else { return XCTFail("\(face.parts)") }
-        XCTAssertNil(color, "inherited: unsaid")
-    }
-
-    func testASymbolOnlyUsesColourWrittenInsideTheBarButton() throws {
-        let symbol: [String: Any] = ["op": "create", "id": 5, "kind": "image",
-            "props": ["imageSource": "symbol:sf/star", "symbolName": "star"],
-            "style": ["text_color": [240, 40, 120, 255]]]
-        let (p, node) = button([dot, symbol])
+    func testABadgeDrawsTheBoxesIndividualCorner() throws {
+        let p = Presenter()
         defer { p.reset() }
-        let engine = TextEngine(resolve: { _ in nil })
-        func colour() throws -> [[Double]]? {
-            let face = try XCTUnwrap(ChipFace(node, engine: engine))
-            guard case .symbol(_, _, let ink) = face.parts[1] else { XCTFail(); return nil }
-            return ink
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 0, 0, 255],
+             "border_radius_top_left": 8, "box_sizing": "border-box", "row_gap": 4, "column_gap": 6]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "AB", "semanticTag": "p"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        let face = try XCTUnwrap(BadgeFace(box: try XCTUnwrap(p.views[1])))
+        XCTAssertEqual(face.text, "AB")
+        let rounded = CGSize(width: 8, height: 8)
+        XCTAssertEqual(face.corners, [rounded, .zero, .zero, .zero])
+        let image = try XCTUnwrap(face.image.cgImage)
+        XCTAssertEqual(try XCTUnwrap(SharePictureCase.rgba(image, x: 0, y: 0)).3, 0)
+        XCTAssertEqual(try XCTUnwrap(SharePictureCase.rgba(image, x: image.width - 1, y: 0)).3, 255)
+    }
+
+    func testBadgeTextSizeAndWeightChangeItsImage() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "AB"],
+             "style": ["text_color": [0, 0, 0, 255]]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        let box = try XCTUnwrap(p.views[1]), text = try XCTUnwrap(p.views[2])
+        let plain = try XCTUnwrap(BadgeFace(box: box))
+        text.style["font_size"] = .number(24)
+        text.style["written"] = .array([.string("font_size")])
+        let large = try XCTUnwrap(BadgeFace(box: box))
+        text.style["font_weight"] = .number(800)
+        text.style["written"] = .array([.string("font_size"), .string("font_weight")])
+        let heavy = try XCTUnwrap(BadgeFace(box: box))
+        for (before, after) in [(plain, large), (large, heavy)] {
+            XCTAssertNotEqual(before.source, after.source)
+            XCTAssertNotEqual(try XCTUnwrap(before.image.pngData()), try XCTUnwrap(after.image.pngData()))
         }
-        XCTAssertNil(try colour(), "computed page ink leaves the bar's ink")
-        p.apply(wireBatch([["op": "style", "id": 5, "style": ["text_color": [240, 40, 120, 255], "written": ["text_color"]]]]))
-        XCTAssertEqual(try colour()?[0], [240, 40, 120, 255])
-        p.apply(wireBatch([["op": "style", "id": 5, "style": ["text_color": [240, 40, 120, 255]]],
-                           ["op": "style", "id": 1, "style": ["text_color": [240, 40, 120, 255], "written": ["text_color"]]]]))
-        XCTAssertEqual(try colour()?[0], [240, 40, 120, 255], "the enclosing button's authored colour applies")
     }
 
-    /// Bold Text weights the system font, an authored weight included (LLP
-    /// 1115.000 D12.3): the kernel's weights say it, so the face draws the
-    /// weight its rows give (600 where Bold Text took a 400), and adds no
-    /// step of its own; its source says the setting, so the bar draws it
-    /// again when the setting changes.
-    func testBoldTextIsTheWeightTheRowsGive() throws {
-        let engine = TextEngine(resolve: { _ in nil })
-        let (p, node) = button([dot, label(["written": ["font_size"]])])
-        let plain = try XCTUnwrap(ChipFace(node, engine: engine))
-        node.traitOverrides.legibilityWeight = .bold
-        node.updateTraitsIfNeeded()
-        let bold = try XCTUnwrap(ChipFace(node, engine: engine))
-        let (q, heavy) = button([dot, label(["written": ["font_size"], "font_weight": 600])])
-        let rows = try XCTUnwrap(ChipFace(heavy, engine: engine))
-        withExtendedLifetime((p, q)) {}
-        guard case .text(_, let regular, _) = plain.parts[1], case .text(_, let same, _) = bold.parts[1],
-              case .text(_, let heavier, _) = rows.parts[1] else { return XCTFail() }
-        func width(_ f: UIFont) -> CGFloat { ("Clock" as NSString).size(withAttributes: [.font: f]).width }
-        XCTAssertEqual(width(same), width(regular), "no step of the face's own")
-        XCTAssertGreaterThan(width(heavier), width(regular), "the rows' heavier weight sets wider")
-        XCTAssertNotEqual(plain.source, bold.source, "the bar draws it again")
+    func testOversizedBadgeTextKeepsTheRoundedCornerClear() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view",
+             "style": ["background_color": [255, 255, 255, 255], "border_radius": 18, "overflow": "hidden"]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "███"],
+             "style": ["text_color": [0, 0, 0, 255], "font_size": 72, "written": ["font_size"]]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        let badge = try XCTUnwrap(BadgeFace(box: try XCTUnwrap(p.views[1])))
+        let image = try XCTUnwrap(badge.image.cgImage)
+        let center = try XCTUnwrap(SharePictureCase.rgba(image, x: image.width / 2, y: image.height / 2))
+        let corner = try XCTUnwrap(SharePictureCase.rgba(image, x: 1, y: 1))
+        XCTAssertEqual(center.0, 0)
+        XCTAssertEqual(center.3, 255)
+        XCTAssertEqual(corner.3, 0)
     }
 
-    func testALabelInTheAuthorsFontIsDrawnAndAPlainOneIsTheBarsTitle() {
-        let engine = TextEngine(resolve: { _ in nil })
-        // The presenter is the views' owner: kept alive while the face is read.
-        let (fonted, own) = button([label(["written": ["font_size"]])])
-        let (unsized, bare) = button([["op": "create", "id": 3, "kind": "view", "handlers": [], "props": [:], "style": ["background_color": [52, 199, 89, 255]]], label([:])])
-        XCTAssertNil(ChipFace(bare, engine: engine), "a box with no authored size draws nothing, as in CSS")
-        XCTAssertNotNil(ChipFace(own, engine: engine), "its own font")
-        let (plain, page) = button([label([:])])
-        XCTAssertNil(ChipFace(page, engine: engine), "the page's type: UIKit's title")
-        withExtendedLifetime((fonted, plain, unsized)) {}
+    func testABadgeOnAGlassButtonKeepsItsOwnGlass() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("bar item glass is iOS 26") }
+        let p = Presenter()
+        defer { p.reset() }
+        let fill: [String: Any] = ["background_color": [[255, 0, 0, 255], [0, 0, 255, 255]], "width": 36, "height": 36]
+        p.apply(wireBatch([
+            ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 1, "kind": "button", "props": ["testId": "plain"]],
+            ["op": "create", "id": 2, "kind": "view", "style": fill],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "A"]],
+            ["op": "create", "id": 4, "kind": "button", "props": ["testId": "glass", "backgroundMaterial": "glass"]],
+            ["op": "create", "id": 5, "kind": "view", "style": fill],
+            ["op": "create", "id": 6, "kind": "text", "props": ["text": "A"]],
+            ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 5, "ids": [6]], ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 100, "ids": [1, 4]], ["op": "roots", "ids": [100]],
+        ]))
+        let shape = try [1, 4].map { HeaderShape.Item(try XCTUnwrap(p.views[$0])) }
+        XCTAssertNotNil(shape[0].badge)
+        XCTAssertNotNil(shape[1].badge)
+        XCTAssertFalse(shape[0].ownGlass)
+        XCTAssertTrue(shape[1].ownGlass)
+        let items = p.navigationHost.barItems(shape, RouteController(try XCTUnwrap(p.views[100])))
+        XCTAssertEqual(items.count, 2)
+        XCTAssertTrue(items[0].hidesSharedBackground, "a badge alone is its own shape, with no glass")
+        XCTAssertFalse(items[1].hidesSharedBackground, "a badge on a glass button shows glass")
+        XCTAssertFalse(items[1].sharesBackground, "and that glass is its own capsule")
     }
 
-    /// Each part is drawn at its authored opacity (a view's alpha), and the
-    /// face's source says it, so the bar draws it again when it changes.
-    func testAPartsOpacityIsDrawnAndInTheSource() throws {
-        let (p, node) = button([dot, label(["written": ["font_size"]])])
-        let engine = TextEngine(resolve: { _ in nil })
-        let shown = try XCTUnwrap(ChipFace(node, engine: engine))
-        try XCTUnwrap(p.views[4]).alpha = 0
-        let faded = try XCTUnwrap(ChipFace(node, engine: engine))
-        withExtendedLifetime(p) {}
-        XCTAssertEqual(shown.opacities.last, 1)
-        XCTAssertEqual(faded.opacities.last, 0, "opacity 0: drawn clear, its room kept")
-        XCTAssertNotEqual(shown.source, faded.source)
+    /// A box holding a picture (an avatar's photo) is a badge: its fill until the picture loads, then the
+    /// picture clipped to the box's corners. The header the bar draws is hidden, and the picture still loads.
+    func testABadgesPictureLoadsInAHeaderTheBarDraws() throws {
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).image { context in
+            UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }.pngData())
+        let source = "data:image/png;base64," + png.base64EncodedString()
+        let p = Presenter(), loader = RasterLoader(), resolver = AssetResolver(root: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        defer { loader.shutdown(); window.isHidden = true; p.reset() }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        let round: [String: Any] = ["border_radius_top_left": 18, "border_radius_top_right": 18, "border_radius_bottom_left": 18, "border_radius_bottom_right": 18]
+        p.apply(wireBatch([
+            ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 1, "kind": "button", "props": ["testId": "avatar"]],
+            ["op": "create", "id": 2, "kind": "view", "style": round.merging(["background_color": [0, 0, 255, 255], "width": 36, "height": 36]) { $1 }],
+            ["op": "create", "id": 3, "kind": "image", "props": ["imageSource": source, "accessibilityLabel": "Profile photo"], "style": ["object_fit": "cover", "width": 36, "height": 36]],
+            ["op": "create", "id": 4, "kind": "text", "props": ["text": "AB"]],
+            ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 100, "ids": [1]], ["op": "roots", "ids": [100]],
+        ]))
+        let header = try XCTUnwrap(p.views[100]), box = try XCTUnwrap(p.views[2]), image = try XCTUnwrap(p.views[3])
+        defer { image.raster = nil }
+        image.frame = CGRect(x: 0, y: 0, width: 36, height: 36)
+        let pending = try XCTUnwrap(BadgeFace(box: box), "a box holding only a picture is a badge before it loads")
+        XCTAssertNil(pending.picture)
+        XCTAssertEqual(pending.pictureNode, 3)
+        XCTAssertEqual(HeaderShape.Item(try XCTUnwrap(p.views[1])).label, "Profile photo")
+        // As the bar marks it when it stands for the header (`project`).
+        header.isHidden = true; image.drawnByBar = true
+        let fill = try XCTUnwrap(pending.image.cgImage)
+        let blue = try XCTUnwrap(SharePictureCase.rgba(fill, x: fill.width / 2, y: fill.height / 2))
+        XCTAssertGreaterThan(blue.2, 240, "the box's fill while the picture loads")
+
+        loader.load(image, source: source, resolver: resolver)
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while image.raster == nil, Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        XCTAssertNotNil(image.raster, "a picture in a hidden header the bar draws loads")
+
+        let face = try XCTUnwrap(BadgeFace(box: box))
+        XCTAssertNotNil(face.picture)
+        XCTAssertNotEqual(face.source, pending.source, "the bar item is drawn again with the picture")
+        let drawn = try XCTUnwrap(face.image.cgImage)
+        let centre = try XCTUnwrap(SharePictureCase.rgba(drawn, x: drawn.width / 2, y: drawn.height / 2))
+        XCTAssertGreaterThan(centre.0, 240, "the picture fills the face")
+        XCTAssertLessThan(centre.2, 15)
+        let corner = try XCTUnwrap(SharePictureCase.rgba(drawn, x: 0, y: 0))
+        XCTAssertEqual(corner.3, 0, "the box's corners clip the picture")
+
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": [3, 4]]]))
+        let withText = try XCTUnwrap(BadgeFace(box: box))
+        XCTAssertEqual(withText.text, "AB")
+        let withTextImage = try XCTUnwrap(withText.image.cgImage)
+        let withTextCentre = try XCTUnwrap(SharePictureCase.rgba(withTextImage, x: withTextImage.width / 2, y: withTextImage.height / 2))
+        XCTAssertGreaterThan(withTextCentre.0, 240, "the loaded picture still wins when text is present")
+        XCTAssertLessThan(withTextCentre.2, 15)
+    }
+
+    /// A route title group's avatar photo is marked `drawnByBar` by `NavigationHost` when projected into the bar,
+    /// loads although its authored header is hidden, and redraws `HeaderTitleView` when it arrives. A tablist that
+    /// claims the title view clears `drawnByBar` on the unpresented title avatar.
+    func testATitleAvatarsPictureLoadsInAHeaderTheBarDraws() throws {
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).image { context in
+            UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }.pngData())
+        let source = "data:image/png;base64," + png.base64EncodedString()
+        let session = ExactApp.shared.makeSession(label: "title-avatar-picture")
+        _ = session.boot(plan: Data(), size: CGSize(width: 390, height: 844))
+        let view = ExactView(session: session)
+        let host = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = host
+        defer { session.destroy(); window.isHidden = true }
+        view.frame = host.view.bounds; host.view.addSubview(view); window.makeKeyAndVisible()
+        let p = session.presenter
+        let round: [String: Any] = ["border_radius_top_left": 16, "border_radius_top_right": 16, "border_radius_bottom_left": 16, "border_radius_bottom_right": 16]
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "props": ["navigationKey": "chat", "navigationBack": "back"]],
+            ["op": "create", "id": 20, "kind": "view", "props": ["navigationKey": "chat"]],
+            ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 101, "kind": "button", "handlers": ["press"], "props": ["testId": "title-group"]],
+            ["op": "create", "id": 102, "kind": "view", "props": ["faceBoxSize": "32x32"],
+             "style": round.merging(["background_color": [0, 0, 255, 255], "width": 32, "height": 32]) { $1 }],
+            ["op": "create", "id": 103, "kind": "image", "props": ["imageSource": source, "accessibilityLabel": "Maya photo"],
+             "style": ["object_fit": "cover", "width": 32, "height": 32]],
+            ["op": "create", "id": 104, "kind": "text", "props": ["text": "Maya", "accessibilityRole": "heading", "accessibilityHeadingLevel": "2"]],
+            ["op": "children", "id": 102, "ids": [103]],
+            ["op": "children", "id": 101, "ids": [102, 104]],
+            ["op": "children", "id": 100, "ids": [101]],
+            ["op": "children", "id": 20, "ids": [100]],
+            ["op": "children", "id": 10, "ids": [20]],
+            ["op": "roots", "ids": [10]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 100, "x": 0.0, "y": 0.0, "w": 390.0, "h": 44.0],
+            ["op": "frame", "id": 101, "x": 120.0, "y": 0.0, "w": 150.0, "h": 44.0],
+            ["op": "frame", "id": 102, "x": 0.0, "y": 6.0, "w": 32.0, "h": 32.0],
+            ["op": "frame", "id": 103, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+            ["op": "frame", "id": 104, "x": 40.0, "y": 10.0, "w": 80.0, "h": 24.0],
+        ]))
+        let header = try XCTUnwrap(p.views[100]), image = try XCTUnwrap(p.views[103])
+        let route = try XCTUnwrap(p.navigationHost.activeRoute)
+        let titleView = try XCTUnwrap(route.navigationItem.titleView as? HeaderTitleView)
+        XCTAssertTrue(header.isHidden, "the projected header is hidden")
+        XCTAssertTrue(image.drawnByBar, "the title avatar photo is marked drawnByBar")
+
+        waitFor("the title avatar photo loads") { image.raster != nil }
+        XCTAssertNotNil(image.raster, "the hidden title avatar photo decodes")
+
+        let drawn = try XCTUnwrap(titleView.avatar.image?.cgImage)
+        let centre = try XCTUnwrap(SharePictureCase.rgba(drawn, x: drawn.width / 2, y: drawn.height / 2))
+        XCTAssertGreaterThan(centre.0, 240, "barPictureArrived redraws HeaderTitleView with the loaded photo")
+        XCTAssertLessThan(centre.2, 15)
+        let corner = try XCTUnwrap(SharePictureCase.rgba(drawn, x: 0, y: 0))
+        XCTAssertEqual(corner.3, 0, "the avatar's rounded corners clip the photo")
+
+        // Replacing the avatar's child with fallback initials, then mounting a new unloaded photo
+        // node alongside those initials without changing title text, must invalidate BarSource so
+        // drawnByBar tracks the new node and barPictureArrived redraws the new photo.
+        let greenPng = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20), format: format).image { context in
+            UIColor.green.setFill(); context.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        }.pngData())
+        let greenSource = "data:image/png;base64," + greenPng.base64EncodedString()
+        p.apply(wireBatch([
+            ["op": "create", "id": 105, "kind": "text", "props": ["text": "M"]],
+            ["op": "children", "id": 102, "ids": [105]],
+            ["op": "frame", "id": 105, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+        ]))
+        XCTAssertFalse(image.drawnByBar, "removing the photo node clears drawnByBar")
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 106, "kind": "image", "props": ["imageSource": greenSource, "accessibilityLabel": "Maya updated photo"],
+             "style": ["width": 32, "height": 32]],
+            ["op": "children", "id": 102, "ids": [105, 106]],
+            ["op": "frame", "id": 106, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+        ]))
+        let image2 = try XCTUnwrap(p.views[106])
+        XCTAssertTrue(image2.drawnByBar, "mounting an unloaded photo node alongside initials invalidates BarSource and marks drawnByBar")
+        waitFor("the updated title avatar photo loads") { image2.raster != nil }
+        let updatedTitle = try XCTUnwrap(route.navigationItem.titleView as? HeaderTitleView)
+        let drawn2 = try XCTUnwrap(updatedTitle.avatar.image?.cgImage)
+        let centre2 = try XCTUnwrap(SharePictureCase.rgba(drawn2, x: drawn2.width / 2, y: drawn2.height / 2))
+        XCTAssertGreaterThan(centre2.1, 240, "barPictureArrived redraws HeaderTitleView with the newly mounted photo")
+        XCTAssertLessThan(centre2.0, 15)
+
+        // When a tablist takes the title view, HeaderShape.presented suppresses the drawn title group,
+        // so the unpresented title avatar no longer stays marked drawnByBar; removing it restores it.
+        p.apply(wireBatch([
+            ["op": "create", "id": 200, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 201, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "accessibilitySelected": "true"]],
+            ["op": "create", "id": 202, "kind": "text", "props": ["text": "All"]],
+            ["op": "create", "id": 203, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 204, "kind": "text", "props": ["text": "Unread"]],
+            ["op": "children", "id": 201, "ids": [202]],
+            ["op": "children", "id": 203, "ids": [204]],
+            ["op": "children", "id": 200, "ids": [201, 203]],
+            ["op": "children", "id": 100, "ids": [101, 200]],
+        ]))
+        XCTAssertTrue(route.navigationItem.titleView is UISegmentedControl)
+        XCTAssertFalse(image2.drawnByBar, "an unpresented title avatar is cleared from drawnByBar")
+
+        p.apply(wireBatch([
+            ["op": "children", "id": 100, "ids": [101]],
+        ]))
+        XCTAssertTrue(route.navigationItem.titleView is HeaderTitleView)
+        XCTAssertTrue(image2.drawnByBar, "removing segments restores drawnByBar on the title avatar")
     }
 
     /// A native button's title size and weight, written on it or on its
@@ -212,9 +336,9 @@ final class BarFaceIOSTests: XCTestCase {
         let shape = buttons.map { HeaderShape.Item($0) }
         XCTAssertEqual(shape.map(\.title), ["● Clock", "Done", "Edit"])
         XCTAssertTrue(shape[0].ownGlass)
-        let items = p.navigation.barItems(shape, RouteController(header)).filter { $0.title != nil }
+        let items = p.navigationHost.barItems(shape, RouteController(header)).filter { $0.title != nil }
         XCTAssertEqual(items.count, 3)
-        let unsaid = HeaderShape.Item.titleFont(bold: false)
+        let unsaid = HeaderShape.Item.titleFont(buttons[0].traitCollection)
         for state: UIControl.State in [.normal, .highlighted, .disabled] {
             let font = try XCTUnwrap(items[0].titleTextAttributes(for: state)?[.font] as? UIFont, "state \(state.rawValue)")
             XCTAssertEqual(font.pointSize, 12, "the author's size")
@@ -232,33 +356,6 @@ final class BarFaceIOSTests: XCTestCase {
         XCTAssertNotEqual(HeaderShape.Item(buttons[1]).source, shape[1].source, "and so does a new weight in the same face")
     }
 
-    /// An unchanged chip item is drawn again for each projection before iOS
-    /// 26, where its picture is in the bar's tint, which the item does not
-    /// hold; from iOS 26, drawn in the label colour, it is kept as drawn. A
-    /// chip whose face changes is drawn again. A session's presenter, whose
-    /// text engine draws the face.
-    func testAKeptChipItemIsDrawnAgainOnlyInTheBarsTint() throws {
-        let session = ExactApp.shared.makeSession(label: "kept-chip")
-        defer { session.destroy() }
-        let (p, node) = button([dot, label(["written": ["text_color"]])], in: session.presenter)
-        let header = NodeView(id: 100, kind: "view", presenter: p)
-        header.props["semanticTag"] = "header"
-        header.container.addSubview(node)
-        let route = RouteController(header)
-        XCTAssertNotNil(HeaderShape.Item(node).chip)
-        let item = try XCTUnwrap(p.navigation.barItems([HeaderShape.Item(node)], route).first)
-        let first = try XCTUnwrap(item.image)
-        let kept = try XCTUnwrap(p.navigation.barItems([HeaderShape.Item(node)], route).first)
-        XCTAssertTrue(kept === item, "the item is changed in place")
-        if #available(iOS 26.0, *) { XCTAssertTrue(kept.image === first, "its face kept as drawn") }
-        else { XCTAssertFalse(kept.image === first, "its face drawn again in the tint") }
-        let shown = try XCTUnwrap(kept.image)
-        p.apply(wireBatch([["op": "style", "id": 3, "style": ["background_color": [255, 59, 48, 255], "width": 14, "height": 6]]]))
-        let recoloured = try XCTUnwrap(p.navigation.barItems([HeaderShape.Item(node)], route).first)
-        XCTAssertTrue(recoloured === item)
-        XCTAssertFalse(recoloured.image === shown, "a new dot colour: its face drawn again")
-    }
-
     /// A kept item whose author removes its font has UIKit's again, in
     /// every state, and is still the same item.
     func testAKeptItemLosesARemovedFont() throws {
@@ -274,11 +371,11 @@ final class BarFaceIOSTests: XCTestCase {
         button.props["type"] = "button"
         header.container.addSubview(button)
         let route = RouteController(header)
-        let item = try XCTUnwrap(p.navigation.barItems([HeaderShape.Item(button)], route).first)
+        let item = try XCTUnwrap(p.navigationHost.barItems([HeaderShape.Item(button)], route).first)
         XCTAssertEqual((item.titleTextAttributes(for: .normal)?[.font] as? UIFont)?.pointSize, 12)
         done.rows.title = [:]
         p.apply(facesBatch())
-        let kept = try XCTUnwrap(p.navigation.barItems([HeaderShape.Item(button)], route).first)
+        let kept = try XCTUnwrap(p.navigationHost.barItems([HeaderShape.Item(button)], route).first)
         XCTAssertTrue(kept === item, "the item is changed in place")
         for state: UIControl.State in [.normal, .highlighted, .disabled, .selected, .focused] {
             XCTAssertNil(kept.titleTextAttributes(for: state)?[.font], "state \(state.rawValue)")
@@ -308,34 +405,83 @@ final class BarFaceIOSTests: XCTestCase {
         }
         let clock = try XCTUnwrap(HeaderShape.Item(buttons[0]).font)
         XCTAssertEqual(clock.pointSize, 12)
-        XCTAssertEqual(TextEngine.controlWeight(clock), TextEngine.controlWeight(HeaderShape.Item.titleFont(bold: true)))
-        XCTAssertGreaterThan(TextEngine.controlWeight(clock), TextEngine.controlWeight(HeaderShape.Item.titleFont(bold: false)))
+        let traits = buttons[0].traitCollection
+        let bold = HeaderShape.Item.titleFont(traits)
+        let regular = HeaderShape.Item.titleFont(traits.modifyingTraits { $0.legibilityWeight = .regular })
+        XCTAssertEqual(TextEngine.controlWeight(clock), TextEngine.controlWeight(bold))
+        XCTAssertGreaterThan(TextEngine.controlWeight(clock), TextEngine.controlWeight(regular))
         let edit = try XCTUnwrap(HeaderShape.Item(buttons[1]).font, "an authored 400, stepped, is the author's")
         XCTAssertEqual(TextEngine.controlWeight(edit), 600)
     }
 
     /// The font a row left unsaid keeps (`titleFont`) is the one UIKit
-    /// draws a plain bar item's title in, read from a laid-out bar, with
-    /// Bold Text and without.
+    /// draws a plain bar item's title in, read from a laid-out bar at text
+    /// sizes below, at and past the two its size grows between, with Bold
+    /// Text and without. An item in that bar that writes only a weight has
+    /// the stock title's size, and one that writes a size keeps it.
     func testTheUnsaidTitleFontIsUIKits() throws {
-        for bold in [false, true] {
-            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
-            if bold { window.traitOverrides.legibilityWeight = .bold }
-            let root = UIViewController()
-            root.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Edit", style: .plain, target: nil, action: nil)
-            let nav = UINavigationController(rootViewController: root)
-            window.rootViewController = nav
-            window.isHidden = false
-            defer { window.isHidden = true }
-            nav.view.layoutIfNeeded()
-            nav.navigationBar.layoutIfNeeded()
-            func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
-            let edit = try XCTUnwrap(labels(nav.navigationBar).first { $0.text == "Edit" }, "the item's title label")
-            let expected = HeaderShape.Item.titleFont(bold: bold)
-            XCTAssertEqual(edit.traitCollection.legibilityWeight == .bold, bold)
-            XCTAssertEqual(edit.font.pointSize, expected.pointSize, "bold \(bold)")
-            XCTAssertEqual(edit.font.fontName, expected.fontName, "bold \(bold)")
-            XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "bold \(bold)")
+        let categories: [UIContentSizeCategory] = [
+            .extraSmall, .large, .extraLarge, .extraExtraLarge, .extraExtraExtraLarge, .accessibilityExtraExtraExtraLarge
+        ]
+        var weighted = ButtonFace()
+        weighted.title = "Save"
+        weighted.rows.title = ["font_weight": .number(300)]
+        var sized = ButtonFace()
+        sized.title = "Done"
+        sized.rows.title = ["font_size": .number(12)]
+        func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
+
+        for category in categories {
+            for legibility: UILegibilityWeight in [.regular, .bold] {
+                let context = "\(category.rawValue), \(legibility == .bold ? "bold" : "regular") legibility"
+                let traits = UITraitCollection {
+                    $0.preferredContentSizeCategory = category
+                    $0.legibilityWeight = legibility
+                }
+                let p = Presenter()
+                defer { p.reset() }
+                p.buttonFace = { $0 == 1 ? weighted : sized }
+                let header = NodeView(id: 100, kind: "view", presenter: p)
+                header.props["semanticTag"] = "header"
+                let shape = (1...2).map { id in
+                    let button = NodeView(id: UInt32(id), kind: "control", presenter: p)
+                    button.props["type"] = "button"
+                    header.container.addSubview(button)
+                    button.traitOverrides.preferredContentSizeCategory = category
+                    button.traitOverrides.legibilityWeight = legibility
+                    button.updateTraitsIfNeeded()
+                    return HeaderShape.Item(button)
+                }
+                let items = p.navigationHost.barItems(shape, RouteController(header))
+                let stock = UIBarButtonItem(title: "Edit", style: .plain, target: nil, action: nil)
+                let root = UIViewController()
+                root.navigationItem.rightBarButtonItems = [stock] + items
+                let nav = UINavigationController(rootViewController: root)
+                let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+                window.traitOverrides.preferredContentSizeCategory = category
+                window.traitOverrides.legibilityWeight = legibility
+                window.rootViewController = nav
+                window.isHidden = false
+                defer { window.isHidden = true }
+                nav.view.layoutIfNeeded()
+                nav.navigationBar.layoutIfNeeded()
+
+                let titles = labels(nav.navigationBar)
+                let edit = try XCTUnwrap(titles.first { $0.text == "Edit" }, "\(context), stock title")
+                let save = try XCTUnwrap(titles.first { $0.text == "Save" }, "\(context), weight-only title")
+                let done = try XCTUnwrap(titles.first { $0.text == "Done" }, "\(context), size-only title")
+                let writtenWeight = try XCTUnwrap(shape[0].font, "\(context), weight-only font")
+                let expected = HeaderShape.Item.titleFont(traits)
+                XCTAssertEqual(edit.traitCollection.legibilityWeight, legibility, context)
+                XCTAssertEqual(edit.font.pointSize, expected.pointSize, "\(context), stock size")
+                XCTAssertEqual(edit.font.fontName, expected.fontName, "\(context), stock font name")
+                XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "\(context), stock weight")
+                XCTAssertEqual(save.font.pointSize, edit.font.pointSize, "\(context), weight-only size")
+                XCTAssertEqual(TextEngine.controlWeight(writtenWeight), 300, "\(context), authored weight")
+                // UIKit's label steps the weight it is given under Bold Text
+                if legibility == .regular { XCTAssertEqual(TextEngine.controlWeight(save.font), 300, "\(context), weight as drawn") }
+                XCTAssertEqual(done.font.pointSize, 12, "\(context), authored size")
+            }
         }
     }
 }

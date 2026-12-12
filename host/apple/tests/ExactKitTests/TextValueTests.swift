@@ -33,11 +33,17 @@ final class TextValueTests: XCTestCase {
         XCTAssertEqual(Array(edit!.text.utf16), [101, 769])
     }
 
+    func testAFilteredSelectionUsesTheSharedSurrogate() {
+        let edit = minimalTextEdit(from: "abc\u{10000}", to: "\u{10400}")!
+        XCTAssertEqual(carrySelection(NSRange(location: 2, length: 0), through: edit, filtered: true),
+                       NSRange(location: 1, length: 0))
+    }
+
     func testSelectionCarriesThroughAnEdit() {
-        let insert = (range: NSRange(location: 2, length: 0), text: "XY")
+        let insert = minimalTextEdit(from: "abcdef", to: "abXYcdef")!
         XCTAssertEqual(carrySelection(NSRange(location: 1, length: 0), through: insert), NSRange(location: 1, length: 0))
         XCTAssertEqual(carrySelection(NSRange(location: 5, length: 2), through: insert), NSRange(location: 7, length: 2))
-        let replace = (range: NSRange(location: 2, length: 4), text: "Q")
+        let replace = minimalTextEdit(from: "abcdefghij", to: "abQghij")!
         XCTAssertEqual(carrySelection(NSRange(location: 4, length: 0), through: replace), NSRange(location: 3, length: 0))
         XCTAssertEqual(carrySelection(NSRange(location: 1, length: 8), through: replace), NSRange(location: 1, length: 5))
     }
@@ -49,12 +55,12 @@ final class TextValueTests: XCTestCase {
         let node = NodeView(id: 3, kind: "textarea", presenter: p)
         node.makeTextArea()
         let f = node.textArea!
-        node.props["value"] = "hello world"; node.applyTextArea()
+        node.applyProps(set: ["value": "hello world"], clear: [])
         f.setSelectedRange(NSRange(location: 5, length: 0))
-        node.props["value"] = "hello world!"; node.applyTextArea()
+        node.applyProps(set: ["value": "hello world!"], clear: [])
         XCTAssertEqual(f.string, "hello world!")
         XCTAssertEqual(f.selectedRange(), NSRange(location: 5, length: 0))
-        node.props["value"] = "Well, hello world!"; node.applyTextArea()
+        node.applyProps(set: ["value": "Well, hello world!"], clear: [])
         XCTAssertEqual(f.selectedRange(), NSRange(location: 11, length: 0))
     }
     #endif

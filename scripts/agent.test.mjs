@@ -2,15 +2,245 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { open, jsonLines, MalformedOperation, main, webFrame } from './agent.mjs';
-import { chromium, launchFacts, noteDefaultStore } from './agent-launch.mjs';
-import { need } from './coverage.mjs';
+import { chromium, launchFacts, noteDefaultStore, suiteBrowser, withEpoch } from './agent-launch.mjs';
+import { browserMissing, reloadPlaywrightPage } from './agent-playwright.mjs';
+import { need, notApplicable } from './coverage.mjs';
 import { typeCommand } from './agent-keys.mjs';
 import { render, stateOp } from './agent-inspect.mjs';
+import { parseStep } from '../host/web-js/conform-steps.mjs';
+
+test('an iOS AX drive requests its accessibility runtime before opening the carrier', async () => {
+  const say = console.log;
+  console.log = () => {};
+  try {
+    for (const op of ['tree --ax', 'tree']) {
+      let launched;
+      await main(['ios', '--json', '--storage', 'ax-test', op], {
+        open: async options => { launched = options; return { tree: async () => ({}), close() {} }; },
+        driveServer: async () => null,
+        resolveDevice: () => 'our simulator', exclusiveNativeStore: async (_, launch) => launch(),
+      });
+      assert.equal(launched.ax, op === 'tree --ax');
+    }
+  } finally { console.log = say; }
+});
+
+for (const engine of ['chromium', 'firefox', 'webkit']) {
+  need(engine, await browserMissing(engine))(`a Playwright reload keeps the current entry and its Back and Forward entries (${engine})`, async () => {
+    let loads = 0;
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(
+      `<!doctype html><body data-load="${++loads}">History</body>`,
+      { headers: { 'content-type': 'text/html' } },
+    ) });
+    const browser = await suiteBrowser(engine), page = await browser.newPage();
+    const historySnapshot = () => page.evaluate(() => ({ length: history.length,
+      ...(globalThis.navigation ? { keys: navigation.entries().map(e => e.key) } : {}),
+    }));
+    try {
+      await page.goto(server.url.href);
+      await page.evaluate(() => {
+        history.replaceState({ id: 'home' }, '', '/');
+        history.pushState({ id: 'one' }, '', '/item/one#moves');
+        history.pushState({ id: 'two' }, '', '/item/two');
+      });
+      const entries = await historySnapshot();
+      await page.goBack();
+      const load = await page.locator('body').getAttribute('data-load');
+      await reloadPlaywrightPage(page, withEpoch(page.url(), 60000));
+      assert.notEqual(await page.locator('body').getAttribute('data-load'), load);
+      assert.equal(new URL(page.url()).searchParams.get('epoch'), '60000');
+      assert.equal(new URL(page.url()).hash, '#moves');
+      assert.deepEqual(await historySnapshot(), entries);
+      assert.deepEqual(await page.evaluate(() => history.state), { id: 'one' });
+      await page.goForward();
+      assert.equal(new URL(page.url()).pathname, '/item/two');
+      await page.goBack();
+      await page.goBack();
+      assert.equal(new URL(page.url()).pathname, '/');
+    } finally { await browser.close(); await server.stop(true); }
+  }, 30000);
+
+  need(engine, await browserMissing(engine))(`keys keep browser ownership and ordinary focus delivery (${engine})`, async () => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html>
+      <div id="exact-root" data-boot-ms="1">
+        <button id="button">Press</button><input id="field" value="abc">
+        <iframe id="guest" srcdoc="<input id='inside'>"></iframe>
+        <canvas id="world" tabindex="0" width="10" height="10"></canvas>
+      </div><script>
+        const elements = ['button', 'field', 'guest', 'world'].map(id => document.getElementById(id));
+        globalThis.requests = []; globalThis.presses = []; globalThis.keys = [];
+        elements[0].onclick = e => presses.push(e.isTrusted);
+        elements[1].onkeydown = e => keys.push([e.key, e.isTrusted]);
+        globalThis.exact = { ready: Promise.resolve(), views: new Map(elements.map((el, i) => [i + 1, el])),
+          gpu: { wantsInput: id => id === 4 },
+          async agentSettled(req) {
+            requests.push(req);
+            if (req.op === 'layout') return { nodes: elements.map((el, i) => {
+              const b = el.getBoundingClientRect(); return { id: i + 1, x: b.x, y: b.y, w: i === 3 ? 0 : b.width, h: i === 3 ? 0 : b.height };
+            }) };
+            if (req.op === 'type') return req.id === 2 ? {} : { guest: true };
+            if (req.op === 'focus') { const el = this.views.get(req.id); el.focus(); return { ok: document.activeElement === el }; }
+            return {};
+          }
+        };
+      </script>`, { headers: { 'content-type': 'text/html' } }) });
+    let s;
+    try {
+      s = await open({ host: 'web', browser: engine === 'chromium' ? 'chrome' : engine, url: server.url.href });
+      const c = s.carrier;
+      await c.input(1, 'key', { key: 'Enter' });
+      await c.input(2, 'key', { key: 'ArrowRight' });
+      let world;
+      try { world = (await c.input(4, 'key', { key: 'ArrowLeft' })).delivery; }
+      catch (e) { world = e.message; }
+      const held = await c.input(3, 'key', { key: 'Shift', phase: 'down' });
+      await held.release?.();
+      // An ordinary iframe key still belongs to its guest bridge.
+      const guest = await c.input(3, 'key', { key: 'Enter' });
+      const observed = await c.evaluate(`JSON.parse(JSON.stringify({ presses, keys, requests: requests.filter(r => ['type', 'focus'].includes(r.op)) }))`);
+      assert.deepEqual({ ...observed, world, guest: guest.guest }, {
+        presses: [true], keys: [['ArrowRight', true]], world: 'platform', guest: true,
+        requests: [{ op: 'type', id: 2, key: 'ArrowRight' }, { op: 'focus', id: 2, select: false },
+          { op: 'focus', id: 4, world: true }, { op: 'type', id: 3, key: 'Enter' }],
+      });
+    } finally { await s?.close(); await server.stop(true); }
+  }, 30000);
+
+  need(engine, await browserMissing(engine))(`a wheel reports its pointer move and honours its point (${engine})`, async () => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html>
+      <div id="exact-root" data-boot-ms="1"><div id="port" style="position:fixed;left:20px;top:200px;width:220px;height:160px;overflow:auto"><div style="height:1000px">Scroll</div></div></div>
+      <script>
+        const port = document.getElementById('port'); globalThis.wheels = []; globalThis.enters = 0; globalThis.moves = 0; globalThis.reveals = 0;
+        port.onpointerenter = () => enters++;
+        port.onpointermove = () => moves++;
+        port.addEventListener('wheel', e => { wheels.push([e.clientX, e.clientY, e.deltaX, e.deltaY, e.isTrusted]); e.preventDefault(); }, { passive: false });
+        globalThis.exact = { ready: Promise.resolve(), views: new Map([[1, port]]), async agentSettled(req) {
+          if (req.op === 'tree') return { nodes: [{ id: 1, type: 'View', depth: 0, props: { testId: 'port' }, children: [] }] };
+          if (req.op === 'reveal') { reveals++; return { scrolled: false }; }
+          const b = port.getBoundingClientRect(); return req.op === 'layout' ? { nodes: [{ id: 1, x: b.x, y: b.y, w: b.width, h: b.height }] } : {};
+        } };
+      </script>`, { headers: { 'content-type': 'text/html' } }) });
+    let s;
+    try {
+      s = await open({ host: 'web', browser: engine === 'chromium' ? 'chrome' : engine, url: server.url.href });
+      const reply = await s.tap('port', { wheel: [3, 12], at: [30, 40] });
+      assert.deepEqual(await s.carrier.evaluate('wheels'), [[50, 240, 3, 12, true]]);
+      assert.deepEqual(reply.at, [50, 240]);
+      assert.deepEqual(reply.hovered, engine === 'chromium' ? undefined : [50, 240]);
+      assert.equal(await s.carrier.evaluate('enters'), engine === 'chromium' ? 0 : 1);
+      await s.carrier.evaluate('wheels.length = 0; moves = 0');
+      await parseStep('wheel port 12 3', { hoverWheel: true }).run(s);
+      assert.deepEqual(await s.carrier.evaluate('({ moves, wheels })'), { moves: 1, wheels: [[130, 280, 3, 12, true]] });
+      await s.carrier.evaluate(`
+        wheels.length = 0; moves = 0;
+        port.style.width = '100px';
+        port.onpointermove = () => { moves++; port.style.width = '120px'; };
+      `);
+      await parseStep('wheel port 12 3', { hoverWheel: true }).run(s);
+      assert.deepEqual(await s.carrier.evaluate('({ moves, wheels })'), { moves: 1, wheels: [[70, 280, 3, 12, true]] });
+      assert.equal(await s.carrier.evaluate('port.getBoundingClientRect().width'), 120);
+      assert.equal(await s.carrier.evaluate('reveals'), 2);
+      await s.carrier.evaluate(`wheels.length = 0; port.onwheel = e => { globalThis.controlWheel = e.ctrlKey; };`);
+      await s.tap('port', { hover: true, wheel: [0, -20], at: [30, 40], modifiers: 'Control' });
+      assert.deepEqual(await s.carrier.evaluate('wheels'), [[50, 240, 0, -20, true]]);
+      assert.equal(await s.carrier.evaluate('controlWheel'), true);
+    } finally { await s?.close(); await server.stop(true); }
+  }, 30000);
+
+  need(engine, await browserMissing(engine))(`a hover wheel outside the viewport moves the pointer off a hovered control (${engine})`, async () => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html>
+      <style>body { margin: 0; height: 3000px; }</style>
+      <div id="exact-root" data-boot-ms="1"><button id="control" style="position:fixed;left:20px;top:20px;width:120px;height:40px">Hover</button>
+        <div id="low" style="position:fixed;left:20px;top:880px;width:200px;height:100px"></div></div>
+      <script>
+        const control = document.getElementById('control'), low = document.getElementById('low');
+        globalThis.leaves = 0; control.onpointerleave = () => leaves++;
+        globalThis.exact = { ready: Promise.resolve(), views: new Map([[1, control], [2, low]]), async agentSettled(req) {
+          if (req.op === 'tree') return { nodes: [{ id: 1, type: 'View', depth: 0, props: { testId: 'control' }, children: [] },
+            { id: 2, type: 'View', depth: 0, props: { testId: 'low' }, children: [] }] };
+          if (req.op === 'reveal') return { scrolled: false };
+          return req.op === 'layout' ? { viewport: { w: innerWidth, h: innerHeight }, nodes: [control, low].map((el, i) => {
+            const b = el.getBoundingClientRect(); return { id: i + 1, x: b.x, y: b.y, w: b.width, h: b.height };
+          }) } : {};
+        } };
+      </script>`, { headers: { 'content-type': 'text/html' } }) });
+    let s;
+    try {
+      s = await open({ host: 'web', browser: engine === 'chromium' ? 'chrome' : engine, url: server.url.href });
+      await s.tap('control', { hover: true });
+      assert.equal(await s.carrier.evaluate('control.matches(":hover")'), true);
+      const reply = await s.tap('low', { hover: true, wheel: [0, 40] });
+      assert.ok(reply.at[1] >= 900);
+      assert.deepEqual(reply.hovered, engine === 'chromium' ? undefined : reply.at);
+      assert.deepEqual(await s.carrier.evaluate('({ hover: control.matches(":hover"), leaves, scrolled: scrollY })'),
+        { hover: false, leaves: 1, scrolled: 40 });
+    } finally { await s?.close(); await server.stop(true); }
+  }, 30000);
+
+  need(engine, await browserMissing(engine))(`a hover wheel reaches a wrapped inline fragment (${engine})`, async () => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html>
+      <div id="exact-root" data-boot-ms="1"><p style="font:20px/60px monospace"><span id="wrapped">first fragment<br>second fragment</span></p></div>
+      <script>
+        const wrapped = document.getElementById('wrapped'); globalThis.events = [];
+        for (const type of ['pointermove', 'wheel']) document.addEventListener(type, e => {
+          events.push([type, e.target.id, Math.floor(e.clientX), Math.floor(e.clientY), e.isTrusted]);
+          if (type === 'wheel') e.preventDefault();
+        }, { passive: false });
+        globalThis.exact = { ready: Promise.resolve(), views: new Map([[1, wrapped]]), async agentSettled(req) {
+          if (req.op === 'tree') return { nodes: [{ id: 1, type: 'Text', depth: 0, props: { testId: 'wrapped' }, children: [] }] };
+          const b = wrapped.getBoundingClientRect(); return req.op === 'layout' ? { nodes: [{ id: 1, x: b.x, y: b.y, w: b.width, h: b.height }] } : {};
+        } };
+      </script>`, { headers: { 'content-type': 'text/html' } }) });
+    let s;
+    try {
+      s = await open({ host: 'web', browser: engine === 'chromium' ? 'chrome' : engine, url: server.url.href });
+      const { middleHits, fragment } = await s.carrier.evaluate(`(() => {
+        const b = wrapped.getBoundingClientRect(), c = wrapped.getClientRects()[0];
+        return { middleHits: document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2) === wrapped,
+          fragment: [c.x + c.width / 2, c.y + c.height / 2] };
+      })()`);
+      assert.equal(middleHits, false);
+      const reply = await s.tap('wrapped', { hover: true, wheel: [0, 40] });
+      assert.deepEqual(reply.at, fragment);
+      assert.deepEqual(await s.carrier.evaluate('events'), ['pointermove', 'wheel'].map(type =>
+        [type, 'wrapped', ...fragment.map(Math.floor), true]));
+    } finally { await s?.close(); await server.stop(true); }
+  }, 30000);
+}
+
+test('state world.0.perf prints numeric counters while requested draw lists retain their formatter', async () => {
+  const say = console.log, lines = [];
+  console.log = text => lines.push(text);
+  try {
+    for (const draws of [0, 15]) {
+      const calls = [], perf = { draws, instances: 11, triangles: 5425 };
+      const list = draws ? [{ pass: 'main', draw: 'mesh', writes: 'color' }] : [];
+      const session = {
+        async state(target, under, pose, busy, page = {}) {
+          calls.push([target, page]);
+          if (page.draws) return { tick: 2, hash: 'abc', draws: list };
+          if (target) throw new Error(`no view matches ${target}`);
+          return { slots: {}, world: [{ perf }] };
+        },
+        close() {},
+      };
+      assert.equal(await main(['web', 'state world.0.perf', 'state world draws'], {
+        open: async () => session, driveServer: async () => null,
+      }), 0);
+      assert.deepEqual(calls.filter(([target]) => target !== undefined), [['world.0.perf', {}], ['world', { draws: true, world: true }]]);
+      assert.equal(lines.shift(), `draws ${draws}\ninstances 11\ntriangles 5425`);
+      const look = lines.shift();
+      if (draws) assert.match(look, /^tick 2 · hash abc\nmain\s+ · mesh · writes color$/);
+      else assert.equal(look, 'tick 2 · hash abc');
+      assert.equal(lines.length, 0);
+    }
+  } finally { console.log = say; }
+});
 
 test('a web frame fallback settles its evaluate request when two RAFs do not complete', async () => {
   for (const completed of [0, 1, 2]) {
@@ -96,6 +326,184 @@ need('chrome', chromium().unavailable)('the web agent keeps desktop input facts 
   }
 }, 30_000);
 
+async function playwrightScreenshot(ask, frame, page) {
+  const {glueNode} = await import('../host/web/tests/glue-fixture.mjs');
+  const method = glueNode(readFileSync(new URL('./agent-playwright.mjs', import.meta.url), 'utf8'),
+    node => node.type === 'Property' && node.key?.name === 'screenshot' && node.value?.type === 'FunctionExpression' && node);
+  return new Function('ask', 'frame', 'page', `return ({${method}}).screenshot;`)(ask, frame, page);
+}
+
+for (const browser of ['chrome', 'firefox', 'webkit']) {
+  const run = need(browser, await browserMissing(browser === 'chrome' ? 'chromium' : browser));
+  run(`web screenshots settle GPU work started during frame and image waits (${browser})`, async () => {
+    const html = `<!doctype html><main id="exact-root" data-boot-ms="0"></main><script>
+      let stage, wait, pending = false, first = true, release, observed;
+      globalThis.arm = (at, held) => {
+        stage = at; wait = held; pending = false; first = true;
+        globalThis.gate = new Promise(resolve => release = resolve);
+        globalThis.settling = new Promise(resolve => observed = resolve);
+        globalThis.release = () => { pending = false; release(); };
+      };
+      globalThis.exact = {ready:Promise.resolve(),
+        imageFrames:async () => {
+          if (stage === 'image') pending = true;
+          if (stage === 'last frame') requestAnimationFrame(() => { pending = true; });
+        },
+        agentSettled:async () => {
+          if (first) {
+            first = false;
+            if (stage === 'first frame') requestAnimationFrame(() => { pending = true; });
+          }
+          if (pending) {
+            observed();
+            if (wait) await gate;
+            else return {error:'GPU is not settled: controlled work'};
+          }
+          return {clock:0, epoch:1, incarnation:1};
+        }};
+    </script>`;
+    const server = Bun.serve({hostname:'127.0.0.1', port:0,
+      fetch:() => new Response(html, {headers:{'content-type':'text/html'}})});
+    const dir = mkdtempSync(resolve(tmpdir(), 'exact-screenshot-settle-'));
+    let session;
+    try {
+      session = await open({host:'web', browser, url:server.url.href});
+      const {evaluate, screenshot} = session.carrier;
+      for (const film of [false, true]) for (const stage of ['first frame', 'image', 'last frame']) {
+        await evaluate(`arm(${JSON.stringify(stage)}, false)`);
+        const path = resolve(dir, `${stage}-${film}.png`);
+        await assert.rejects(screenshot(path, false, film), /GPU is not settled: controlled work/);
+        assert.equal(existsSync(path), false);
+      }
+      await evaluate("arm('image', true)");
+      const path = resolve(dir, 'waited.png');
+      const capture = screenshot(path);
+      try {
+        assert.equal(await Promise.race([
+          capture.then(() => 'captured'), evaluate('settling').then(() => 'settling'),
+        ]), 'settling');
+        assert.equal(existsSync(path), false);
+      } finally { await evaluate('release()'); await capture; }
+      assert.equal(existsSync(path), true);
+    } finally {
+      try { await session?.close(); }
+      finally { server.stop(true); rmSync(dir, {recursive:true, force:true}); }
+    }
+  }, 30000);
+  run(`web screenshots preserve the JS animation adapter's picture hold (${browser})`, async () => {
+    const html = `<!doctype html><main id="exact-root"><div id="moving" style="opacity:0;transition:opacity 1000ms linear">Moving</div></main><script>
+      globalThis.exact = {clock:{now:0, epoch:0}, After:[], views:new Map()};
+      exact.ready = import('/host/web-js/agent.js').then(({install}) => {
+        install(exact);
+        globalThis.arm = (two = false) => {
+          delete exact.gpu; delete exact.imageFrames;
+          moving.style.transition = 'none'; moving.style.opacity = '0'; moving.style.translate = '0px 0px'; getComputedStyle(moving).opacity;
+          moving.style.transition = two ? 'opacity 1000ms linear, translate 1000ms linear' : 'opacity 1000ms linear'; getComputedStyle(moving).opacity;
+          moving.style.opacity = '1'; if (two) moving.style.translate = '10px 0px';
+          return exact.agentSettled({op:'tags'});
+        };
+        document.getElementById('exact-root').dataset.bootMs = '0';
+      });
+    </script>`;
+    const server = Bun.serve({hostname:'127.0.0.1', port:0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === '/') return new Response(html, {headers:{'content-type':'text/html'}});
+      if (path === '/favicon.ico') return new Response(null, {status:204});
+      if (path.endsWith('/names.js')) return new Response('export default [[],[],[]]; export const types=[[],[],[]], sourceTypes={};', {headers:{'content-type':'text/javascript'}});
+      const local = new URL('..' + path, import.meta.url);
+      const file = existsSync(local) ? local : new URL('..' + path.replace('/host/web-js/', '/host/web/'), import.meta.url);
+      return new Response(readFileSync(file), {headers:{'content-type':'text/javascript'}});
+    }});
+    const dir = mkdtempSync(resolve(tmpdir(), 'exact-screenshot-hold-'));
+    let session;
+    try {
+      session = await open({host:'web', browser, url:server.url.href});
+      const {evaluate, screenshot} = session.carrier;
+      const captures = [screenshot];
+      // Chromium also exercises Playwright's capture method against the real animation adapter.
+      if (browser === 'chrome') captures.push(await playwrightScreenshot(session.carrier.ask, () => webFrame(evaluate), {
+        evaluate,
+        screenshot: async ({path}) => {
+          const {data} = await session.carrier.call('Page.captureScreenshot', {format:'png'});
+          writeFileSync(path, Buffer.from(data, 'base64'));
+        },
+        viewportSize: () => ({width:100, height:100}),
+      }));
+      for (const capture of captures) {
+        for (const [film, two, pat] of [[false, false, /held 1 finite animation at end.*over <ms> every <ms>/], [false, true, /held 2 finite animations at end.*over <ms> every <ms>/], [true, false, null]]) {
+          await evaluate(`arm(${two})`);
+          assert.equal(await evaluate('moving.getAnimations()[0].currentTime'), 0);
+          const reply = await capture(resolve(dir, `${film}-${two}.png`), false, film);
+          assert.equal(await evaluate('moving.getAnimations()[0].currentTime'), film ? 0 : 999.5);
+          assert.equal(await evaluate('exact.clock.now'), 0);
+          if (pat) assert.match(reply.note ?? '', pat); else assert.equal(reply.note, undefined);
+        }
+        await evaluate(`arm().then(() => {
+          let pending = false;
+          exact.imageFrames = async () => { pending = true; };
+          exact.gpu = {settled:async () => {
+            if (!pending) return [];
+            pending = false;
+            return [{name:'controlled transient work'}];
+          }};
+        })`);
+        const refused = resolve(dir, 'transient.png');
+        await assert.rejects(capture(refused), /GPU is not settled: controlled transient work/);
+        assert.equal(existsSync(refused), false);
+        assert.equal(await evaluate('moving.getAnimations()[0].currentTime'), 999.5);
+        assert.equal(await evaluate('exact.clock.now'), 0);
+      }
+    } finally {
+      try { await session?.close(); }
+      finally { server.stop(true); rmSync(dir, {recursive:true, force:true}); }
+    }
+  }, 30000);
+}
+
+test('Playwright screenshots settle work from each wait before capture', async () => {
+  for (const film of [false, true]) for (const stage of ['first frame', 'image', 'last frame']) for (const mode of ['refuse', 'transient', 'wait']) {
+    const wait = mode === 'wait';
+    let pending = false, frames = 0, captured = false, lastOp;
+    const gate = Promise.withResolvers(), observed = Promise.withResolvers();
+    const screenshot = await playwrightScreenshot(async ({op}) => {
+      lastOp = op;
+      if (pending) {
+        observed.resolve();
+        if (mode === 'transient') pending = false;
+        if (!wait) return {error:'GPU is not settled: controlled work'};
+        await gate.promise;
+      }
+      return {};
+    }, async () => {
+      if (++frames === (stage === 'first frame' ? 1 : stage === 'last frame' ? 2 : 0)) pending = true;
+    }, {
+      evaluate: async () => { if (stage === 'image') pending = true; return 0; },
+      screenshot: async () => { captured = true; },
+      viewportSize: () => ({width:100, height:100}),
+    });
+    const capture = screenshot('unused.png', false, film);
+    if (wait) {
+      try { await observed.promise; assert.equal(captured, false); }
+      finally { pending = false; gate.resolve(); await capture; }
+      assert.equal(captured, true);
+    } else {
+      await assert.rejects(capture, /GPU is not settled: controlled work/);
+      assert.equal(captured, false);
+    }
+    assert.equal(lastOp, film ? 'tags' : 'picture');
+  }
+  const ops = [];
+  const screenshot = await playwrightScreenshot(async ({op}) => {
+    ops.push(op);
+    return op === 'picture' ? {error:'unknown op: picture'} : {};
+  }, async () => {}, {
+    evaluate: async () => 0, screenshot: async () => {},
+    viewportSize: () => ({width:100, height:100}),
+  });
+  await screenshot('unused.png');
+  assert.deepEqual(ops, ['picture', 'tags', 'picture', 'tags']);
+});
+
 test('malformed input is labelled before delivery; a state refusal is not', async () => {
   const carrier = { host: 'web', browser: 'chrome', launchFacts: launchFacts({}), reset() {},
     ask() { throw new Error('unexpected delivery'); } };
@@ -130,6 +538,20 @@ test('malformed input is labelled before delivery; a state refusal is not', asyn
   // `state thread --json` printed the capped summary again, the flag unread; `--full` is the step's own.
   await assert.rejects(() => main(['web', 'state thread --json'], { open: async () => ({ close() {} }) }),
     e => e.malformed === true && e.message.endsWith('state: --json is a flag of the drive, not of the step: write it before the steps, as `web --json "state thread"`'));
+});
+
+test('a move the carrier refuses partway keeps the contact where its delivered samples left it', async () => {
+  const carrier = { host: 'web', browser: 'chrome', launchFacts: launchFacts({}), reset() {}, async ask() { return {}; },
+    async input() { return reply; } };
+  let reply = { error: 'surface refused pointer', at: [10, 30] };
+  const s = await open({ reuse: carrier });
+  s.landed = async r => r;
+  s.contact = { x: 10, y: 50 };
+  assert.equal((await s.pointer('move', { dx: 0, dy: -40, ms: 200 })).error, 'surface refused pointer');
+  assert.deepEqual(s.contact, { x: 10, y: 30 });
+  reply = { error: 'surface refused pointer' };
+  assert.equal((await s.pointer('move', { dx: 0, dy: -40 })).error, 'surface refused pointer');
+  assert.deepEqual(s.contact, { x: 10, y: 30 });
 });
 
 test('accepted pointer, wheel, media and zero-time forms still reach the carrier', async () => {
@@ -348,6 +770,8 @@ test('a native hangup names how the app ended, its crash reports, and only its l
   assert.match(hangup({ what: 'clock did not answer', pid: process.pid }), /^clock did not answer \(pid \d+ still running\)$/);
   assert.match(hangup({ what: 'the app hung up', pid: 999999 }), /\(pid 999999 gone\)$/);
   assert.match(hangup({ what: 'the app exited', exit: { code: 3, signal: null } }), /\(exit code 3\)$/);
+  // simctl's 0 for an app that crashed is not said as a clean exit (LLP 1156.001 D4).
+  assert.match(hangup({ what: 'the app ended', exit: { code: 0, signal: null } }), /^the app ended \(it ended without a close being asked for; simctl reports exit 0, which a crash also gives\)$/);
 });
 
 
@@ -593,10 +1017,39 @@ test('a native named store is kept unless the drive resets it, under its lock; a
     let env = null, lock = null;
     const injected = { open: async (o) => { env = o.env; return { state: async () => ({}), close: async () => {} }; }, driveServer: async () => null,
       exclusiveNativeStore: async (key, launch) => { lock = key; return launch(); }, resolveDevice: () => 'a device' };
-    assert.equal(await main(['ios', '--reset-storage', 'state'], injected), 0);
-    assert.deepEqual([lock?.storage, env?.EXACT_AGENT_STORAGE_FRESH], ['default', '1']);
+    for (const host of ['ios', 'macos', 'linux', 'android', 'windows']) {
+      lock = env = null;
+      assert.equal(await main([host, '--reset-storage', 'state'], injected), 0);
+      assert.deepEqual([lock?.storage, env?.EXACT_AGENT_STORAGE_FRESH], ['default', '1'], host);
+    }
     await assert.rejects(main(['web', '--reset-storage', 'state'], injected), /need --storage <name>/);
+    // LLP 1156.006.000 D16: a page served elsewhere keeps its own API address, so its drive starts no server here.
+    let started = 0;
+    const counting = { ...injected, driveServer: async () => { started++; return null; } };
+    assert.equal(await main(['web', '--url', 'http://127.0.0.1:9/app/', 'state'], counting), 0);
+    assert.equal(started, 0, 'no server for a page served elsewhere');
+    assert.equal(await main(['web', '--url', '/item/7', 'state'], counting), 0);
+    assert.equal(await main(['ios', '--url', 'http://127.0.0.1:9/app/', 'state'], counting), 0);
+    assert.equal(started, 2, 'a path, and a native host, start it as before');
   } finally { [console.log, console.error] = quiet; }
+});
+
+// `--reader` and `--headless` reach the Android carrier as `open`'s `reader` (LLP 1107 D1), never through the
+// environment of the driver's process.
+test('main hands --reader and --headless to open', async () => {
+  const quiet = [console.log, console.error], before = process.env.EXACT_ANDROID_READER, said = [];
+  console.log = console.error = () => {};
+  delete process.env.EXACT_ANDROID_READER;
+  try {
+    const injected = { driveServer: async () => null, exclusiveNativeStore: async (key, launch) => launch(), resolveDevice: () => 'a device',
+      open: async (o) => { said.push(o.reader); return { state: async () => ({}), close: async () => {} }; } };
+    for (const flags of [[], ['--reader'], ['--headless']]) assert.equal(await main(['android', ...flags, 'state'], injected), 0);
+    assert.deepEqual(said, [undefined, true, false]);
+    assert.equal(process.env.EXACT_ANDROID_READER, undefined);
+  } finally {
+    [console.log, console.error] = quiet;
+    if (before !== undefined) process.env.EXACT_ANDROID_READER = before;
+  }
 });
 
 // The euxy port's `tap play` missed on a mode an earlier drive persisted, and the miss read like a broken view.
@@ -810,15 +1263,17 @@ test('a tap that opens a menu the agent paints says UIKit presents it, under --t
   } finally { console.error = quiet; }
 });
 
-test('a native store is one drive\'s at a time: a second is refused until the first closes', async () => {
+test('a native store is one drive\'s at a time, under a symlinked cache: a second is refused until the first closes, and a lock that cannot be taken says why', async () => {
   const { exclusiveNativeStore } = await import('./agent-launch.mjs');
-  const { mkdtempSync, rmSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const root = mkdtempSync(resolve(tmpdir(), 'store-lock-test-')), key = { host: 'ios', device: 'simulator X', appId: 'com.example.a', storage: 's1' };
+  const base = mkdtempSync(resolve(tmpdir(), 'store-lock-test-')), root = resolve(base, 'cache/locks'), key = { host: 'ios', device: 'simulator X', appId: 'com.example.a', storage: 's1' };
   try {
+    // The store s3 has a directory where its lock file goes, which no drive can lock.
+    mkdirSync(resolve(base, 'disk/locks/ios/simulator_X/com.example.a/s3/.lock'), { recursive: true });
+    symlinkSync(resolve(base, 'disk'), resolve(base, 'cache'), process.platform === 'win32' ? 'junction' : 'dir');
     let closed = 0;
     const first = await exclusiveNativeStore(key, async () => ({ close: async () => { closed++; } }), root);
-    await assert.rejects(exclusiveNativeStore(key, async () => ({ close: async () => {} }), root), /another drive of this store is open on simulator X/);
+    for (const named of [root, resolve(base, 'disk/locks')]) await assert.rejects(exclusiveNativeStore(key, async () => ({ close: async () => {} }), named), /^Error: --storage s1: another drive of this store is open on simulator X; close it, or name another store$/);
+    await assert.rejects(exclusiveNativeStore({ ...key, storage: 's3' }, async () => ({ close: async () => {} }), root), /^Error: --storage s3: its lock .*[\\/]disk[\\/]locks[\\/].*[\\/]s3[\\/]\.lock was not taken \(.+\)$/);
     const other = await exclusiveNativeStore({ ...key, storage: 's2' }, async () => ({ close: async () => {} }), root);
     await other.close();
     await first.close();
@@ -828,8 +1283,38 @@ test('a native store is one drive\'s at a time: a second is refused until the fi
     // A launch that fails releases the lock.
     await assert.rejects(exclusiveNativeStore(key, async () => { throw new Error('no app'); }, root), /no app/);
     await (await exclusiveNativeStore(key, async () => ({ close: async () => {} }), root)).close();
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally { rmSync(base, { recursive: true, force: true }); }
 });
+
+notApplicable(process.platform === 'win32' ? 'POSIX executable permissions' : null)('a native launch failure returns its error and releases the store for another drive', () => {
+  const root = mkdtempSync(resolve(import.meta.dir, '.native-launch-'));
+  try {
+    writeFileSync(resolve(root, 'not-executable'), '#!/bin/sh\necho hi\n', { mode: 0o644 });
+    // A subprocess bounds a regression that hangs during cleanup, even after the ready deadline.
+    const ran = spawnSync(process.execPath, ['--eval', `
+      import assert from 'node:assert/strict';
+      import { resolve } from 'node:path';
+      import { openStdio } from './scripts/agent-stdio.mjs';
+      import { exclusiveNativeStore } from './scripts/agent-launch.mjs';
+      const root = process.argv[1];
+      for (const host of ['linux', 'windows']) {
+        const key = { host, device: 'machine', appId: 'native-launch-test', storage: 'default' };
+        for (const bin of [resolve(root, 'not-executable'), root]) {
+          process.env[host === 'linux' ? 'EXACT_LINUX_BIN' : 'EXACT_WINDOWS_BIN'] = bin;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await assert.rejects(
+              exclusiveNativeStore(key, () => openStdio({ host, app: 'hello' }), root),
+              /launch failed: EACCES:/,
+            );
+          }
+        }
+      }
+    `, root], { cwd: resolve(import.meta.dir, '..'), encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL',
+      env: { ...process.env, EXACT_APP_DIR: '', EXACT_PROOF_PRODUCTS: '' } });
+    assert.equal(ran.error, undefined, ran.stderr);
+    assert.equal(ran.status, 0, ran.stderr);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 15000);
 
 test('compare on a capture: nodes where the window has them, its safe area not scored, a scaled viewport refused, its notes said', async () => {
   const { compareOp } = await import('./agent-compare.mjs');
@@ -847,7 +1332,7 @@ test('compare on a capture: nodes where the window has them, its safe area not s
       tree: async () => ({ nodes: [{ id: 1, depth: 0, type: 'View', props: {} }, { id: 2, depth: 1, type: 'View', props: { testId: 'card' } }] }),
       op: async () => ({ node: { space } }),
     });
-    const shot = { screenshot: resolve(dir, 'shot.png'), w: 120, h: 200, scale: 2, window: true, statusBar: false, safeArea: { top: 10, bottom: 12 }, note: 'the status bar is not in the capture (simctl io screenshot: failed)' };
+    const shot = { screenshot: resolve(dir, 'shot.png'), w: 120, h: 200, scale: 2, window: true, pixels: 'app', statusBar: false, safeArea: { top: 10, bottom: 12 }, note: 'the status bar is not in the capture (simctl io screenshot: failed)' };
     const r = await compareOp(ios({ viewport: { x: 0, y: 0, w: 60, h: 200 }, window: { x: 678, y: 0, w: 60, h: 200 } }), resolve(dir, 'ref.png'), async () => ({ ...shot }));
     assert.match(r.text, /under card \[10,40 60×30\]/);
     assert.doesNotMatch(r.text, /draws at|painted by the agent/);
@@ -863,6 +1348,7 @@ test('compare on a capture: nodes where the window has them, its safe area not s
     const { render } = await import('./agent-inspect.mjs');
     assert.match(render('layout', { viewport: { w: 402, h: 874 }, clock: 0, nodes: [], scaled: [{ route: '3', presentation: 'sheet', scale: 0.96 }] }), said);
     assert.match(r.text, /the top 10 \(status bar\) and the bottom 12 \(home indicator\) not scored/);
+    assert.match(r.text, /capture: pixels="app"/);
     assert.match(r.text, /capture: the status bar is not in the capture \(simctl io screenshot: failed\)/);
     assert.doesNotMatch(r.text, /\[40,192/);
     await assert.rejects(compareOp(ios({ viewport: { x: 0, y: 0, w: 60, h: 200 }, window: { x: 0, y: 0, w: 30, h: 100 } }), resolve(dir, 'ref.png'), async () => ({ ...shot })), (e) => e.malformed === true && /--size/.test(e.message));

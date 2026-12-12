@@ -1,6 +1,6 @@
 # Recipe: a chat thread
 
-A transcript open at its newest message, over Messages' composer.
+A transcript at its newest message over a composer.
 
 ```contract
 routes nav
@@ -34,10 +34,10 @@ component Chat
         column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0
           header
             h2 "Ada"
-          list id="transcript" appearance="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0
+          list id="transcript" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true flex=1 min-height=0 keyboardDismissMode="interactive"
             for m in thread key=m.id
               row justify-content=(m.mine ? "flex-end" : "flex-start") padding="3px 12px"
-                text m.body padding="8px 12px" border-radius=18 max-width="75%" overflow-wrap="break-word"
+                text m.body padding="8px 12px" border-radius=18 max-width="75%" white-space="pre-wrap" overflow-wrap="break-word"
                   background-color=(m.mine ? "AccentColor" : "-exact-fill") color=(m.mine ? "AccentColorText" : "-exact-label")
                   testId=`message-${m.id}`
           row align-items="flex-end" margin="6px 12px" padding="0 4px 0 12px" border-radius=20
@@ -64,7 +64,7 @@ export const answer: Answer = (source, args, store, storage, native) => sources[
 ```
 
 ```contract-test
-test "a sent message lands; the composer clears"
+test "a send lands"
   type "composer" "Yes, at noon"
   tap "send"
   clock data
@@ -72,6 +72,6 @@ test "a sent message lands; the composer clears"
   expect text "message-1" == "Yes, at noon"
 ```
 
-- `interactive-widget` keeps the composer over the keyboard; Send keeps it up.
-- A send scrolls to the end, as Messages does; `scrollFollowEnd` follows only from there.
-- `break-word` breaks a long word (a URL), as UIKit does. Yours: no name; a group names others'.
+- `interactive-widget` keeps the composer on the keys; Send keeps them up.
+- `align-content="end"` anchors short threads; `scrollFollowEnd` follows new messages. [Paging](long-lists.md).
+- `pre-wrap` keeps line breaks; `break-word` wraps URLs.

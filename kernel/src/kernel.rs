@@ -22,29 +22,73 @@ use crate::text::{MonospaceMeasurer, TextMeasurer, TextRun, TextStyle};
 use crate::txn::{self, CommitReceipt, Target};
 use crate::wire::{self, Op};
 mod alert;
-mod block;
+pub(crate) mod area;
+pub(crate) mod bar;
+pub(crate) mod block;
 mod cover;
 mod document;
+mod edge_bar;
+mod edge_scrollers;
 mod environment;
 mod geometry;
+mod height_targets;
 mod history;
+mod in_place;
 use history::RetainedReceipt;
+pub(crate) mod ignore;
 mod intrinsic;
+mod keyboard;
+pub(crate) mod margins;
+pub(crate) mod observe;
+mod observed_max;
+pub(crate) mod owner;
+mod owner_layout;
+mod owner_update;
+mod provenance;
+pub(crate) mod readers;
+mod regions;
+mod replacement;
+mod reports;
+mod root_fit;
+mod segments;
+mod session_update;
+pub(crate) mod targets;
+mod window_map;
 pub(crate) use intrinsic::apply_projection;
+mod pinned_depth;
 mod row_memo;
+mod scroll_terms;
 mod sticky;
+mod table;
 mod trim;
 mod wide;
 
 pub(crate) use block::{apply as apply_block, publication_start, Blocks};
-pub use block::{BlockAxis, BlockMeasure, HostBlock};
-pub use cover::HostCover;
-pub(crate) use cover::{
-    applied_padding as cover_padding, apply as apply_cover, chain_changed as cover_chain_changed,
-    children_changed as cover_children_changed, published_extent,
-    style_changed as cover_style_changed,
+pub use block::{
+    BlockAxis, BlockMeasure, BlockShown, BlockSpace, FitCandidate, FitCarry, FitLimits, FitResult,
+    FitState, FitStep, HostBlock,
 };
+pub(crate) use cover::{
+    apply as apply_cover, chain_changed as cover_chain_changed,
+    children_changed as cover_children_changed, contributed_padding as cover_padding, is_room,
+    layout_hidden, restyle as restyle_cover, room_moves, style_changed as cover_style_changed,
+};
+pub use cover::{credited_edges, HostCover};
+pub use edge_bar::BarEdgeEffect;
+pub use keyboard::{Keyboard, KeyboardFacts, KeyboardPolicy, KeyboardReport, PairedSearch};
+pub use margins::OwnerMargins;
+pub use owner_update::{
+    decode_registration, encode_registration, BarRegion, Overscan, OwnerChrome, OwnerUpdate,
+    VerticalBarEdge,
+};
+pub use provenance::{Contribution, Operation};
+pub use regions::{RegionKind, ReservedRegion};
+pub(crate) use scroll_terms::reach_sets;
+pub use scroll_terms::ScrollTerms;
+pub use session_update::SessionUpdate;
 pub use sticky::StickyConstraint;
+pub use table::TablePlace;
+pub use window_map::WindowMap;
 
 /// How many receipts the kernel retains for late readers.
 pub const RECEIPT_RING: usize = 64;
@@ -124,6 +168,16 @@ impl<'a> NodeRef<'a> {
         crate::style::top_layer::layout_position(self.arena, self.slot)
     }
 
+    /// Containing block of a `position: fixed` node (LLP 1083.001 D2).
+    pub fn fixed_containing_block(&self) -> Option<crate::FixedContainingBlock> {
+        crate::style::fixed::containing_block(self.arena, self.slot)
+    }
+
+    /// Whether this node establishes a CSS containing block for `position: fixed` descendants.
+    pub fn is_fixed_containing_block(&self) -> bool {
+        crate::style::fixed::establishes_cb(self.arena, self.slot)
+    }
+
     /// The editor content box in this native field's local frame (LLP 1104 D5).
     pub fn field_content_rect(&self) -> Option<Frame> {
         self.arena.field_content_rect(self.slot)
@@ -150,12 +204,13 @@ impl<'a> NodeRef<'a> {
     /// The node whose own row supplies `id` here: this node when it sets the
     /// row; for a row the schema marks inherited, the nearest logical ancestor
     /// that does; `None` when the initial value applies (LLP 1035.000 D1).
+    /// For line height this also names a text style inherited through a clear.
     /// Which rows have own values stays in `style.mask`, and which declarations the
     /// author wrote in `style.written`; this is where a computed value came
     /// from.
     pub fn source_of(&self, id: StyleId) -> Option<ViewId> {
         self.arena
-            .inherited_source(self.slot, id)
+            .provenance_source(self.slot, id)
             .map(|s| self.arena.local_id(s))
     }
 
@@ -210,13 +265,29 @@ impl<'a> NodeRef<'a> {
         self.arena.paragraph(self.slot)
     }
 
+    /// [`crate::text::Paragraph::natural`] alone, without the paragraph.
+    pub fn is_natural_text(&self) -> bool {
+        crate::text::natural::is_natural(self.arena, self.slot)
+    }
+
     /// The nearest explicit HTML spelling-check hint in the logical tree.
     /// Empty means true; missing/invalid values inherit. None leaves the
     /// editor's platform/user default in charge, without changing authored props.
     pub fn spellcheck(&self) -> Option<bool> {
+        self.inherited_html_bool(PropId::Spellcheck)
+    }
+
+    /// The nearest explicit HTML `writingsuggestions` hint in the logical tree
+    /// (HTML Living Standard §6.10.2). Empty means true; missing/invalid values
+    /// inherit; None leaves the platform default in charge.
+    pub fn writing_suggestions(&self) -> Option<bool> {
+        self.inherited_html_bool(PropId::WritingSuggestions)
+    }
+
+    fn inherited_html_bool(&self, prop: PropId) -> Option<bool> {
         let mut slot = Some(self.slot);
         while let Some(current) = slot {
-            if let Some(value) = self.arena.props(current).str(PropId::Spellcheck) {
+            if let Some(value) = self.arena.props(current).str(prop) {
                 if value.is_empty() || value.eq_ignore_ascii_case("true") {
                     return Some(true);
                 }
@@ -263,44 +334,24 @@ impl<'a> NodeRef<'a> {
         runs
     }
 
-    /// Whether this is an image in a paragraph's text (LLP 1011.002): its
-    /// paragraph measures and places it.
-    pub fn is_inline_image(&self) -> bool {
-        self.arena.is_inline_image(self.slot)
-    }
-
-    /// The box an image in a paragraph's text reserves there, as its run
-    /// carries it (LLP 1011.002); `None` for any other node.
-    pub fn inline_box(&self) -> Option<crate::InlineBox> {
-        self.arena
-            .is_run_image(self.slot)
-            .then(|| crate::text::inline_box::inline_image(self.arena, self.slot).reserved)
-    }
-
-    /// [`Self::text_runs`]' text as it is read and copied (LLP 1011.002
-    /// D4): an image's `aria-label` in its run's place, nothing without one.
-    pub fn read_runs(&self) -> Vec<std::borrow::Cow<'a, str>> {
+    /// The node each of a paragraph's [`Self::text_runs`] is made from, in
+    /// their order: a text leaf, or an image in the text (LLP 1011.002).
+    /// Empty for a text input, whose runs are its own.
+    pub fn text_leaves(&self) -> Vec<ViewId> {
         let mut leaves = Vec::new();
         self.arena.text_leaves(self.slot, &mut leaves);
-        let arena = self.arena;
-        self.text_runs()
-            .into_iter()
-            .zip(leaves)
-            .map(|(run, leaf)| match run.inline {
-                Some(_)
-                    if arena.computed_source(leaf, StyleId::Visibility).visibility
-                        == crate::Visibility::Hidden =>
-                {
-                    "".into()
-                }
-                Some(_) => arena
-                    .props(leaf)
-                    .str(PropId::AccessibilityLabel)
-                    .unwrap_or("")
-                    .into(),
-                None => run.text,
-            })
-            .collect()
+        for leaf in &mut leaves {
+            *leaf = self.arena.local_id(*leaf);
+        }
+        leaves
+    }
+
+    /// [`Self::text_runs`]' text as it is read and set in a title
+    /// (LLP 1011.002 D4): an image's `aria-label` in its run's place, and
+    /// nothing for an image that has none, is `aria-hidden` or is not
+    /// `visibility: visible`.
+    pub fn read_runs(&self) -> Vec<std::borrow::Cow<'a, str>> {
+        self.arena.read_runs(self.slot)
     }
 
     /// The scale this paragraph is drawn at, as its last layout chose it
@@ -342,6 +393,10 @@ pub struct Kernel {
     epoch: u64,
     incarnation: u64,
     provisional_layouts: u64,
+    /// The layouts made whose frames and observations stand.
+    layouts: u64,
+    /// What hosts' reports changed of the geometry facts' inputs (LLP 1123 D6).
+    reports: reports::Reports,
     receipts: VecDeque<RetainedReceipt>,
     document_commit: Option<Box<txn::DocumentCommit>>,
     region: Option<crate::region::RegionState>,
@@ -353,11 +408,16 @@ pub struct Kernel {
     detached: bool,
     /// List rows mounted out of their port that hold an animation waiting
     /// for the row to show (`-exact-animation-trigger: view`, LLP 1055 D13).
-    pub(crate) awaiting: crate::id::IdSet<ViewId>,
+    pub(crate) awaiting: crate::id::IdSet<NodeKey>,
     /// The measurer's revision its symbols were last measured under, `None`
     /// before this kernel's measurer measured any: a new one asks about
     /// every symbol again (`measure_symbols`).
     symbol_revision: Option<u64>,
+    /// The measurer's revision the kernel last measured UIKit's segmented controls under
+    /// (`Kernel::measure_segments`): a new one measures every group again.
+    segments_revision: Option<u64>,
+    /// Paragraphs whose inline-image box changed outside a commit (`inline_image_resized`).
+    pub(crate) inline_image_paragraphs: Vec<NodeKey>,
     /// This kernel as a holder of wide colours, for the table's sweep.
     wide: crate::style::wide::Holder,
 }
@@ -371,6 +431,25 @@ fn engine(layout: &mut Option<Box<dyn LayoutMirror>>) -> &mut LayoutTree {
 }
 
 impl Kernel {
+    /// Whether any live node has a non-identity scale row.
+    pub fn has_scale(&self) -> bool {
+        !self.arena.scaled.is_empty()
+    }
+
+    /// Whether a descendant has a non-identity scale row.
+    pub fn has_scaled_descendant(&self, key: NodeKey) -> bool {
+        self.arena.scaled.iter().any(|slot| {
+            let mut parent = self.arena.parent(slot);
+            while let Some(at) = parent {
+                if self.arena.key(at) == key {
+                    return true;
+                }
+                parent = self.arena.parent(at);
+            }
+            false
+        })
+    }
+
     /// Nodes the layout engine holds: the live nodes, when every removal
     /// reached it.
     #[cfg(test)]
@@ -396,8 +475,17 @@ impl Kernel {
         engine(&mut self.layout)
     }
 
-    /// A kernel with the given host text measurer.
+    /// A kernel with the given host text measurer. It links every grammar
+    /// and grid layout ([`crate::style::link_all`]).
     pub fn new(measurer: Box<dyn TextMeasurer>) -> Self {
+        crate::style::link_all();
+        Self::by_use(measurer)
+    }
+
+    /// [`Kernel::new`] for a host that links grid layout and the style
+    /// grammars by use (LLP 1047.001 D10): a grid, or a row whose grammar is
+    /// linked by use, needs the host to have linked it.
+    pub fn by_use(measurer: Box<dyn TextMeasurer>) -> Self {
         let mut kernel = Self::on_demand(measurer);
         kernel.layout = Some(Box::new(LayoutTree::new()));
         kernel.on_demand = false;
@@ -408,7 +496,8 @@ impl Kernel {
     /// for, when it builds one from the arena. For a host whose platform lays
     /// out (the browser): commits then create no engine nodes and derive no
     /// engine styles, and a kernel that never lays out links no engine code.
-    /// Layout, when asked for, is the same.
+    /// Layout, when asked for, is the same, a grid's once linked; it links
+    /// no grammar ([`Kernel::by_use`]).
     pub fn on_demand(measurer: Box<dyn TextMeasurer>) -> Self {
         Kernel {
             arena: NodeArena::new(),
@@ -418,6 +507,8 @@ impl Kernel {
             epoch: 0,
             incarnation: 1,
             provisional_layouts: 0,
+            layouts: 0,
+            reports: Default::default(),
             receipts: VecDeque::new(),
             document_commit: None,
             region: None,
@@ -426,6 +517,8 @@ impl Kernel {
             detached: false,
             awaiting: Default::default(),
             symbol_revision: None,
+            segments_revision: None,
+            inline_image_paragraphs: Vec::new(),
             wide: Default::default(),
         }
     }
@@ -435,8 +528,10 @@ impl Kernel {
         Self::new(Box::new(MonospaceMeasurer::default()))
     }
 
-    /// [`Kernel::on_demand`] with the deterministic reference measurer.
+    /// [`Kernel::on_demand`] with the deterministic reference measurer,
+    /// linking grid layout as [`Kernel::new`] does.
     pub fn with_monospace_on_demand() -> Self {
+        crate::layout::link_grid_layout();
         Self::on_demand(Box::new(MonospaceMeasurer::default()))
     }
 
@@ -449,26 +544,8 @@ impl Kernel {
             self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
         }
         self.measure_symbols(true);
-    }
-
-    /// The published epoch: bumps on every commit that changed something.
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    /// What moves whenever a trial measure (`Kernel::measure_block`) could
-    /// answer differently: the incarnation, the epoch (a commit that changed
-    /// something) and the layout publications. A host that keeps measures
-    /// keeps them while this stands: a change a trial would read either is
-    /// such a commit or waits for a layout (`measure_block` refuses until).
-    pub fn layout_stamp(&self) -> (u64, u64, u64) {
-        (self.incarnation, self.epoch, self.arena.last_pass())
-    }
-
-    /// The kernel incarnation: bumps on every [`Kernel::reset`]. Keys from an
-    /// earlier incarnation never resolve.
-    pub fn incarnation(&self) -> u64 {
-        self.incarnation
+        self.measure_segments();
+        self.reopen_whole();
     }
 
     /// Live node count.
@@ -479,6 +556,11 @@ impl Kernel {
     /// The arena, for readers that want the columns directly.
     pub fn arena(&self) -> &NodeArena {
         &self.arena
+    }
+
+    /// The arena, for a crate module that keeps a registry in it.
+    pub(crate) fn arena_mut(&mut self) -> &mut NodeArena {
+        &mut self.arena
     }
 
     /// The arena, the engine tree and the measurer, for the multicol probe.
@@ -543,8 +625,6 @@ impl Kernel {
             })
             .transpose()?;
         self.region = next;
-        // A popover under the region stays in its trial; one it no longer
-        // holds is in the viewport again (`imply_blocks`).
         self.imply_blocks();
         // The previous region cut its owner's ordinary child edge. Restore
         // current authored topology when replacing or removing it, only AFTER
@@ -574,8 +654,24 @@ impl Kernel {
         if !self.arena.is_root(slot) {
             return Err(LayoutError::NotARoot(root).into());
         }
-        self.replace_env(self.arena.env().with_viewport(offer))?;
+        self.apply_layout_viewport(offer)?;
         self.imply_blocks();
+        let withheld = self.withhold_observations();
+        let mut result = self.region_pass(slot, offer, inputs)?;
+        self.solve_region_observations(slot, offer, inputs, &withheld, &mut result)?;
+        self.layouts += 1;
+        self.reports.laid_out(&self.arena);
+        Ok(result)
+    }
+
+    /// One layout of the root `slot` with its content region: the region's
+    /// shell and content, then the top-layer subtrees.
+    fn region_pass(
+        &mut self,
+        slot: u32,
+        offer: Offer,
+        inputs: crate::RegionInputs,
+    ) -> Result<crate::RegionLayoutReceipt, KernelError> {
         let region = self
             .region
             .as_mut()
@@ -593,18 +689,14 @@ impl Kernel {
             // the shell too. No failed derived cache is reused on recovery.
             self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
         }
-        let counted = result.is_ok() && region.provisional_chrome;
-        if counted {
-            self.provisional_layouts += 1;
-        }
+        let provisional = region.provisional_chrome;
         let mut result = result?;
-        // The shell's popovers, each in its block: recovered, and counted
-        // when provisional, as the region's own pass is.
+        // Top-layer subtrees are independent of the region's publication.
         if let Err(e) = self.lay_out_blocks(slot, &mut result.shell) {
             self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
             return Err(e.into());
         }
-        if !counted && engine(&mut self.layout).provisional_chrome() {
+        if provisional || engine(&mut self.layout).provisional_chrome() {
             self.provisional_layouts += 1;
         }
         Ok(result)
@@ -670,133 +762,57 @@ impl Kernel {
         offer: Offer,
         presented: &[PresentedHeight],
     ) -> Result<LayoutReceipt, KernelError> {
-        self.mirror();
-        let slot = self.layout_root_slot(root, offer)?;
-        for (i, sample) in presented.iter().enumerate() {
-            self.validate_presented_height(slot, *sample)?;
-            if presented[..i].iter().any(|p| p.node == sample.node) {
-                return Err(LayoutError::DuplicatePresentedHeight(sample.node).into());
+        let out = (|| -> Result<LayoutReceipt, KernelError> {
+            self.mirror();
+            engine(&mut self.layout).reset_size_cache_counts();
+            let slot = self.layout_root_slot(root, offer)?;
+            for (i, sample) in presented.iter().enumerate() {
+                self.validate_presented_height(slot, *sample)?;
+                if presented[..i].iter().any(|p| p.node == sample.node) {
+                    return Err(LayoutError::DuplicatePresentedHeight(sample.node).into());
+                }
             }
-        }
-        self.replace_env(self.arena.env().with_viewport(offer))?;
-        self.imply_blocks();
-        engine(&mut self.layout).present_heights(&self.arena, presented);
-        // The root, then each subtree a host gave a block (LLP 1115.002 D8.2).
-        let result = match self.lay_out_roots(slot, offer) {
-            ok @ Ok(_) => ok,
-            Err(LayoutError::Engine(_)) => {
-                // The engine tree is derived state: rebuild it from the columns and retry once.
-                self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
-                engine(&mut self.layout).present_heights(&self.arena, presented);
-                self.lay_out_roots(slot, offer)
+            self.apply_layout_viewport(offer)?;
+            self.imply_blocks();
+            engine(&mut self.layout).present_heights(&self.arena, presented);
+            // The root, then each subtree a host gave a block (LLP 1115.002 D8.2) or aspect-fit guide (LLP 1123 D16)
+            let offer = self.root_offer(slot, offer);
+            let first = self.lay_out_roots(slot, offer);
+            // Measure every observation again after a pass that failed, whose frames no receipt names
+            if first.is_err() {
+                self.arena.observations.invalidate();
             }
-            Err(e) => Err(e),
-        };
-        let mut receipt = match result {
-            Ok(receipt) => receipt,
-            Err(e) => {
-                // Taffy may have cached the safe zero used to contain the bad
-                // callback result. Rebuild derived state so the next valid
-                // measurement retries instead of publishing that cache.
-                self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
-                return Err(e.into());
+            let result = match first {
+                ok @ Ok(_) => ok,
+                Err(LayoutError::Engine(_)) => {
+                    // The engine tree is derived state: rebuild it from the columns and retry once.
+                    self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
+                    engine(&mut self.layout).present_heights(&self.arena, presented);
+                    self.lay_out_roots(slot, offer)
+                }
+                Err(e) => Err(e),
+            };
+            let mut receipt = match result {
+                Ok(receipt) => receipt,
+                Err(e) => {
+                    // Rebuild derived state so the next valid measurement retries instead of publishing cached zeros.
+                    self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
+                    return Err(e.into());
+                }
+            };
+            let relayout = &mut |k: &mut Kernel| Ok(k.lay_out_roots(slot, offer)?);
+            self.solve_observations(slot, relayout, &[], &mut receipt)?;
+            self.layouts += 1;
+            self.reports.laid_out(&self.arena);
+            receipt.epoch = self.epoch;
+            if engine(&mut self.layout).provisional_chrome() {
+                self.provisional_layouts += 1;
             }
-        };
-        receipt.epoch = self.epoch;
-        if engine(&mut self.layout).provisional_chrome() {
-            self.provisional_layouts += 1;
-        }
-        Ok(receipt)
-    }
-
-    /// Measure current authored border-box heights without publishing layout.
-    /// Active presentations are temporarily removed for this pass and restored
-    /// before returning, including after failure. Frames, overflow, flags,
-    /// authored styles, receipts and epoch remain unchanged, but for what the
-    /// next layout at `offer` would set first: the viewport, and each
-    /// popover's block in it (`imply_blocks`). Results are used
-    /// border-box sizes after constraints, not unconstrained CSS intrinsic sizes.
-    ///
-    /// Call when a target's content or offer changes, not on every motion tick.
-    /// This does not register owners or define an automatic `height: auto`
-    /// transition policy. The caller still chooses which targets to animate.
-    pub fn measure_height_targets(
-        &mut self,
-        root: ViewId,
-        offer: Offer,
-        owners: &[NodeKey],
-    ) -> Result<Vec<PresentedHeight>, KernelError> {
-        self.mirror();
-        let slot = self.layout_root_slot(root, offer)?;
-        for (i, owner) in owners.iter().enumerate() {
-            self.validate_presented_height(
-                slot,
-                PresentedHeight {
-                    node: *owner,
-                    epoch: self.epoch,
-                    px: 0.0,
-                },
-            )?;
-            if self.arena.style(owner.index).box_sizing != BoxSizing::BorderBox {
-                return Err(LayoutError::UnsupportedHeightMeasurement(*owner).into());
-            }
-            if owners[..i].contains(owner) {
-                return Err(LayoutError::DuplicatePresentedHeight(*owner).into());
-            }
-        }
-        if owners.is_empty() {
-            return Ok(Vec::new());
-        }
-        // The offer's viewport, as the layout that follows will have it: a
-        // popover's block is that viewport (`imply_blocks`).
-        self.replace_env(self.arena.env().with_viewport(offer))?;
-        self.imply_blocks();
-        let previous = engine(&mut self.layout).height_samples(self.epoch);
-        engine(&mut self.layout).present_heights(&self.arena, &[]);
-        let measure = |kernel: &mut Self| {
-            let root = kernel
-                .arena
-                .taffy(slot)
-                .ok_or_else(|| LayoutError::Engine("root has no engine node".into()))?;
-            engine(&mut kernel.layout).compute(
-                root,
-                offer,
-                &kernel.arena,
-                kernel.measurer.as_mut(),
-            )?;
-            kernel.lay_out_blocks_unpublished(slot)?;
-            owners
-                .iter()
-                .map(|node| {
-                    let engine_node = kernel.arena.taffy(node.index).ok_or_else(|| {
-                        LayoutError::Engine("height target has no engine node".into())
-                    })?;
-                    let px = engine(&mut kernel.layout).layout(engine_node).size.height;
-                    if !px.is_finite() || px < 0.0 {
-                        return Err(LayoutError::InvalidPresentedHeight);
-                    }
-                    Ok(PresentedHeight {
-                        node: *node,
-                        epoch: kernel.epoch,
-                        px,
-                    })
-                })
-                .collect()
-        };
-        let result = match measure(self) {
-            Err(LayoutError::Engine(_)) => {
-                self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
-                measure(self)
-            }
-            result => result,
-        };
-        if result.is_err() {
-            // A contained invalid metric may have populated Taffy's cache with
-            // zero. Rebuild so the next measurement actually invokes the host.
-            self.layout = Some(Box::new(LayoutTree::rebuild(&mut self.arena)));
-        }
-        engine(&mut self.layout).present_heights(&self.arena, &previous);
-        result.map_err(KernelError::from)
+            Ok(receipt)
+        })();
+        self.arena.observations.takings.adopted.clear();
+        self.arena.observations.starts.clear();
+        out
     }
 
     fn layout_root_slot(&self, root: ViewId, offer: Offer) -> Result<u32, KernelError> {
@@ -910,6 +926,7 @@ impl Kernel {
             return Err(LayoutError::InvalidDisplayScale.into());
         }
         if self.display_scale() == scale {
+            self.arena.display_scale_next = Some(scale);
             return Ok(false);
         }
         self.arena.display_scale_next = Some(scale);
@@ -920,7 +937,7 @@ impl Kernel {
     pub fn has_hairlines(&self) -> bool {
         use crate::style::relative::Unit;
         let arena = &self.arena;
-        (arena.relative_slots.iter()).any(|slot| {
+        (arena.relative.all.iter()).any(|slot| {
             let rows = &arena.style(slot).relative;
             rows.iter().any(|(_, unit, _)| unit == Unit::Hairline)
         })
@@ -933,6 +950,11 @@ impl Kernel {
             .display_scale_next
             .or(arena.display_scale)
             .unwrap_or(1.0)
+    }
+
+    /// The display scale the host reported, without the layout fallback.
+    pub fn reported_display_scale(&self) -> Option<f32> {
+        self.arena.display_scale_next.or(self.arena.display_scale)
     }
 
     /// The EXNODE envelope for `root`, or for every root when `None`.
@@ -1086,6 +1108,8 @@ impl Kernel {
             (!self.on_demand).then(|| Box::new(LayoutTree::new()) as Box<dyn LayoutMirror>);
         self.selectors.clear();
         self.receipts.clear();
+        self.awaiting.clear();
+        self.inline_image_paragraphs.clear();
         self.incarnation += 1;
         self.epoch += 1;
         self.wide_changed();
@@ -1098,6 +1122,8 @@ impl Kernel {
         // Public arena cloning itself creates a fresh paragraph namespace;
         // rehydration is not the only way callers can fork authored state.
         let mut arena = self.arena.clone();
+        // What this kernel's measurer answered is not the new one's to give
+        arena.segment_measures.clear();
         let layout: Option<Box<dyn LayoutMirror>> = Some(Box::new(LayoutTree::rebuild(&mut arena)));
         let mut selectors = SelectorIndex::new();
         for slot in arena.iter_live() {
@@ -1111,6 +1137,8 @@ impl Kernel {
             epoch: self.epoch,
             incarnation: self.incarnation,
             provisional_layouts: self.provisional_layouts,
+            layouts: self.layouts,
+            reports: self.reports.clone(),
             receipts: VecDeque::new(),
             document_commit: None,
             region: None,
@@ -1119,6 +1147,8 @@ impl Kernel {
             detached: self.detached,
             awaiting: Default::default(),
             symbol_revision: None,
+            segments_revision: None,
+            inline_image_paragraphs: Vec::new(),
             wide: Default::default(),
         }
         .published()
@@ -1145,37 +1175,12 @@ mod measure_block_tests;
 #[cfg(test)]
 mod presented_height_tests;
 #[cfg(test)]
+mod root_fit_tests;
+#[cfg(test)]
 mod top_layer_tests;
 
 #[cfg(test)]
-mod paragraph_domain_tests {
-    use super::*;
-    #[test]
-    fn derived_layout_fault_rebuild_keeps_authored_paragraph_stamp() {
-        let mut k = Kernel::with_monospace();
-        k.apply(
-            0,
-            0,
-            &[
-                Op::CreateView {
-                    id: 1,
-                    node_type: NodeType::Text,
-                },
-                Op::SetProp {
-                    id: 1,
-                    prop: crate::PropId::Text,
-                    value: "preserve identity".into(),
-                },
-                Op::AttachRoot { id: 1 },
-            ],
-        )
-        .unwrap();
-        let before = k.node(1).unwrap().paragraph_stamp().unwrap();
-        k.arena.set_taffy(before.owner().index, None);
-        k.compute_layout(1, Offer::definite(300.0, 200.0)).unwrap();
-        assert_eq!(before, k.node(1).unwrap().paragraph_stamp().unwrap());
-    }
-}
+mod paragraph_domain_tests;
 
 #[cfg(test)]
 mod locality_tests {

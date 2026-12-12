@@ -1,6 +1,6 @@
 //! @exact/gamepad on Linux and Windows (LLP 1133.022 D4, D10 items 1 and 5,
 //! D12), composed into the app's host crate by the Rust builder: the host's
-//! one pad registry (`exact_linux::pads`), the evdev pads on Linux and
+//! one pad registry (`exact_painted::pads`), the evdev pads on Linux and
 //! XInput's slots on Windows, through the package context.
 //!
 //! - The list is the registry's, by slot index, with each pad's family by
@@ -14,8 +14,8 @@
 //!   at its ask; the registry announces a pad's coming, going and use, not
 //!   each reading.
 
-use exact_linux::package::{json, Context, Json, Package, Reply};
-use exact_linux::pads::{Pad, Pads};
+use exact_painted::package::{json, Context, Json, Package, Reply};
+use exact_painted::pads::{Pad, Pads};
 use std::sync::{Arc, Mutex};
 
 /// D2's labels by family; the interface's `tables.labels`.
@@ -61,8 +61,9 @@ fn labels(family: &str) -> Vec<&'static str> {
     l.to_vec()
 }
 
-/// A registry pad as the interface's `Gamepad`; with `values`, its reading.
-fn shape(pad: &Pad, values: bool) -> Json {
+/// A registry pad as the interface's `Gamepad`; with `read` (the host's clock at the ask), its reading, stamped then,
+/// as on macOS and Android.
+fn shape(pad: &Pad, read: Option<f64>) -> Json {
     let family = pad.identity.family();
     let effects: Vec<&str> = if pad.rumble {
         vec!["dual-rumble"]
@@ -75,12 +76,13 @@ fn shape(pad: &Pad, values: bool) -> Json {
         "buttons": null, "axes": null, "timestamp": null,
         "windows": null, "linux": null,
     });
-    if values {
+    if let Some(now) = read {
         let r = &pad.reading;
         out["buttons"] = (r.buttons.iter())
             .map(|v| json!({ "pressed": *v >= 0.5, "touched": *v > 0., "value": v }))
             .collect();
         out["axes"] = json!(r.axes);
+        out["timestamp"] = json!(now);
     }
     match pad.identity.user_index {
         Some(slot) => out["windows"] = json!({ "userIndex": slot }),
@@ -92,6 +94,17 @@ fn shape(pad: &Pad, values: bool) -> Json {
         }
     }
     out
+}
+
+/// The connected pad a send names: its `index`, or without one the pad in
+/// use when it arrives (D2). An index that is no pad's slot names none, a
+/// negative or fractional one too, as on macOS and the web.
+fn named(index: &Json, pads: &[Pad], current: Option<u8>) -> Option<u8> {
+    let index = match index.as_f64() {
+        Some(i) => pads.iter().map(|p| p.index).find(|p| f64::from(*p) == i),
+        None => current,
+    };
+    index.filter(|i| pads.iter().any(|p| p.index == *i))
 }
 
 pub struct Gamepad {
@@ -106,14 +119,14 @@ impl Package for Gamepad {
         let told: Arc<Mutex<Vec<Pad>>> = Arc::new(Mutex::new(pads.list().0));
         let notifier = context.notifier();
         pads.watch(move || {
-            let (now, _) = exact_linux::pads::list();
+            let (now, _) = exact_painted::pads::list();
             let mut was = told.lock().unwrap_or_else(|e| e.into_inner());
             let alike = |a: &Pad, b: &Pad| a.index == b.index && a.identity == b.identity;
             for gone in was.iter().filter(|p| !now.iter().any(|n| alike(n, p))) {
-                notifier.emit("gamepaddisconnected", json!([shape(gone, false)]));
+                notifier.emit("gamepaddisconnected", json!([shape(gone, None)]));
             }
             for came in now.iter().filter(|p| !was.iter().any(|w| alike(w, p))) {
-                notifier.emit("gamepadconnected", json!([shape(came, false)]));
+                notifier.emit("gamepadconnected", json!([shape(came, None)]));
             }
             *was = now;
             notifier.changed("gamepad.getGamepads");
@@ -123,13 +136,11 @@ impl Package for Gamepad {
 
     fn later(&mut self, name: &str, args: &Json, _preferred: Option<&Json>, reply: Reply) {
         let (pads, current) = self.pads.list();
-        // A send without `index` is for the pad in use when it arrives (D2).
-        let index = args["index"].as_f64().map(|i| i as u8).or(current);
-        let named = index.filter(|i| pads.iter().any(|p| p.index == *i));
+        let named = named(&args["index"], &pads, current);
         match name {
             "getGamepads" => {
-                let values = !args["interval"].is_null();
-                let list: Vec<Json> = pads.iter().map(|p| shape(p, values)).collect();
+                let read = (!args["interval"].is_null()).then(|| self.context.now());
+                let list: Vec<Json> = pads.iter().map(|p| shape(p, read)).collect();
                 reply.send(json!({ "available": true, "gamepads": list, "current": current }))
             }
             "playEffect" => {
@@ -176,6 +187,59 @@ impl Package for Gamepad {
             // No pad here has a light the host can set (D12).
             "setLight" => reply.error("NotSupportedError", None),
             _ => reply.error("NotSupportedError", None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_painted::pads::Identity;
+
+    /// A reading carries the time it was read, as on macOS and Android; a pad's coming and going carry none.
+    #[test]
+    fn a_reading_is_stamped_with_its_ask() {
+        let pad = Pad {
+            index: 0,
+            identity: Identity::default(),
+            reading: Default::default(),
+            rumble: false,
+        };
+        let read = shape(&pad, Some(1234.5));
+        assert_eq!(read["timestamp"], 1234.5);
+        assert_eq!(read["buttons"].as_array().map(Vec::len), Some(17));
+        let told = shape(&pad, None);
+        assert!(told["timestamp"].is_null() && told["buttons"].is_null());
+    }
+
+    /// An index names the pad in its slot and nothing else: -1 or 0.5 is not
+    /// pad 0, as on macOS and the web. No index names the pad in use.
+    #[test]
+    fn an_index_names_only_its_own_slot() {
+        let pad = |index| Pad {
+            index,
+            identity: Identity::default(),
+            reading: Default::default(),
+            rumble: true,
+        };
+        let pads = [pad(0), pad(2)];
+        assert_eq!(named(&json!(2), &pads, Some(0)), Some(2));
+        assert_eq!(named(&json!(0.0), &pads, Some(2)), Some(0));
+        assert_eq!(named(&Json::Null, &pads, Some(2)), Some(2));
+        assert_eq!(
+            named(&Json::Null, &pads, Some(1)),
+            None,
+            "the pad in use went"
+        );
+        for index in [
+            json!(-1),
+            json!(-0.4),
+            json!(0.5),
+            json!(1),
+            json!(255.9),
+            json!(256),
+        ] {
+            assert_eq!(named(&index, &pads, Some(0)), None, "index {index}");
         }
     }
 }

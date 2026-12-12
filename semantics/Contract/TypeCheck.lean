@@ -66,13 +66,16 @@ theorem boundedTy_some {p : Program} {o : Option Ty} {t : Ty} (h : boundedTy p o
     · simp at h
   · simp at h
 
-/-- `formatNumber`'s literal parameters (`type-format-style`). The
-embedding fills an omitted code with `""`; only non-currency styles take
-that default. `Format.currencies` has the roster's admitted code literals. -/
+/-- `formatNumber`'s literal parameters (`type-format-style`), then the
+format locale. The embedding fills an omitted code with `""`; only
+non-currency styles take that default. `Format.currencies` has the roster's admitted code literals.
+`decimal` may take a fraction digit count instead; one past 0–100 or not whole is refused when
+evaluated, as `toFixed`'s is. -/
 def numberFormatArgs : List Expr → Bool
-  | [_, .str style, .str code] =>
+  | [_, .str style, .str code, _] =>
     if style == "currency" then Format.currencies.any (fun c => c.1 == code)
     else ["compact", "decimal", "percent"].contains style && code == ""
+  | [_, .str "decimal", .num _, _] => true
   | _ => false
 
 mutual
@@ -244,6 +247,8 @@ def inferCall (p : Program) (G : Scope) : Scope → String → List Expr → Opt
         else if name = "failure" then
           (if (isResource p x || isMutation p x) && (lookupTy x Γ).isNone && (lookupTy x G).isSome
            then .some (.option (.record "Failure")) else .none)
+        else if name = "current" then
+          (if isResource p x && (lookupTy x Γ).isNone && (lookupTy x G).isSome then .some .bool else .none)
         else
           match ts? with
           | .some ts => boundedTy p (rosterTy name ts)
@@ -386,10 +391,18 @@ def checkState (p : Program) (i : Nat) : Bool :=
   | .none => true
 
 def checkDerive (p : Program) (d : DeriveDecl) : Bool := inferLe p (settleScope p) [] d.body d.ty
-/-- A resource's arguments, and over a list its list and key (a string,
-number or bool: the compiler's `type-resource-for-key`), and its source's
-one signature. -/
+/-- A resource's `when` is a bool, read where its arguments are (the
+compiler's `type-when-not-bool`); a resource over a list has none
+(`syntax-resource-for-when`; LLP 1161.002 D1). -/
+def resourceGate (p : Program) (r : ResourceDecl) : Bool :=
+  match r.gate with
+  | .none => true
+  | .some g => r.each.isNone && inferLe p (settleScope p) [] g .bool
+/-- A resource's `when`, its arguments, and over a list its list and key
+(a string, number or bool: the compiler's `type-resource-for-key`), and
+its source's one signature. -/
 def checkResource (p : Program) (r : ResourceDecl) : Bool :=
+  resourceGate p r &&
   match r.each with
   | .none =>
     match inferList p (settleScope p) [] r.args with
@@ -409,10 +422,10 @@ def checkResource (p : Program) (r : ResourceDecl) : Bool :=
       | .none => false
     | _ => false
 def checkAction (p : Program) (a : ActionDecl) : Bool := checkStmts p (compScope p) a.params.reverse a.body
-/-- A task's action exists and takes no parameters. -/
+/-- A task's action accepts its captured props. -/
 def taskAction (p : Program) (t : TaskDecl) : Bool :=
   match p.actions.find? (·.name == t.action) with
-  | .some a => a.params.isEmpty
+  | .some a => a.params.length == t.args.length
   | .none => false
 /-- A gated task's gate is a bool and its key a string, number or bool
 (the compiler's `type-task-gate`, `type-task-key`; LLP 1092 D9). -/
@@ -426,14 +439,14 @@ def taskGate (p : Program) (t : TaskDecl) : Bool :=
       | _ => false
     | .none => true)
 def checkTask (p : Program) (t : TaskDecl) : Bool :=
-  inferLe p (compScope p) [] t.ms .number && taskAction p t && (t.ms matches .num _) && taskGate p t
-/-- A mutation's `then`, if any, names an action of no parameters. -/
+  inferLe p (compScope p) [] t.ms .number && taskAction p t && (t.ms matches .num _) && (t.owner.isSome || taskGate p t)
+/-- A mutation's `then`, if any, names an action with the continuation's signature. -/
 def thenAction (p : Program) (m : MutationDecl) : Bool :=
   match m.andThen with
   | .none => true
   | .some a =>
     match p.actions.find? (·.name == a) with
-    | .some ad => ad.params.isEmpty
+    | .some ad => decide (ThenSignature m ad)
     | .none => false
 
 /-- The checker: every part well typed. -/
@@ -511,8 +524,16 @@ theorem inferCall_rest {p : Program} {G Γ : Scope} {name : String} {args : List
                 simp at h; subst h; exact .failure hfd hr.1.1 hr.1.2 hr.2
               · simp at h
             · split at h
-              · next ts => exact .roster hfd (hts ts rfl) (boundedTy_some h)
-              · simp at h
+              · next hn =>
+                subst hn
+                split at h
+                · next hr =>
+                  simp only [Bool.and_eq_true, Option.isNone_iff_eq_none] at hr
+                  simp at h; subst h; exact .current hfd hr.1.1 hr.1.2 hr.2
+                · simp at h
+              · split at h
+                · next ts => exact .roster hfd (hts ts rfl) (boundedTy_some h)
+                · simp at h
       · split at h
         · next hn =>
           subst hn
@@ -948,7 +969,7 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
     shapes := ?_, names := hnames, routeShapes := hrs, routerSlot := hrslot, states := hst, derivesComplete := hdt, resourcesComplete := hrt,
     mutations := hmt, params := ?_, fns := ?_, rootInits := ?_, lateInits := ?_, derives := ?_,
     resources := ?_, actions := ?_, tasks := ?_, taskActions := ?_, taskLiterals := ?_, taskGates := ?_,
-    thenActions := ?_,
+    resourceGates := ?_, thenActions := ?_,
     view := checkNodes_sound _ hview }
   · intro sh hs f hf
     simp only [checkShapes, List.all_eq_true] at hsh
@@ -967,7 +988,8 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
   · intro d hd; exact inferLe_sound (hderives d hd)
   · intro r hr
     have := hres r hr
-    simp only [checkResource] at this
+    simp only [checkResource, Bool.and_eq_true] at this
+    obtain ⟨-, this⟩ := this
     split at this
     · next he =>
       split at this
@@ -1009,9 +1031,10 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
     split at this
     · next b hb => exact ⟨b, hb⟩
     · simp at this
-  · intro t ht e he
+  · intro t ht ho e he
     simp only [checkTask, Bool.and_eq_true] at htasks
     have := (htasks t ht).2
+    simp only [ho, Option.isSome_none, Bool.false_or] at this
     simp only [taskGate, Bool.and_eq_true] at this
     obtain ⟨hg, hk⟩ := this
     rcases List.mem_append.mp he with he | he
@@ -1035,18 +1058,24 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
         · next u hu => exact ⟨_, infer_sound _ hu⟩
         · next u hu => exact ⟨_, infer_sound _ hu⟩
         · simp at hk
+  · intro r hr g hg
+    have := hres r hr
+    simp only [checkResource, resourceGate, hg, Bool.and_eq_true] at this
+    obtain ⟨u, hu, -⟩ := inferLe_sound this.1.2
+    exact ⟨u, hu⟩
   · intro m hm a ha
     have := hthen m hm
     simp only [thenAction, ha] at this
     split at this
-    · next ad had => exact ⟨ad, had, by simpa using this⟩
+    · next ad had => exact ⟨ad, had, of_decide_eq_true this⟩
     · simp at this
 
 -- Reduced from the seed-7 `number-styled.contract` mutant, which drops USD from `usd`.
--- The emitter fills an omitted code with the roster's empty-string default.
+-- The emitter fills an omitted code with the roster's empty-string default, then
+-- the format locale (`""` in a program without format data).
 private def numberFormatProgram (args : List Expr) : Program :=
   { fns := [{ name := "usd", params := [("x", .number), ("s", .string)], ret := .string,
-              body := .call "formatNumber" args }] }
+              body := .call "formatNumber" (args ++ [.str ""]) }] }
 
 #guard !check (numberFormatProgram [.var "x", .str "currency", .str ""])
 #guard Format.currencies.all fun c =>

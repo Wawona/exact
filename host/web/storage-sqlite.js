@@ -6,7 +6,22 @@ const workers = new Map();
 let nextClient = 0;
 const failure = message => Object.assign(new Error(message), { kind: 'Unavailable' });
 
-export function createSqlite(appId, grants) {
+// Absent (`undefined` or `null`), or `{ foreignKeys: 'check' }`; anything
+// else is refused, so a misspelt option never runs a migration enforced. The
+// words are the native binding's (ibex2 bindings/sqlite.js), and the code is
+// `failed`, as the native prelude gives a binding's argument error: never
+// read from the words, which name the app's key.
+function transactionMode(options) {
+  const invalid = message => Object.assign(new Error(message), { kind: 'Unavailable', code: 'failed' });
+  if (options === undefined || options === null) return undefined;
+  if (typeof options !== 'object') throw invalid('SQLite transaction options must be an object');
+  for (const key of Object.keys(options)) if (key !== 'foreignKeys') throw invalid(`SQLite transaction options: unknown option ${key}; the one option is foreignKeys`);
+  const { foreignKeys } = options;
+  if (foreignKeys !== undefined && foreignKeys !== 'check') throw invalid('SQLite transaction options: foreignKeys is "check" or absent');
+  return foreignKeys;
+}
+
+function connect(appId) {
   let shared = workers.get(appId);
   if (!shared) {
     shared = { worker: null, clients: new Map() };
@@ -31,6 +46,7 @@ export function createSqlite(appId, grants) {
     if (!shared.worker) {
       const worker = shared.worker = new Worker(new URL('./storage-worker.js', import.meta.url), { type: 'module' });
       worker.onmessage = ({ data }) => {
+        if (data.fatal) { failed(data.fatal); return; }
         const calls = shared.clients.get(data.client)?.pending;
         const call = calls?.get(data.id);
         if (!call) return;
@@ -51,6 +67,18 @@ export function createSqlite(appId, grants) {
       catch (error) { pending.delete(id); reject(failure(error.message)); }
     });
   }
+  return { request, dispose: () => stop('storage runtime is unloaded') };
+}
+
+// The filesystem has already admitted the path and obtained its pool id from IndexedDB.
+export async function databaseImage(appId, path, pool, sizeOnly, maxBytes) {
+  const client = connect(appId);
+  try { return await client.request('image', [path, pool, sizeOnly, maxBytes]); }
+  finally { client.dispose(); }
+}
+
+export function createSqlite(appId, grants) {
+  const { request, dispose } = connect(appId);
   function statement(database, id) {
     return Object.freeze({
       execute: (params = []) => request('statementExecute', [database, id, params]),
@@ -63,7 +91,11 @@ export function createSqlite(appId, grants) {
       execute: (sql, params = []) => request('execute', [id, sql, params]),
       query: (sql, params = []) => request('query', [id, sql, params]),
       prepare: sql => request('prepare', [id, sql]).then(s => statement(id, s)),
-      transaction: commands => request('transaction', [id, commands]),
+      transaction: (commands, options) => {
+        let foreignKeys;
+        try { foreignKeys = transactionMode(options); } catch (error) { return Promise.reject(error); }
+        return request('transaction', [id, commands, foreignKeys === 'check']);
+      },
       close: () => request('close', [id]),
     });
   }
@@ -72,6 +104,6 @@ export function createSqlite(appId, grants) {
       path = authorize(grants, 'sqlite.open', path);
       return database(await request('open', [path]));
     },
-    dispose() { stop('storage runtime is unloaded'); },
+    dispose,
   });
 }

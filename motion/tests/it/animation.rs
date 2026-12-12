@@ -7,6 +7,7 @@ use exact_motion::{Animations, Change, Engine, Keyframes, NamedTimeline, Propert
 const NODE: u64 = 3;
 
 fn row(text: &str) -> Animations {
+    exact_motion::link_animations();
     let fade = Keyframes::parse("from{opacity:0}to{opacity:1}").unwrap();
     let grow = Keyframes::parse("from{r:3}to{r:9}").unwrap();
     let mut a = Animations::parse(text).unwrap();
@@ -219,6 +220,7 @@ fn a_running_transition_wins_over_an_animation() {
 /// a set `currentTime` (local time, delay included), rounded as Chrome prints.
 #[test]
 fn samples_match_chrome() {
+    exact_motion::link_animations();
     let breathe = Keyframes::parse("0%{r:3;opacity:0.5}100%{r:9;opacity:0}").unwrap();
     let k3 = Keyframes::parse(
         "0%{opacity:0}50%{opacity:1;animation-timing-function:linear}100%{opacity:0}",
@@ -367,6 +369,7 @@ fn samples_match_chrome() {
 /// `currentTime` (alpha to Chrome's 8-bit rounding).
 #[test]
 fn colour_samples_match_chrome() {
+    exact_motion::link_animations();
     let c1 = Keyframes::parse("from{color:#ff0000}to{color:rgba(0,0,255,0.5)}").unwrap();
     let c2 =
         Keyframes::parse("from{background-color:#16a34a}to{background-color:#000000}").unwrap();
@@ -515,6 +518,69 @@ fn a_drag_timeline_holds_its_consumer_at_the_drag() {
     assert!(!e.timeline_bound(NODE));
 }
 
+// LLP 1057.003 D5: a scroll or view timeline holds its consumer at its
+// scroller's offset on one axis, over the offsets layout placed, the moment
+// the host gives the offset; the clock never moves it, the other axis
+// repaints nothing, and a zero-length range is a step at its offset.
+#[test]
+fn a_scroll_timeline_holds_its_consumer_at_its_scrollers_offset() {
+    const SCROLLER: u64 = 9;
+    let mut e = Engine::new();
+    observe(&mut e, Property::Opacity, 0.25);
+    e.set_animations(NODE, &row("fade 1s linear both")).unwrap();
+    let scroll = NamedTimeline::Scroll {
+        scroller: SCROLLER,
+        x: true,
+    };
+    e.set_animation_timeline(NODE, Some((scroll, [100.0, 300.0])));
+    assert_eq!(
+        opacity(&mut e),
+        Some(0.0),
+        "a scroller never given an offset is at its start"
+    );
+    e.set_scroll_offset(SCROLLER, 200.0, 0.0);
+    assert_eq!(opacity(&mut e), Some(0.5));
+    e.set_scroll_offset(SCROLLER, 200.0, 80.0);
+    assert_eq!(opacity(&mut e), None, "the other axis moves nothing");
+    e.set_scroll_offset(SCROLLER, 350.0, 80.0);
+    assert_eq!(
+        opacity(&mut e),
+        Some(1.0),
+        "past the range, the fill holds its end"
+    );
+    e.advance(3.0).unwrap();
+    assert_eq!(opacity(&mut e), None, "the clock does not move it");
+    e.set_scroll_offset(SCROLLER, 150.0, f64::NAN);
+    assert_eq!(opacity(&mut e), None, "a non-finite offset is ignored");
+    e.set_animation_timeline(NODE, Some((scroll, [400.0, 400.0])));
+    assert_eq!(
+        opacity(&mut e),
+        Some(0.0),
+        "short of a zero-length range, the fill holds the start"
+    );
+    e.set_scroll_offset(SCROLLER, 400.0, 80.0);
+    assert_eq!(
+        opacity(&mut e),
+        Some(1.0),
+        "at a zero-length range's offset, the animation is past it"
+    );
+    e.set_animation_timeline(
+        NODE,
+        Some((
+            NamedTimeline::Scroll {
+                scroller: SCROLLER,
+                x: false,
+            },
+            [0.0, 160.0],
+        )),
+    );
+    assert_eq!(opacity(&mut e), Some(0.5), "on y, the offset given last");
+    // A scroller forgotten (destroyed, or renewed) is at its start again
+    // until its host gives an offset.
+    e.remove(SCROLLER);
+    assert_eq!(opacity(&mut e), Some(0.0));
+}
+
 // LLP 1057.003 D2: the range spans the delay and the active interval
 // together, unclamped, on the horizontal axis, as a CSS scroll timeline maps
 // them (the parity fixture's `tl-` cases); an endless animation holds its
@@ -626,4 +692,309 @@ fn an_inactive_timeline_has_no_effect_and_a_missing_one_keeps_its_time() {
     e.set_animation_timeline(NODE, None);
     e.advance(3.25).unwrap();
     assert!((opacity(&mut e).unwrap() - 0.25).abs() < 1e-9);
+}
+
+// A consumer whose timeline goes away is back on the clock: the engine
+// asks for frames again and paints one per advance, with the first-frame
+// rule or without it; a paused one stays put and asks for none.
+#[test]
+fn an_unbound_consumer_is_sampled_on_the_clock_again() {
+    const SCROLLER: u64 = 9;
+    let scroll = NamedTimeline::Scroll {
+        scroller: SCROLLER,
+        x: true,
+    };
+    for first_frame in [false, true] {
+        for paused in [false, true] {
+            let mut e = Engine::new();
+            e.set_start_on_frame(first_frame, 0.0).unwrap();
+            observe(&mut e, Property::Opacity, 1.0);
+            e.set_animations(NODE, &row("fade 1s linear both")).unwrap();
+            e.set_animation_timeline(NODE, Some((scroll, [0.0, 100.0])));
+            e.set_scroll_offset(SCROLLER, 25.0, 0.0);
+            assert_eq!(opacity(&mut e), Some(0.25));
+            if paused {
+                e.set_animations(NODE, &row("fade 1s linear both paused"))
+                    .unwrap();
+            }
+            e.set_animation_timeline(NODE, None);
+            let case = format!("first frame {first_frame}, paused {paused}");
+            if paused {
+                assert!(e.quiescent(), "{case}");
+                continue;
+            }
+            assert!(!e.quiescent() && e.next_change().is_some(), "{case}");
+            if first_frame {
+                e.present_frame(0.0, 0.0).unwrap();
+            }
+            for (t, want) in [(0.25, 0.5), (0.5, 0.75)] {
+                e.advance(t).unwrap();
+                assert_eq!(opacity(&mut e), Some(want), "{case}, at {t}");
+            }
+        }
+    }
+}
+
+// Web Animations 2 §4.4.4 (Chrome & WebKit parity, #2106):
+// - fresh `none`/`Missing` holds time 0 (`from` applies) without progressing;
+// - detaching a running clock animation (`auto -> none`) makes its current time
+//   unresolved (underlying value shows) while preserving its original `start`,
+//   so returning `none -> auto` continues from `now - start` instead of 0;
+// - detaching a paused clock animation preserves its held time;
+// - detaching a scroll/drag timeline preserves its resolved progress.
+#[test]
+fn detaching_to_missing_timeline_matches_web_animations_2() {
+    let range = [0.0, 100.0];
+    // Running `auto` -> `Missing` -> `auto` preserves original `start`.
+    let mut e = Engine::new();
+    observe(&mut e, Property::Opacity, 0.9);
+    e.set_animations(NODE, &row("fade 1s linear both")).unwrap();
+    assert_eq!(opacity(&mut e), Some(0.0));
+    e.advance(0.4).unwrap();
+    assert!((opacity(&mut e).unwrap() - 0.4).abs() < 1e-9);
+    e.set_animation_timeline(NODE, Some((NamedTimeline::Missing, range)));
+    assert!((opacity(&mut e).unwrap() - 0.9).abs() < 1e-9);
+    assert!(e.quiescent());
+    e.advance(0.6).unwrap();
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.9).abs() < 1e-9);
+    e.set_animation_timeline(NODE, None);
+    assert!((opacity(&mut e).unwrap() - 0.6).abs() < 1e-9);
+    e.advance(0.8).unwrap();
+    assert!((opacity(&mut e).unwrap() - 0.8).abs() < 1e-9);
+
+    // Pausing while detached resolves the hold time to 0 (Web Animations 2
+    // pause algorithm), so returning to `auto` while paused keeps the first
+    // keyframe and resuming advances from 0 without `NaN`.
+    let mut repaused = Engine::new();
+    observe(&mut repaused, Property::Opacity, 0.9);
+    repaused
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    assert_eq!(opacity(&mut repaused), Some(0.0));
+    repaused.advance(0.4).unwrap();
+    assert!((opacity(&mut repaused).unwrap() - 0.4).abs() < 1e-9);
+    repaused.set_animation_timeline(NODE, Some((NamedTimeline::Missing, range)));
+    assert!((opacity(&mut repaused).unwrap() - 0.9).abs() < 1e-9);
+    repaused
+        .set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    assert_eq!(opacity(&mut repaused), Some(0.0));
+    repaused.set_animation_timeline(NODE, None);
+    repaused.frame();
+    assert_eq!(
+        repaused.sampled_value(NODE, Property::Opacity).unwrap().x,
+        0.0
+    );
+    repaused.advance(0.6).unwrap();
+    repaused
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    repaused.frame();
+    assert_eq!(
+        repaused.sampled_value(NODE, Property::Opacity).unwrap().x,
+        0.0
+    );
+    repaused.advance(0.85).unwrap();
+    assert!((opacity(&mut repaused).unwrap() - 0.25).abs() < 1e-9);
+
+    // First-frame pending play switched to `none` before its first frame holds
+    // time 0 instead of turning unresolved.
+    let mut pending = Engine::new();
+    pending.set_start_on_frame(true, 0.0).unwrap();
+    observe(&mut pending, Property::Opacity, 0.9);
+    pending
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    pending.advance(0.4).unwrap();
+    pending.frame();
+    pending.set_animation_timeline(NODE, Some((NamedTimeline::Missing, range)));
+    pending.frame();
+    assert_eq!(
+        pending.sampled_value(NODE, Property::Opacity).unwrap().x,
+        0.0
+    );
+
+    // Paused `auto` -> `Missing` keeps its held time (0.0 -> fade start).
+    let mut paused = Engine::new();
+    observe(&mut paused, Property::Opacity, 0.9);
+    paused
+        .set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    assert_eq!(opacity(&mut paused), Some(0.0));
+    paused.advance(0.5).unwrap();
+    paused.set_animation_timeline(NODE, Some((NamedTimeline::Missing, range)));
+    paused.frame();
+    assert_eq!(
+        paused.sampled_value(NODE, Property::Opacity).unwrap().x,
+        0.0
+    );
+    assert!(paused.quiescent());
+
+    // First-frame pending resume switched to `Missing` before presentation
+    // preserves the resumed local time (0.4) instead of snapping back to 0.0.
+    let mut pending_resume = Engine::new();
+    pending_resume.set_start_on_frame(true, 0.0).unwrap();
+    observe(&mut pending_resume, Property::Opacity, 0.9);
+    pending_resume
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    pending_resume.present_frame(0.0, 0.0).unwrap();
+    pending_resume.advance(0.4).unwrap();
+    assert!((opacity(&mut pending_resume).unwrap() - 0.4).abs() < 1e-9);
+    pending_resume
+        .set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    pending_resume.advance(0.6).unwrap();
+    pending_resume
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    // Still pending (no present_frame after resume); detach to `Missing`.
+    pending_resume.set_animation_timeline(NODE, Some((NamedTimeline::Missing, range)));
+    pending_resume.frame();
+    assert!(
+        (pending_resume
+            .sampled_value(NODE, Property::Opacity)
+            .unwrap()
+            .x
+            - 0.4)
+            .abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn exit_animation_runs_on_clock_when_node_timeline_is_missing() {
+    let mut exiting = Engine::new();
+    observe(&mut exiting, Property::Opacity, 1.0);
+    exiting
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    exiting.set_animation_timeline(NODE, Some((NamedTimeline::Missing, [0.0, 100.0])));
+    assert_eq!(opacity(&mut exiting), Some(0.0));
+    let mut leave = Animations::parse("leave 1s linear both").unwrap();
+    let leave_kf = Keyframes::parse("from{opacity:1}to{opacity:0}").unwrap();
+    leave.resolve(|_| Some(&leave_kf));
+    exiting.play_exit(NODE, &leave).unwrap();
+    // Re-seeking the node's own timeline after `play_exit` must leave the exit on the clock.
+    exiting.set_animation_timeline(NODE, Some((NamedTimeline::Missing, [0.0, 100.0])));
+    exiting.advance(0.5).unwrap();
+    assert!(!exiting.quiescent());
+    assert!((opacity(&mut exiting).unwrap() - 0.5).abs() < 1e-9);
+    exiting.advance(1.0).unwrap();
+    assert!((opacity(&mut exiting).unwrap() - 0.0).abs() < 1e-9);
+    exiting.advance(1.01).unwrap();
+    exiting.frame();
+    assert!(exiting.quiescent());
+
+    // Moving a scroll timeline after `play_exit` must not overwrite the exit play's hold.
+    const SCROLLER: u64 = 12;
+    let mut scroll_exit = Engine::new();
+    observe(&mut scroll_exit, Property::Opacity, 1.0);
+    scroll_exit.set_animation_timeline(
+        NODE,
+        Some((
+            NamedTimeline::Scroll {
+                scroller: SCROLLER,
+                x: false,
+            },
+            [0.0, 100.0],
+        )),
+    );
+    scroll_exit
+        .set_animations(NODE, &row("fade 1s linear both"))
+        .unwrap();
+    scroll_exit.set_scroll_offset(SCROLLER, 0.0, 20.0);
+    scroll_exit.frame();
+    scroll_exit.play_exit(NODE, &leave).unwrap();
+    scroll_exit.set_scroll_offset(SCROLLER, 0.0, 80.0);
+    scroll_exit.advance(0.25).unwrap();
+    assert!((opacity(&mut scroll_exit).unwrap() - 0.75).abs() < 1e-9);
+}
+
+#[test]
+fn paused_animation_holds_time_across_missing_and_scroll_timelines() {
+    const SCROLLER: u64 = 9;
+    let scroll = NamedTimeline::Scroll {
+        scroller: SCROLLER,
+        x: false,
+    };
+    let mut e = Engine::new();
+    observe(&mut e, Property::Opacity, 0.9);
+    e.set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    e.set_animation_timeline(NODE, Some((NamedTimeline::Missing, [0.0, 100.0])));
+    assert_eq!(opacity(&mut e), Some(0.0));
+    // Switching `none -> scroll()` while paused holds time 0 as the scroller moves.
+    e.set_scroll_offset(SCROLLER, 0.0, 50.0);
+    e.set_animation_timeline(NODE, Some((scroll, [0.0, 100.0])));
+    e.set_scroll_offset(SCROLLER, 0.0, 75.0);
+    e.frame();
+    assert_eq!(e.sampled_value(NODE, Property::Opacity).unwrap().x, 0.0);
+    // Unpausing seeks immediately to the scroller's current progress.
+    e.set_animations(NODE, &row("fade 1s linear both")).unwrap();
+    assert!((opacity(&mut e).unwrap() - 0.75).abs() < 1e-9);
+    // Re-pausing freezes at 0.75 even as the scroller moves or becomes inactive.
+    e.set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    e.set_scroll_offset(SCROLLER, 0.0, 20.0);
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.75).abs() < 1e-9);
+    // Retiming duration on a paused progress animation keeps normalized progress (75%).
+    e.set_animations(NODE, &row("fade 2s linear both paused"))
+        .unwrap();
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.75).abs() < 1e-9);
+    e.set_animation_timeline(NODE, Some((NamedTimeline::Inactive, [0.0, 100.0])));
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.75).abs() < 1e-9);
+    // Returning to `none` while paused still holds 0.75.
+    e.set_animation_timeline(NODE, Some((NamedTimeline::Missing, [0.0, 100.0])));
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.75).abs() < 1e-9);
+}
+
+#[test]
+fn paused_animation_on_inactive_scroller_samples_once_scroller_becomes_active() {
+    const SCROLLER: u64 = 15;
+    let scroll = NamedTimeline::Scroll {
+        scroller: SCROLLER,
+        x: false,
+    };
+    let mut e = Engine::new();
+    observe(&mut e, Property::Opacity, 0.9);
+    // Bind inactive before installing paused animation.
+    e.set_animation_timeline(NODE, Some((NamedTimeline::Inactive, [0.0, 100.0])));
+    e.set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.9).abs() < 1e-9);
+    // Once the scroller gains a range at offset 40, the pending pause locks at 0.4.
+    e.set_scroll_offset(SCROLLER, 0.0, 40.0);
+    e.set_animation_timeline(NODE, Some((scroll, [0.0, 100.0])));
+    assert!((opacity(&mut e).unwrap() - 0.4).abs() < 1e-9);
+    // Subsequent scroll movement stays frozen at 0.4.
+    e.set_scroll_offset(SCROLLER, 0.0, 85.0);
+    e.frame();
+    assert!((e.sampled_value(NODE, Property::Opacity).unwrap().x - 0.4).abs() < 1e-9);
+
+    // A paused animation that starts on an inactive timeline and moves to
+    // `Missing` stays unresolved even when an unrelated restyle restates the
+    // same paused animation row.
+    let mut inactive = Engine::new();
+    observe(&mut inactive, Property::Opacity, 0.9);
+    inactive.set_animation_timeline(NODE, Some((NamedTimeline::Inactive, [0.0, 100.0])));
+    inactive
+        .set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    inactive.frame();
+    assert!((inactive.sampled_value(NODE, Property::Opacity).unwrap().x - 0.9).abs() < 1e-9);
+    inactive.set_animation_timeline(NODE, Some((NamedTimeline::Missing, [0.0, 100.0])));
+    inactive.frame();
+    assert!((inactive.sampled_value(NODE, Property::Opacity).unwrap().x - 0.9).abs() < 1e-9);
+    inactive
+        .set_animations(NODE, &row("fade 1s linear both paused"))
+        .unwrap();
+    inactive.frame();
+    assert!((inactive.sampled_value(NODE, Property::Opacity).unwrap().x - 0.9).abs() < 1e-9);
 }

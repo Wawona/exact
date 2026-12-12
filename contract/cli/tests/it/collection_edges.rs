@@ -1,4 +1,5 @@
 //! Compiled Contract edge handlers through the real collection feedback seam.
+use crate::source::{boxed, Read, Source};
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_runner::{Advanced, CollectionFeedback, DataError, DataSource, Runner};
@@ -24,6 +25,7 @@ fn edge_handlers_require_a_virtualized_collection() {
             for explanation in [
                 event,
                 "virtualized list",
+                "write `list virtualized=true` with one direct `for`",
                 "LLP 1010",
                 "plain list",
                 "geometric window",
@@ -111,17 +113,17 @@ const SOURCE: &str = r#"component App
       for x in rows key=x
         text `${x}` testId=`row-${x}` height=32
 "#;
-fn boot(source: &str) -> Runner<Rows> {
+fn boot(source: &str) -> Runner<Source> {
     Runner::boot(
         contract::compile(source).unwrap(),
-        Rows::default(),
+        boxed(Rows::default()),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap()
 }
-fn facts(r: &Runner<Rows>, top: f64) -> CollectionFeedback {
+fn facts(r: &Runner<Source>, top: f64) -> CollectionFeedback {
     let c = &r.collections()[0];
     CollectionFeedback {
         view: c.view,
@@ -137,12 +139,12 @@ fn facts(r: &Runner<Rows>, top: f64) -> CollectionFeedback {
         interaction_view: None,
     }
 }
-fn send(r: &mut Runner<Rows>, top: f64) -> Advanced {
+fn send(r: &mut Runner<Source>, top: f64) -> Advanced {
     let result = r.collection_feedback(facts(r, top)).unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
     result
 }
-fn measurements(r: &Runner<Rows>, height: f64) -> Vec<exact_runner::RowMeasurement> {
+fn measurements(r: &Runner<Source>, height: f64) -> Vec<exact_runner::RowMeasurement> {
     r.collections()[0]
         .rows
         .iter()
@@ -153,12 +155,12 @@ fn measurements(r: &Runner<Rows>, height: f64) -> Vec<exact_runner::RowMeasureme
         })
         .collect()
 }
-fn measure(r: &mut Runner<Rows>, top: f64, height: f64) {
+fn measure(r: &mut Runner<Source>, top: f64, height: f64) {
     let mut feedback = facts(r, top);
     feedback.measurements = measurements(r, height);
     assert!(r.collection_feedback(feedback).unwrap().error.is_none());
 }
-fn hits(r: &Runner<Rows>) -> (f64, f64) {
+fn hits(r: &Runner<Source>) -> (f64, f64) {
     (
         r.slot("starts").unwrap().as_number().unwrap(),
         r.slot("ends").unwrap().as_number().unwrap(),
@@ -178,10 +180,10 @@ fn bootstrap_then_edges_rearm_only_after_leaving_the_geometric_window() {
     send(&mut r, 0.);
     assert_eq!(hits(&r), (1., 0.), "same keys must stay disarmed");
     send(&mut r, 1000.);
-    let queries = r.data_ref().queries;
+    let queries = r.source_ref::<Rows>().queries;
     send(&mut r, 1100.);
     measure(&mut r, 1100., 32.); // Confirm the edge exit after mounting this window.
-    assert_eq!(r.data_ref().queries, queries);
+    assert_eq!(r.source_ref::<Rows>().queries, queries);
     assert_eq!(r.last_instance_work().rows_keyed, 0);
     send(&mut r, 0.);
     assert_eq!(hits(&r), (2., 0.));
@@ -265,9 +267,9 @@ fn same_keys_after_start_refresh_defer_end_until_another_report() {
     let mut r = boot(&source);
     r.act("change", vec![Value::Number(0.), Value::Number(2.)])
         .unwrap();
-    let queries = r.data_ref().queries;
+    let queries = r.source_ref::<Rows>().queries;
     send(&mut r, 0.);
-    assert_eq!(r.data_ref().queries, queries + 1);
+    assert_eq!(r.source_ref::<Rows>().queries, queries + 1);
     assert_eq!(hits(&r), (1., 0.));
     send(&mut r, 0.);
     assert_eq!(hits(&r), (1., 1.));
@@ -311,7 +313,7 @@ fn tiny_rows_shift_at_most_once_per_report_then_stay_disarmed() {
             )
             .replace("ends = ends + 1", "ends = ends + 1\n    start = start + 8");
         let mut r = boot(&source);
-        let initial_queries = r.data_ref().queries;
+        let initial_queries = r.source_ref::<Rows>().queries;
         for n in 1..=20 {
             let mut f = facts(&r, 0.);
             f.measurements = r.collections()[0]
@@ -332,7 +334,7 @@ fn tiny_rows_shift_at_most_once_per_report_then_stay_disarmed() {
                 usize::from(n >= 2)
             };
             assert_eq!(r.slot("start"), Some(&Value::Number((shifts * 8) as f64)));
-            assert_eq!(r.data_ref().queries, initial_queries + shifts);
+            assert_eq!(r.source_ref::<Rows>().queries, initial_queries + shifts);
             assert_eq!(hits(&r), (1., if n >= 2 { 1. } else { 0. }));
         }
     }
@@ -393,11 +395,11 @@ fn stale_revision_sequence_and_measurement_epoch_do_not_dispatch() {
 #[test]
 fn absent_handlers_never_dispatch_and_end_does_not_wait_for_absent_start() {
     let mut r = boot(&SOURCE.replace(" reachstart=onStart reachend=onEnd", ""));
-    let queries = r.data_ref().queries;
+    let queries = r.source_ref::<Rows>().queries;
     send(&mut r, 0.);
     send(&mut r, 6080.);
     assert_eq!(hits(&r), (0., 0.));
-    assert_eq!(r.data_ref().queries, queries);
+    assert_eq!(r.source_ref::<Rows>().queries, queries);
     let mut r = boot(&SOURCE.replace(" reachstart=onStart", ""));
     r.act("change", vec![Value::Number(0.), Value::Number(2.)])
         .unwrap();
@@ -423,10 +425,10 @@ fn refused_edge_action_returns_committed_feedback_and_rolls_back_action_only() {
     assert!(!r.is_poisoned());
     // Each later host report retries once; a refusal never loops in one call.
     for _ in 0..3 {
-        let queries = r.data_ref().queries;
+        let queries = r.source_ref::<Rows>().queries;
         let result = r.collection_feedback(facts(&r, 0.)).unwrap();
         assert!(result.error.is_some());
-        assert_eq!(r.data_ref().queries, queries + 1);
+        assert_eq!(r.source_ref::<Rows>().queries, queries + 1);
     }
     assert_eq!(hits(&r), (0., 0.));
 }
@@ -443,10 +445,10 @@ fn refused_second_edge_retries_once_without_repeating_the_successful_start() {
     r.act("armFailure", vec![]).unwrap();
     send(&mut r, 0.); // The successful stateful start defers end.
     for _ in 0..3 {
-        let queries = r.data_ref().queries;
+        let queries = r.source_ref::<Rows>().queries;
         let result = r.collection_feedback(facts(&r, 0.)).unwrap();
         assert!(result.error.is_some());
-        assert_eq!(r.data_ref().queries, queries + 1);
+        assert_eq!(r.source_ref::<Rows>().queries, queries + 1);
         assert_eq!(hits(&r), (1., 0.));
     }
     r.act("armFailure", vec![]).unwrap();
@@ -462,30 +464,30 @@ fn an_edge_before_activation_commits_and_activation_asks_its_arguments_once() {
             "starts = starts + 1",
             "starts = starts + 1\n    revision = revision + 1",
         );
-    let plan = contract::bake(contract::compile(&source).unwrap(), Rows::default()).unwrap();
+    let plan = contract::bake(contract::compile(&source).unwrap(), boxed(Rows::default())).unwrap();
     let mut r = Runner::boot(
         plan,
-        Rows {
+        boxed(Rows {
             deferred: true,
             ..Default::default()
-        },
+        }),
         Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
     let initial = r.collections()[0].count;
-    let queries = r.data_ref().queries;
+    let queries = r.source_ref::<Rows>().queries;
     // The compiled placeholder stands until activation (LLP 1038 D5, LLP
     // 1027 D4): the edge's action commits and the source is not asked.
     let result = r.collection_feedback(facts(&r, 0.)).unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(hits(&r), (1., 0.));
-    assert_eq!(r.data_ref().queries, queries);
-    r.data().deferred = false;
+    assert_eq!(r.source_ref::<Rows>().queries, queries);
+    r.source::<Rows>().deferred = false;
     r.data_ready().unwrap();
     assert_eq!(
-        r.data_ref().queries,
+        r.source_ref::<Rows>().queries,
         queries + 1,
         "asked once, at activation"
     );
@@ -627,18 +629,22 @@ fn bidirectional_tiny_rows_do_not_rearm_on_endpoint_key_changes() {
     assert_eq!(hits(&r), (1., 1.), "an all-fitting window must become idle");
 }
 
-#[test]
-fn replacement_estimates_do_not_rearm_bidirectional_measured_tiny_rows() {
+/// Tiny rows, both edges always within their band: a bidirectional window
+/// of 200 rows from `first`, whose `reachstart` shifts it `step` rows toward
+/// the start and whose `reachend` shifts it back while it is before `first`.
+/// 120 turns of layout-only feedback; the hits, the window's start and the
+/// queries asked.
+fn tiny_bidirectional(first: u32, step: u32) -> ((f64, f64), Option<Value>, usize) {
     let source = SOURCE
         .replace("height=32", "height=1")
-        .replace("state start = 0", "state start = 200")
+        .replace("state start = 0", &format!("state start = {first}"))
         .replace(
             "refused = fail",
-            "refused = fail\n    if start > 0\n      start = start - 100",
+            &format!("refused = fail\n    if start > 0\n      start = start - {step}"),
         )
         .replace(
             "ends = ends + 1",
-            "ends = ends + 1\n    if start < 200\n      start = start + 100",
+            &format!("ends = ends + 1\n    if start < {first}\n      start = start + {step}"),
         );
     let mut r = boot(&source);
     let mut top = 0.;
@@ -659,17 +665,39 @@ fn replacement_estimates_do_not_rearm_bidirectional_measured_tiny_rows() {
             );
         }
     }
-    // The end's shift back keeps the old last row and puts rows after it,
-    // which re-arms the end once (LLP 1010, 2026-09-29); its no-op then
-    // leaves both idle. Replacement heights still manufacture no exit.
-    assert_eq!(
+    assert_eq!(r.collections()[0].total_extent, 200.);
+    (
         hits(&r),
-        (1., 2.),
+        r.slot("start").cloned(),
+        r.source_ref::<Rows>().queries,
+    )
+}
+
+#[test]
+fn replacement_estimates_do_not_rearm_bidirectional_measured_tiny_rows() {
+    // Each shift replaces the whole window (200 rows, a step of 200), so its
+    // rows arrive with replacement heights and none is a page at the start
+    // (LLP 1168.000 D1.1): only those heights could re-arm an edge, and they
+    // manufacture no exit.
+    assert_eq!(
+        tiny_bidirectional(400, 200),
+        ((1., 1.), Some(Value::Number(400.)), 3),
         "provisional replacement heights must not manufacture an edge exit"
     );
-    assert_eq!(r.slot("start"), Some(&Value::Number(200.)));
-    assert_eq!(r.data_ref().queries, 3);
-    assert_eq!(r.collections()[0].total_extent, 200.);
+}
+
+#[test]
+fn a_bidirectional_window_pages_to_its_start_and_goes_idle() {
+    // Each shift toward the start puts 100 new rows before the first, a page
+    // at the start, which re-arms the start (LLP 1168.000 D1.1): the window
+    // pages back to row 0, where the start's last firing finds no earlier
+    // rows. The end's shift back keeps the old last row and puts rows after
+    // it, which re-arms the end once (LLP 1010, 2026-09-29). Both then go
+    // idle.
+    assert_eq!(
+        tiny_bidirectional(200, 100),
+        ((4., 2.), Some(Value::Number(0.)), 5)
+    );
 }
 
 #[test]
@@ -775,7 +803,7 @@ fn a_list_on_a_covered_route_waits_for_it_to_show() {
     let source = SOURCE
         .replace(
             "component App\n",
-            "routes nav\n  home \"/\"\n  post \"/post/:id\"\ncomponent App\n  derive current = top(nav)\n  action back\n    nav = back(nav)\n",
+            "routes nav\n  home \"/\"\n    post \"/post/:id\"\ncomponent App\n  derive current = top(nav)\n  action back\n    nav = back(nav)\n",
         )
         .replace(
             "    list virtualized=true height=320 reachstart=onStart reachend=onEnd\n      for x in rows key=x\n        text `${x}` testId=`row-${x}` height=32\n",
@@ -783,7 +811,7 @@ fn a_list_on_a_covered_route_waits_for_it_to_show() {
         );
     let mut r = Runner::boot(
         contract::compile(&source).unwrap(),
-        Rows::default(),
+        boxed(Rows::default()),
         Kernel::with_monospace(),
         Default::default(),
         "/post/1",
@@ -794,7 +822,7 @@ fn a_list_on_a_covered_route_waits_for_it_to_show() {
     measure(&mut r, 0., 32.);
     send(&mut r, 0.);
     assert_eq!(hits(&r), (0., 0.), "a covered list asks for nothing");
-    let waits = |r: &Runner<Rows>| {
+    let waits = |r: &Runner<Source>| {
         r.journal()
             .filter(|l| l.contains("waits: its list is on a covered route"))
             .count()

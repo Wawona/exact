@@ -6,6 +6,45 @@ use exact_kernel::{
     StyleProps,
 };
 
+#[test]
+fn scroll_margin_percentages_are_refused_on_the_wire() {
+    for value in ["10%", "calc(10% + 4px)", "min(10%, 4px)"] {
+        let mut source = StyleProps::default();
+        source
+            .set_dynamic(
+                StyleId::Width,
+                &exact_kernel::StyleValue::Text(value.into()),
+            )
+            .unwrap();
+        for id in [
+            StyleId::ScrollMarginTop,
+            StyleId::ScrollMarginRight,
+            StyleId::ScrollMarginBottom,
+            StyleId::ScrollMarginLeft,
+        ] {
+            let mut style = StyleProps::default();
+            style.rare.scroll_margin_top = source.width.clone();
+            style.rare.scroll_margin_right = source.width.clone();
+            style.rare.scroll_margin_bottom = source.width.clone();
+            style.rare.scroll_margin_left = source.width.clone();
+            style.mask.set(id);
+            let bytes = wire::frame::encode(
+                1,
+                0,
+                &[Op::SetStyle {
+                    id: 1,
+                    patch: Box::new(style),
+                }],
+            );
+            assert_eq!(
+                wire::frame::decode(&bytes),
+                Err(DecodeError::PercentNotAdmitted { style: id }),
+                "{id:?}: {value}"
+            );
+        }
+    }
+}
+
 fn ops() -> Vec<Op> {
     let mut root_style = StyleProps::default();
     root_style.width = Dimension::Points(120.0);
@@ -58,7 +97,7 @@ fn ops() -> Vec<Op> {
         },
         Op::SetProp {
             id: 3,
-            prop: PropId::HitSlop,
+            prop: PropId::Volume,
             value: 4.0f64.into(),
         },
         Op::SetChildren {
@@ -236,6 +275,7 @@ fn every_nonempty_payload_padding_width_requires_zero_bytes() {
 
 #[test]
 fn calculated_grid_tracks_roundtrip_through_wire() {
+    exact_kernel::style::link_all();
     for css in [
         "repeat(auto-fill, minmax(min(100%, 200px), 1fr))",
         "calc(50% - 10px) max(20px, 10%)",
@@ -275,6 +315,7 @@ fn calculated_grid_tracks_roundtrip_through_wire() {
 
 #[test]
 fn calculated_grid_wire_allows_canonical_parentheses_at_the_author_limit() {
+    exact_kernel::style::link_all();
     let nested = |inner: &str, n: usize| {
         (0..n).fold(inner.to_string(), |e, _| format!("clamp(none, {e}, none)"))
     };
@@ -303,6 +344,7 @@ fn calculated_grid_wire_allows_canonical_parentheses_at_the_author_limit() {
 
 #[test]
 fn calculated_grid_wire_refuses_excessive_trees_and_unsupported_units() {
+    exact_kernel::style::link_all();
     use exact_kernel::wire::codec::{Reader, Writer};
     let nested = |n| (0..n).fold("1%".to_string(), |e, _| format!("clamp(none, {e}, none)"));
     for css in [

@@ -6,6 +6,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class BackMacTests: XCTestCase {
     private var window: NSWindow!
@@ -15,13 +16,14 @@ final class BackMacTests: XCTestCase {
     /// order from id 3, each `(key, presentation)`; the root names
     /// `selected`. Every route holds a text; `control` puts an authored
     /// Back control (id 20) in the last route.
-    private func fixture(routes: [(String, String?)] = [("b", nil)], selected: String, control: Bool = false, toolbar: Bool = false) -> Presenter {
+    private func fixture(routes: [(String, String?)] = [("b", nil)], selected: String, control: Bool = false,
+                         toolbar: Bool = false, session: ExactSession? = nil) -> Presenter {
         _ = NSApplication.shared
-        let p = Presenter()
+        let p = session?.presenter ?? Presenter()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.title = "Original"
-        window.contentView = p.viewport
+        window.contentView = session.map { ExactView(session: $0) as NSView } ?? p.viewport
         var ops: [[String: Any]] = [
             ["op": "create", "id": 1, "kind": "view", "props": ["navigationBack": "back", "navigationKey": selected]],
             ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 300],
@@ -58,47 +60,134 @@ final class BackMacTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": 1, "set": ["navigationKey": key]]]))
     }
 
+    func testEscapeClosesAFullscreenRouteAndGivesTheFocusBackInAWindowWithNoPanes() throws {
+        let p = fixture(routes: [("viewer", "fullscreen")], selected: "a", control: true)
+        p.apply(wireBatch([
+            ["op": "create", "id": 21, "kind": "input", "props": ["value": "Picture"]],
+            ["op": "frame", "id": 21, "x": 0, "y": 0, "w": 150, "h": 30],
+            ["op": "children", "id": 2, "ids": [21]],
+        ]))
+        let field = try XCTUnwrap(p.views[21]?.field)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let range = NSRange(location: 1, length: 3)
+        try XCTUnwrap(field.currentEditor() as? NSTextView).setSelectedRange(range)
+        select("viewer", in: p)
+        XCTAssertEqual(p.views[3]?.isHidden, false)
+        XCTAssertNil(p.navigationHost.split.controller)
+        XCTAssertFalse(p.dialogs.focusOwner(window) === field)
+
+        var pressed: [UInt32] = []
+        p.onPress = { [weak p] id in
+            pressed.append(id)
+            p?.apply(wireBatch([["op": "props", "id": 1, "set": ["navigationKey": "a"]]]))
+        }
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false, keyCode: 53))
+        let host = NSView(frame: p.viewport.frame)
+        let otherField = NSTextField(frame: .init(x: 180, y: 0, width: 150, height: 30))
+        window.contentView = host
+        host.addSubview(p.viewport)
+        host.addSubview(otherField)
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        XCTAssertTrue(p.dialogs.focusOwner(window) === otherField)
+        XCTAssertFalse(p.routeKey(event, focused: false, in: window))
+        XCTAssertTrue(pressed.isEmpty)
+        XCTAssertEqual(p.views[3]?.isHidden, false)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertTrue(p.routeKey(event, focused: true, in: window))
+        XCTAssertEqual(pressed, [20])
+        XCTAssertEqual(p.views[3]?.isHidden, true)
+        XCTAssertTrue(p.dialogs.focusOwner(window) === field)
+        XCTAssertEqual((field.currentEditor() as? NSTextView)?.selectedRange(), range)
+    }
+
+    func testASecondFullscreenRouteShowsTheFirstThroughItsTintUnderASheet() throws {
+        let p = fixture(routes: [("red", "fullscreen"), ("tint", "fullscreen"), ("sheet", "modal")], selected: "a")
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.orderFrontRegardless()
+        let page = try XCTUnwrap(p.views[2]), red = try XCTUnwrap(p.views[3])
+        let tint = try XCTUnwrap(p.views[4]), sheet = try XCTUnwrap(p.views[5])
+        p.apply(wireBatch([
+            ["op": "style", "id": red.id, "style": ["background_color": [255, 0, 0, 85], "written": ["background_color"]]],
+            ["op": "style", "id": tint.id, "style": ["background_color": [0, 0, 0, 85], "written": ["background_color"]]],
+        ]))
+        XCTAssertNil(p.navigationHost.split.controller)
+        select("tint", in: p)
+        XCTAssertFalse(page.isHiddenOrHasHiddenAncestor, "the page shows through two translucent routes")
+        p.apply(wireBatch([
+            ["op": "style", "id": red.id, "style": ["background_color": [255, 0, 0, 255], "written": ["background_color"]]],
+        ]))
+        select("sheet", in: p)
+        waitFor("the route's sheet opens") { self.window.attachedSheet === sheet.window && sheet.window != nil }
+        XCTAssertFalse(tint.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(red.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(red.inert)
+        select("tint", in: p)
+        waitFor("the route's sheet closes") { self.window.attachedSheet == nil }
+    }
+
+    func testThePageStaysShownBeneathATintedFullscreenRouteAndItsSheet() throws {
+        let p = fixture(routes: [("viewer", "fullscreen"), ("sheet", "modal")], selected: "a")
+        window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+        window.orderFrontRegardless()
+        let page = try XCTUnwrap(p.views[2]), viewer = try XCTUnwrap(p.views[3]), sheet = try XCTUnwrap(p.views[4])
+        p.apply(wireBatch([["op": "style", "id": viewer.id,
+                           "style": ["background_color": [0.0, 0.0, 0.0, 85.0], "written": ["background_color"]]]]))
+        XCTAssertNil(p.navigationHost.split.controller)
+        select("viewer", in: p)
+        XCTAssertFalse(page.isHiddenOrHasHiddenAncestor)
+
+        select("sheet", in: p)
+        waitFor("the route's sheet opens") { self.window.attachedSheet === sheet.window && sheet.window !== self.window && sheet.window != nil }
+        XCTAssertFalse(viewer.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(page.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(page.inert)
+        select("viewer", in: p)
+        waitFor("the route's sheet closes") { self.window.attachedSheet == nil }
+    }
+
     func testAPushedRouteGoesBackByItsAuthoredControlAndARootOrAModalRouteDoesNot() {
         let p = fixture(selected: "b", control: true)
         var pressed: [UInt32] = []
         p.onPress = { pressed.append($0) }
-        XCTAssertTrue(p.navigation.pushedRoute?.route === p.views[3])
-        XCTAssertTrue(p.navigation.backOffered)
-        XCTAssertEqual(p.navigation.back, .press(20), "an authored Back control is what the platform's Back presses")
-        XCTAssertTrue(p.navigation.canGoBack)
-        XCTAssertTrue(p.navigation.goBack())
+        XCTAssertTrue(p.navigationHost.pushedRoute?.route === p.views[3])
+        XCTAssertTrue(p.navigationHost.backOffered)
+        XCTAssertEqual(p.navigationHost.back, .press(20), "an authored Back control is what the platform's Back presses")
+        XCTAssertTrue(p.navigationHost.canGoBack)
+        XCTAssertTrue(p.navigationHost.goBack())
         XCTAssertEqual(pressed, [20])
         // The author's say: a disabled control keeps the way offered and refuses it.
         p.apply(wireBatch([["op": "props", "id": 20, "set": ["disabled": "true"]]]))
-        XCTAssertTrue(p.navigation.backOffered)
-        XCTAssertNil(p.navigation.back)
-        XCTAssertFalse(p.navigation.goBack())
+        XCTAssertTrue(p.navigationHost.backOffered)
+        XCTAssertNil(p.navigationHost.back)
+        XCTAssertFalse(p.navigationHost.goBack())
         p.apply(wireBatch([["op": "props", "id": 20, "set": ["disabled": "false"]]]))
         // The stack's root has nowhere to go back to, whatever it holds.
         select("a", in: p)
-        XCTAssertNil(p.navigation.pushedRoute)
-        XCTAssertFalse(p.navigation.backOffered)
-        XCTAssertFalse(p.navigation.goBack())
+        XCTAssertNil(p.navigationHost.pushedRoute)
+        XCTAssertFalse(p.navigationHost.backOffered)
+        XCTAssertFalse(p.navigationHost.goBack())
         XCTAssertEqual(pressed, [20])
         window.close()
         // A sheet or modal route is not pushed: its close is its own. A
         // route pushed inside it is.
         let modal = fixture(routes: [("b", "modal")], selected: "b", control: true)
-        XCTAssertNil(modal.navigation.pushedRoute)
-        XCTAssertFalse(modal.navigation.backOffered)
-        XCTAssertFalse(modal.navigation.canGoBack)
+        XCTAssertNil(modal.navigationHost.pushedRoute)
+        XCTAssertFalse(modal.navigationHost.backOffered)
+        XCTAssertFalse(modal.navigationHost.canGoBack)
         window.close()
         let inside = fixture(routes: [("b", "modal"), ("c", nil)], selected: "c", control: true)
-        XCTAssertTrue(inside.navigation.pushedRoute?.route === inside.views[4])
-        XCTAssertEqual(inside.navigation.back, .press(20))
+        XCTAssertTrue(inside.navigationHost.pushedRoute?.route === inside.views[4])
+        XCTAssertEqual(inside.navigationHost.back, .press(20))
     }
 
     func testARouteThatIsNoVisitAndDeclaresNoControlOffersNoBackAndADialogHoldsIt() {
         // No router beneath it (a key that is no visit's id) and no control: nothing to offer.
         let p = fixture(selected: "b")
-        XCTAssertNotNil(p.navigation.pushedRoute)
-        XCTAssertFalse(p.navigation.backOffered)
-        XCTAssertNil(p.navigation.back)
+        XCTAssertNotNil(p.navigationHost.pushedRoute)
+        XCTAssertFalse(p.navigationHost.backOffered)
+        XCTAssertNil(p.navigationHost.back)
         window.close()
         // A modal dialog over the page holds Back, as it holds the page.
         let held = fixture(selected: "b", control: true)
@@ -107,12 +196,12 @@ final class BackMacTests: XCTestCase {
             ["op": "frame", "id": 40, "x": 0, "y": 0, "w": 200, "h": 100],
             ["op": "children", "id": 1, "ids": [2, 3, 40]],
         ]))
-        XCTAssertTrue(held.navigation.canGoBack)
+        XCTAssertTrue(held.navigationHost.canGoBack)
         held.dialogs.show(held.views[40]!)
-        XCTAssertFalse(held.navigation.canGoBack)
-        XCTAssertFalse(held.navigation.goBack())
+        XCTAssertFalse(held.navigationHost.canGoBack)
+        XCTAssertFalse(held.navigationHost.goBack())
         held.dialogs.close(held.views[40]!)
-        XCTAssertTrue(held.navigation.canGoBack)
+        XCTAssertTrue(held.navigationHost.canGoBack)
     }
 
     /// The title bar's height: the window's frame less its content's.
@@ -131,13 +220,18 @@ final class BackMacTests: XCTestCase {
         let bare = bar, content = try XCTUnwrap(window.contentView).frame.size
         XCTAssertTrue(p.toolbar.attach(to: window))
         let toolbar = try XCTUnwrap(window.toolbar, "the toolbar is there at the root")
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
         let back = try XCTUnwrap(toolbar.items.first)
-        XCTAssertTrue(back === p.toolbar.backItem)
+        XCTAssertTrue(back === p.toolbar.backSlot)
         XCTAssertTrue(back.isNavigational)
-        XCTAssertNotNil(back.image)
+        let history = try XCTUnwrap(back as? NSToolbarItemGroup, "Back and Forward, one segmented group, as Finder's")
+        XCTAssertEqual(history.subitems.map(\.label), ["Back", "Forward"])
+        XCTAssertEqual(history.subitems.map { $0.image != nil }, [true, true])
+        XCTAssertEqual(history.selectionMode, .momentary)
         XCTAssertFalse(back.isEnabled, "nowhere to go back to: disabled, not gone")
         XCTAssertFalse(p.toolbar.validateToolbarItem(back))
+        XCTAssertEqual(history.subitems.map(\.isEnabled), [false, false], "nowhere to go either way")
+        history.selectedIndex = 0
         _ = NSApp.sendAction(try XCTUnwrap(back.action), to: back.target, from: back)
         XCTAssertTrue(pressed.isEmpty, "a disabled Back presses nothing")
         let atRoot = bar
@@ -151,6 +245,8 @@ final class BackMacTests: XCTestCase {
         XCTAssertEqual(window.title, "Original", "the route's title is not projected")
         XCTAssertFalse(try XCTUnwrap(p.views[3]).isHidden)
         XCTAssertTrue(p.toolbar.validateToolbarItem(back))
+        XCTAssertEqual(history.subitems.map(\.isEnabled), [true, false], "Back goes; nothing is ahead")
+        history.selectedIndex = 0
         XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(back.action), to: back.target, from: back))
         XCTAssertEqual(pressed, [20])
         // A batch that changes nothing of the stack keeps the same toolbar and item.
@@ -165,7 +261,7 @@ final class BackMacTests: XCTestCase {
         window.endSheet(sheet); sheet.close()
         select("a", in: p)
         XCTAssertTrue(window.toolbar === toolbar, "back at the root the toolbar stays")
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
         XCTAssertEqual(bar, atRoot)
         XCTAssertFalse(back.isEnabled)
         XCTAssertEqual(window.title, "Original")
@@ -189,17 +285,17 @@ final class BackMacTests: XCTestCase {
         XCTAssertTrue(p.toolbar.attach(to: window))
         let toolbar = try XCTUnwrap(window.toolbar)
         let compose = try XCTUnwrap(p.toolbar.items[31])
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier, compose.itemIdentifier])
-        XCTAssertTrue(p.toolbar.backItem.isEnabled)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier, compose.itemIdentifier])
+        XCTAssertTrue(p.toolbar.backEnabled)
         XCTAssertTrue(try XCTUnwrap(p.views[30]).isHidden, "the declared toolbar is still projected")
         select("a", in: p)
         XCTAssertTrue(window.toolbar === toolbar, "the author's toolbar stays")
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier, compose.itemIdentifier], "Back keeps its place at the root")
-        XCTAssertFalse(p.toolbar.backItem.isEnabled)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier, compose.itemIdentifier], "Back keeps its place at the root")
+        XCTAssertFalse(p.toolbar.backEnabled)
         XCTAssertTrue(toolbar.items.last === compose)
         select("b", in: p)
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier, compose.itemIdentifier])
-        XCTAssertTrue(p.toolbar.backItem.isEnabled)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier, compose.itemIdentifier])
+        XCTAssertTrue(p.toolbar.backEnabled)
         // With no stack the author's toolbar is theirs alone.
         p.apply(wireBatch([["op": "props", "id": 1, "set": [:], "clear": ["navigationBack"]]]))
         XCTAssertTrue(window.toolbar === toolbar)
@@ -214,12 +310,12 @@ final class BackMacTests: XCTestCase {
         let p = fixture(selected: "a", control: true)
         p.apply(wireBatch([["op": "props", "id": 2, "set": ["navigationBar": "none"]],
                           ["op": "props", "id": 3, "set": ["navigationBar": "none"]]]))
-        XCTAssertFalse(p.navigation.barRoute)
+        XCTAssertFalse(p.navigationHost.barRoute)
         XCTAssertTrue(p.toolbar.attach(to: window))
         XCTAssertNil(window.toolbar, "no route shows a bar: nothing to hold")
         select("b", in: p)
         XCTAssertNil(window.toolbar)
-        XCTAssertTrue(p.navigation.canGoBack, "the way back is not the bar's")
+        XCTAssertTrue(p.navigationHost.canGoBack, "the way back is not the bar's")
         // A route that shows a bar, mounted but not selected: the toolbar
         // comes now, before the route does, and the selected one has no item.
         p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["navigationBar"]]]))
@@ -227,11 +323,11 @@ final class BackMacTests: XCTestCase {
         XCTAssertTrue(toolbar.items.isEmpty, "the selected route asked for no bar")
         let held = bar
         select("a", in: p)
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
         XCTAssertEqual(bar, held)
         // Every route asks for none again: the toolbar it has stays.
         p.apply(wireBatch([["op": "props", "id": 2, "set": ["navigationBar": "none"]]]))
-        XCTAssertFalse(p.navigation.barRoute)
+        XCTAssertFalse(p.navigationHost.barRoute)
         XCTAssertTrue(window.toolbar === toolbar, "once there it stays")
         XCTAssertTrue(toolbar.items.isEmpty)
         XCTAssertEqual(bar, held)
@@ -249,32 +345,32 @@ final class BackMacTests: XCTestCase {
         p.onPress = { pressed.append($0) }
         XCTAssertTrue(p.toolbar.attach(to: window))
         let toolbar = try XCTUnwrap(window.toolbar)
-        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
         let withBack = bar
         p.apply(wireBatch([["op": "props", "id": 3, "set": ["navigationBar": "none"]]]))
         XCTAssertTrue(window.toolbar === toolbar, "the toolbar stays for the routes that have a bar")
         XCTAssertTrue(toolbar.items.isEmpty, "no Back item on a route that asked for no bar")
         XCTAssertEqual(bar, withBack, "and the title bar keeps its height")
-        XCTAssertFalse(p.navigation.backInToolbar)
-        XCTAssertTrue(p.navigation.backOffered)
-        XCTAssertTrue(p.navigation.canGoBack, "Go ▸ Back and ⌘[ are enabled by this")
-        XCTAssertTrue(p.navigation.goBack())
-        XCTAssertTrue(p.backSwipe.swiped(deltaX: 1))
+        XCTAssertFalse(p.navigationHost.backInToolbar)
+        XCTAssertTrue(p.navigationHost.backOffered)
+        XCTAssertTrue(p.navigationHost.canGoBack, "Go ▸ Back and ⌘[ are enabled by this")
+        XCTAssertTrue(p.navigationHost.goBack())
+        XCTAssertTrue(p.backSwipeHost.swiped(deltaX: 1))
         var handler: ((CGFloat, NSEvent.Phase, Bool) -> Void)?
-        p.backSwipe.track = { _, _, _, tracked in handler = tracked }
+        p.backSwipeHost.track = { _, _, _, tracked in handler = tracked }
         let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 14, wheel3: 0))
         cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
-        XCTAssertTrue(p.backSwipe.scroll(try XCTUnwrap(NSEvent(cgEvent: cg)), enabled: true))
+        XCTAssertTrue(p.backSwipeHost.scroll(try XCTUnwrap(NSEvent(cgEvent: cg)), enabled: true))
         try XCTUnwrap(handler)(1, .ended, true)
         XCTAssertEqual(pressed, [20, 20, 20])
         // `auto`, or the prop gone: the chevron is back.
         p.apply(wireBatch([["op": "props", "id": 3, "set": ["navigationBar": "auto"]]]))
-        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
         p.apply(wireBatch([["op": "props", "id": 3, "set": ["navigationBar": "none"]]]))
         XCTAssertEqual(window.toolbar?.items.count, 0)
         p.apply(wireBatch([["op": "props", "id": 3, "set": [:], "clear": ["navigationBar"]]]))
-        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
         XCTAssertTrue(window.toolbar === toolbar)
         XCTAssertEqual(bar, withBack)
         p.toolbar.detach()
@@ -283,10 +379,13 @@ final class BackMacTests: XCTestCase {
         let q = fixture(selected: "b", control: true, toolbar: true)
         XCTAssertTrue(q.toolbar.attach(to: window))
         let compose = try XCTUnwrap(q.toolbar.items[31])
-        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier, compose.itemIdentifier])
+        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier, compose.itemIdentifier])
         q.apply(wireBatch([["op": "props", "id": 3, "set": ["navigationBar": "none"]]]))
         XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [compose.itemIdentifier])
-        XCTAssertTrue(q.navigation.canGoBack)
+        XCTAssertTrue(q.navigationHost.canGoBack)
+        select("a", in: q)
+        q.apply(wireBatch([["op": "props", "id": 2, "set": ["navigationPresentation": "modal", "navigationBar": "none"]]]))
+        XCTAssertEqual(window.toolbar?.items.map(\.itemIdentifier), [compose.itemIdentifier], "a presented root has no underlying window route")
         q.toolbar.detach()
     }
 
@@ -316,7 +415,7 @@ final class BackMacTests: XCTestCase {
         XCTAssertEqual(back.keyEquivalent, "[")
         // `-exact-menu-remove="back forward"` takes Back and Forward and their chords (LLP 1021 §5.3.1), and Go with them.
         p.apply(wireBatch([["op": "props", "id": 1, "set": ["menuRemove": "back forward"]]]))
-        XCTAssertTrue(p.navigation.canGoBack)
+        XCTAssertTrue(p.navigationHost.canGoBack)
         XCTAssertTrue(back.isHidden)
         XCTAssertTrue(item.isHidden)
         XCTAssertFalse(bar.performKeyEquivalent(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
@@ -346,7 +445,7 @@ final class BackMacTests: XCTestCase {
         var pressed: [UInt32] = []
         p.onPress = { pressed.append($0) }
         var handler: ((CGFloat, NSEvent.Phase, Bool) -> Void)?
-        p.backSwipe.track = { _, _, _, tracked in handler = tracked }
+        p.backSwipeHost.track = { _, _, _, tracked in handler = tracked }
         func gesture(dx: Int32, dy: Int32, phase: Int64) throws -> NSEvent {
             let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
             cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
@@ -356,12 +455,12 @@ final class BackMacTests: XCTestCase {
         let began = try gesture(dx: 14, dy: 2, phase: 1)
         XCTAssertEqual(began.phase, .began)
         XCTAssertGreaterThan(began.scrollingDeltaX, 0)
-        XCTAssertFalse(p.backSwipe.scroll(try gesture(dx: 2, dy: 14, phase: 1), enabled: true), "a vertical gesture is the scroller's")
-        XCTAssertFalse(p.backSwipe.scroll(began, enabled: false))
+        XCTAssertFalse(p.backSwipeHost.scroll(try gesture(dx: 2, dy: 14, phase: 1), enabled: true), "a vertical gesture is the scroller's")
+        XCTAssertFalse(p.backSwipeHost.scroll(began, enabled: false))
         XCTAssertNil(handler)
-        XCTAssertTrue(p.backSwipe.scroll(began, enabled: true))
-        XCTAssertTrue(p.backSwipe.tracking)
-        XCTAssertFalse(p.backSwipe.scroll(began, enabled: true), "one gesture at a time")
+        XCTAssertTrue(p.backSwipeHost.scroll(began, enabled: true))
+        XCTAssertTrue(p.backSwipeHost.tracking)
+        XCTAssertFalse(p.backSwipeHost.scroll(began, enabled: true), "one gesture at a time")
         let tracked = try XCTUnwrap(handler)
         tracked(0.2, .changed, false)
         tracked(0.6, .changed, false)
@@ -370,11 +469,11 @@ final class BackMacTests: XCTestCase {
         XCTAssertEqual(pressed, [20])
         tracked(1, [], true)
         XCTAssertEqual(pressed, [20], "once")
-        XCTAssertFalse(p.backSwipe.tracking)
+        XCTAssertFalse(p.backSwipeHost.tracking)
         // Cancelled, or ended back past where it started: nowhere.
         for end in [(CGFloat(0.1), NSEvent.Phase.cancelled), (CGFloat(-0.8), NSEvent.Phase.ended)] {
             handler = nil
-            XCTAssertTrue(p.backSwipe.scroll(began, enabled: true))
+            XCTAssertTrue(p.backSwipeHost.scroll(began, enabled: true))
             let again = try XCTUnwrap(handler)
             again(0.3, .changed, false)
             again(end.0, end.1, false)
@@ -382,12 +481,72 @@ final class BackMacTests: XCTestCase {
             XCTAssertEqual(pressed, [20])
         }
         // The three-finger swipe, where that is the setting.
-        XCTAssertFalse(p.backSwipe.swiped(deltaX: -1))
-        XCTAssertTrue(p.backSwipe.swiped(deltaX: 1))
+        XCTAssertFalse(p.backSwipeHost.swiped(deltaX: -1))
+        XCTAssertTrue(p.backSwipeHost.swiped(deltaX: 1))
         XCTAssertEqual(pressed, [20, 20])
         select("a", in: p)
-        XCTAssertFalse(p.backSwipe.swiped(deltaX: 1), "nowhere to go back to")
-        XCTAssertFalse(p.backSwipe.scroll(began, enabled: true))
+        XCTAssertFalse(p.backSwipeHost.swiped(deltaX: 1), "nowhere to go back to")
+        XCTAssertFalse(p.backSwipeHost.scroll(began, enabled: true))
+    }
+
+    /// A sideways strip inside a vertical scroller: with no history it keeps
+    /// a pull back from its start and AppKit bands it; with a way back that
+    /// pull goes up to the swipe's tracking, as AppKit's own scroll view
+    /// passes it (`wantsScrollEventsForSwipeTracking(on:)`), while a pull on
+    /// from its far end, with nothing ahead, is still AppKit's to band.
+    func testAHorizontalStripAtItsStartChainsToBackSwipeTracking() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "strip-back")
+        defer { session.destroy() }
+        let p = fixture(selected: "a", control: true, session: session)
+        p.apply(wireBatch([
+            ["op": "create", "id": 40, "kind": "scroll", "style": ["overflow_x": "hidden", "overflow_y": "scroll"]],
+            ["op": "create", "id": 41, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+            ["op": "children", "id": 2, "ids": [40]], ["op": "children", "id": 40, "ids": [41]],
+            ["op": "frame", "id": 40, "x": 0, "y": 50, "w": 350, "h": 220],
+            ["op": "frame", "id": 41, "x": 0, "y": 0, "w": 300, "h": 100],
+            ["op": "content", "id": 40, "w": 350, "h": 600],
+            ["op": "content", "id": 41, "w": 600, "h": 100]]))
+        let strip = try XCTUnwrap(p.views[41]?.scroll)
+        let root = strip.extent
+        XCTAssertFalse(p.navigationHost.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoForward)
+        XCTAssertGreaterThan(root.maxX, 0)
+        XCTAssertEqual(root.origin.x, 0)
+        XCTAssertTrue(root.chains(.vertical, 20))
+        XCTAssertFalse(root.chains(.horizontal, 20))
+        XCTAssertEqual(strip.routing(dx: 20, dy: 0, phased: true, in: root), .appKit)
+
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": []], ["op": "children", "id": 3, "ids": [20, 40]]]))
+        select("b", in: p)
+        XCTAssertTrue(p.navigationHost.canGoBack)
+        let pushed = strip.extent
+        XCTAssertEqual(pushed.origin.x, 0)
+        let enabled = NSEvent.isSwipeTrackingFromScrollEventsEnabled
+        XCTAssertEqual(pushed.chains(.horizontal, 20), enabled)
+        XCTAssertEqual(strip.routing(dx: 20, dy: 0, phased: true, in: pushed), enabled ? .chain : .appKit)
+        var far = pushed
+        far.origin.x = far.maxX
+        XCTAssertFalse(p.navigationHost.canGoForward)
+        XCTAssertFalse(far.chains(.horizontal, -20))
+        XCTAssertEqual(strip.routing(dx: -20, dy: 0, phased: true, in: far), .appKit)
+        guard enabled else { throw XCTSkip("Swipe between pages is disabled in System Settings") }
+
+        var tracked = 0, pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+        p.backSwipeHost.track = { _, _, _, handler in
+            tracked += 1
+            handler(0.4, .changed, false); handler(0.8, .ended, false); handler(1, [], true)
+        }
+        defer { ChainingScrollView.latch = .init() }
+        window.orderFrontRegardless()
+        let at = strip.convert(NSPoint(x: strip.bounds.midX, y: strip.bounds.midY), to: nil)
+        let began: Int64 = 1, changed: Int64 = 2, ended: Int64 = 4
+        let previousWheel = strip.wheelAt
+        XCTAssertTrue(Agent.wheel([(began, -20, 0), (changed, -40, 0), (ended, 0, 0)], gesture: true, at: at, in: window, flags: []))
+        XCTAssertGreaterThan(strip.wheelAt, previousWheel, "the window delivered the gesture to the strip")
+        XCTAssertEqual(tracked, 1)
+        XCTAssertEqual(pressed, [20])
     }
 
     /// AppKit's button numbers as DOM's (UI Events): left, right, middle,
@@ -505,40 +664,61 @@ final class BackSessionMacTests: XCTestCase {
             XCTAssertFalse(back.isHidden)
             XCTAssertFalse(target.validateMenuItem(back))
             let toolbar = try XCTUnwrap(window.toolbar)
-            XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
-            XCTAssertFalse(p.toolbar.backItem.isEnabled)
+            XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
+            XCTAssertFalse(p.toolbar.backEnabled)
             XCTAssertFalse(view.wantsScrollEventsForSwipeTracking(on: .horizontal))
             let open = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "open" })
             p.press(open.id)
-            let pushed = try XCTUnwrap(p.navigation.pushedRoute, "the detail route is pushed (navigate: \(navigate))")
+            let pushed = try XCTUnwrap(p.navigationHost.pushedRoute, "the detail route is pushed (navigate: \(navigate))")
             let key = try XCTUnwrap(pushed.route.props["navigationKey"])
-            XCTAssertEqual(p.navigation.back, navigate ? .navigate("/") : .pop)
+            XCTAssertEqual(p.navigationHost.back, navigate ? .navigate("/") : .pop)
             XCTAssertTrue(target.validateMenuItem(back))
             XCTAssertTrue(window.toolbar === toolbar, "the same toolbar, pushed or not")
-            XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
-            XCTAssertTrue(p.toolbar.backItem.isEnabled)
+            XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
+            XCTAssertTrue(p.toolbar.backEnabled)
             XCTAssertTrue(view.wantsScrollEventsForSwipeTracking(on: .horizontal))
             XCTAssertFalse(view.wantsScrollEventsForSwipeTracking(on: .vertical))
             // By the menu's item (what ⌘[ sends).
             target.back(back)
-            XCTAssertNil(p.navigation.pushedRoute, "back at the root (navigate: \(navigate))")
+            XCTAssertNil(p.navigationHost.pushedRoute, "back at the root (navigate: \(navigate))")
             XCTAssertNotEqual(pushed.root.props["navigationKey"], key)
             XCTAssertFalse(target.validateMenuItem(back))
             XCTAssertTrue(window.toolbar === toolbar)
-            XCTAssertFalse(p.toolbar.backItem.isEnabled)
+            XCTAssertFalse(p.toolbar.backEnabled)
             XCTAssertEqual(shown(), 1)
             // By the toolbar's item.
             p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "open" }).id)
-            let item = try XCTUnwrap(window.toolbar?.items.first)
-            XCTAssertTrue(item.isEnabled)
+            let item = try XCTUnwrap(window.toolbar?.items.first as? NSToolbarItemGroup)
+            XCTAssertTrue(p.toolbar.backEnabled)
+            XCTAssertFalse(p.toolbar.forwardEnabled, "after a new push nothing is ahead")
+            item.selectedIndex = 0
             XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
-            XCTAssertNil(p.navigation.pushedRoute)
-            XCTAssertFalse(item.isEnabled)
+            XCTAssertNil(p.navigationHost.pushedRoute)
+            XCTAssertFalse(p.toolbar.backEnabled)
+            // Back to the root, the detail is ahead: the group's Forward goes there (⌘]'s way).
+            XCTAssertTrue(p.toolbar.forwardEnabled, "the route Back left is ahead")
+            // What VoiceOver reads: the bar's Back and Forward buttons, as Finder's.
+            func buttons() -> [String] {
+                func walk(_ e: NSAccessibilityProtocol) -> [String] {
+                    let here = e.accessibilityRole() == .button ? ["\(e.accessibilityLabel() ?? "") \(e.isAccessibilityEnabled())"] : []
+                    return here + (e.accessibilityChildren() ?? []).compactMap { $0 as? NSAccessibilityProtocol }.flatMap(walk)
+                }
+                let bar = window.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityProtocol }.first { $0.accessibilityRole() == .toolbar }
+                return bar.map(walk) ?? []
+            }
+            waitFor("the bar's buttons follow the history") { buttons() == ["Back false", "Forward true"] }
+            XCTAssertEqual(buttons(), ["Back false", "Forward true"])
+            item.selectedIndex = 1
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+            XCTAssertNotNil(p.navigationHost.pushedRoute, "Forward pushes it again (navigate: \(navigate))")
+            XCTAssertTrue(p.toolbar.backEnabled)
+            XCTAssertFalse(p.toolbar.forwardEnabled)
+            XCTAssertTrue(p.navigationHost.goBack())
             // By the three-finger swipe.
             p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "open" }).id)
-            XCTAssertNotNil(p.navigation.pushedRoute)
-            XCTAssertTrue(p.backSwipe.swiped(deltaX: 1))
-            XCTAssertNil(p.navigation.pushedRoute)
+            XCTAssertNotNil(p.navigationHost.pushedRoute)
+            XCTAssertTrue(p.backSwipeHost.swiped(deltaX: 1))
+            XCTAssertNil(p.navigationHost.pushedRoute)
             // By the two-finger swipe: a trackpad's sideways gesture goes up
             // from the content through the page's scroll view to the session's
             // view, which hands it to AppKit's tracking (a stand-in here); a
@@ -546,9 +726,9 @@ final class BackSessionMacTests: XCTestCase {
             // with "Swipe between pages" off, so there is nothing to see then.
             if NSEvent.isSwipeTrackingFromScrollEventsEnabled {
                 p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "open" }).id)
-                XCTAssertNotNil(p.navigation.pushedRoute)
+                XCTAssertNotNil(p.navigationHost.pushedRoute)
                 var tracked = 0
-                p.backSwipe.track = { _, _, _, handler in
+                p.backSwipeHost.track = { _, _, _, handler in
                     tracked += 1
                     handler(0.4, .changed, false); handler(0.8, .ended, false); handler(1, [], true)
                 }
@@ -558,11 +738,195 @@ final class BackSessionMacTests: XCTestCase {
                 // The web's sign, as the agent's wheel takes it: a negative dx moves the content right.
                 XCTAssertTrue(Agent.wheel([(began, 0, 20), (changed, 0, 40), (ended, 0, 0)], gesture: true, at: at, in: window, flags: []))
                 XCTAssertEqual(tracked, 0, "a vertical gesture is no swipe")
-                XCTAssertNotNil(p.navigation.pushedRoute)
+                XCTAssertNotNil(p.navigationHost.pushedRoute)
                 XCTAssertTrue(Agent.wheel([(began, -20, 0), (changed, -40, 0), (ended, 0, 0)], gesture: true, at: at, in: window, flags: []))
                 XCTAssertEqual(tracked, 1)
-                XCTAssertNil(p.navigation.pushedRoute, "the swipe went back (navigate: \(navigate))")
+                XCTAssertNil(p.navigationHost.pushedRoute, "the swipe went back (navigate: \(navigate))")
             }
+            view.detachWindowToolbar()
+        }
+    }
+
+    /// An app whose routes declare one location (#105) has nowhere to go
+    /// back to: no chevron at `/`, and with no header to project, no
+    /// toolbar. A push of that location with a query gives it a Back, and
+    /// the toolbar that came with it stays when Back takes it away, so the
+    /// title bar changes once. Back at `/` leaves the pushed visit ahead:
+    /// the back/forward group stays, Back disabled and Forward enabled,
+    /// until a new push leaves nothing ahead. A root that offers Back alone
+    /// (`navigationHistory="back"`) has nothing ahead to show, and its Back
+    /// goes at `/`. An app with a second route keeps Back at its root,
+    /// disabled (`testAVisitWithNoAuthoredControlGoesBackByNavigateOrTheRunnersBack`).
+    func testAnAppWithOneLocationHasNoBackUntilSomethingIsPushed() throws {
+        _ = NSApplication.shared
+        for history in ["", "back"] {
+            let source = """
+            routes nav
+              home "/"
+
+            component App
+              action more
+                nav = push(nav, "/?page=2")
+              view
+                main navigationKey=`${top(nav).id}` navigationBack="back"\(history.isEmpty ? "" : " navigationHistory=\"\(history)\"") width="100%" height="100%"
+                  for e in stack(nav) key=e.id
+                    column navigationKey=`${e.id}` position="absolute" inset=0
+                      text e.url
+                      button press=more testId="more"
+                        text "More"
+
+            """
+            let session = ExactApp.shared.makeSession()
+            defer { session.destroy() }
+            XCTAssertNil(session.boot(plan: try plan(source), size: CGSize(width: 400, height: 300)).error)
+            let view = ExactView(session: session)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = view
+            let content = try XCTUnwrap(window.contentView).frame.size
+            let p = session.presenter
+            let slot = history.isEmpty ? WindowToolbarHost.historyIdentifier : WindowToolbarHost.backIdentifier
+            XCTAssertTrue(p.navigationHost.oneLocation)
+            XCTAssertTrue(view.attachWindowToolbar(to: window))
+            XCTAssertNil(window.toolbar, "one location and no header: no toolbar, no chevron")
+            XCTAssertFalse(p.navigationHost.backInToolbar)
+            p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "more" }).id)
+            XCTAssertNotNil(p.navigationHost.pushedRoute, "the query's visit is pushed")
+            let toolbar = try XCTUnwrap(window.toolbar, "a push gives the stack a Back")
+            XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [slot])
+            XCTAssertTrue(p.toolbar.backEnabled)
+            let pushed = try XCTUnwrap(window.contentView).frame.size
+            XCTAssertEqual(pushed, content, "the content keeps its size as the toolbar comes")
+            XCTAssertTrue(p.navigationHost.goBack())
+            XCTAssertNil(p.navigationHost.pushedRoute)
+            XCTAssertTrue(window.toolbar === toolbar, "the toolbar stays at the root")
+            XCTAssertEqual(window.contentView?.frame.size, pushed)
+            if history.isEmpty {
+                XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [slot], "Forward still goes, so the group stays")
+                XCTAssertFalse(p.toolbar.backEnabled)
+                XCTAssertTrue(p.toolbar.forwardEnabled, "the visit Back left is ahead")
+                let group = try XCTUnwrap(toolbar.items.first as? NSToolbarItemGroup)
+                group.selectedIndex = 1
+                XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(group.action), to: group.target, from: group))
+                XCTAssertNotNil(p.navigationHost.pushedRoute, "Forward pushes it again")
+                XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [slot])
+                XCTAssertTrue(p.toolbar.backEnabled)
+                XCTAssertFalse(p.toolbar.forwardEnabled)
+                XCTAssertTrue(p.navigationHost.goBack())
+                // A new push from `/` leaves nothing ahead, and Back from it leaves it ahead.
+                p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "more" }).id)
+                XCTAssertFalse(p.toolbar.forwardEnabled)
+                XCTAssertTrue(p.navigationHost.goBack())
+                XCTAssertTrue(p.toolbar.forwardEnabled)
+            } else {
+                XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [], "with no chevron in it: nothing ahead is offered")
+                XCTAssertFalse(p.navigationHost.forwardPossible)
+            }
+            p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "more" }).id)
+            XCTAssertTrue(window.toolbar === toolbar, "and the next push keeps it")
+            XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [slot])
+            view.detachWindowToolbar()
+        }
+    }
+
+    func testACoverKeepsTheUnderlyingPagesBackSlotAndHeaderItemsInPlace() throws {
+        _ = NSApplication.shared
+        for oneLocation in [true, false] {
+            let source = """
+            routes nav
+              home "/"
+            \(oneLocation ? "" : "    other \"/other\"")
+
+            component App
+              action more
+                nav = push(nav, "/?page=2")
+              action cover(kind: string)
+                nav = push(nav, path("home") + `?cover=${kind}`)
+              view
+                main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%"
+                  for e in stack(nav) key=e.id
+                    column navigationKey=`${e.id}` navigationPresentation=(e.url == "/?cover=modal" ? "modal" : e.url == "/?cover=fullscreen" ? "fullscreen" : "") position="absolute" inset=0 background-color="transparent"
+                      header display="flex" align-items="center"
+                        button press=more testId=`more-${e.id}` aria-label="More"
+                          image "symbol:add"
+                        text "Page" role="heading"
+                        button press=cover("modal") testId=`modal-${e.id}` aria-label="Sheet"
+                          image "symbol:sf/square"
+                        button press=cover("fullscreen") testId=`fullscreen-${e.id}` aria-label="Fullscreen"
+                          image "symbol:sf/arrow.up.left.and.arrow.down.right"
+                      text e.url
+
+            """
+            let session = ExactApp.shared.makeSession()
+            defer { session.destroy() }
+            XCTAssertNil(session.boot(plan: try plan(source), size: CGSize(width: 700, height: 400)).error)
+            let view = ExactView(session: session), p = session.presenter
+            let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 700, height: 400),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = view
+            XCTAssertTrue(view.attachWindowToolbar(to: window))
+            window.orderFrontRegardless()
+            XCTAssertEqual(p.navigationHost.oneLocation, oneLocation)
+            func press(_ prefix: String) throws {
+                let key = try XCTUnwrap(p.navigationHost.root?.node.props["navigationKey"])
+                p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "\(prefix)-\(key)" }).id)
+            }
+            func itemFrames() throws -> [NSRect] {
+                window.contentView?.superview?.layoutSubtreeIfNeeded()
+                func find(_ label: String, in element: NSAccessibilityProtocol) -> NSAccessibilityProtocol? {
+                    if element.accessibilityLabel() == label { return element }
+                    for case let child as NSAccessibilityProtocol in element.accessibilityChildren() ?? [] {
+                        if let found = find(label, in: child) { return found }
+                    }
+                    return nil
+                }
+                let bar = try XCTUnwrap(window.accessibilityChildren()?.compactMap { $0 as? NSAccessibilityProtocol }
+                    .first { $0.accessibilityRole() == .toolbar })
+                return try ["More", "Sheet", "Fullscreen"].map { try XCTUnwrap(find($0, in: bar)).accessibilityFrame() }
+            }
+            for pushed in [false, true] {
+                if pushed { try press("more") }
+                let toolbar = try XCTUnwrap(window.toolbar)
+                var order = toolbar.items.map(\.itemIdentifier), frames = try itemFrames()
+                var hasBack = !oneLocation || pushed
+                XCTAssertEqual(order.contains(WindowToolbarHost.historyIdentifier), hasBack)
+                if hasBack { XCTAssertEqual(p.toolbar.backEnabled, pushed); XCTAssertFalse(p.toolbar.forwardEnabled) }
+                XCTAssertTrue(frames.allSatisfy { $0.width > 0 })
+                let page = try XCTUnwrap(p.toolbar.header?.route)
+                for kind in ["modal", "fullscreen"] {
+                    try press(kind)
+                    if kind == "modal" {
+                        waitFor("the route's sheet opens") { window.attachedSheet != nil }
+                    }
+                    XCTAssertTrue(window.toolbar === toolbar)
+                    XCTAssertTrue(p.toolbar.header?.route === page)
+                    XCTAssertEqual(toolbar.items.map(\.itemIdentifier), order, "\(kind) keeps Back's slot")
+                    XCTAssertEqual(try itemFrames(), frames, "\(kind) leaves the neighboring items in place")
+                    if hasBack { XCTAssertFalse(p.toolbar.backEnabled); XCTAssertFalse(p.toolbar.forwardEnabled) }
+                    XCTAssertFalse(p.toolbar.validateToolbarItem(p.toolbar.backSlot))
+                    XCTAssertFalse(p.navigationHost.goBack(), "the window's Back cannot dismiss the cover")
+                    XCTAssertEqual(p.navigationHost.agentBack()?.refused, "")
+                    waitFor("the cover closes") { window.attachedSheet == nil }
+                    XCTAssertTrue(p.toolbar.header?.route === page)
+                    // The closed cover is ahead, which Forward opens again: the bar holds the group from here.
+                    XCTAssertTrue(toolbar.items.map(\.itemIdentifier).contains(WindowToolbarHost.historyIdentifier))
+                    XCTAssertEqual(p.toolbar.backEnabled, pushed)
+                    XCTAssertTrue(p.toolbar.forwardEnabled)
+                    if hasBack {
+                        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), order)
+                        XCTAssertEqual(try itemFrames(), frames)
+                    }
+                    order = toolbar.items.map(\.itemIdentifier); frames = try itemFrames(); hasBack = true
+                }
+            }
+            // Back leaves the pushed page ahead: the group stays for its Forward.
+            XCTAssertTrue(p.navigationHost.goBack())
+            XCTAssertEqual(window.toolbar?.items.contains { $0.itemIdentifier == WindowToolbarHost.historyIdentifier }, true)
+            XCTAssertFalse(p.toolbar.backEnabled)
+            XCTAssertTrue(p.toolbar.forwardEnabled)
             view.detachWindowToolbar()
         }
     }
@@ -616,7 +980,7 @@ final class BackSessionMacTests: XCTestCase {
             XCTAssertEqual(forward.keyEquivalentModifierMask, .command)
             let target = try XCTUnwrap(forward.target as? GoMenuTarget)
             let open = { p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "open" }).id) }
-            let pushed = { p.navigation.pushedRoute != nil }
+            let pushed = { p.navigationHost.pushedRoute != nil }
             XCTAssertFalse(target.validateMenuItem(forward), "nothing ahead at launch")
             try open()
             XCTAssertFalse(target.validateMenuItem(forward), "a push leaves nothing ahead")
@@ -629,16 +993,16 @@ final class BackSessionMacTests: XCTestCase {
             XCTAssertFalse(target.validateMenuItem(forward))
             // The two-finger swipe toward the page after: AppKit's tracking,
             // bounded on the side with nowhere to go.
-            XCTAssertTrue(p.backSwipe.swiped(deltaX: 1))
+            XCTAssertTrue(p.backSwipeHost.swiped(deltaX: 1))
             var bounds: [(CGFloat, CGFloat)] = []
-            p.backSwipe.track = { _, min, max, handler in
+            p.backSwipeHost.track = { _, min, max, handler in
                 bounds.append((min, max))
                 handler(-0.4, .changed, false); handler(-0.8, .ended, false); handler(-1, [], true)
             }
             let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: -14, wheel3: 0))
             cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
             cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
-            XCTAssertTrue(p.backSwipe.scroll(try XCTUnwrap(NSEvent(cgEvent: cg)), enabled: true))
+            XCTAssertTrue(p.backSwipeHost.scroll(try XCTUnwrap(NSEvent(cgEvent: cg)), enabled: true))
             XCTAssertEqual(bounds.map { [$0.0, $0.1] }, [[-1, 0]], "forward only: Back is not there at the root")
             XCTAssertTrue(pushed(), "the swipe went forward (navigate: \(navigate))")
             // The mouse's buttons, at the pad of the pushed route.
@@ -712,34 +1076,34 @@ final class BackSessionMacTests: XCTestCase {
             let back = try XCTUnwrap(go.items.first { $0.title == "Back" }), forward = try XCTUnwrap(go.items.first { $0.title == "Forward" })
             let target = try XCTUnwrap(back.target as? GoMenuTarget)
             let next = { p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "next" }).id) }
-            XCTAssertNil(p.navigation.selection, "no route is shown")
+            XCTAssertNil(p.navigationHost.selection, "no route is shown")
             XCTAssertFalse(target.validateMenuItem(back), "one visit: nowhere to go back to")
             XCTAssertFalse(view.wantsScrollEventsForSwipeTracking(on: .horizontal))
             try next(); try next()
             XCTAssertNil(window.toolbar, "no Back item comes with the router's visits")
             guard navigate else {
-                XCTAssertNil(p.navigation.back, "a root that does not hear navigate is offered nothing")
+                XCTAssertNil(p.navigationHost.back, "a root that does not hear navigate is offered nothing")
                 XCTAssertFalse(target.validateMenuItem(back))
                 XCTAssertFalse(view.wantsScrollEventsForSwipeTracking(on: .horizontal))
-                XCTAssertFalse(p.backSwipe.swiped(deltaX: 1))
+                XCTAssertFalse(p.backSwipeHost.swiped(deltaX: 1))
                 view.detachWindowToolbar()
                 continue
             }
-            XCTAssertEqual(p.navigation.back, .navigate("/v/1"))
+            XCTAssertEqual(p.navigationHost.back, .navigate("/v/1"))
             XCTAssertTrue(target.validateMenuItem(back))
             XCTAssertFalse(target.validateMenuItem(forward), "a visit leaves nothing ahead")
             XCTAssertTrue(view.wantsScrollEventsForSwipeTracking(on: .horizontal))
             // Go ▸ Back, then Forward.
             target.back(back)
-            XCTAssertEqual(p.navigation.back, .navigate("/"), "at /v/1")
+            XCTAssertEqual(p.navigationHost.back, .navigate("/"), "at /v/1")
             XCTAssertEqual(p.session?.runtime.locationAhead(), "/v/2")
             XCTAssertTrue(target.validateMenuItem(forward))
             target.forward(forward)
-            XCTAssertEqual(p.navigation.back, .navigate("/v/1"), "at /v/2 again")
+            XCTAssertEqual(p.navigationHost.back, .navigate("/v/1"), "at /v/2 again")
             XCTAssertFalse(target.validateMenuItem(forward))
             // The two-finger swipe back, then forward with both sides open.
             var bounds: [[CGFloat]] = [], toward: CGFloat = 1
-            p.backSwipe.track = { _, min, max, handler in
+            p.backSwipeHost.track = { _, min, max, handler in
                 bounds.append([min, max])
                 handler(0.4 * toward, .changed, false); handler(0.8 * toward, .ended, false); handler(toward, [], true)
             }
@@ -749,17 +1113,17 @@ final class BackSessionMacTests: XCTestCase {
                 cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
                 return try XCTUnwrap(NSEvent(cgEvent: cg))
             }
-            XCTAssertTrue(p.backSwipe.scroll(try began(14), enabled: true))
-            XCTAssertEqual(p.navigation.back, .navigate("/"), "the swipe went back")
+            XCTAssertTrue(p.backSwipeHost.scroll(try began(14), enabled: true))
+            XCTAssertEqual(p.navigationHost.back, .navigate("/"), "the swipe went back")
             toward = -1
-            XCTAssertTrue(p.backSwipe.scroll(try began(-14), enabled: true))
+            XCTAssertTrue(p.backSwipeHost.scroll(try began(-14), enabled: true))
             XCTAssertEqual(bounds, [[0, 1], [-1, 1]], "back alone at the newest visit, then both ways")
-            XCTAssertEqual(p.navigation.back, .navigate("/v/1"), "the swipe went forward")
+            XCTAssertEqual(p.navigationHost.back, .navigate("/v/1"), "the swipe went forward")
             // The three-finger swipe and the agent's back.
-            XCTAssertTrue(p.backSwipe.swiped(deltaX: 1))
-            XCTAssertEqual(p.navigation.back, .navigate("/"))
-            XCTAssertEqual(p.navigation.agentBack()?.refused, "")
-            XCTAssertNil(p.navigation.back, "at the first visit")
+            XCTAssertTrue(p.backSwipeHost.swiped(deltaX: 1))
+            XCTAssertEqual(p.navigationHost.back, .navigate("/"))
+            XCTAssertEqual(p.navigationHost.agentBack()?.refused, "")
+            XCTAssertNil(p.navigationHost.back, "at the first visit")
             XCTAssertFalse(target.validateMenuItem(back))
             view.detachWindowToolbar()
         }
@@ -784,12 +1148,12 @@ final class BackSessionMacTests: XCTestCase {
         """
         XCTAssertNil(session.boot(plan: try plan(routed), size: CGSize(width: 400, height: 300)).error)
         let p = session.presenter
-        p.session?.navigate("/v/1", at: try XCTUnwrap(p.navigation.root?.node))
+        p.session?.navigate("/v/1", at: try XCTUnwrap(p.navigationHost.root?.node))
         XCTAssertEqual(p.session?.runtime.locationBehind(), "/", "a visit beneath the router's top")
-        XCTAssertNil(p.navigation.selection)
-        XCTAssertFalse(p.navigation.routeless)
-        XCTAssertNil(p.navigation.back)
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertNil(p.navigationHost.selection)
+        XCTAssertFalse(p.navigationHost.routeless)
+        XCTAssertNil(p.navigationHost.back)
+        XCTAssertFalse(p.navigationHost.canGoBack)
     }
 
     /// The navigation root's `historyswipe` hears AppKit's tracking while
@@ -825,7 +1189,7 @@ final class BackSessionMacTests: XCTestCase {
         let text = { (id: String) in p.views.values.first { $0.props["testId"] == id }?.props["text"] ?? "" }
         p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "next" }).id)
         var steps: [(CGFloat, NSEvent.Phase, Bool)] = []
-        p.backSwipe.track = { _, _, _, handler in steps.forEach { handler($0.0, $0.1, $0.2) } }
+        p.backSwipeHost.track = { _, _, _, handler in steps.forEach { handler($0.0, $0.1, $0.2) } }
         func began(_ dx: Int32) throws -> NSEvent {
             let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: dx, wheel3: 0))
             cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
@@ -834,17 +1198,17 @@ final class BackSessionMacTests: XCTestCase {
         }
         // Lifted short of AppKit's distance: no step.
         steps = [(0.125, .began, false), (0.125, .changed, false), (0.0625, .changed, false), (0.0625, .cancelled, false), (0, [], true)]
-        XCTAssertTrue(p.backSwipe.scroll(try began(14), enabled: true))
+        XCTAssertTrue(p.backSwipeHost.scroll(try began(14), enabled: true))
         XCTAssertEqual(text("seen"), "began back 0.125;changed back 0.0625;cancelled back 0.0625;", "a repeated amount is told once")
         XCTAssertEqual(text("url"), "/v/1")
         // Lifted past it: `ended`, then the step, then nothing of the settling.
         steps = [(0.25, .began, false), (0.5, .changed, false), (0.5, .ended, false), (0.75, [], false), (1, [], true)]
-        XCTAssertTrue(p.backSwipe.scroll(try began(14), enabled: true))
+        XCTAssertTrue(p.backSwipeHost.scroll(try began(14), enabled: true))
         XCTAssertEqual(text("seen"), "began back 0.125;changed back 0.0625;cancelled back 0.0625;began back 0.25;changed back 0.5;ended back 0.5;")
         XCTAssertEqual(text("url"), "/", "the swipe went back")
         // Forward: AppKit's amount is negative that way; the event's is along it.
         steps = [(-0.5, .began, false), (-0.5, .ended, false), (-1, [], true)]
-        XCTAssertTrue(p.backSwipe.scroll(try began(-14), enabled: true))
+        XCTAssertTrue(p.backSwipeHost.scroll(try began(-14), enabled: true))
         XCTAssertTrue(text("seen").hasSuffix("began forward 0.5;ended forward 0.5;"), text("seen"))
         XCTAssertEqual(text("url"), "/v/1", "the swipe went forward")
     }
@@ -892,10 +1256,10 @@ final class BackSessionMacTests: XCTestCase {
         let node = { (id: String) in try XCTUnwrap(p.views.values.first { $0.props["testId"] == id }) }
         let text = { (id: String) in try node(id).props["text"] ?? "" }
         try p.press(node("one").id); try p.press(node("two").id)
-        XCTAssertTrue(p.navigation.goBack())
+        XCTAssertTrue(p.navigationHost.goBack())
         XCTAssertEqual(try text("url"), "/v/1", "a visit beneath and one ahead")
         var tracked: [[CGFloat]] = []
-        p.backSwipe.track = { _, min, max, handler in
+        p.backSwipeHost.track = { _, min, max, handler in
             tracked.append([min, max])
             handler(0.1 * (min + max), .began, false); handler(0, .cancelled, false); handler(0, [], true)
         }
@@ -906,32 +1270,116 @@ final class BackSessionMacTests: XCTestCase {
             return try XCTUnwrap(NSEvent(cgEvent: cg))
         }
         try p.press(node("none").id)
-        XCTAssertFalse(p.navigation.canGoBack); XCTAssertFalse(p.navigation.canGoForward)
+        XCTAssertFalse(p.navigationHost.canGoBack); XCTAssertFalse(p.navigationHost.canGoForward)
         XCTAssertFalse(view.wantsScrollEventsForSwipeTracking(on: .horizontal))
-        XCTAssertFalse(p.backSwipe.scroll(try began(14), enabled: true))
-        XCTAssertFalse(p.backSwipe.scroll(try began(-14), enabled: true))
-        XCTAssertFalse(p.backSwipe.swiped(deltaX: 1)); XCTAssertFalse(p.backSwipe.swiped(deltaX: -1))
-        XCTAssertEqual(p.navigation.agentBack()?.refused, "the navigation root's navigationHistory does not offer back")
+        XCTAssertFalse(p.backSwipeHost.scroll(try began(14), enabled: true))
+        XCTAssertFalse(p.backSwipeHost.scroll(try began(-14), enabled: true))
+        XCTAssertFalse(p.backSwipeHost.swiped(deltaX: 1)); XCTAssertFalse(p.backSwipeHost.swiped(deltaX: -1))
+        XCTAssertEqual(p.navigationHost.agentBack()?.refused, "the navigation root's navigationHistory does not offer back")
         XCTAssertTrue(tracked.isEmpty, "no swipe is tracked")
         XCTAssertEqual(try text("seen"), "", "so the root hears none")
         XCTAssertEqual(try text("url"), "/v/1")
         // Forward alone: the swipe back is not tracked, the swipe forward is, with no side back.
         try p.press(node("forward").id)
-        XCTAssertFalse(p.navigation.canGoBack); XCTAssertTrue(p.navigation.canGoForward)
-        XCTAssertFalse(p.backSwipe.scroll(try began(14), enabled: true))
-        XCTAssertTrue(p.backSwipe.scroll(try began(-14), enabled: true))
+        XCTAssertFalse(p.navigationHost.canGoBack); XCTAssertTrue(p.navigationHost.canGoForward)
+        XCTAssertFalse(p.backSwipeHost.scroll(try began(14), enabled: true))
+        XCTAssertTrue(p.backSwipeHost.scroll(try began(-14), enabled: true))
         XCTAssertEqual(tracked, [[-1, 0]])
         XCTAssertEqual(try text("seen"), "began forward;cancelled forward;")
         // Back alone, then both again.
         try p.press(node("back").id)
-        XCTAssertTrue(p.navigation.canGoBack); XCTAssertFalse(p.navigation.canGoForward)
-        XCTAssertFalse(p.backSwipe.scroll(try began(-14), enabled: true))
-        XCTAssertTrue(p.backSwipe.scroll(try began(14), enabled: true))
+        XCTAssertTrue(p.navigationHost.canGoBack); XCTAssertFalse(p.navigationHost.canGoForward)
+        XCTAssertFalse(p.backSwipeHost.scroll(try began(-14), enabled: true))
+        XCTAssertTrue(p.backSwipeHost.scroll(try began(14), enabled: true))
         XCTAssertEqual(tracked, [[-1, 0], [0, 1]])
         try p.press(node("back forward").id)
-        XCTAssertTrue(p.navigation.canGoBack); XCTAssertTrue(p.navigation.canGoForward)
-        XCTAssertTrue(p.backSwipe.swiped(deltaX: -1))
+        XCTAssertTrue(p.navigationHost.canGoBack); XCTAssertTrue(p.navigationHost.canGoForward)
+        XCTAssertTrue(p.backSwipeHost.swiped(deltaX: -1))
         XCTAssertEqual(try text("url"), "/v/2", "the three-finger swipe went forward")
+    }
+
+    func testCommandArrowsNavigateHistoryOutsideEditableText() throws {
+        _ = NSApplication.shared
+        let source = """
+        routes nav
+          home "/"
+            visit "/v/:n"
+
+        component App
+          state ways = "back forward"
+          action next(n: number)
+            nav = push(nav, path("visit", n))
+          action follow(location: string)
+            nav = go(nav, location)
+          action offer(w: string)
+            ways = w
+          view
+            main navigationKey="app" navigationBack="" navigate=follow navigationHistory=ways width="100%" height="100%"
+              text `${top(nav).url}` testId="url"
+              button press=next(1) testId="one"
+                text "One"
+              button press=offer("none") testId="none"
+                text "None"
+
+        """
+        let session = ExactApp.shared.makeSession()
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try plan(source), size: CGSize(width: 480, height: 360)).error)
+        let view = ExactView(session: session)
+        let p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 360),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        let previous = DevMenu.session
+        DevMenu.session = session
+        defer { DevMenu.session = previous; window.close() }
+        let bar = DevMenu.makeMenu(shortcuts: p.shortcuts, documents: false, develop: false)
+        let node = { (id: String) in try XCTUnwrap(p.views.values.first { $0.props["testId"] == id }) }
+        let text = { (id: String) in try node(id).props["text"] ?? "" }
+        let arrow = { (code: UInt16, mods: NSEvent.ModifierFlags) -> NSEvent in
+            let ch = String(UnicodeScalar(code == 123 ? NSEvent.SpecialKey.leftArrow.rawValue : NSEvent.SpecialKey.rightArrow.rawValue)!)
+            return NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: mods, timestamp: 0,
+                                    windowNumber: window.windowNumber, context: nil,
+                                    characters: ch, charactersIgnoringModifiers: ch, isARepeat: false, keyCode: code)!
+        }
+        try p.press(node("one").id)
+        XCTAssertEqual(try text("url"), "/v/1")
+        // Command-Left goes Back and Command-Right goes Forward.
+        XCTAssertTrue(bar.performKeyEquivalent(with: arrow(123, .command)))
+        XCTAssertEqual(try text("url"), "/")
+        XCTAssertFalse(bar.performKeyEquivalent(with: arrow(123, .command)), "nothing further back")
+        XCTAssertTrue(bar.performKeyEquivalent(with: arrow(124, .command)))
+        XCTAssertEqual(try text("url"), "/v/1")
+        // Shift-Command-Left does not hijack line-selection shortcuts.
+        XCTAssertFalse(bar.performKeyEquivalent(with: arrow(123, [.command, .shift])))
+        XCTAssertEqual(try text("url"), "/v/1")
+        // An editable text view keeps Command-Left/Right for caret movement.
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 30))
+        editor.isEditable = true
+        view.addSubview(editor)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertFalse(bar.performKeyEquivalent(with: arrow(123, .command)))
+        XCTAssertEqual(try text("url"), "/v/1")
+        editor.removeFromSuperview()
+        XCTAssertTrue(window.makeFirstResponder(view))
+        // When navigationHistory removes back, Command-Left does nothing.
+        try p.press(node("none").id)
+        XCTAssertFalse(bar.performKeyEquivalent(with: arrow(123, .command)))
+        XCTAssertEqual(try text("url"), "/v/1")
+    }
+}
+extension WindowToolbarHost {
+    /// Whether the bar's Back goes: Back alone, or the back/forward group's Back.
+    var backEnabled: Bool { (backSlot as? NSToolbarItemGroup)?.subitems.first?.isEnabled ?? backSlot.isEnabled }
+    /// Whether the group's Forward goes; false with Back alone.
+    var forwardEnabled: Bool { (backSlot as? NSToolbarItemGroup)?.subitems.last?.isEnabled ?? false }
+    /// The bar's Back pressed as a click on it sends it.
+    func pressBack() -> Bool {
+        let item = backSlot
+        (item as? NSToolbarItemGroup)?.selectedIndex = 0
+        guard let action = item.action else { return false }
+        return NSApp.sendAction(action, to: item.target, from: item)
     }
 }
 #endif

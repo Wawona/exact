@@ -6,6 +6,7 @@
 //! back; a tool's write to the child is dropped alone, its call ending
 //! `person-required` (LLP 1111 D4a); and what a wake's commit leaves for
 //! `data_ready` keeps the wake's origin (LLP 1133.002 D12).
+use super::boxed;
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_runner::{
@@ -49,8 +50,8 @@ component App
 /// `server(id, then)` reads the store, then spawns `path:t3 <id>` when
 /// `then` is `spawn`, and otherwise answers with what `then` names: `now`
 /// at once, or an `execFile`, a fetch or a storage read. `feed()` opens a
-/// WebSocket, whose `write` frame writes the store. `bad(id)` answers what
-/// its shape refuses for `x`. `poke()` writes to the child and sends a
+/// WebSocket, whose `write` frame writes the store. `bad(id)` refuses `x`,
+/// which refuses the commit that asked. `poke()` writes to the child and sends a
 /// frame on the feed; `run()` runs a program once.
 struct Src {
     ready: Rc<Cell<bool>>,
@@ -110,7 +111,7 @@ impl DataSource for Src {
                 socket: true,
                 ..Request::get("wss://x.test/feed")
             }),
-            "bad" if a(0) == "x" => Answer::Now(Value::Number(1.0)),
+            "bad" if a(0) == "x" => return Err(DataError::BadArguments("`x`".into())),
             "bad" => Answer::Now(Value::str("ok")),
             "run" => {
                 let body = br#"{"kind":"execFile","program":"path:t3","args":["run"]}"#;
@@ -183,7 +184,7 @@ fn spawns(r: &mut Runner<Src>) -> Vec<(u64, String, CallOrigin)> {
         .collect()
 }
 
-fn opened(r: &mut Runner<Src>, ticket: u64, event: &str) {
+fn opened(r: &mut Runner<impl DataSource>, ticket: u64, event: &str) {
     let data =
         serde_json::json!({ "pid": 41, "restarts": 0, "incarnation": 1, "ran": "script:s.json" });
     let m = Message {
@@ -214,6 +215,45 @@ fn running() -> (Runner<Src>, u64) {
 
 fn journal(r: &Runner<Src>) -> String {
     r.journal().collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn a_kept_childs_message_leaves_no_answer_for_a_departed_list_member() {
+    let plan = contract::compile(
+        r#"component App
+  state ids: string[] = ["a"]
+  resource server = server(id, "spawn") for id in ids as shape string
+  action clear
+    ids = []
+  view
+    text server.join(",")
+"#,
+    )
+    .unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(Src {
+            ready: Rc::new(Cell::new(true)),
+        }),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let requests = r.take_requests();
+    let [child] = requests.as_slice() else {
+        panic!("expected one child");
+    };
+    let ticket = child.ticket;
+    opened(&mut r, ticket, "spawn");
+    assert_eq!(r.document_checkpoint("/").answers.len(), 1);
+
+    r.act_from(CallOrigin::Tool, "clear", vec![]).unwrap();
+    assert!(r.document_checkpoint("/").answers.is_empty());
+    assert!(r.holds(ticket));
+    opened(&mut r, ticket, "stdout");
+    let answers = r.document_checkpoint("/").answers;
+    assert!(answers.is_empty(), "{answers:?}");
 }
 
 #[test]
@@ -359,7 +399,7 @@ fn a_refused_persons_commit_puts_the_refused_arguments_back() {
     r.act_from(CallOrigin::Tool, "switch", vec![]).unwrap();
     assert!(r.holds(ticket));
     // The person's commit to `x` changes the arguments and is refused
-    // (`bad`'s shape): the tool's `b` stays refused.
+    // (`bad` refuses `x`): the tool's `b` stays refused.
     assert!(r.act("broke", vec![]).is_err());
     // The child's next frame lands as the app's: the child stays, and the
     // tool's arguments start nothing.

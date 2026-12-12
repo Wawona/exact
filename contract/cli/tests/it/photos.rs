@@ -5,6 +5,7 @@
 //! choice, the selection ticket, the narrowest permission an add asks,
 //! pictures admitted only while the read is granted, and the origin rule.
 
+use crate::source::{boxed, Source};
 use exact_runner::{CallOrigin, Dispatch, Outcome, Reply, Response, Runner, Work};
 use serde_json::{json, Value as Json};
 #[cfg(unix)]
@@ -84,13 +85,13 @@ type Calls = Arc<Mutex<Vec<Json>>>;
 
 /// A runner over the app, the implementation bound under the agent and
 /// played by the native slot.
-fn boot(name: &str, grants: &'static str, recents: bool) -> (App, Runner<Grants>, Calls) {
+fn boot(name: &str, grants: &'static str, recents: bool) -> (App, Runner<Source>, Calls) {
     let app = App::new(name, recents);
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = Runner::boot(
         plan,
-        Grants(grants),
+        boxed(Grants(grants)),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -121,7 +122,7 @@ fn boot(name: &str, grants: &'static str, recents: bool) -> (App, Runner<Grants>
 
 /// The host's part: each request dispatched, released work run, each
 /// outcome fulfilled, until nothing is left to do.
-fn pump(r: &mut Runner<Grants>, parked: &mut Vec<(u64, u64)>) {
+fn pump(r: &mut Runner<Source>, parked: &mut Vec<(u64, u64)>) {
     for _ in 0..8 {
         let outs = r.take_requests();
         let released = r.release_work();
@@ -145,7 +146,7 @@ fn pump(r: &mut Runner<Grants>, parked: &mut Vec<(u64, u64)>) {
     }
 }
 
-fn run(r: &mut Runner<Grants>, ticket: u64, dispatch: Dispatch) {
+fn run(r: &mut Runner<Source>, ticket: u64, dispatch: Dispatch) {
     let outcome = match dispatch {
         Dispatch::Run(Work::Now(work)) => work(),
         Dispatch::Run(Work::Later(work)) => {
@@ -164,18 +165,18 @@ fn sent(calls: &Calls, name: &str) -> usize {
         .count()
 }
 
-fn logs(r: &Runner<Grants>) -> String {
+fn logs(r: &Runner<Source>) -> String {
     exact_runner::agent::handle(r, r#"{"op":"logs"}"#)
 }
 
-fn state(r: &Runner<Grants>) -> Json {
+fn state(r: &Runner<Source>) -> Json {
     serde_json::from_str(&r.extensions_json().unwrap()).unwrap()
 }
 
 /// The one ticket held, answered with `op` (`tap` and a choice, or `type`
 /// and a text): its capability and choices.
 fn answer(
-    r: &mut Runner<Grants>,
+    r: &mut Runner<Source>,
     parked: &mut Vec<(u64, u64)>,
     op: &str,
     word: &str,
@@ -221,6 +222,44 @@ fn a_read_ticket_offers_limited_and_the_status_answers_both() {
         .unwrap();
     assert_eq!(told["permissions"]["photos"], "granted");
     assert_eq!(told["preferred"]["photoLibraryStatus"]["access"], "limited");
+}
+
+#[test]
+fn web_photo_library_status_keeps_both_permission_fields_unknown() {
+    let app = App::new("web-status", false);
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(Grants(BOTH)),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let status = |r: &Runner<Source>| {
+        let state: Json =
+            serde_json::from_str(&exact_runner::agent::handle(r, r#"{"op":"state"}"#)).unwrap();
+        state["resources"]["status"].clone()
+    };
+    let expected = json!({
+        "available": false,
+        "state": "unknown",
+        "access": "none",
+        "addState": "unknown",
+        "apple": null,
+        "android": null
+    });
+    r.set_module_target("web");
+    assert!(r.apply_announced().1.is_none());
+    assert_eq!(status(&r), expected);
+
+    r.extension_agent(r#"{"op":"prefer","permission":{"photos":"granted"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    assert!(r.apply_announced().1.is_none());
+    assert_eq!(state(&r)["photos"]["permissions"]["photos"], "granted");
+    assert_eq!(status(&r), expected);
 }
 
 /// The selection sheet is a ticket under limited access, whose typed ids
@@ -357,8 +396,29 @@ fn pictures_are_admitted_only_while_the_read_is_granted() {
     assert_eq!(refused["error"], "NotAllowedError");
     assert_eq!(refused["message"], "permission photos is prompt");
     assert!(r.device_holds().is_empty(), "a draw never asks");
+    let counted = state(&r)["photos"]["pictures"].clone();
+    for _ in 0..3 {
+        assert_eq!(
+            r.check_picture("photos:agent-1", "ios"),
+            Some(refused.clone())
+        );
+    }
+    r.extension_agent(r#"{"op":"prefer","permission":{"photos":"denied"}}"#)
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(
+        r.check_picture("photos:agent-1", "ios").unwrap()["message"],
+        "permission photos is denied"
+    );
+    assert_eq!(state(&r)["photos"]["pictures"], counted);
     let granted = r#"{"op":"prefer","permission":{"photos":"granted"}}"#;
     r.extension_agent(granted).unwrap().1.unwrap();
+    assert_eq!(
+        r.check_picture("photos:agent-1", "ios").unwrap()["extension"],
+        "photos"
+    );
+    assert_eq!(state(&r)["photos"]["pictures"], counted);
     let admitted = r.admit_picture("photos:agent-1", "ios").unwrap();
     assert_eq!(
         admitted,
@@ -388,7 +448,7 @@ fn a_picture_with_no_implementation_is_refused() {
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false).unwrap();
     let mut r = Runner::boot(
         plan,
-        Grants(BOTH),
+        boxed(Grants(BOTH)),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -396,4 +456,63 @@ fn a_picture_with_no_implementation_is_refused() {
     .unwrap();
     let refused = r.admit_picture("photos:agent-1", "macos").unwrap();
     assert_eq!(refused["message"], "no implementation bound");
+}
+
+/// `photoChanges` (LLP 1133.019.000 D1, D5) is the implementation's own,
+/// under the read grant, its limit 1 to 500 with 500 unsaid, and the web's
+/// substitute refuses it.
+#[test]
+fn photo_changes_is_declared_as_the_list_is() {
+    let app = App::new("changes", false);
+    std::fs::write(
+        app.0.join("app.contract"),
+        APP.replace("photoAssets,", "photoAssets, photoChanges, PhotoChanges,")
+            .replace(
+                "  mutation added",
+                "  resource changes = photoChanges(since=\"\") as shape PhotoChanges\n  mutation added",
+            ),
+    )
+    .unwrap();
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let row = plan
+        .modules
+        .iter()
+        .find(|m| plan.str(m.declared) == "photoChanges")
+        .unwrap();
+    let sub: Json = serde_json::from_str(plan.str(row.substitute)).unwrap();
+    assert_eq!(sub["implementation"], true, "{sub}");
+    assert_eq!(sub["nameGrants"], json!(["device.photos"]), "{sub}");
+    assert_eq!(
+        sub["bounds"]["limit"],
+        json!({ "default": 500, "max": 500, "min": 1 }),
+        "{sub}"
+    );
+    assert_eq!(sub["unsupported"], json!(["web"]), "{sub}");
+}
+
+/// `PhotoAsset` declares `contentVersion` (Tier 1) and the platform-honest
+/// modification fields under `apple` and `android` (LLP 1133.019 D1, D8; #3030).
+#[test]
+fn photo_asset_declares_content_version_and_platform_modification_fields() {
+    let app = App::new("content-version", true);
+    let source = r#"use photoAssets, PhotoAsset, PhotoAssetList from "@exact/photos"
+
+component App
+  resource recent = photoAssets(limit=6) as shape PhotoAssetList else empty()
+  derive summary = recent.assets.map(a =>
+    `${a.id}:${match a.contentVersion { case some(v) => v, case none => "none" }}:` +
+    `${match a.apple { case some(ap) => `${ap.hasAdjustments}/${match ap.modificationDate { case some(d) => `${d}`, case none => "none" }}/${match ap.adjustmentTimestamp { case some(d) => `${d}`, case none => "none" }}`, case none => "none" }}:` +
+    `${match a.android { case some(an) => `${match an.dateModified { case some(d) => `${d}`, case none => "none" }}/${match an.generationModified { case some(g) => `${g}`, case none => "none" }}`, case none => "none" }}`
+  ).join("|")
+  view
+    text summary
+"#;
+    std::fs::write(app.0.join("app.contract"), source).unwrap();
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(plan
+        .modules
+        .iter()
+        .any(|m| plan.str(m.declared) == "photoAssets"));
 }

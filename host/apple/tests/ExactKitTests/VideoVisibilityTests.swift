@@ -34,6 +34,122 @@ final class VideoVisibilityTests: XCTestCase {
 }
 #endif
 
+#if os(macOS) || os(iOS)
+import Network
+import XCTest
+@testable import ExactKit
+
+final class VideoLoadingTests: XCTestCase {
+    func testRemoteMediaReportsStateBeforeTheServerAnswers() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        for tag in ["video", "audio"] {
+            let server = try HeldMediaServer()
+            defer { server.stop() }
+            let p = Presenter()
+            defer { p.reset() }
+            p.apply(wireBatch([
+                ["op": "create", "id": 1, "kind": "video", "props": [
+                    "semanticTag": tag, "controls": "true", "muted": "true",
+                    "paused": "true", "playsinline": "true",
+                ]],
+                ["op": "roots", "ids": [1]],
+            ]))
+            let player = try XCTUnwrap(p.views[1]?.video)
+            for request in 0..<3 {
+                let answered = server.answered
+                server.hold()
+                if request == 2 {
+                    player.command("load", seconds: 0)
+                } else {
+                    let source = request == 0 ? server.url : server.url.replacingOccurrences(of: "movie.mp4", with: "playlist.m3u8")
+                    p.apply(wireBatch([["op": "props", "id": 1, "set": ["src": source + "?source=\(request)"]]]))
+                }
+                XCTAssertEqual(player.state()["hdr"] as? Bool, false)
+                p.apply(wireBatch([["op": "props", "id": 1, "set": ["volume": String(Double(request) / 2)]]]))
+                server.release()
+                waitFor("the media request") { server.answered > answered }
+                XCTAssertFalse(server.timedOut, "\(tag)'s update and snapshots must return before the server answers")
+                waitFor("the failed media load") { player.state()["error"] is String }
+            }
+        }
+    }
+
+    func testHDRStateFollowsTheCurrentSource() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let p = Presenter()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "video", "props": ["muted": "true", "paused": "true", "playsinline": "true"]],
+            ["op": "roots", "ids": [1]],
+        ]))
+        let player = try XCTUnwrap(p.views[1]?.video)
+        let fixtures = Bundle.module.url(forResource: "ColorFixtures", withExtension: nil)!
+        AppFiles.learn(["roots": ["video-fixtures": fixtures.path]])
+        for (name, hdr) in [("pq.mov", true), ("sdr.mp4", false), ("hlg.mov", true)] {
+            p.apply(wireBatch([["op": "props", "id": 1, "set": ["src": "app:/video-fixtures/\(name)"]]]))
+            waitFor("\(name)'s metadata", facts: { "\(player.state())" }) { player.state()["readyState"] as? Int == 4 }
+            waitFor("\(name)'s HDR report", facts: { "\(player.state())" }) { player.state()["hdr"] as? Bool == hdr }
+        }
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["src": ""]]]))
+        XCTAssertEqual(player.state()["hdr"] as? Bool, false)
+    }
+}
+
+/// The response waits for the main-thread update and state reads to return.
+/// Its deadline only breaks the deadlock if a read waits on the response.
+final class HeldMediaServer {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "exact.test.held-media")
+    private let gate = NSCondition()
+    private var released = false
+    private var responses = 0
+    private var didTimeOut = false
+    var url: String { "http://127.0.0.1:\(listener.port!.rawValue)/movie.mp4" }
+    var answered: Int { gate.lock(); defer { gate.unlock() }; return responses }
+    var timedOut: Bool { gate.lock(); defer { gate.unlock() }; return didTimeOut }
+
+    init() throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+            if case .failed = state { ready.signal() }
+        }
+        listener.newConnectionHandler = { [weak self] connection in self?.serve(connection) }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 10) == .success, listener.port != nil else {
+            listener.cancel()
+            throw NSError(domain: "HeldMediaServer", code: 1)
+        }
+    }
+
+    private func serve(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, _, _ in
+            guard data != nil else { connection.cancel(); return }
+            let deadline = Date().addingTimeInterval(10)
+            gate.lock()
+            while !released, gate.wait(until: deadline) {}
+            didTimeOut = didTimeOut || !released
+            responses += 1
+            gate.unlock()
+            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
+
+    func hold() { gate.lock(); released = false; gate.unlock() }
+    func release() { gate.lock(); released = true; gate.broadcast(); gate.unlock() }
+    func stop() { release(); listener.cancel() }
+}
+#endif
+
 #if os(iOS)
 import AVFoundation
 import UIKit
@@ -193,6 +309,68 @@ final class HDRVideoIOSTests: XCTestCase {
                 XCTAssertEqual(state["dynamicRange"] as? String, limit)
             }
         }
+    }
+
+    /// Diary acd9fff0: `aria-label` and `aria-labelledby` on `<video>` and `<audio>`
+    /// reach VoiceOver without overwriting audio's Play button label.
+    func testVideoAndAudioForwardAuthoredAriaLabelToVoiceOver() throws {
+        let p = Presenter()
+        let frame = CGRect(x: 0, y: 0, width: 360, height: 320)
+        let window = hostedWindowScene().map { UIWindow(windowScene: $0) } ?? UIWindow(frame: frame)
+        window.frame = frame
+        let controller = UIViewController()
+        window.rootViewController = controller
+        p.viewport.frame = window.bounds
+        controller.view.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { p.reset(); window.isHidden = true }
+        let clip = fixtures.appendingPathComponent("pq.mov").absoluteString
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "video", "props": [
+                "semanticTag": "audio", "src": clip, "controls": "true", "muted": "true",
+                "accessibilityLabel": "Voice memo"]],
+            ["op": "create", "id": 3, "kind": "video", "props": [
+                "src": clip, "controls": "false", "muted": "true", "paused": "true", "playsinline": "true",
+                "accessibilityLabel": "Background loop"]],
+            ["op": "create", "id": 4, "kind": "video", "props": [
+                "src": clip, "controls": "true", "muted": "true", "paused": "true", "playsinline": "true",
+                "accessibilityLabelledBy": "cap"]],
+            ["op": "create", "id": 5, "kind": "text", "props": ["id": "cap", "text": "Intro clip"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 5]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 360.0, "h": 320.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 300.0, "h": 54.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 60.0, "w": 180.0, "h": 100.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 170.0, "w": 180.0, "h": 100.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 280.0, "w": 180.0, "h": 30.0],
+        ]))
+        p.syncAccessibility()
+        window.layoutIfNeeded()
+        func descendants(_ view: UIView) -> [UIView] { view.subviews.flatMap { [$0] + descendants($0) } }
+
+        let audioOwner = try XCTUnwrap(p.views[2])
+        let audioContainer = try XCTUnwrap(audioOwner.subviews.first)
+        let playButton = try XCTUnwrap(descendants(audioOwner).compactMap { $0 as? UIButton }.first)
+        XCTAssertEqual(audioContainer.accessibilityContainerType, .semanticGroup)
+        XCTAssertEqual(audioContainer.accessibilityLabel, "Voice memo")
+        XCTAssertEqual(playButton.accessibilityLabel, "Play", "audio Play button keeps its own label")
+
+        let inlineOwner = try XCTUnwrap(p.views[3])
+        let inlineLayerView = try XCTUnwrap(descendants(inlineOwner).first { $0.layer is AVPlayerLayer })
+        XCTAssertTrue(inlineLayerView.isAccessibilityElement)
+        XCTAssertEqual(inlineLayerView.accessibilityLabel, "Background loop")
+        p.apply(wireBatch([["op": "props", "id": 3, "clear": ["accessibilityLabel"]]]))
+        XCTAssertFalse(inlineLayerView.isAccessibilityElement)
+        XCTAssertNil(inlineLayerView.accessibilityLabel)
+
+        let controlsOwner = try XCTUnwrap(p.views[4])
+        let controlsContainer = try XCTUnwrap(controlsOwner.subviews.first)
+        XCTAssertEqual(controlsContainer.accessibilityContainerType, .semanticGroup)
+        XCTAssertEqual(controlsContainer.accessibilityLabel, "Intro clip")
+        p.apply(wireBatch([["op": "props", "id": 5, "set": ["text": "Chapter two"]]]))
+        p.syncAccessibility()
+        XCTAssertEqual(controlsContainer.accessibilityLabel, "Chapter two")
     }
 }
 #endif

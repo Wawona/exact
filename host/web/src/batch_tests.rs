@@ -5,14 +5,22 @@ use crate::batch::Batch;
 use exact_plan::Value;
 use exact_runner::{HttpScheduling, Request, RequestOut, SurfaceRequest};
 
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
 fn one(op: impl FnOnce(&mut Batch)) -> String {
     let mut batch = Batch::new();
     op(&mut batch);
     batch.finish(None, false, 0.0, None)
 }
 
-fn request(ticket: u64, request: Request, forced: bool) -> RequestOut {
+/// The app's own request, whose op names no origin (`batch.rs`).
+fn request(ticket: u64, mut request: Request, forced: bool) -> RequestOut {
+    request.reach.origin = exact_runner::CallOrigin::App;
     RequestOut {
+        completion: None,
+        class: exact_runner::RequestClass::Ordered,
         ticket,
         target: "feed \"home\"".into(),
         request,
@@ -53,6 +61,7 @@ fn cases() -> Vec<(&'static str, String)> {
         image: Some("/i.png".into()),
         canonical: None,
         robots: Some("noindex".into()),
+        theme_color: None,
         status: Some(404),
         edited: false,
     };
@@ -66,6 +75,8 @@ fn cases() -> Vec<(&'static str, String)> {
             Value::list(vec![Value::Number(1.5), Value::Number(-2.0)]),
             Value::str("a\"b"),
         ],
+        colors: vec![],
+        types: vec![None, None],
     };
     vec![
         (
@@ -79,8 +90,15 @@ fn cases() -> Vec<(&'static str, String)> {
                     activation: 3,
                     removed: vec![],
                     visits: vec![(1, "/".into()), (5, "/tag/\"x\"?q=1".into())],
+                    roots: vec![1],
+                    tab: "home".into(),
+                    chain: vec![
+                        destination("/", "home"),
+                        destination("/tag/\"x\"?q=1", "home"),
+                    ],
                     pattern: String::new(),
                     params: vec![],
+                    due: false,
                 })
             }),
         ),
@@ -95,8 +113,12 @@ fn cases() -> Vec<(&'static str, String)> {
                     activation: 0,
                     removed: vec![1, 22, 333],
                     visits: vec![(18_446_744_073_709_551_615, "/".into())],
+                    roots: vec![18_446_744_073_709_551_615],
+                    tab: String::new(),
+                    chain: vec![destination("/", "")],
                     pattern: String::new(),
                     params: vec![],
+                    due: false,
                 })
             }),
         ),
@@ -122,6 +144,7 @@ fn cases() -> Vec<(&'static str, String)> {
                 b.create(
                     7,
                     "a",
+                    false,
                     &[
                         ("href", "/x".into()),
                         ("data-exact-on", "click input".into()),
@@ -133,7 +156,11 @@ fn cases() -> Vec<(&'static str, String)> {
         ),
         (
             "create-bare",
-            one(|b| b.create(4_294_967_295, "div", &[], "", &[])),
+            one(|b| b.create(4_294_967_295, "div", false, &[], "", &[])),
+        ),
+        (
+            "create-svg",
+            one(|b| b.create(5, "feGaussianBlur", true, &[], "", &[])),
         ),
         ("head", one(|b| b.head(&head))),
         ("head-bare", one(|b| b.head(&bare))),
@@ -242,7 +269,7 @@ fn cases() -> Vec<(&'static str, String)> {
             one(|b| {
                 b.request(&request(
                     43,
-                    Request::continuation(9_007_199_254_740_993),
+                    Request::continuation::<TestWork>(9_007_199_254_740_993),
                     false,
                 ))
             }),
@@ -264,6 +291,16 @@ fn cases() -> Vec<(&'static str, String)> {
             one(|b| b.request(&request(47, mixed, false))),
         ),
         ("destroy", one(|b| b.destroy(13))),
+        (
+            "hold",
+            one(|b| {
+                b.hold(&[
+                    (7, Some(3), Some(2)),
+                    (9, None, Some(2)),
+                    (10, Some(2), None),
+                ])
+            }),
+        ),
         (
             "at",
             one(|b| {
@@ -313,11 +350,11 @@ fn cases() -> Vec<(&'static str, String)> {
 const GOLDEN: &[(&str, &str)] = &[
     (
         "router",
-        r#"{"ops":[{"op":"router","top":5,"url":"/tag/\"x\"?q=1#moves","fragment":"moves","scroll":true,"activation":3,"removed":[],"visits":[[1,"/"],[5,"/tag/\"x\"?q=1"]]}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"router","top":5,"url":"/tag/\"x\"?q=1#moves","fragment":"moves","scroll":true,"activation":3,"removed":[],"visits":[[1,"/"],[5,"/tag/\"x\"?q=1"]],"roots":[1],"tab":"home","chain":[["/","home"],["/tag/\"x\"?q=1","home"]]}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "router-removed",
-        r#"{"ops":[{"op":"router","top":18446744073709551615,"url":"/","fragment":"","scroll":false,"activation":0,"removed":[1,22,333],"visits":[[18446744073709551615,"/"]]}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"router","top":18446744073709551615,"url":"/","fragment":"","scroll":false,"activation":0,"removed":[1,22,333],"visits":[[18446744073709551615,"/"]],"roots":[18446744073709551615],"tab":"","chain":[["/",""]]}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "collections",
@@ -352,12 +389,16 @@ const GOLDEN: &[(&str, &str)] = &[
         r#"{"ops":[{"op":"create","id":4294967295,"tag":"div","props":{},"css":"","handlers":[]}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
+        "create-svg",
+        r#"{"ops":[{"op":"create","id":5,"tag":"feGaussianBlur","ns":"http://www.w3.org/2000/svg","props":{},"css":"","handlers":[]}],"timers":false,"clock":0,"error":null}"#,
+    ),
+    (
         "head",
-        r#"{"ops":[{"op":"head","title":"Home \"Conduit\"","description":null,"image":"/i.png","canonical":null,"robots":"noindex","status":404}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"head","title":"Home \"Conduit\"","description":null,"image":"/i.png","canonical":null,"robots":"noindex","themeColor":null,"status":404}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "head-bare",
-        r#"{"ops":[{"op":"head","title":null,"description":null,"image":null,"canonical":null,"robots":null,"status":null}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"head","title":null,"description":null,"image":null,"canonical":null,"robots":null,"themeColor":null,"status":null}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "adopt",
@@ -413,19 +454,19 @@ const GOLDEN: &[(&str, &str)] = &[
     ),
     (
         "request-independent",
-        r#"{"ops":[{"op":"request","ticket":42,"target":"feed \"home\"","scope":null,"nativeHttp":"independent","maxResponseBytes":1048576,"method":"GET","url":"https://api.example/big","headers":[],"body":"","cache":"default"}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"request","ticket":42,"target":"feed \"home\"","scope":null,"nativeHttp":"independent","maxResponseBytes":1048576,"method":"GET","url":"https://api.example/big","headers":[],"body":""}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "request-body-from",
-        r#"{"ops":[{"op":"request","ticket":48,"target":"feed \"home\"","scope":null,"method":"POST","url":"https://api.example/blob","headers":[],"bodyFrom":"app:/tmp/a.jpg","body":"","cache":"default"}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"request","ticket":48,"target":"feed \"home\"","scope":null,"method":"POST","url":"https://api.example/blob","headers":[],"bodyFrom":"app:/tmp/a.jpg","body":""}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "request-manual-redirect",
-        r#"{"ops":[{"op":"request","ticket":49,"target":"feed \"home\"","scope":null,"method":"GET","url":"https://api.example/authorize","headers":[],"redirect":"manual","body":"","cache":"default"}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"request","ticket":49,"target":"feed \"home\"","scope":null,"method":"GET","url":"https://api.example/authorize","headers":[],"redirect":"manual","body":""}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "request-long-poll",
-        r#"{"ops":[{"op":"request","ticket":50,"target":"feed \"home\"","scope":null,"nativeHttp":"independent","maxResponseBytes":4096,"method":"GET","url":"https://api.example/changes?since=0","headers":[],"body":"","cache":"default","stream":true,"longPoll":{"cursor":"since","from":"meta.seq","sameCursorEvent":false}}],"timers":false,"clock":0,"error":null}"#,
+        r#"{"ops":[{"op":"request","ticket":50,"target":"feed \"home\"","scope":null,"nativeHttp":"independent","maxResponseBytes":4096,"method":"GET","url":"https://api.example/changes?since=0","headers":[],"body":"","stream":true,"longPoll":{"cursor":"since","from":"meta.seq","sameCursorEvent":false}}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "request-continue",
@@ -450,6 +491,10 @@ const GOLDEN: &[(&str, &str)] = &[
     (
         "destroy",
         r#"{"ops":[{"op":"destroy","id":13}],"timers":false,"clock":0,"error":null}"#,
+    ),
+    (
+        "hold",
+        r#"{"ops":[{"op":"hold","movers":[[7,3,2],[9,null,2],[10,2,null]]}],"timers":false,"clock":0,"error":null}"#,
     ),
     (
         "at",
@@ -493,7 +538,7 @@ fn every_op_writes_the_json_it_always_wrote() {
 #[test]
 fn a_long_poll_on_other_work_is_refused_before_dispatch() {
     for request in [
-        Request::continuation(7).long_poll("since", "seq"),
+        Request::continuation::<TestWork>(7).long_poll("since", "seq"),
         Request::storage(b"{}".to_vec()).long_poll("since", "seq"),
         Request::native(b"x".to_vec()).long_poll("since", "seq"),
     ] {
@@ -503,6 +548,27 @@ fn a_long_poll_on_other_work_is_refused_before_dispatch() {
             "{why:?}"
         );
     }
+}
+
+/// LLP 1016.000 D11: this host's sockets carry no idle timeout, so a
+/// request that has one is refused, by name, rather than opened without it.
+#[test]
+fn an_idle_timeout_is_refused_by_name_on_the_wasm_host() {
+    let exact_runner::Answer::Later(request) =
+        exact_runner::Answer::stream(Request::get("wss://example.test/feed"))
+    else {
+        unreachable!()
+    };
+    assert_eq!(crate::batch::request_refusal(&request), None);
+    assert_eq!(
+        crate::batch::request_refusal(&request.idle_timeout(60_000)),
+        Some("an idle timeout is unavailable on the web's wasm host")
+    );
+    // A Rust source's two-way socket (LLP 1016.003) is refused, not opened to only listen.
+    assert_eq!(
+        crate::batch::request_refusal(&Request::socket("wss://example.test/feed")),
+        Some("Request::socket is unavailable on the web's wasm host")
+    );
 }
 
 /// LLP 1016.000 D10 on the web page: an upload's op says so (the page sends
@@ -555,5 +621,158 @@ fn an_upload_is_marked_and_refused_where_the_native_hosts_refuse_it() {
             text.contains(r#""op":"refuse""#) && !text.contains("\"upload\""),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn request_cache_mode_reaches_the_browser_and_forced_asks_reload() {
+    for word in [
+        "unspecified",
+        "default",
+        "no-store",
+        "reload",
+        "no-cache",
+        "force-cache",
+        "only-if-cached",
+    ] {
+        for forced in [false, true] {
+            let mode =
+                exact_runner::CacheMode::parse((word != "unspecified").then_some(word)).unwrap();
+            let batch = one(|b| {
+                b.request(&request(
+                    1,
+                    Request::get("https://example.test").cache(mode),
+                    forced,
+                ))
+            });
+            let batch: serde_json::Value = serde_json::from_str(&batch).unwrap();
+            if word == "unspecified" && !forced {
+                assert!(batch["ops"][0].get("cache").is_none());
+                continue;
+            }
+            assert_eq!(
+                batch["ops"][0]["cache"],
+                if forced && mode != exact_runner::CacheMode::NoStore {
+                    "reload"
+                } else {
+                    word
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn streams_polls_and_uploads_keep_unsaid_and_explicit_default_distinct() {
+    for kind in ["stream", "poll", "upload"] {
+        for mode in [
+            exact_runner::CacheMode::Unspecified,
+            exact_runner::CacheMode::Default,
+        ] {
+            let mut req = Request::get("https://api.example/feed")
+                .independent_http(4096)
+                .cache(mode);
+            req.stream = true;
+            if kind == "poll" {
+                req = req.long_poll("cursor", "seq");
+            }
+            if kind == "upload" {
+                req.method = "POST".into();
+                req.upload_progress = true;
+            }
+            let batch: serde_json::Value =
+                serde_json::from_str(&one(|b| b.request(&request(1, req, false)))).unwrap();
+            assert_eq!(
+                batch["ops"][0].get("cache"),
+                (mode == exact_runner::CacheMode::Default).then_some(&serde_json::json!("default")),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefetch_is_ignored_for_web_reads_and_refused_for_sends_and_other_work() {
+    let mut read = request(1, Request::get("https://example.test").prefetch(), false);
+    read.class = exact_runner::RequestClass::Read;
+    let batch: serde_json::Value = serde_json::from_str(&one(|b| b.request(&read))).unwrap();
+    assert_eq!(batch["ops"][0]["op"], "request");
+    assert!(batch["ops"][0].get("prefetch").is_none());
+    for invalid in [
+        request(2, Request::get("https://example.test").prefetch(), false),
+        request(3, Request::continuation::<TestWork>(7).prefetch(), false),
+        request(
+            4,
+            Request::get("https://example.test")
+                .body_to("app:/data/a")
+                .prefetch(),
+            false,
+        ),
+    ] {
+        let batch: serde_json::Value = serde_json::from_str(&one(|b| b.request(&invalid))).unwrap();
+        assert_eq!(batch["ops"][0]["op"], "refuse");
+        assert_eq!(
+            batch["ops"][0]["message"],
+            "exactPrefetch requires a plain HTTP read"
+        );
+    }
+}
+
+#[test]
+fn stream_open_is_marked_and_refused_where_the_native_hosts_refuse_it() {
+    let open_req = Request::get("https://api.example/events")
+        .independent_http(4096)
+        .stream_open();
+    let exact_runner::Answer::Later(open_req) = exact_runner::Answer::stream(open_req) else {
+        unreachable!()
+    };
+    let text = one(|b| b.request(&request(1, open_req.clone(), false)));
+    assert!(
+        text.contains(r#","stream":true"#) && text.contains(r#","streamOpen":true"#),
+        "{text}"
+    );
+
+    let mut plain = open_req.clone();
+    plain.stream = false;
+    let mut socket = open_req.clone();
+    socket.url = "wss://api.example/events".into();
+    let mut poll = open_req.clone().long_poll("since", "seq");
+    let mut upload = open_req.clone().upload_progress();
+    upload.method = "POST".into();
+    upload.body = vec![1];
+    poll.stream = true;
+    for (refused, why) in [
+        (
+            plain,
+            "exactStreamOpen reports an HTTP stream's response head on open: give exactStream too",
+        ),
+        (
+            socket,
+            "exactStreamOpen: only an HTTP event or byte stream takes exactStreamOpen",
+        ),
+        (
+            poll,
+            "exactStreamOpen: only an HTTP event or byte stream takes exactStreamOpen",
+        ),
+        (
+            upload,
+            "exactStreamOpen: only an HTTP event or byte stream takes exactStreamOpen",
+        ),
+    ] {
+        assert_eq!(crate::batch::request_refusal(&refused), Some(why));
+        let text = one(|b| b.request(&request(2, refused, false)));
+        assert!(
+            text.contains(r#""op":"refuse""#) && !text.contains("\"streamOpen\""),
+            "{text}"
+        );
+    }
+}
+
+fn destination(url: &str, tab: &str) -> exact_route::Destination {
+    exact_route::Destination {
+        name: String::new(),
+        url: url.into(),
+        tab: tab.into(),
+        params: Default::default(),
     }
 }

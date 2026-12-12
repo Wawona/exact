@@ -7,13 +7,75 @@
 // carries none of it.
 import { inertAncestor } from './navigation.js';
 import { rt } from "./rt-link.js"; // (rt.js's own, as a lazy chunk takes them: rt-link.js)
-const { clock, every, commit, journal } = rt;
 import { dragTarget } from './drag-target.js';
 
-// The runner's journal line (rt.js `say`).
-const say = line => journal.push(`t=${clock.now} ${line}`);
+export function install({ internals: { Collection, SizeIndex, Lists: windowed, Views, viewId, noise, find, minEpoch, settled, controller } }, hooks, After) {
+  const { clock, every, commit, journal, Origin } = rt;
+  const asPerson = f => Origin ? Origin.as(Origin.person(), f) : f();
+  // The runner's journal line (rt.js `say`).
+  const say = line => journal.push(`t=${clock.now} ${line}`);
+  const sections = new WeakMap();
+  let candidate = null;
+  const local = view => [ReorderOwner, candidate].find(c => c?.card && c.view === view && c.card.isConnected);
+  const Lists = {
+    get: view => windowed.get(view) ?? local(view),
+    has: view => windowed.has(view) || !!local(view),
+    values: () => windowed.values(),
+  };
 
-export function install({ internals: { Collection, Lists, Views, find, minEpoch, settled, controller } }, hooks, After) {
+  function mountedSection(el, list) {
+    if (!list?.hasAttribute('data-liststyle')) return null;
+    let section = el.closest('section');
+    while (section) {
+      const parent = section.parentElement;
+      if (parent === list || parent?.hasAttribute('data-exact-list-item') && parent.parentElement === list) break;
+      section = parent?.closest('section');
+    }
+    if (!section) return null;
+    let row = el;
+    while (row && row.parentElement?.parentElement !== section) row = row.parentElement;
+    if (!row) return null;
+    const card = row.parentElement;
+    if (card.localName === 'header' || card.localName === 'footer') return null;
+    let c = sections.get(card);
+    if (!c) {
+      c = Object.assign(Object.create(Collection.prototype), {
+        card, el: list, view: viewId(list), index: new SizeIndex(1), mounted: [], revision: 0,
+        pin(handle) { return this.mounted.find(m => m.wrapper.contains(Views.get(handle)))?.key; },
+        releasePins() {}, rememberDrop() {},
+      });
+      sections.set(card, c);
+    }
+    return refreshSection(c, viewId(el), row);
+  }
+  function refreshSection(c, handle, row) {
+    const { card, el: list } = c;
+    const old = new Map(c.mounted.map(m => [m.wrapper, m]));
+    const rows = [], keys = [], ranges = [];
+    for (const child of card.childNodes) {
+      if (child === ranges.at(-1)?.$rowEnd) ranges.pop();
+      if (child.$rowEnd) ranges.push(child);
+      if (child.nodeType !== 1 || !child.getClientRects().length) continue;
+      const key = child.$rowKey ?? ranges.at(-1)?.$rowKey;
+      if (key?.startsWith('d') && /^d\d+:string:/.test(key)) return null;
+      if (!key?.startsWith('string:')) continue;
+      rows.push(child);
+      keys.push('s:' + key.slice(7));
+    }
+    if (row && !rows.includes(row)) return null;
+    if (new Set(keys).size !== keys.length) return null;
+    c.index.replace(keys);
+    c.mounted = rows.map((wrapper, position) => {
+      const id = viewId(wrapper), key = keys[position];
+      const h = wrapper.getBoundingClientRect().height;
+      if (!noise(c.index, key, position, h)) c.index.setMeasured(key, c.index.token(key), h);
+      return Object.assign(old.get(wrapper) ?? { wrapper, view: id, root: id, epoch: 0, previewTarget: 0 }, { key, position });
+    });
+    const box = card.getBoundingClientRect(), port = list.getBoundingClientRect();
+    c.geometry = { offset: port.top - box.top, port_cross: list.clientWidth, port_main: list.clientHeight,
+      cross: card.clientWidth, interaction_view: handle, scroll_sequence: 0 };
+    return c;
+  }
   const num = n => { const f = Math.fround(n); if (Number.isInteger(f) && Math.abs(f) < 1e9) return String(f); for (let p = 1; p < 10; p++) { const s = Number(f.toPrecision(p)); if (Math.fround(s) === f) return String(s); } return String(f); };
   /** The measured gap nearest content offset `y`, the source row collapsed
    * (gaps.rs `certified_gap_excluding`); null while a row it rests on, or
@@ -21,6 +83,7 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
   function gap(ix, y, source) {
     if (!isFinite(y)) throw new Error("invalid reorder coordinate");
     if (!ix.len) return null;
+    if ((ix.fixed[0] > 0 && y < ix.fixed[0]) || (ix.fixed[1] > 0 && y > ix.fixed[0] + ix.dataExtent)) return null;
     y = Math.max(0, Math.min(y, ix.total));
     const i = ix.rowAt(y);
     let raw = ix.len;
@@ -29,9 +92,9 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       raw = source === i ? i : y < ix.prefix(i) + ix.h[i] / 2 ? i : i + 1;
     }
     const top = ix.prefix(raw);
-    let right = ix.rowAt(top) ?? ix.len, left = top > 0 ? find(ix.t, top, true) ?? 0 : 0;
+    let right = ix.rowAt(top) ?? ix.len, left = top > 0 ? find(ix.t, top - ix.fixed[0], true) ?? 0 : 0;
     if (right === source) right = ix.rowAt(ix.prefix(source + 1)) ?? ix.len;
-    if (left === source) { const before = ix.prefix(source); left = before > 0 ? find(ix.t, before, true) ?? 0 : 0; }
+    if (left === source) { const before = ix.prefix(source); left = before > 0 ? find(ix.t, before - ix.fixed[0], true) ?? 0 : 0; }
     return minEpoch(ix.t, left, Math.min(right + 1, ix.len)) >= ix.epoch ? right : null;
   }
   Object.assign(Collection.prototype, {
@@ -53,7 +116,7 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       if (!source) return false;
       const p = this.index.pos.get(source);
       this.preview = { binding, token, source, before: this.index.order[p + 1] ?? null, height: this.index.h[p], terminal: false, pinOwned: true, handle, certified: null,
-        outgoing: false, holding: false, dropped: false, stepped: false, grouped: false };
+        outgoing: false, holding: false, stepped: false, grouped: false };
       this.emitPreview();
       return true;
     },
@@ -75,35 +138,63 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       if (!p || p.terminal || p.holding || !(p.stepped || p.certified && GEOMETRY.every(k => p.certified[k] === g[k]))) return null;
       if (!this.index.pos.has(p.source) || (p.before !== null && !this.index.pos.has(p.before))) return null;
       const drop = [p.source.slice(2), p.before === null ? null : p.before.slice(2)];
-      p.dropped = true;
+      this.rememberDrop();
       this.endPreview();
       return drop;
     },
-    settleDropAnchor(failed) {
+    settleDropAnchors(refused = null) {
+      for (const [token, p] of this.pendingDrops ?? []) {
+        const at = this.index.pos.get(p.source);
+        if (token === refused || at === undefined || (this.index.order[at + 1] ?? null) === p.before || p.before !== null && !this.index.pos.has(p.before)) this.pendingDrops.delete(token);
+      }
+    },
+    // Anchor eligibility outlives the visual preview without keeping its row pinned.
+    rememberDrop() {
       const p = this.preview;
-      if (!p?.dropped) return;
-      const at = this.index.pos.get(p.source);
-      if (failed || at === undefined || (this.index.order[at + 1] ?? null) === p.before) p.dropped = false;
+      this.expireDropAnchors();
+      (this.pendingDrops ??= new Map()).set(p.token, { source:p.source, before:p.before, deadline:clock.now + HOLD_MS });
+      this.settleDropAnchors();
     },
+    cancelDropAnchor(token) {
+      if (!(this.preview?.token === token && this.preview.holding)) this.pendingDrops?.delete(token);
+    },
+    expireDropAnchors() {
+      // No pin or presentation needs a timer for expiry.
+      for (const [token, p] of this.pendingDrops ?? []) if (clock.now >= p.deadline) this.pendingDrops.delete(token);
+    },
+    // @ref runner/src/instance/collection/index.rs `capture_drop_anchors`: the first visible row's anchor,
+    // then the next row's while that row is a pending drop's.
     dropAnchor() {
-      const p = this.preview, g = this.geometry;
-      if (!p || !p.dropped || !g) return null;
-      return { source:p.source, before:p.before, anchor:this.index.anchor(this.anchorOffset(g.offset, g.port_main), g.port_main, this.follows(), p.source) };
+      this.expireDropAnchors();
+      const g = this.geometry, drops = [...this.pendingDrops?.values() ?? []];
+      if (!g || !drops.length) return null;
+      const dropped = drops.map(p => p.source), skipped = [], anchors = [];
+      for (;;) {
+        const a = this.index.anchor(this.anchorOffset(g.offset, g.port_main), g.port_main, this.follows(), skipped);
+        anchors.push(a);
+        const key = a.row === null || a.follows ? null : a.order[a.row];
+        if (!dropped.includes(key)) return { drops: drops.map(p => [p.source, p.before]), anchors };
+        skipped.push(key);
+      }
     },
+    // Drops that land in the same update all move, so the anchor is a row none of them moved.
     committedAnchor(ordinary, drop) {
+      this.settleDropAnchors();
       if (!drop) return ordinary;
-      const order = drop.anchor.order, now = this.index.pos.get(drop.source);
-      if (now !== undefined && (this.index.order[now + 1] ?? null) !== drop.before) return ordinary;
-      this.settleDropAnchor(false);
+      const order = drop.anchors[0].order;
+      const landed = drop.drops.filter(([source, before]) => {
+        const now = this.index.pos.get(source);
+        if (now === undefined || (this.index.order[now + 1] ?? null) !== before || order === this.index.order) return false;
+        const old = order.indexOf(source);
+        if (old < 0) return false;
+        let prev, next;
+        for (let i = old - 1; i >= 0 && prev === undefined; i--) prev = this.index.pos.get(order[i]);
+        for (let i = old + 1; i < order.length && next === undefined; i++) next = this.index.pos.get(order[i]);
+        return prev > now || next < now;
+      }).map(([source]) => source);
       // Updates that do not move a surviving source keep the ordinary anchor.
-      if (now === undefined || order === this.index.order) return ordinary;
-      const old = order.indexOf(drop.source);
-      if (old < 0) return ordinary;
-      let before, after;
-      for (let i = old - 1; i >= 0 && before === undefined; i--) before = this.index.pos.get(order[i]);
-      for (let i = old + 1; i < order.length && after === undefined; i++) after = this.index.pos.get(order[i]);
-      if (!(before > now || after < now)) return ordinary;
-      return drop.anchor;
+      if (!landed.length) return ordinary;
+      return drop.anchors.find(a => a.row === null || !landed.includes(a.order[a.row])) ?? drop.anchors.at(-1);
     },
     // A hold is ended only by its own endings (LLP 1094 D8, `endHold`).
     endPreview() {
@@ -164,12 +255,17 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
         const offset = at ? at(m.position) : 0;
         if (m.previewTarget !== offset) {
           m.previewTarget = offset;
-          const translate = `0px ${num(offset)}px`;
+          if (this.card && (m.authoredTranslate === undefined || m.wrapper.style.translate !== m.previewTranslate)) {
+            m.authoredTranslate = m.wrapper.style.translate;
+          }
+          const translate = this.card && offset === 0 ? m.authoredTranslate : `0px ${num(offset)}px`;
+          if (offset === 0) delete m.authoredTranslate;
           if (!hooks.style?.(m.wrapper, "translate", translate)) m.wrapper.style.translate = translate;
+          if (this.card) m.previewTranslate = m.wrapper.style.translate;
           hooks.observe?.(m.view, [translate, 1, 0, 1, transition]);
         }
         const hide = hidden === m.position;
-        if (!!m.previewHidden !== hide) {
+        if (!this.card && !!m.previewHidden !== hide) {
           m.previewHidden = hide;
           const v = hide ? "hidden" : "visible";
           if (!hooks.style?.(m.wrapper, "visibility", v)) m.wrapper.style.visibility = v;
@@ -214,16 +310,29 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       const p = this.preview;
       if (!p || p.terminal || p.holding || !(p.stepped || p.certified && GEOMETRY.every(k => p.certified[k] === g[k]))) return null;
       if (!this.index.pos.has(p.source) || (p.before !== null && !this.index.pos.has(p.before))) return null;
-      p.holding = true; p.dropped = true; p.certified = null;
+      p.holding = true; p.certified = null;
+      this.rememberDrop();
       return [p.source.slice(2), p.before === null ? null : p.before.slice(2)];
     },
     holdOutgoing() { if (this.preview) { this.preview.holding = true; this.preview.certified = null; } },
     endHold(instant) {
       const p = this.preview;
-      if (p) { p.holding = false; p.dropped = false; p.terminal = true; p.certified = null; }
+      if (p) { p.holding = false; p.terminal = true; p.certified = null; }
+      if (p) this.pendingDrops?.delete(p.token);
       const was = this.instant; this.instant = instant; this.emitPreview(); this.instant = was;
     },
-    setHidden(ident) { this.hidden = ident; this.emitPreview(); if (ident == null) delete this.hidden; },
+    setHidden(ident) {
+      if (this.card) {
+        // A mounted row owns its inline visibility, including writes from the drop action.
+        this.hiddenRow?.removeAttribute('data-exact-reorder-hidden');
+        this.hiddenRow = this.mounted.find(m => m.key === ident)?.wrapper;
+        this.hiddenRow?.setAttribute('data-exact-reorder-hidden', '');
+        return;
+      }
+      this.hidden = ident;
+      this.emitPreview();
+      if (ident == null) delete this.hidden;
+    },
     placeOf(ident) { const at = this.index.pos.get(ident); return at === undefined ? null : [this.index.order[at - 1] ?? null, this.index.order[at + 1] ?? null]; },
     wrapperOf(ident) { const at = this.index.pos.get(ident); return this.mounted.find(m => m.position === at)?.view ?? null; },
     stepSlot() {
@@ -274,8 +383,9 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
   /** A grip's binding: its unique named ancestor with a `reorderdrop`,
    * every box on the way live. */
   function reorderBinding(handle) {
-    const el = Views.get(handle), list = dragTarget(el, 'reorderfor'), c = list?.$list;
+    const el = Views.get(handle), list = dragTarget(el, 'reorderfor'), c = list?.$list ?? mountedSection(el, list);
     if (!c || !list.$reorderdrop || !el.isConnected || inertAncestor(el) || el.closest("[disabled]") || !el.getClientRects().length) return null;
+    if (c.card && !ReorderOwner) candidate = c;
     return c.reorderBinding(handle);
   }
   const sameBinding = (a, b) => !!a && !!b && ["handle", "list", "wrapper", "root", "rowEpoch"].every(k => a[k] === b[k]);
@@ -285,9 +395,20 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
   // The source's token and owner for the whole gesture, a target and a phase
   // (LLP 1094 D4); a drop may hold until the move shows (D8).
   const HOLD_MS = 1000;
-  let Session = null;
-  const groupOf = c => c?.el?.dataset.reordergroup || null;
-  const groupLists = group => [...Lists.values()].filter(c => groupOf(c) === group && c.el.isConnected)
+  let Session = null, announcedTarget = null;
+  function syncTarget() {
+    const next = Session?.phase === "active" ? Session.target : null;
+    if (announcedTarget === next) return;
+    const previous = announcedTarget;
+    announcedTarget = next;
+    for (const [list, targeted] of [[previous, false], [next, true]]) {
+      if (list?.el.$reordertargetchange) queueMicrotask(() => {
+        if (Lists.get(list.view) === list) asPerson(() => commit(() => list.el.$reordertargetchange(targeted), "action"));
+      });
+    }
+  }
+  const groupOf = c => c?.card ?? (c?.el?.dataset.reordergroup || null);
+  const groupLists = group => typeof group !== "string" ? [sections.get(group)].filter(Boolean) : [...Lists.values()].filter(c => groupOf(c) === group && c.el.isConnected)
     .sort((a, b) => a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
   const listId = c => c?.el?.id ?? "";
   const grouped = token => Session && Session.token === token && Session.group ? Session : null;
@@ -303,6 +424,7 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
     if (s.target !== s.source) s.target.closeIncoming(instant);
     for (const c of s.touched) if (Lists.get(c.view) === c) c.setHidden(s.ghost && c.index.pos.has(s.item) ? s.item : null);
     s.phase = dropped || ending ? "settling" : "cancelling"; s.ending = ending ?? null; s.deadline = null;
+    syncTarget();
     if (s.timer) { const i = clock.timers.indexOf(s.timer); if (i >= 0) clock.timers.splice(i, 1); s.timer = null; }
   }
   function holdOutcome(s) {
@@ -317,26 +439,38 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
   }
   /** The session's commit-end check, before the controller hears its state. */
   function reconcileGroup() {
+    if (ReorderOwner?.card?.isConnected && ReorderOwner.preview) {
+      refreshSection(ReorderOwner, ReorderOwner.preview.handle);
+    }
     const s = Session;
     if (!s || !s.group) return;
-    if (!Lists.has(s.source.view)) { Session = null; return; }
+    if (s.source.card && !s.source.card.isConnected) {
+      s.source.endHold(true);
+      s.source.setHidden(null);
+      s.phase = "cancelling";
+      syncTarget();
+      return;
+    }
+    if (!Lists.has(s.source.view)) { Session = null; syncTarget(); return; }
     if (s.phase === "holding") { const ending = holdOutcome(s); if (ending) endSession(s, ending, true); return; }
     if (s.phase !== "active") return;
     if (!hasReorder(s.token)) { endSession(s, null, false); return; }
-    if (s.target !== s.source && Lists.get(s.target.view) !== s.target) { s.source.setOutgoing(false); s.target = s.source; }
+    if (s.target !== s.source && Lists.get(s.target.view) !== s.target) { s.source.setOutgoing(false); s.target = s.source; syncTarget(); }
   }
   function dispatchDrop(target, args, session = null) {
     const owner = ReorderOwner, token = owner.preview.token;
-    return commit(() => target.el.$reorderdrop(...args), "action", ok => {
-      if (owner.preview?.token === token) owner.settleDropAnchor(!ok);
+    return asPerson(() => commit(() => target.el.$reorderdrop(...args), "action", ok => {
+      owner.settleDropAnchors(ok ? null : token);
       if (!ok && session && Session === session && session.phase === "holding") endSession(session, null, false);
-    });
+    }));
   }
   const Reorder = {
     binding: reorderBinding,
     geometry: view => Lists.get(view)?.reorderGeometry() ?? null,
     begin(binding, geometry) {
-      const c = Lists.get(binding.list);
+      const handle = Views.get(binding.handle);
+      const c = Lists.get(binding.list)?.card ? mountedSection(handle, dragTarget(handle, 'reorderfor')) : Lists.get(binding.list);
+      if (c?.card) candidate = c;
       if (ReorderOwner || !c || !sameBinding(reorderBinding(binding.handle), binding) || !sameGeometry(c.reorderGeometry(), geometry)) return null;
       const token = ++ReorderSerial;
       if (!c.beginPreview(binding, token, binding.handle)) return null;
@@ -349,17 +483,21 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       return ReorderOwner.movePreview(geometry, y) ? "accepted" : "needs";
     },
     /** The list's `reorderdrop` with the item's key and the one it now goes before. */
-    drop(token, geometry) {
-      if (!hasReorder(token) || !sameGeometry(ReorderOwner.reorderGeometry(), geometry)) return false;
+    drop(token, geometry, releaseAt = clock.now) {
+      if (!hasReorder(token) || !sameGeometry(ReorderOwner.reorderGeometry(), geometry) || !Number.isFinite(releaseAt) || releaseAt < 0) return false;
       const drop = ReorderOwner.previewDrop(geometry);
       if (!drop) return false;
+      clock.now = Math.max(clock.now, releaseAt);
+      const pending = ReorderOwner.pendingDrops?.get(token);
+      if (pending) pending.deadline = clock.now + HOLD_MS;
       dispatchDrop(ReorderOwner, drop);
       return true;
     },
     cancel(token) {
+      const owner = ReorderOwner?.preview?.token === token ? ReorderOwner : [...Lists.values()].find(c => c.pendingDrops?.has(token));
+      owner?.cancelDropAnchor(token);
       const p = ReorderOwner?.preview;
       if (!p || p.token !== token || p.holding) return;
-      p.dropped = false;
       if (!p.terminal && p.pinOwned) ReorderOwner.endPreview();
     },
     frame(token) {
@@ -375,7 +513,7 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       if (!ReorderOwner.finishPreview(token)) return false;
       ReorderOwner = null;
       // Every row a grouped session hid shows again, and a gap left open closes (D6).
-      if (Session?.token === token) { for (const c of Session.touched) if (Lists.get(c.view) === c) { c.closeIncoming(false); c.setHidden(null); } Session = null; }
+      if (Session?.token === token) { for (const c of Session.touched) if (Lists.get(c.view) === c) { c.closeIncoming(false); c.setHidden(null); } Session = null; syncTarget(); }
       settled();
       return true;
     },
@@ -392,14 +530,26 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       if (ghost) c.setHidden(item);
       Session = { token: started.token, source: c, target: c, group, phase: "active", ending: null, deadline: null, item, key: item.slice(2),
         before: null, place: null, ghost, touched: new Set([c]), warned: false, timer: null };
+      syncTarget();
       return started;
     },
     grouped: token => !!grouped(token),
     /** `preview_reorder_into`: the gap in whichever grouped list the page names. */
-    into(token, view, geometry, y) {
+    into(token, view, geometry, y, beforeView) {
       const s = grouped(token), t = Lists.get(view);
       if (!s || s.phase !== "active" || !hasReorder(token) || !t || !sameGeometry(t.reorderGeometry(), geometry)) return "stale";
       if (!isFinite(y)) throw new Error("invalid reorder coordinate");
+      if (t.card && beforeView !== undefined) {
+        let before = beforeView == null ? null : Views.get(Number(beforeView));
+        if (beforeView != null && before?.parentElement !== t.card) return "stale";
+        const byElement = new Map(t.mounted.map(m => [m.wrapper, m.key]));
+        while (before && (!byElement.has(before) || byElement.get(before) === s.item)) before = before.nextElementSibling;
+        t.preview.before = byElement.get(before) ?? null;
+        t.preview.certified = geometry;
+        t.preview.stepped = false;
+        t.emitPreview();
+        return "accepted";
+      }
       if (t !== s.source) {
         if (groupOf(t) !== s.group) return "stale";
         if (t.index.pos.has(s.item)) {
@@ -418,7 +568,7 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
         ok = t.moveIncoming(geometry, y);
         if (!ok) t.incoming = null; else leaveTarget(s, current);
       }
-      if (ok) { s.target = t; s.touched.add(t); } else if (t !== current) current.uncertify();
+      if (ok) { s.target = t; s.touched.add(t); syncTarget(); } else if (t !== current) current.uncertify();
       return ok ? "accepted" : "needs";
     },
     /** `reorder_step` (D9): a row up or down, or the same index in the previous or next grouped list. */
@@ -437,11 +587,12 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
         if (!t) return false;
         if (t === s.source) { t.setOutgoing(false); t.stepTo(slot[0]); current.closeIncoming(false); }
         else { t.openIncoming(s.item, s.source.preview.height); t.stepTo(slot[0]); leaveTarget(s, current); }
-        s.target = t; s.touched.add(t);
+        s.target = t; s.touched.add(t); syncTarget();
       }
       // The gap kept in view, `nearest` (scrollIntoView, list.js).
       const near = t.stepNeighbour();
-      if (near) globalThis.exact?.lists?.into(t.view, near.slice(2), "nearest", "nearest");
+      if (near && t.card) t.mounted.find(m => m.key === near)?.wrapper.scrollIntoView({ block: "nearest" });
+      else if (near) globalThis.exact?.lists?.into(t.view, near.slice(2), "nearest", "nearest");
       return true;
     },
     /** A grouped drop (D2, D8): the target's `reorderdrop` once, with its `ReorderEvent`; the hold armed first. */
@@ -454,7 +605,10 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
       s.before = before === null ? null : `s:${before}`;
       s.place = [s.source, ...(s.source.placeOf(s.item) ?? [null, null])];
       clock.now = Math.max(clock.now, releaseAt);
+      const pending = s.source.pendingDrops?.get(token);
+      if (pending) pending.deadline = clock.now + HOLD_MS;
       s.phase = "holding"; s.deadline = clock.now + HOLD_MS;
+      syncTarget();
       every(HOLD_MS, () => { if (Session === s && s.phase === "holding") return commit(() => { say("reorderdrop: the move did not show within 1 s"); endSession(s, "timeout", false); }, "reorderdrop hold"); return true; }, true);
       s.timer = clock.timers.at(-1);
       dispatchDrop(t, [item, before, [listId(s.source), listId(t)]], s);
@@ -473,7 +627,7 @@ export function install({ internals: { Collection, Lists, Views, find, minEpoch,
   };
   // A preview whose binding is gone ends (runner reconcile_reorder).
   After.push(() => {
-    if (ReorderOwner && !Lists.has(ReorderOwner.view)) { ReorderOwner = null; Session = null; return; }
+    if (ReorderOwner && !ReorderOwner.card && !Lists.has(ReorderOwner.view)) { ReorderOwner = null; Session = null; syncTarget(); return; }
     if (Session?.group) return; // the motion piece's flush asks first (`reconcileGroup`)
     const p = ReorderOwner?.preview;
     if (p && !p.terminal && p.pinOwned && !hasReorder(p.token)) ReorderOwner.endPreview();

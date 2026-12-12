@@ -3,6 +3,7 @@ import UIKit
 import CExact
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class CoverBootIOSTests: XCTestCase {
     func testTheCoverRootUsesTheWholeViewInItsFirstSettlement() throws {
@@ -49,19 +50,19 @@ final class CoverBootIOSTests: XCTestCase {
         let env = try XCTUnwrap(Agent(session: session).layout()["env"] as? [String: Any])
         XCTAssertEqual(try XCTUnwrap(env["safe-area-inset-bottom"] as? Double), Double(view.safeAreaInsets.bottom), accuracy: 0.01)
         XCTAssertEqual(try XCTUnwrap(env["safe-area-inset-left"] as? Double), Double(view.safeAreaInsets.left), accuracy: 0.01)
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         let route = try XCTUnwrap(navigation.activeRoute)
         route.navigationController?.view.layoutIfNeeded()
         route.view.layoutIfNeeded()
         navigation.reportCovers()
         XCTAssertGreaterThan(route.view.safeAreaInsets.bottom, 0)
-        XCTAssertEqual(route.bottomClearance, 0, "the document already clears the window's bottom safe area")
+        XCTAssertEqual(route.bottomClearance, route.view.safeAreaInsets.bottom, "under `cover` a route clears its own bottom inset (LLP 1123 D3)")
     }
 
     func testARefusedGenerationUsesTheBakesOwnViewportPolicy() throws {
         let app = ExactApp.shared
         let probe = app.makeSession(label: "baked-policy")
-        let bakedCover = probe.runtime.on(busy: false) { exact_plan_covers_viewport(probe.runtime.rt, 0) != 0 }
+        let bakedCover = probe.runtime.on(busy: false) { (exact_plan_covers_viewport(probe.runtime.rt, 0) & 1) != 0 }
         probe.destroy()
         let plan = try fixturePlan(bakedCover ? "FIELDLESS" : "COVER_SCROLL")
         let previous = app.lastPlan.map { ExactGeneration(plan: $0, assets: app.resolver, token: app.selectedToken, module: app.lastModule) }

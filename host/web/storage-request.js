@@ -3,7 +3,7 @@
 import { bodyTarget, createFileSystem, requestBody } from './storage-fs.js';
 import { createSqlite } from './storage-sqlite.js';
 import { agentStorageRefusal, storageKey } from './storage-environment.js';
-import { grantError } from './grant-admission.js';
+import { grantError, knownFolderPath } from './grant-admission.js';
 import './documents-glue.js';
 const maxBytes = 16 << 20;
 let toldAgent = false;
@@ -30,8 +30,9 @@ const wire = value => {
   return value;
 };
 const result = r => ({changes:String(r.changes),lastInsertRowid:String(r.lastInsertRowid)});
-// `compressImage`'s edit from a request's record (LLP 1133.019 D15); a null field is an absent one.
-const edit = args => Object.fromEntries(['rotate','flip','crop'].filter(k=>args[k]!=null).map(k=>[k,args[k]]));
+// The fields of a request's record that `keys` names, a null one absent: `compressImage`'s edit (LLP 1133.019
+// D15), `type`, and `maxBytes` and `quality`, either of which may be unsaid (LLP 1069.002 A1.12).
+const present = (args, keys) => Object.fromEntries(keys.filter(k=>args[k]!=null).map(k=>[k,args[k]]));
 function base64(bytes) { let text='';for (let i=0;i<bytes.length;i+=16384)text+=String.fromCharCode(...bytes.subarray(i,i+16384));return btoa(text); }
 export function createStorageRequests(appId, admitted) {
   const services = new Map(), key = storageKey(appId); let disposed = false;
@@ -53,6 +54,20 @@ export function createStorageRequests(appId, admitted) {
   };
   const check = () => { if(disposed)throw new Error('storage source unloaded'); };
   return {
+    /** A canvas capture's encoded file at `path` (LLP 1056 D9, as amended for #188), as `fs.atomicWriteFile`
+     *  writes it, under `scope` (the app's grants, or a source's narrower ones). */
+    async writeCapture(path, bytes, scope = null, active = () => true) {
+      check();
+      scope ??= admitted;
+      const invalid = grantError(scope); if (invalid) throw new Error(invalid);
+      if (key == null) throw Object.assign(new Error(agentStorageRefusal), { code: 'agent' });
+      const target = await bodyTarget(appId, scope, path);
+      const refusal = () => {
+        check();
+        return active() ? undefined : new DOMException("the capture's ticket is no longer held", 'AbortError');
+      };
+      return target.put(new Response(bytes), bytes.byteLength, null, refusal, refusal);
+    },
     async run(payload, scope = null) {
       try {
         check();
@@ -66,12 +81,16 @@ export function createStorageRequests(appId, admitted) {
           const value=op==='fs.recentDocuments'?await globalThis.exact.documents.recent(scope):await globalThis.exact.documents.forget(args?.path,scope);
           return encoder.encode(JSON.stringify(value??null));
         }
-        // Two app files, never a document (LLP 1069.002 A1.1): refused before the document branch.
-        if ((op==='fs.compressImage'||op==='fs.transformImage') && ![args?.path,args?.destination].every(p=>typeof p==='string'&&p.startsWith('app:/'))) throw new Error(op.slice(3)+': needs app:/ paths');
+        if ([args?.path, args?.destination].some(knownFolderPath)) throw Object.assign(new Error('NotSupportedError: well-known folders are unavailable on this host'), { name: 'NotSupportedError', code: 'failed' });
+        // An image is read from an app file or a chosen document and written to an app file (LLP 1069.002 A1.1, A1.13),
+        // refused before the document branch otherwise; a document's is read in the page (documents-glue.js `image`).
+        const image=op==='fs.compressImage'||op==='fs.transformImage';
+        if (image && !(typeof args?.path==='string'&&(args.path.startsWith('app:/')||args.path.startsWith('doc:/'))&&typeof args?.destination==='string'&&args.destination.startsWith('app:/'))) throw new Error(op.slice(3)+': needs an app:/ destination and an app:/ or doc: source');
+        const imageIn=image&&args.path.startsWith('doc:/');
         // A document the person chose is not app storage (LLP 1069.010 D1).
         // A document copied into an app file needs app storage too (documents-glue.js `copyFile`).
         const copiesIn=op==='fs.copyFile'&&typeof args?.path==='string'&&args.path.startsWith('doc:/')&&typeof args.destination==='string'&&args.destination.startsWith('app:/');
-        if (request.version===1 && typeof args?.path==='string' && args.path.startsWith('doc:/') && !copiesIn) {
+        if (request.version===1 && typeof args?.path==='string' && args.path.startsWith('doc:/') && !copiesIn && !imageIn) {
           const data=['fs.writeFile','fs.atomicWriteFile','fs.appendFile'].includes(op)?bytes(args):null;
           const encoded=encoder.encode(JSON.stringify(await globalThis.exact.documents.run(op,args,data,scope)??null));
           if(encoded.length>maxBytes)throw new Error('storage result exceeds its byte limit');
@@ -82,12 +101,14 @@ export function createStorageRequests(appId, admitted) {
           if (!toldAgent) { toldAgent = true; console.warn(`storage refused (agent): ${agentStorageRefusal}`); }
           throw new Error(agentStorageRefusal);
         }
-        if (request.version!==1 || !args || typeof args.path!=='string' || !(args.path.startsWith('app:/') || copiesIn)) throw new Error('invalid portable storage request');
+        if (request.version!==1 || !args || typeof args.path!=='string' || !(args.path.startsWith('app:/') || copiesIn || imageIn)) throw new Error('invalid portable storage request');
         const scopeKey=scope.seal;
         if (!services.has(scopeKey)) services.set(scopeKey,{fs:createFileSystem(key,scope),sqlite:createSqlite(key,scope)});
         const {fs,sqlite}=services.get(scopeKey); let value;
         if (op==='sqlite' || op==='sqlite.transaction') {
           if (!Array.isArray(args.commands) || args.commands.length>10000) throw new Error('invalid SQLite commands');
+          // As data/host/src/native.rs refuses it: a request has no foreignKeys mode.
+          if (Object.hasOwn(args,'foreignKeys')) throw new Error('storage: a Rust source\'s SQLite request has no foreignKeys mode; run the migration from app.ts with transaction(statements, { foreignKeys: "check" })');
           const commands=args.commands.map(c=>{
             if (!c || !['execute','query'].includes(c.kind) || typeof c.sql!=='string' || !Array.isArray(c.params)) throw new Error('invalid SQLite command');
             return {...c,params:c.params.map(sqlValue)};
@@ -116,12 +137,11 @@ export function createStorageRequests(appId, admitted) {
             case 'fs.rename':
               if(typeof args.destination!=='string'||!args.destination.startsWith('app:/'))throw new Error('portable storage needs an app:/ destination');
               value=await fs[op.slice(3)](args.path,args.destination);break;
-            case 'fs.compressImage':
-              value=await fs.compressImage(args.path,args.destination,{...edit(args),maxDimension:args.maxDimension,maxBytes:args.maxBytes,...(args.type==null?{}:{type:args.type})});break;
-            case 'fs.transformImage': {
-              // The record is D14's options beside the two paths (LLP 1133.019 D17).
-              const {path,destination,...options}=args;
-              value=await fs.transformImage(path,destination,options);break;
+            case 'fs.compressImage': case 'fs.transformImage': {
+              // A transform's record is D14's options beside the two paths (LLP 1133.019 D17).
+              const {path,destination,...rest}=args, method=op.slice(3);
+              const options=method==='compressImage'?{...present(args,['rotate','flip','crop','maxBytes','quality','type']),maxDimension:args.maxDimension}:rest;
+              value=imageIn?await globalThis.exact.documents.image(method,path,destination,options,scope,fs):await fs[method](path,destination,options);break;
             }
             case 'fs.mkdir':case 'fs.rm':case 'fs.readdir':case 'fs.realpath':case 'fs.stat':value=await fs[op.slice(3)](args.path);break;
             default:throw new Error('unsupported storage operation '+op);

@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn http_is_ordered_until_the_source_explicitly_opts_in() {
+    for request in [
+        Request::get("https://example.test"),
+        Request::post_json("https://example.test", "{}"),
+        Request::continuation::<crate::host_work::TestWork>(1),
+        Request::storage(vec![]),
+    ] {
+        assert_eq!(request.http, HttpScheduling::Ordered);
+    }
+    let request = Request::get("https://example.test").independent_http(4096);
+    assert_eq!(
+        request.http,
+        HttpScheduling::Independent {
+            max_response_bytes: 4096
+        }
+    );
+}
+
+#[test]
 fn surface_scope_must_be_admitted_and_name_the_operation() {
     let admitted = "surface.read world\nsurface.write world\nsurface.read map";
     assert!(Request::capture_surface("world")
@@ -141,5 +160,121 @@ fn a_request_has_effects_only_when_its_method_is_unsafe_over_http() {
     assert!(!with(|r| r.socket = true));
     assert!(!with(|r| r.storage = Some(Vec::new())));
     assert!(!with(|r| r.surface = Request::capture_surface("x").surface));
-    assert!(!Request::continuation(7).has_effects());
+    assert!(!Request::continuation::<crate::host_work::TestWork>(7).has_effects());
+}
+
+#[test]
+fn a_held_mark_does_not_remove_a_file_transfers_effects() {
+    let post = Request::post_json("https://example.test/x", "");
+    for request in [
+        post.clone().body_from("app:/data/a"),
+        post.clone().body_to("app:/data/b"),
+        post.body_from("app:/data/a").body_to("app:/data/b"),
+    ] {
+        assert!(request.has_effects());
+        let request = request.held();
+        assert!(!request.is_held());
+        assert!(request.has_effects(), "{request:?}");
+    }
+    assert!(!Request::get("https://example.test/x")
+        .body_to("app:/data/b")
+        .held()
+        .has_effects());
+}
+
+#[test]
+fn cache_mode_is_part_of_request_equality() {
+    let default = Request::get("https://example.test");
+    assert_ne!(default, default.clone().cache(super::CacheMode::Default));
+    for word in [
+        "no-store",
+        "reload",
+        "no-cache",
+        "force-cache",
+        "only-if-cached",
+    ] {
+        let mode = super::CacheMode::parse(Some(word)).unwrap();
+        assert_eq!(mode.name(), word);
+        assert_ne!(default, default.clone().cache(mode));
+    }
+    assert!(super::CacheMode::parse(Some("other")).is_err());
+}
+
+#[test]
+fn preload_names_follow_the_manifest_grammar() {
+    for name in ["feed", "a", "feed-2", "a-"] {
+        let request = Request::get("https://example.test").preload(name).unwrap();
+        assert_eq!(request.preload.as_deref(), Some(name));
+        assert_ne!(request, Request::get("https://example.test"));
+    }
+    for name in [
+        "",
+        "Feed",
+        "2feed",
+        "feed_name",
+        "feed.name",
+        "feed\n",
+        "fée",
+    ] {
+        assert!(Request::get("https://example.test").preload(name).is_err());
+    }
+}
+
+#[test]
+fn prefetch_is_part_of_equality_and_only_plain_http_takes_it() {
+    let request = Request::get("https://example.test");
+    assert_ne!(request, request.clone().prefetch());
+    assert!(request.clone().prefetch().prefetch_refusal().is_none());
+    for request in [
+        request.clone().body_to("app:/data/a"),
+        Request::post_json("https://example.test", "").body_from("app:/data/a"),
+        request.independent_http(1024),
+    ] {
+        assert!(request.prefetch().prefetch_refusal().is_some());
+    }
+}
+
+#[test]
+fn a_summary_is_the_text_format_wrote() {
+    for (status, len) in [(200, 0), (404, 5), (u16::MAX, 70_000)] {
+        let outcome = Outcome::Response(Response {
+            status,
+            headers: vec![],
+            body: vec![0; len],
+        });
+        assert_eq!(outcome.summary(), format!("HTTP {status}, {len} bytes"));
+        let storage = Outcome::Storage(vec![1; len]);
+        assert_eq!(storage.summary(), format!("storage, {len} bytes"));
+        let captured = Outcome::Surface(SurfaceOutcome::Captured(vec![2; len]));
+        assert_eq!(captured.summary(), format!("surface captured, {len} bytes"));
+    }
+}
+
+#[test]
+fn a_failure_summary_lowers_its_kind_as_unicode_would() {
+    for kind in [
+        FailureKind::Network,
+        FailureKind::Refused,
+        FailureKind::Unsupported,
+        FailureKind::Aborted,
+        FailureKind::Timeout,
+        FailureKind::NotFound,
+    ] {
+        // Every variant is listed: adding one breaks this match.
+        match kind {
+            FailureKind::Network
+            | FailureKind::Refused
+            | FailureKind::Unsupported
+            | FailureKind::Aborted
+            | FailureKind::Timeout
+            | FailureKind::NotFound => {}
+        }
+        let name = format!("{kind:?}");
+        assert!(name.is_ascii(), "{name}");
+        let outcome = Outcome::Failed {
+            kind,
+            message: "no".into(),
+        };
+        assert_eq!(outcome.summary(), format!("{}: no", name.to_lowercase()));
+    }
 }

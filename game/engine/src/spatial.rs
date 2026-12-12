@@ -47,10 +47,17 @@ impl View {
         &self,
         corners: &[Vec3; 8],
         center: Vec3,
+        viewmodel: bool,
     ) -> (Option<[f32; 4]>, (bool, bool, f32, f32)) {
         let inv = self.pose.inverse();
         let points = corners.map(|p| inv.transform_point3(p));
-        let projection = self.projection();
+        let projection = if viewmodel {
+            self.camera
+                .viewmodel_matrix(self.size)
+                .unwrap_or_else(|| self.projection())
+        } else {
+            self.projection()
+        };
         let screen = if points.iter().all(|p| p.z > -self.camera.near) {
             None
         } else {
@@ -299,9 +306,13 @@ pub(crate) fn pick(w: &World, view: &View, point: Vec2) -> Option<(Entity, f32, 
         let Some(mut pose) = w.global(e) else {
             continue;
         };
-        let attached = w
-            .attachments
-            .is_some_and(|attachments| (attachments.pose)(w, e, w.len() + 1).is_some());
+        let attached = w.attachments.is_some_and(|attachments| {
+            let mut visited = Vec::new();
+            matches!(
+                (attachments.pose)(w, e, &mut visited),
+                crate::world::AttachmentPose::Pose(_)
+            )
+        });
         // Only a resolved follower draws its full socket affine. Other primitives
         // use absolute scales after decomposition, preserving a root's rotation.
         if !matches!(mesh, Mesh::Asset(_)) && !attached {
@@ -472,10 +483,28 @@ pub(crate) fn layout(world: &World, viewport: Vec2, entity: Entity) -> Layout {
     let view = View::new(world, viewport);
     let pose = displayed_bounds_pose(world, entity, view.as_ref());
     let mesh = world.get::<Mesh>(entity);
-    let (half, center) = bounds(world, entity, mesh.as_deref());
+    // Inspection may read registered cosmetic geometry; simulation bounds may not.
+    let cosmetic = match mesh.as_deref() {
+        Some(Mesh::Asset(name))
+            if world.assets.cosmetic.contains(name)
+                && world.get::<crate::asset::ModelBounds>(entity).is_none() =>
+        {
+            world.assets.models.get(name).map(|m| m.bounds)
+        }
+        _ => None,
+    };
+    let (half, center) = cosmetic.map_or_else(
+        || bounds(world, entity, mesh.as_deref()),
+        |b| {
+            let lo = Vec3::from_slice(&b[..3]);
+            let hi = Vec3::from_slice(&b[3..]);
+            ((hi - lo) * 0.5, (hi + lo) * 0.5)
+        },
+    );
     let corners = corners(pose, half, center);
+    let viewmodel = world.has::<crate::ViewModel>(entity);
     let (screen, visibility) = view.as_ref().map_or((None, None), |v| {
-        let (screen, visibility) = v.layout(&corners, pose.translation.into());
+        let (screen, visibility) = v.layout(&corners, pose.translation.into(), viewmodel);
         (screen, Some(visibility))
     });
     Layout {
@@ -483,7 +512,8 @@ pub(crate) fn layout(world: &World, viewport: Vec2, entity: Entity) -> Layout {
         corners,
         screen,
         visibility,
-        unbounded: matches!(mesh.as_deref(), Some(Mesh::Asset(name)) if world.model(name).is_none() && world.get::<crate::asset::ModelBounds>(entity).is_none()),
+        unbounded: cosmetic.is_none()
+            && matches!(mesh.as_deref(), Some(Mesh::Asset(name)) if world.model(name).is_none() && world.get::<crate::asset::ModelBounds>(entity).is_none()),
     }
 }
 impl<G: crate::Game> crate::Sim<G> {

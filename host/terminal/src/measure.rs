@@ -31,6 +31,8 @@ pub struct Glyph {
 pub struct Line {
     /// Its clusters, in order.
     pub glyphs: Vec<Glyph>,
+    /// Further lines were omitted by `line-clamp` after this one.
+    pub clamped: bool,
 }
 
 impl Line {
@@ -118,6 +120,12 @@ impl<const PAINT: bool> Wrapped<PAINT> {
     fn cluster(&mut self, glyph: Cluster<'_>) {
         if glyph.text == "\n" {
             self.newline();
+        } else if glyph.text == "\t" {
+            let stop = tab_stop(self.cols);
+            for _ in 0..stop {
+                self.push(Cluster { text: " ", ..glyph });
+            }
+            self.trailing += stop;
         } else if glyph.cols > 0 {
             if glyph.text == " " {
                 if self.keeps || self.cols > 0 {
@@ -142,7 +150,9 @@ impl<const PAINT: bool> Wrapped<PAINT> {
             if glyph.text == "\n" {
                 return (i + 1, false);
             }
-            let space = glyph.text == " ";
+            let tab = glyph.text == "\t";
+            let space = tab || glyph.text == " ";
+            let width = if tab { tab_stop(cols) } else { glyph.cols };
             if !space && glyph.cols > 0 && cols + glyph.cols > limit {
                 if let Some(end) = best {
                     return end;
@@ -156,8 +166,8 @@ impl<const PAINT: bool> Wrapped<PAINT> {
             }
             if space {
                 if self.keeps || cols > 0 {
-                    cols += glyph.cols;
-                    trailing += glyph.cols;
+                    cols += width;
+                    trailing += width;
                 }
             } else if glyph.cols > 0 {
                 cols += glyph.cols;
@@ -244,9 +254,9 @@ fn layout<const PAINT: bool>(
     let mut breaks = breaks.into_iter().peekable();
     let mut cells = Vec::new();
     let mut offset = 0;
-    for index in 0..runs.len() {
+    for (index, run) in runs.iter().enumerate() {
         clusters(text(index), |cluster| {
-            let glyph = cell(cluster, index);
+            let glyph = cell(cluster, index, run);
             if out.limit.is_none() {
                 out.cluster(glyph);
             } else {
@@ -260,6 +270,9 @@ fn layout<const PAINT: bool>(
     out.wrapped(&cells);
     out.finish_line();
     if out.clamp > 0 {
+        if PAINT && out.rows > out.clamp {
+            out.lines.last_mut().unwrap().clamped = true;
+        }
         out.rows = out.rows.min(out.clamp);
     }
     out
@@ -303,8 +316,13 @@ pub(crate) fn visit_preserved(
                 col = 0;
                 return;
             }
-            let glyph = cell(cluster, run);
-            if glyph.cols > 0 {
+            let glyph = cell(cluster, run, source);
+            if glyph.text == "\t" {
+                for _ in 0..tab_stop(col) {
+                    each(row, col, " ", 1, run);
+                    col += 1;
+                }
+            } else if glyph.cols > 0 {
                 each(row, col, glyph.text, glyph.cols, run);
                 col += glyph.cols;
             }
@@ -312,11 +330,19 @@ pub(crate) fn visit_preserved(
     }
 }
 
-fn cell(cluster: &str, run: usize) -> Cluster<'_> {
-    let (text, cols) = if matches!(cluster, "\n" | "\r\n") {
+fn cell<'a>(cluster: &'a str, run: usize, source: &TextRun<'_>) -> Cluster<'a> {
+    let (text, cols) = if source.inline.is_some() {
+        // An image in the text (LLP 1011.002) is not drawn in cells: its
+        // run's U+FFFC takes no column, and a line may still break at it.
+        (cluster, 0)
+    } else if matches!(cluster, "\n" | "\r\n") {
         ("\n", 0)
     } else if matches!(cluster, "\u{ad}" | "\u{200b}") {
         (cluster, 0)
+    } else if cluster == "\t" {
+        // Only a preserved tab is still one (collapsing makes it a space);
+        // its columns are its line's to give ([`tab_stop`]).
+        ("\t", 1)
     } else if cluster.chars().all(char::is_whitespace)
         && !matches!(cluster, "\u{a0}" | "\u{202f}" | "\u{2007}" | "\u{feff}")
     {
@@ -325,14 +351,24 @@ fn cell(cluster: &str, run: usize) -> Cluster<'_> {
         // A control character is never drawn as itself (LLP 1101 D7).
         ("\u{fffd}", 1)
     } else {
-        (cluster, cluster.width().max(1))
+        // A zero-width cluster (a format character, Unicode category Cf,
+        // such as U+FEFF or U+200E) advances no column in a terminal, so it
+        // takes none and is not drawn (UAX #11).
+        (cluster, cluster.width())
     };
     Cluster { text, cols, run }
 }
 
+/// The columns a preserved tab at `col` takes: to the next stop of eight,
+/// `tab-size`'s initial value (CSS Text 3 §4.2; LLP 1001).
+fn tab_stop(col: usize) -> usize {
+    8 - col % 8
+}
+
 /// LLP 1104 D7: the terminal drops the symbol and paints the title, or
-/// the accessible label of a symbol-only face. Measurement and paint share
-/// this wrap, with one cell of chrome on each side.
+/// the accessible label of a symbol-only face, and a tab's badge (LLP
+/// 1075.003 §9.9) after it in parentheses. Measurement and paint share this
+/// wrap, with one cell of chrome on each side.
 pub(crate) fn button_lines(
     face: &PressFace,
     style: &ButtonFaceStyle,
@@ -343,9 +379,16 @@ pub(crate) fn button_lines(
         .as_deref()
         .or(face.label.as_deref())
         .unwrap_or("");
+    let text = match face.badge.as_deref() {
+        Some(badge) if title.is_empty() => format!("({badge})"),
+        Some(badge) => format!("{title} ({badge})"),
+        None => title.to_owned(),
+    };
     let runs = [TextRun {
-        text: title.into(),
+        text: text.into(),
         style: exact_kernel::text::TextStyle::from_style(&style.title),
+        edges: Default::default(),
+        clone_edges: Default::default(),
         inline: None,
     }];
     let (limit, min) = match width {
@@ -413,6 +456,7 @@ impl TextMeasurer for CellMeasurer {
         TextMetrics {
             width: measured.width as f32 * COLUMN,
             height: measured.rows as f32 * ROW,
+            pending: false,
             first_baseline: Some(ROW * 0.75),
         }
     }
@@ -428,6 +472,18 @@ impl TextMeasurer for CellMeasurer {
 
     fn height_free(&self) -> bool {
         true
+    }
+
+    /// An image in the text is on no line here, so its frame is empty
+    /// (LLP 1011.002 D2).
+    fn inline_boxes(
+        &mut self,
+        _stamp: &ParagraphStamp,
+        request: &TextMeasureRequest<'_>,
+        origins: &mut Vec<(f32, f32)>,
+    ) {
+        let images = request.runs.iter().filter(|run| run.inline.is_some());
+        origins.extend(images.map(|_| (f32::NAN, f32::NAN)));
     }
 }
 
@@ -493,6 +549,8 @@ mod tests {
             let runs = [TextRun {
                 text: text.into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             assert_layout(&runs, &paragraph, Some(limit), false, &expected);
@@ -533,7 +591,7 @@ mod tests {
                 "a\t\u{ad}b",
                 WhiteSpace::PreWrap,
                 2,
-                vec![("a ", 2), ("b", 1)],
+                vec![("a       ", 8), ("b", 1)],
             ),
             (
                 "a  \u{ad}b",
@@ -563,11 +621,15 @@ mod tests {
                     TextRun {
                         text: text[..split].into(),
                         style: paragraph.strut,
+                        edges: Default::default(),
+                        clone_edges: Default::default(),
                         inline: None,
                     },
                     TextRun {
                         text: text[split..].into(),
                         style: second,
+                        edges: Default::default(),
+                        clone_edges: Default::default(),
                         inline: None,
                     },
                 ];
@@ -591,6 +653,8 @@ mod tests {
             let runs = [TextRun {
                 text: text.into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             for mode in [
@@ -628,11 +692,15 @@ mod tests {
                     TextRun {
                         text: text[..split].into(),
                         style: paragraph.strut,
+                        edges: Default::default(),
+                        clone_edges: Default::default(),
                         inline: None,
                     },
                     TextRun {
                         text: text[split..].into(),
                         style: second,
+                        edges: Default::default(),
+                        clone_edges: Default::default(),
                         inline: None,
                     },
                 ];
@@ -670,6 +738,8 @@ mod tests {
             let runs = [TextRun {
                 text: text.into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             for mode in [
@@ -709,6 +779,8 @@ mod tests {
         let runs = [TextRun {
             text: "👩🏽‍💻\u{200b}é界".into(),
             style: paragraph.strut,
+            edges: Default::default(),
+            clone_edges: Default::default(),
             inline: None,
         }];
         assert_layout(
@@ -726,6 +798,8 @@ mod tests {
         let runs = ["ab\u{ad}", "cd\u{200b}", "界\u{1b}"].map(|text| TextRun {
             text: text.into(),
             style: paragraph.strut,
+            edges: Default::default(),
+            clone_edges: Default::default(),
             inline: None,
         });
         for space in [
@@ -765,6 +839,8 @@ mod tests {
             let runs = [TextRun {
                 text: text.as_str().into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             for white_space in [WhiteSpace::Normal, WhiteSpace::Nowrap, WhiteSpace::PreLine] {
@@ -780,6 +856,8 @@ mod tests {
                 let runs = [TextRun {
                     text: text.as_str().into(),
                     style: paragraph.strut,
+                    edges: Default::default(),
+                    clone_edges: Default::default(),
                     inline: None,
                 }];
                 paragraph.white_space = WhiteSpace::Normal;
@@ -794,6 +872,8 @@ mod tests {
         let runs = [TextRun {
             text: "".into(),
             style: TextStyle::from_style(&style),
+            edges: Default::default(),
+            clone_edges: Default::default(),
             inline: None,
         }];
         for width in [
@@ -832,6 +912,8 @@ mod tests {
                 let runs = [&text[..split], &text[split..]].map(|text| TextRun {
                     text: text.into(),
                     style: TextStyle::from_style(&style),
+                    edges: Default::default(),
+                    clone_edges: Default::default(),
                     inline: None,
                 });
                 for (space, wrapping) in [
@@ -927,12 +1009,11 @@ mod tests {
                 WhiteSpace::Normal,
             ] {
                 for words in ["  wor", "a longer wor", ""] {
-                    let mut style = StyleProps {
-                        white_space: space,
-                        text_transform: TextTransform::Capitalize,
-                        line_clamp: 2,
-                        ..StyleProps::default()
-                    };
+                    let mut style = StyleProps::default().with_rows(|rows| {
+                        rows.white_space = space;
+                        rows.text_transform = TextTransform::Capitalize;
+                        rows.line_clamp = 2;
+                    });
                     for row in [
                         StyleId::WhiteSpace,
                         StyleId::TextTransform,
@@ -995,10 +1076,9 @@ mod tests {
         use exact_kernel::{Kernel, NodeType, Op, PropId, StyleId};
         let mut cached = CellMeasurer::default();
         let mut kernel = Kernel::with_monospace();
-        let mut style = StyleProps {
-            white_space: WhiteSpace::Pre,
-            ..StyleProps::default()
-        };
+        let mut style = StyleProps::default().with_rows(|rows| {
+            rows.white_space = WhiteSpace::Pre;
+        });
         style.mask.set(StyleId::WhiteSpace);
         let mut ops = Vec::new();
         for id in 1..=130 {
@@ -1119,6 +1199,8 @@ mod tests {
         let runs = ["  ab", "c 界 é\nxy  "].map(|text| TextRun {
             text: text.into(),
             style: TextStyle::from_style(&style),
+            edges: Default::default(),
+            clone_edges: Default::default(),
             inline: None,
         });
         for (white_space, limit, clamp, expected) in [
@@ -1168,11 +1250,13 @@ mod tests {
     #[test]
     fn nonbreaking_spaces_stay_in_the_word() {
         let mut paragraph = Paragraph::from_style(&StyleProps::default());
-        for space in ['\u{a0}', '\u{202f}', '\u{2007}', '\u{feff}'] {
+        for space in ['\u{a0}', '\u{202f}', '\u{2007}'] {
             let text = format!("XX{space}YY");
             let runs = [TextRun {
                 text: text.as_str().into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             for white_space in [
@@ -1202,6 +1286,23 @@ mod tests {
         }
     }
 
+    /// U+FEFF joins the words as a no-break space does, and takes no column.
+    #[test]
+    fn a_zero_width_no_break_space_joins_in_no_column() {
+        let mut paragraph = Paragraph::from_style(&StyleProps::default());
+        let runs = [TextRun {
+            text: "XX\u{feff}YY".into(),
+            style: paragraph.strut,
+            edges: Default::default(),
+            clone_edges: Default::default(),
+            inline: None,
+        }];
+        for white_space in [WhiteSpace::Normal, WhiteSpace::Pre, WhiteSpace::PreWrap] {
+            paragraph.white_space = white_space;
+            assert_layout(&runs, &paragraph, Some(4), false, &[("XXYY", 4)]);
+        }
+    }
+
     #[test]
     fn ordinary_spaces_tabs_and_newlines_keep_their_breaks() {
         let mut paragraph = Paragraph::from_style(&StyleProps::default());
@@ -1214,6 +1315,8 @@ mod tests {
             let runs = [TextRun {
                 text: text.into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             let lines = wrap(&runs, &paragraph, Some(4), false);
@@ -1242,6 +1345,8 @@ mod tests {
             let runs = [TextRun {
                 text: text.into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             let lines = wrap(&runs, &paragraph, Some(4), false);
@@ -1266,6 +1371,8 @@ mod tests {
             let runs = [TextRun {
                 text: source.as_str().into(),
                 style: paragraph.strut,
+                edges: Default::default(),
+                clone_edges: Default::default(),
                 inline: None,
             }];
             let lines = wrap(&runs, &paragraph, Some(4), false);
@@ -1295,6 +1402,8 @@ mod tests {
         let runs = [TextRun {
             text: "A\r\nB".into(),
             style: paragraph.strut,
+            edges: Default::default(),
+            clone_edges: Default::default(),
             inline: None,
         }];
         let lines = wrap(&runs, &paragraph, Some(80), false);

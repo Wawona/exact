@@ -24,11 +24,32 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod drag_accept;
+mod drag_html;
+mod drag_name;
+mod font_generic;
+pub use font_generic::css_family_name;
+mod http_url;
+mod mutation;
+pub use drag_html::{
+    canonical_html, css_number, css_value, escape_html, read_piece,
+    resolve_roles as resolve_html_roles, Around, Canonical, Hole as HtmlHole, Part as HtmlPart,
+    Roles as HtmlRoles,
+};
+pub use drag_name::{decode_drag_entries, drag_name_refusal, offered_drag_name, DRAG_NAMES_MARK};
+pub use http_url::{has_http_scheme, http_url_refusal};
 pub mod asm;
 pub mod builder;
 pub mod bytes;
 mod entry;
+mod error;
+mod fns;
+pub mod media;
 pub mod pool;
+pub use error::{CodeError, PlanError};
+pub use fns::{MAX_FN_DEPTH, MAX_FN_ENTRIES};
+pub use media::{MEDIA_HAS_MAX, MEDIA_HAS_MIN, MEDIA_MAX_INCLUSIVE, MEDIA_MIN_INCLUSIVE};
+mod unsettled;
 pub use entry::entry_identifier;
 /// ActivityKit's ordered placement identities (LLP 1126.001 WP8).
 pub const ACTIVITY_PLACEMENTS: [&str; 8] = [
@@ -59,7 +80,9 @@ pub const HAPTIC_KINDS: [&str; 10] = [
 ];
 
 pub mod shared;
+pub mod shortcut;
 pub mod strings;
+pub mod surface_arguments;
 pub mod value;
 
 /// Generated from `tables/format.json`.
@@ -69,6 +92,42 @@ pub mod generated {
 }
 
 pub use generated::*;
+
+#[cfg(test)]
+mod format_pin;
+
+/// The stack id a host binds to its own font (the control font on Apple).
+/// No plan or runtime font stack has this id.
+pub const HOST_FONT_STACK: u16 = u16::MAX;
+
+impl ParamsRow {
+    /// An action call appends `@c` and a serial to the caller's parameter to keep
+    /// it distinct from the callee's bindings (LLP 1089 D8). Tool schemas and
+    /// diagnostics use the name in the declaration.
+    pub fn declared_name<'a>(&self, plan: &'a Plan) -> &'a str {
+        let key = plan.str(self.name);
+        match key.split_once("@c") {
+            Some((name, serial)) if !name.is_empty() && serial.parse::<u32>().is_ok() => name,
+            _ => key,
+        }
+    }
+}
+
+impl SlotsRow {
+    /// The state name to show in a diagnostic. Component uses add a namespace after the name.
+    pub fn declared_name<'a>(&self, plan: &'a Plan) -> &'a str {
+        let key = plan.str(self.name);
+        match key.split_once('#') {
+            Some((name, _)) if !name.is_empty() => name,
+            _ => key,
+        }
+    }
+
+    /// Whether a host restores this slot at boot.
+    pub fn is_persisted(&self) -> bool {
+        self.persist != PersistScope::None
+    }
+}
 pub use shared::{HeapStr, InlineStr, Items, Str};
 pub use value::Value;
 
@@ -169,12 +228,18 @@ impl IconPathId {
 }
 
 /// A bytecode range in the code pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+/// Ordered by offset, then length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Code {
-    /// Byte offset.
-    pub offset: u32,
-    /// Byte length.
-    pub len: u32,
+    offset: u32,
+    len: u32,
+}
+
+impl Code {
+    /// The encoded length in bytes.
+    pub const fn wire_len(self) -> usize {
+        self.len as usize
+    }
 }
 
 /// A byte range in the data pool.
@@ -186,176 +251,116 @@ pub struct Bytes {
     pub len: u32,
 }
 
-/// Why a plan (or a value) was refused. Nothing was adopted.
-#[allow(missing_docs)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlanError {
-    Truncated {
-        needed: usize,
-        available: usize,
-    },
-    BadMagic,
-    /// A running host received a snapshot, or the snapshot reader received another entry.
-    WrongEntry,
-    UnsupportedVersion(u32),
-    FormatDigestMismatch {
-        expected: u64,
-        actual: u64,
-    },
-    BadCount(u32),
-    BadUtf8,
-    TrailingBytes(usize),
-    UnknownEnum {
-        table: &'static str,
-        field: &'static str,
-        value: u8,
-    },
-    BadReference {
-        table: &'static str,
-        row: u32,
-        field: &'static str,
-    },
-    BadCode {
-        table: &'static str,
-        row: u32,
-        field: &'static str,
-        error: CodeError,
-    },
-    UnknownValueTag(u8),
-    NonFiniteValue,
-    ValueTooDeep,
-    /// A region's arm count does not match its kind (`if`/`match` 2, `for` 1).
-    RegionArms {
-        region: u32,
-        kind: RegionKind,
-        arms: u32,
-    },
-    /// An arm's back-reference names a region that does not own it.
-    ArmOwner {
-        arm: u32,
-    },
-    /// A timer carries invalid wait or tolerance options (LLP 1147).
-    TimerWait {
-        /// The invalid timer row.
-        timer: u32,
-    },
-    /// A timer with a zero interval would never make progress.
-    ZeroInterval {
-        timer: u32,
-    },
-    /// A frame timer (LLP 1073) carries no interval and repeats.
-    FrameTimer {
-        timer: u32,
-    },
-    /// A mutation's result slot is row-owned, but mutation results are global.
-    MutationSlotOwned {
-        mutation: u32,
-        slot: u32,
-    },
-    /// A mutation's result slot is not `option<T>` for the mutation's `T`.
-    MutationSlotType {
-        mutation: u32,
-        slot: u32,
-    },
-    /// A face's weight range leaves CSS Fonts' 1–1000 domain or runs
-    /// backwards.
-    FaceWeight {
-        face: u32,
-        weight: u16,
-    },
-    /// A face's stretch range is empty or runs backwards.
-    FaceStretch {
-        face: u32,
-    },
-    /// A face source is not a portable local relative path.
-    FaceSource {
-        face: u32,
-    },
-    /// A family repeats one `(weight range, stretch range, italic)` face.
-    DuplicateFace {
-        family: u32,
-        face: u32,
-        weight: u16,
-        italic: bool,
-    },
-    /// A CSS fallback stack requires one to 64 members.
-    StackMembers {
-        stack: u32,
-        members: u32,
-    },
-    /// A stack member is either a family reference or one generic, not both.
-    StackMember {
-        member: u32,
-    },
-    /// The eight generic stacks at ids 0–7 are missing or out of order.
-    GenericStacks,
-    /// A `u16` kernel row cannot carry this many stack ids.
-    TooManyStacks(usize),
-    /// A node or region nests deeper than [`MAX_SITE_DEPTH`], or its parents
-    /// form a cycle; realization recurses once per level.
-    SiteTooDeep {
-        table: &'static str,
-        row: u32,
-    },
-    /// A type contains itself; every type-directed walk must end.
-    TypeCycle {
-        ty: u32,
-    },
-}
-
 /// How deeply sites may nest: nodes inside nodes and region arms.
 pub const MAX_SITE_DEPTH: usize = 256;
 
-/// Why a code range was refused.
-#[allow(missing_docs)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodeError {
-    Empty,
-    Truncated {
-        pc: usize,
-    },
-    UnknownOpcode {
-        pc: usize,
-        byte: u8,
-    },
-    NonFinite {
-        pc: usize,
-    },
-    BadIndex {
-        pc: usize,
-        table: &'static str,
-        index: u32,
-    },
-    BadEnum {
-        pc: usize,
-        name: &'static str,
-        value: u8,
-    },
-    NoReturn,
-    /// A jump that is backward or not on an instruction boundary.
-    BadJump {
-        pc: usize,
-        target: u32,
-    },
-}
+/// Prefixes of event records that installed binaries can dispatch (LLP 1005 §3, LLP 1021).
+pub const EVENT_RECORD_PREFIXES: [(&str, usize); 2] = [("MouseEvent", 6), ("PointerEvent", 13)];
 
-impl CodeError {
-    /// Attach the row this code belongs to.
-    pub fn at(self, table: &'static str, row: u32, field: &'static str) -> PlanError {
-        PlanError::BadCode {
-            table,
-            row,
-            field,
-            error: self,
-        }
-    }
-}
+// Older readers already refuse this version word before decoding the tables.
+const EVENT_RECORD_FIELDS_FLAG: u32 = 1 << 31;
+const _: () = assert!(FORMAT_VERSION < EVENT_RECORD_FIELDS_FLAG);
 
 impl Plan {
+    fn wire_version(&self) -> u32 {
+        if self.needs_extended_event_records() {
+            FORMAT_VERSION | EVENT_RECORD_FIELDS_FLAG
+        } else {
+            FORMAT_VERSION
+        }
+    }
+
+    /// Whether an event record in the plan needs a binary that knows its appended fields.
+    pub fn needs_extended_event_records(&self) -> bool {
+        self.types.iter().any(|ty| {
+            EVENT_RECORD_PREFIXES
+                .iter()
+                .any(|&(name, len)| ty.fields.len as usize > len && self.str(ty.name) == name)
+        })
+    }
+
+    /// The length of a handler's event record when it takes the installed binary's prefix.
+    pub fn event_record_prefix(&self, handler: &HandlersRow) -> Option<usize> {
+        let (name, len) = match handler.event {
+            EventKind::Press => EVENT_RECORD_PREFIXES[0],
+            EventKind::Pointerdown
+            | EventKind::Pointermove
+            | EventKind::Pointerup
+            | EventKind::Pointercancel
+            | EventKind::Contextmenu => EVENT_RECORD_PREFIXES[1],
+            _ => return None,
+        };
+        let param = self
+            .action(handler.action)
+            .params
+            .iter()
+            .nth(handler.args.len as usize)?;
+        let ty = self.type_(self.param(param).ty);
+        (ty.fields.len as usize == len && self.str(ty.name) == name).then_some(len)
+    }
+
+    /// This plan's bytes through the decoder of its own surface's hosts
+    /// (LLP 1101.003 D9): how a tool that reads a plan of either surface, a
+    /// type generator, checks one a caller built.
+    pub fn redecode(&self) -> Result<Plan, PlanError> {
+        let bytes = self.encode();
+        match self.surface.as_str() {
+            "terminal" => Plan::decode_terminal(&bytes),
+            _ => Plan::decode(&bytes),
+        }
+    }
+
+    fn validate_place_steps(&self) -> Result<(), PlanError> {
+        let bad = |table, index: usize, field| PlanError::BadReference {
+            table,
+            row: index as u32,
+            field,
+        };
+        for (i, step) in self.place_steps.iter().enumerate() {
+            if let Some(outer) = step.outer {
+                if outer.0 as usize >= i
+                    || !matches!(
+                        self.place_steps[outer.0 as usize].kind,
+                        PlaceKind::Component | PlaceKind::Children
+                    )
+                {
+                    return Err(bad("place_steps", i, "outer"));
+                }
+            }
+            if step.shared_id && step.kind != PlaceKind::Element {
+                return Err(bad("place_steps", i, "shared_id"));
+            }
+            let named = step.kind != PlaceKind::Children;
+            if named == self.str(step.name).is_empty() {
+                return Err(bad("place_steps", i, "name"));
+            }
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node
+                .place
+                .is_some_and(|id| self.place_steps[id.0 as usize].kind != PlaceKind::Element)
+            {
+                return Err(bad("nodes", i, "place"));
+            }
+        }
+        for (i, region) in self.regions.iter().enumerate() {
+            if region.place.is_some_and(|id| {
+                region.kind != RegionKind::Each
+                    || self.place_steps[id.0 as usize].kind != PlaceKind::Each
+            }) {
+                return Err(bad("regions", i, "place"));
+            }
+        }
+        Ok(())
+    }
+
     /// The rules the row codecs cannot express: region topology and timer
     /// progress. Called by the generated `validate`, so every loaded or built
     /// plan has passed it.
     pub fn validate_semantics(&self) -> Result<(), PlanError> {
+        self.validate_fns()?;
+        self.validate_unsettled()?;
+        self.validate_place_steps()?;
         let activity = !self.activity_slots.is_empty();
         if self.snapshot_entry.is_empty() {
             if self.snapshot_refresh.is_some() || activity {
@@ -440,7 +445,7 @@ impl Plan {
                     field: "late",
                 });
             }
-            if slot.persist
+            if slot.is_persisted()
                 && (slot.owner.is_some()
                     || slot.late
                     || self.locale == here
@@ -529,7 +534,18 @@ impl Plan {
             let mut names: Vec<&str> = Vec::new();
             let mut positional = false;
             for id in surface.args.iter() {
-                let name = self.str(self.surface_arg(id).name);
+                let arg = self.surface_arg(id);
+                if arg
+                    .color
+                    .is_some_and(|t| self.theme.get(t.0 as usize).is_none_or(|row| row.kind != 0))
+                {
+                    return Err(PlanError::BadReference {
+                        table: "surface_args",
+                        row: id.0,
+                        field: "color",
+                    });
+                }
+                let name = self.str(arg.name);
                 positional |= name.is_empty();
                 let repeated = !name.is_empty() && names.contains(&name);
                 if !name.is_empty() && !repeated {
@@ -563,6 +579,17 @@ impl Plan {
             }
         }
         for (i, t) in self.timers.iter().enumerate() {
+            if t.change
+                && (!t.keyed
+                    || !t.once
+                    || t.frame
+                    || t.interval_ms != 0
+                    || t.wait != 0
+                    || t.max_ms != 0
+                    || t.tolerance_ms != 0)
+            {
+                return Err(PlanError::TimerWait { timer: i as u32 });
+            }
             if (t.tolerance_ms != 0 && (t.wait != 0 || t.frame))
                 || t.wait > 4
                 || (t.wait != 0 && t.frame)
@@ -573,13 +600,11 @@ impl Plan {
             if t.frame && (t.interval_ms != 0 || t.once) {
                 return Err(PlanError::FrameTimer { timer: i as u32 });
             }
-            if !t.frame && t.interval_ms == 0 {
+            if !t.frame && !t.change && t.interval_ms == 0 {
                 return Err(PlanError::ZeroInterval { timer: i as u32 });
             }
         }
-        for i in 0..self.mutations.len() {
-            self.validate_mutation_slot(MutationsId(i as u32))?;
-        }
+        self.validate_mutations()?;
         for (i, face) in self.faces.iter().enumerate() {
             if !is_portable_asset_path(self.str(face.source)) {
                 return Err(PlanError::FaceSource { face: i as u32 });
@@ -619,7 +644,7 @@ impl Plan {
                 coordinates.push(coordinate);
             }
         }
-        if self.stacks.len() > u16::MAX as usize + 1 {
+        if self.stacks.len() > usize::from(HOST_FONT_STACK) {
             return Err(PlanError::TooManyStacks(self.stacks.len()));
         }
         for (i, stack) in self.stacks.iter().enumerate() {
@@ -631,11 +656,8 @@ impl Plan {
             }
         }
         for (i, member) in self.stack_members.iter().enumerate() {
-            let valid = match member.kind {
-                StackMemberKind::Family => member.family.is_some(),
-                _ => member.family.is_none(),
-            };
-            if !valid {
+            // A family member names its family; every other kind is a generic.
+            if (member.kind == StackMemberKind::Family) != member.family.is_some() {
                 return Err(PlanError::StackMember { member: i as u32 });
             }
         }
@@ -680,6 +702,38 @@ impl Plan {
                 field: "state",
             });
         }
+        // @ref LLP 1048.003 D3 — media rules by node (preserving source cascade order within one node).
+        if let Some(i) = self
+            .media
+            .windows(2)
+            .position(|pair| pair[0].node.0 > pair[1].node.0)
+        {
+            return Err(PlanError::BadReference {
+                table: "media",
+                row: i as u32 + 1,
+                field: "node",
+            });
+        }
+        for (i, row) in self.media.iter().enumerate() {
+            if !row.is_valid() {
+                return Err(PlanError::BadReference {
+                    table: "media",
+                    row: i as u32,
+                    field: "flags",
+                });
+            }
+            if row
+                .bindings
+                .iter()
+                .any(|b| self.binding(b).kind != BindingKind::Style)
+            {
+                return Err(PlanError::BadReference {
+                    table: "media",
+                    row: i as u32,
+                    field: "bindings",
+                });
+            }
+        }
         self.validate_texts()?;
         self.validate_site_depth()?;
         self.validate_acyclic_types()
@@ -687,7 +741,25 @@ impl Plan {
 
     /// Every node and region sits at most [`MAX_SITE_DEPTH`] levels below
     /// the root, following node parents and arm regions (no recursion here).
+    /// A site with a parent is in its parent's arm, so a walk out through
+    /// arms (`frame_cut`) follows these same edges and ends too.
     fn validate_site_depth(&self) -> Result<(), PlanError> {
+        let sites = self.nodes.iter().map(|n| ("nodes", n.parent, n.arm));
+        let sites = sites.zip(0..).chain(
+            self.regions
+                .iter()
+                .map(|r| ("regions", r.parent, r.arm))
+                .zip(0..),
+        );
+        for ((table, parent, arm), row) in sites {
+            if parent.is_some_and(|p| self.node(p).arm != arm) {
+                return Err(PlanError::BadReference {
+                    table,
+                    row,
+                    field: "arm",
+                });
+            }
+        }
         // Sites: nodes first, then regions. 0 = unknown, u32::MAX = on the path.
         let first_region = self.nodes.len();
         let mut depth = vec![0u32; first_region + self.regions.len()];
@@ -801,31 +873,10 @@ impl Plan {
         slot.owner.map(|arm| self.arm(arm).region)
     }
 
-    /// Validate the slot relation a mutation assignment relies on at runtime.
-    pub fn validate_mutation_slot(&self, mutation: MutationsId) -> Result<(), PlanError> {
-        let row = self.mutation(mutation);
-        let slot = self.slot(row.slot);
-        if slot.owner.is_some() {
-            return Err(PlanError::MutationSlotOwned {
-                mutation: mutation.0,
-                slot: row.slot.0,
-            });
-        }
-        let slot_ty = self.type_(slot.ty);
-        if slot_ty.kind != TypeKind::Option || slot_ty.elem != Some(row.ty) {
-            return Err(PlanError::MutationSlotType {
-                mutation: mutation.0,
-                slot: row.slot.0,
-            });
-        }
-        Ok(())
-    }
-
     /// This plan without its resources' compiled values (`initial` and
     /// `initial_args`), the data pool rebuilt to hold only what its other
-    /// rows still name. It is what a data module binds with: a source reads
-    /// the plan's declarations there, never the bake's answers, which can be
-    /// most of a baked plan's bytes.
+    /// rows still name. Used where the full plan structure is kept without
+    /// the bake's cached answers; data module binding uses [`Self::for_data_bind`].
     pub fn without_compiled_values(&self) -> Plan {
         let mut plan = self.clone();
         for row in &mut plan.resources {
@@ -849,6 +900,110 @@ impl Plan {
         plan.data = std::borrow::Cow::Owned(data);
         plan
     }
+
+    /// This plan reduced to what a running GUI app's data module binds with:
+    /// app identity, source signatures (`sources`, `source_params`), only the
+    /// `types` and `fields` reachable from those signatures, and the string
+    /// pool rebuilt from only the names those tables reference. Drops all UI
+    /// tables, UI-only types/enums, bytecode, data pools, and UI strings so
+    /// op 1 bind requests stay within the 16 MiB logic ABI message limit.
+    pub fn for_data_bind(&self) -> Plan {
+        let mut reachable = vec![false; self.types.len()];
+        let mut stack: Vec<TypesId> = Vec::new();
+        for src in &self.sources {
+            stack.push(src.ty);
+            for p in src.params.iter() {
+                stack.push(self.source_params[p.0 as usize].ty);
+            }
+        }
+        while let Some(id) = stack.pop() {
+            let i = id.0 as usize;
+            if i >= self.types.len() || reachable[i] {
+                continue;
+            }
+            reachable[i] = true;
+            let row = &self.types[i];
+            if let Some(elem) = row.elem {
+                stack.push(elem);
+            }
+            for f in row.fields.iter() {
+                stack.push(self.fields[f.0 as usize].ty);
+            }
+        }
+        let mut remap = vec![None; self.types.len()];
+        let mut next = 0u32;
+        for (i, &keep) in reachable.iter().enumerate() {
+            if keep {
+                remap[i] = Some(TypesId(next));
+                next += 1;
+            }
+        }
+        let map_ty = |id: TypesId| remap[id.0 as usize].expect("reachable type");
+        let mut names =
+            builder::PlanBuilder::new(self.kernel_schema_digest, self.compiler_identity);
+        let mut fields = Vec::new();
+        let mut types = Vec::with_capacity(next as usize);
+        for (i, row) in self.types.iter().enumerate() {
+            if !reachable[i] {
+                continue;
+            }
+            let start = fields.len() as u32;
+            for f in row.fields.iter() {
+                let field = &self.fields[f.0 as usize];
+                fields.push(FieldsRow {
+                    name: names.str(self.str(field.name)),
+                    ty: map_ty(field.ty),
+                });
+            }
+            types.push(TypesRow {
+                kind: row.kind,
+                elem: row.elem.map(map_ty),
+                fields: if row.fields.len == 0 {
+                    FieldsRange::default()
+                } else {
+                    FieldsRange {
+                        start,
+                        len: row.fields.len,
+                    }
+                },
+                name: names.str(self.str(row.name)),
+            });
+        }
+        let mut source_params = Vec::new();
+        let mut sources = Vec::with_capacity(self.sources.len());
+        for row in &self.sources {
+            let start = source_params.len() as u32;
+            for p in row.params.iter() {
+                source_params.push(SourceParamsRow {
+                    ty: map_ty(self.source_params[p.0 as usize].ty),
+                });
+            }
+            sources.push(SourcesRow {
+                name: names.str(self.str(row.name)),
+                params: if row.params.len == 0 {
+                    SourceParamsRange::default()
+                } else {
+                    SourceParamsRange {
+                        start,
+                        len: row.params.len,
+                    }
+                },
+                ty: map_ty(row.ty),
+            });
+        }
+        let base = names.finish().expect("valid plan with interned names");
+        Plan {
+            app_id: self.app_id.clone(),
+            snapshot_entry: self.snapshot_entry.clone(),
+            surface: self.surface.clone(),
+            snapshot_refresh: self.snapshot_refresh,
+            sources,
+            source_params,
+            types,
+            fields,
+            ..base
+        }
+    }
 }
 
 /// Whether a plan asset source is a portable local relative path.
@@ -867,6 +1022,18 @@ pub fn is_portable_asset_path(source: &str) -> bool {
     source
         .split('/')
         .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+/// Whether `entry` names a file the app ships that a drag may carry (LLP
+/// 1094.000 D2): `assets/` and a path every host opens, portable by
+/// [`is_portable_asset_path`] and, as Apple's asset resolver reads a name,
+/// printable ASCII of at most 128 bytes after the prefix.
+pub fn is_shipped_drag_file(entry: &str) -> bool {
+    entry.strip_prefix("assets/").is_some_and(|rest| {
+        is_portable_asset_path(rest)
+            && rest.len() <= 128
+            && rest.bytes().all(|b| (b' '..0x7f).contains(&b))
+    })
 }
 
 /// Whether `member`, one unquoted member of a `font-family` list, is a
@@ -953,20 +1120,13 @@ pub fn is_css_family_name(member: &str) -> bool {
     }
 }
 
-impl std::fmt::Display for PlanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for PlanError {}
-
 /// Sources answered by the runner, with a result shape selected by each reader.
 pub const RUNNER_OWNED_SOURCES: &[&str] = &[
     "exactDelivery",
     "exactViewport",
     "exactPage",
     "exactSurface",
+    "exactCanvasPerformance",
     "exactTime",
     "exactTransport",
     "exactMIDI",
@@ -982,6 +1142,13 @@ pub fn runner_owned_source(name: &str) -> bool {
 }
 
 impl Plan {
+    /// Whether a data source that names `app_id` is this plan's app: the
+    /// identity gate (LLP 1023 D5). Unnamed (empty, either side) matches
+    /// anything, so fixtures and stand-ins stay bootable.
+    pub fn is_app(&self, app_id: &str) -> bool {
+        self.app_id.is_empty() || app_id.is_empty() || self.app_id == app_id
+    }
+
     /// The bit a platform holds in a `hatches` row's mask (LLP
     /// 1075.003.000.001 §4.3), in the order the manifest's names are listed.
     pub fn hatch_platform_bit(platform: &str) -> u16 {
@@ -998,14 +1165,34 @@ impl Plan {
         self.hatches.push(HatchesRow { word, platforms });
     }
 
+    /// Each used extension's interface identity, including event-only packages.
+    pub fn package_extensions(&self) -> std::collections::BTreeMap<&str, &str> {
+        self.modules
+            .iter()
+            .map(|m| (m.extension, m.package))
+            .chain(self.views.iter().map(|v| (v.extension, v.package)))
+            .chain(self.module_events.iter().map(|e| (e.extension, e.package)))
+            .map(|(extension, package)| (self.str(extension), self.str(package)))
+            .collect()
+    }
+
     /// Declare a package's view, after lowering: the row comes from the
     /// package's `exact.json`, not from Contract (LLP 1133.001 D1).
-    pub fn add_view(&mut self, tag: &str, extension: &str, displayed: bool, binds: &[&str]) {
+    pub fn add_view(
+        &mut self,
+        tag: &str,
+        interface: (&str, &str),
+        displayed: bool,
+        binds: &[&str],
+        agent: &str,
+    ) {
         let row = ViewsRow {
             tag: self.intern(tag),
-            extension: self.intern(extension),
+            extension: self.intern(interface.0),
+            package: self.intern(interface.1),
             displayed,
             binds: self.intern(&binds.join(" ")),
+            agent: self.intern(agent),
         };
         self.views.push(row);
     }
@@ -1023,6 +1210,26 @@ impl Plan {
     pub fn set_tool_face(&mut self, i: usize, json: &str) {
         let id = self.intern(json);
         self.tools[i].face = id;
+    }
+
+    /// Add a `controls` row after lowering (LLP 1126.004 D1): the app pass
+    /// reads it from `app.json` with its derived effects and digest.
+    pub fn add_control(
+        &mut self,
+        kind: &str,
+        tool: Option<ToolsId>,
+        url: &str,
+        effects: &str,
+        digest: &str,
+    ) {
+        let row = ControlsRow {
+            kind: self.intern(kind),
+            tool,
+            url: self.intern(url),
+            effects: self.intern(effects),
+            digest: self.intern(digest),
+        };
+        self.controls.push(row);
     }
 
     /// The package view row of `tag`, if a package serves it.
@@ -1049,6 +1256,32 @@ impl Plan {
         Some((each.next()?, each.next()?))
     }
 
+    /// Data sources owned by application executors, excluding runner, native-module and HTTP fetch rows.
+    pub fn application_source_rows(&self) -> impl Iterator<Item = &SourcesRow> {
+        self.sources.iter().filter(|row| {
+            let name = self.str(row.name);
+            !runner_owned_source(name)
+                && self.module_named(name).is_none()
+                && self.fetch_named(name).is_none()
+        })
+    }
+
+    /// The declared row of source `name`, when the runner answers it with
+    /// one HTTP request (LLP 1162.001).
+    pub fn fetch_named(&self, name: &str) -> Option<&FetchesRow> {
+        self.fetches
+            .iter()
+            .find(|f| self.str(self.sources[f.source.0 as usize].name) == name)
+    }
+
+    /// A declared source's parts in `range`, each as `(name, value)`.
+    pub fn fetch_parts(&self, range: FetchPartsRange) -> impl Iterator<Item = (&str, &str)> {
+        let start = range.start as usize;
+        self.fetch_parts[start..start + range.len as usize]
+            .iter()
+            .map(|p| (self.str(p.name), self.str(p.value)))
+    }
+
     /// The native module row of source `name`, when a module answers it
     /// rather than the app's data (LLP 1133.002 D13).
     pub fn module_named(&self, name: &str) -> Option<&ModulesRow> {
@@ -1068,5 +1301,37 @@ impl Plan {
         self.hatches
             .iter()
             .any(|row| self.str(row.word) == word && row.platforms & bit != 0)
+    }
+}
+
+#[cfg(test)]
+mod drag_file_tests {
+    use super::is_shipped_drag_file;
+
+    /// The cases `host/web-js/drag.test.mjs` holds its port to (LLP 1094.000 D2).
+    #[test]
+    fn a_shipped_drag_file_is_a_portable_printable_path_under_assets() {
+        let long = format!("assets/{}", "a".repeat(128));
+        for ok in [
+            "assets/1016.jpg",
+            "assets/apple/1016-thumb.jpg",
+            long.as_str(),
+        ] {
+            assert!(is_shipped_drag_file(ok), "{ok}");
+        }
+        let longer = format!("assets/{}", "a".repeat(129));
+        for no in [
+            "assets/",
+            "assets/../x.jpg",
+            "assets/./x.jpg",
+            "assets//x.jpg",
+            "assets/a?.jpg",
+            "assets/é.jpg",
+            longer.as_str(),
+            "img/x.jpg",
+            "app:/data/x.pdf",
+        ] {
+            assert!(!is_shipped_drag_file(no), "{no}");
+        }
     }
 }

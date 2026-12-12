@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNativeViews
 
 /// LLP 1069.011.000 on AppKit: a native button is a window toolbar's item,
 /// its prominent style a prominent item (D2), and a tab drawn as a segment
@@ -27,6 +28,10 @@ final class NativeContextsMacTests: XCTestCase {
         let unnamed = NativeViews.roots(session: second, agent: true, namedStore: nil)
         XCTAssertNotEqual(unnamed.data, roots["data"])
         XCTAssertTrue(unnamed.data.contains("exact-agent-"), "an unnamed drive stays away from real app files")
+        defer { try? FileManager.default.removeItem(atPath: (unnamed.data as NSString).deletingLastPathComponent) }
+        for root in [unnamed.data, unnamed.cache, unnamed.temporary] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root), "a package's walk starts at an existing root: \(root)")
+        }
     }
     func testANativeButtonIsAToolbarItemItsProminentStyleProminent() throws {
         _ = NSApplication.shared
@@ -88,7 +93,7 @@ final class NativeContextsMacTests: XCTestCase {
                      "style": ["appearance": "auto", "text_color": [0, 0, 0, 255]]],
                     ["op": "frame", "id": id, "x": Double(i) * 100, "y": 0.0, "w": 100.0, "h": 30.0]]
         }
-        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]]))
+        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], segments: [segmented(1, [2, 3, 4])]))
         let segments = try XCTUnwrap(p.views[1]?.subviews.compactMap { $0 as? NSSegmentedControl }.first)
         XCTAssertEqual(segments.segmentCount, 3)
         XCTAssertNotNil(segments.image(forSegment: 0))
@@ -126,7 +131,7 @@ final class NativeContextsMacTests: XCTestCase {
                      "style": ["appearance": "auto", "text_color": [0, 0, 0, 255]]],
                     ["op": "frame", "id": id, "x": Double(i) * 100, "y": 0.0, "w": 100.0, "h": 30.0]]
         }
-        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]]))
+        p.apply(wireBatch(ops + [["op": "children", "id": 1, "ids": [2, 3, 4]], ["op": "roots", "ids": [1]]], segments: [segmented(1, [2, 3, 4])]))
         let segments = try XCTUnwrap(p.views[1]?.subviews.compactMap { $0 as? NSSegmentedControl }.first)
         XCTAssertEqual(segments.segmentCount, 3)
         XCTAssertEqual((0..<3).map { segments.label(forSegment: $0) }, ["Week", "Month", "Year"])

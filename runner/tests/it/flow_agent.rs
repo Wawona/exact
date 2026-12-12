@@ -21,11 +21,10 @@ fn layout_reports_resolved_and_skipped_paragraphs() {
         "/",
     )
     .unwrap();
-    let mut root = StyleProps {
-        width: Dimension::Points(600.),
-        height: Dimension::Points(400.),
-        ..Default::default()
-    };
+    let mut root = StyleProps::default().with_rows(|rows| {
+        rows.width = Dimension::Points(600.);
+        rows.height = Dimension::Points(400.);
+    });
     root.mask.set(StyleId::Width);
     root.mask.set(StyleId::Height);
     let mut ball = root.clone();
@@ -111,11 +110,12 @@ fn layout_reports_resolved_and_skipped_paragraphs() {
         .unwrap();
     assert!(receipt.flow_skipped.is_empty());
     assert!(agent::node(&runner, 2).contains("\"flow_shapes\""));
-    let mut flex = StyleProps {
-        display: exact_kernel::Display::Flex,
-        ..Default::default()
-    };
+    let mut flex = StyleProps::default().with_rows(|rows| {
+        rows.display = exact_kernel::Display::Flex;
+        rows.align_items = exact_kernel::AlignItems::FlexStart;
+    });
     flex.mask.set(StyleId::Display);
+    flex.mask.set(StyleId::AlignItems);
     runner
         .kernel_mut()
         .apply(

@@ -12,7 +12,7 @@
 //!   the build resolves. This is
 //!   the one table every reader of the base takes (theme2's condition (c)):
 //!   the design server's `describe`, `resolve` and `explain` read it under
-//!   `tamber/1.14` (rt1's stage 10 D), never a copy.
+//!   `forma/1.14` (rt1's stage 10 D), never a copy.
 //! - Units are px (points), never scaled by Dynamic Type (ruling 6; QUEUE
 //!   holds the opt-in). radius.full is [`RADIUS_FULL`], one oversized length
 //!   every host clamps into a pill by CSS's corner-overlap rule (theme2's C
@@ -145,8 +145,11 @@ pub fn substitute(expr: &str, column: Column) -> Option<String> {
 /// 32); `None` for a text that folds to no px.
 pub fn fold(text: &str) -> Option<f32> {
     match crate::style::calc::parse(text) {
-        // Past f32's range the calc saturates: no length a row reads back.
-        Ok(Some(crate::style::Dimension::Points(n))) if n.is_finite() && n.abs() < f32::MAX => {
+        // At the largest length the calc saturates (`calc::LARGEST`): no
+        // length a row reads back.
+        Ok(Some(crate::style::Dimension::Points(n)))
+            if n.is_finite() && f64::from(n.abs()) < crate::style::calc::LARGEST =>
+        {
             Some(n)
         }
         _ => None,

@@ -332,15 +332,17 @@ fn nonuniform_node_hull_matches_forward_offset_geometry() {
         hull.material = 1;
         for (p, n) in hull
             .positions
-            .chunks_exact_mut(3)
-            .zip(hull.normals.chunks_exact(3))
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(hull.normals.as_chunks::<3>().0)
         {
             let offset = node.transform_vector3(Vec3::from_slice(n) * reach);
             let world = node.transform_point3(Vec3::from_slice(p))
                 + offset.normalize() * 0.2f32.min(offset.length());
             p.copy_from_slice(&world.to_array());
         }
-        for triangle in hull.indices.chunks_exact_mut(3) {
+        for triangle in hull.indices.as_chunks_mut::<3>().0 {
             triangle.swap(0, 2);
         }
         hull.bounds = [-2., -2., -2., 2., 2., 2.];
@@ -763,8 +765,10 @@ fn compatible_outlined_parts_merge_surface_hull_and_caster_draws() {
         println!("outlined parts (animated={animated}): surface 64 -> 1, hull 64 -> 1, caster per cascade 64 -> 1; total {} -> {}", before_stats.draws, after_stats.draws);
         let changed = before
             .data
-            .chunks_exact(4)
-            .zip(after.data.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after.data.as_chunks::<4>().0)
             .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8))
             .count();
         assert!(
@@ -804,14 +808,16 @@ fn nonuniform_instances_push_in_the_castle_direction() {
     let mut hull = reference.meshes[0].clone();
     for (p, n) in hull
         .positions
-        .chunks_exact_mut(3)
-        .zip(hull.normals.chunks_exact(3))
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(hull.normals.as_chunks::<3>().0)
     {
         let expanded =
             Vec3::from_slice(p) * scale + (Vec3::from_slice(n) * scale).normalize() * 0.2;
         p.copy_from_slice(&expanded.to_array());
     }
-    for triangle in hull.indices.chunks_exact_mut(3) {
+    for triangle in hull.indices.as_chunks_mut::<3>().0 {
         triangle.swap(1, 2);
     }
     hull.material = 1;
@@ -1117,4 +1123,65 @@ fn absent_normal_map_is_flat_in_textured_and_untextured_materials() {
             );
         }
     }
+}
+
+#[test]
+fn viewmodel_outline_pixel_floor_follows_viewmodel_fov_not_world_fov() {
+    let Some(gpu) = test_device::device_or_skip(fixture::device()) else {
+        return;
+    };
+    let model = sphere(Some((0.0, 6.0, 1.0)), 0.0);
+    let shoot = |world_fov: f32| {
+        let mut w = World::new(60, 1);
+        let mesh = w.generated_model("orb.model", model.clone()).unwrap();
+        w.spawn((Transform::default(), mesh, ViewModel));
+        let mut r = Renderer::configured(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SceneSamples::One,
+            false,
+        );
+        r.prepare_model("orb.model", w.model("orb.model").unwrap())
+            .unwrap();
+        w.propagate();
+        Feed::default().feed(&w, &mut r).unwrap();
+        let mut f = frame();
+        f.proj = directx::perspective(world_fov.to_radians(), 1.0, 0.1, 100.0);
+        f.viewmodel_proj = Some(directx::perspective(70f32.to_radians(), 1.0, 0.1, 100.0));
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewmodel outline oracle"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        r.draw(&texture.create_view(&Default::default()), (128, 128), &f);
+        let pixels = fixture::read(&gpu, &texture).unwrap();
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        pixels
+    };
+    let narrow = shoot(30.0);
+    let wide = shoot(110.0);
+    let count = |img: &fixture::Pixels| {
+        (0..128)
+            .flat_map(|y| (0..128).map(move |x| (x, y)))
+            .filter(|&(x, y)| red(img.at(x, y)))
+            .count()
+    };
+    let (r_narrow, r_wide) = (count(&narrow), count(&wide));
+    assert!(r_narrow > 200, "viewmodel outline must render: {r_narrow}");
+    assert_eq!(
+        narrow.data, wide.data,
+        "viewmodel outline width must depend on viewmodel_proj toon.z, not world FOV ({r_narrow} vs {r_wide} red px)"
+    );
 }

@@ -77,23 +77,39 @@ fn structural_reads_mark_only_the_first_candidate_even_when_all_are_refused() {
 }
 
 fn open(r: &mut Runner<NoData>, names: &[&str]) {
-    let frames: Vec<_> = names
-        .iter()
-        .map(|name| {
-            let view = r
-                .kernel()
-                .arena()
-                .local_id(r.kernel().find_by_id(name)[0].index);
-            let rect = match *name {
-                "lower" => [0.0, 0.0, 200.0, 200.0],
-                "upper" => [100.0, 100.0, 200.0, 200.0],
-                "pop" => [0.0, 0.0, 50.0, 50.0],
-                _ => unreachable!(),
-            };
-            (view, rect, None)
-        })
-        .collect();
+    let mut frames = Vec::with_capacity(names.len());
+    let mut opened = std::collections::HashSet::new();
+    for name in names {
+        let view = r
+            .kernel()
+            .arena()
+            .local_id(r.kernel().find_by_id(name)[0].index);
+        let rect = match *name {
+            "lower" => [0.0, 0.0, 200.0, 200.0],
+            "upper" => [100.0, 100.0, 200.0, 200.0],
+            "pop" => [0.0, 0.0, 50.0, 50.0],
+            _ => unreachable!(),
+        };
+        opened.insert(view);
+        frames.push((view, rect, None));
+    }
+    measure_dialogs(r, &opened);
     r.top_layer_frames(&frames, None);
+}
+
+fn measure_dialogs(r: &mut Runner<NoData>, opened: &std::collections::HashSet<ViewId>) {
+    let mut changed = false;
+    for name in ["lower", "upper"] {
+        if let Some(view) = view_of(r.kernel(), name) {
+            changed |= r.kernel_mut().measure_dialog(view, opened.contains(&view));
+        }
+    }
+    if changed {
+        let root = r.kernel().roots()[0];
+        r.kernel_mut()
+            .compute_layout(root, Offer::definite(400.0, 800.0))
+            .unwrap();
+    }
 }
 
 fn read(r: &mut Runner<NoData>, x: f64, y: f64, point: &str, points: &[&str], matches: &[&str]) {
@@ -167,6 +183,119 @@ fn a_popover_above_a_modal_keeps_the_modal_boundary() {
 }
 
 #[test]
+fn a_native_backdrop_hits_its_modal_below_a_later_popover() {
+    let mut r = fixture("", "");
+    let upper = view_of(r.kernel(), "upper").unwrap();
+    let lower = view_of(r.kernel(), "lower").unwrap();
+    let matches = ["upper", "upper-child", "pop"];
+    open(&mut r, &["lower", "upper", "pop"]);
+    r.top_layer_backdrop(Some((upper, [10.0, 10.0, 380.0, 780.0], None)));
+    read(&mut r, 20.0, 20.0, "pop", &["pop", "upper"], &matches);
+    read(&mut r, 350.0, 350.0, "upper", &["upper"], &matches);
+    read(
+        &mut r,
+        120.0,
+        120.0,
+        "upper-child",
+        &["upper-child", "upper"],
+        &matches,
+    );
+    for (x, y) in [(9.0, 350.0), (390.0, 350.0), (350.0, 9.0), (350.0, 790.0)] {
+        read(&mut r, x, y, "none", &[], &matches);
+    }
+    for region in [
+        None,
+        Some((lower, [0.0, 0.0, 400.0, 800.0], None)),
+        Some((upper, [0.0, 0.0, f64::NAN, 800.0], None)),
+        Some((upper, [0.0, 0.0, -1.0, 800.0], None)),
+        Some((
+            upper,
+            [0.0, 0.0, 400.0, 800.0],
+            Some([0.0, 0.0, f64::NAN, 1.0]),
+        )),
+    ] {
+        r.top_layer_backdrop(region);
+        read(&mut r, 350.0, 350.0, "none", &[], &matches);
+    }
+    r.top_layer_backdrop(Some((upper, [0.0, 0.0, 400.0, 800.0], None)));
+    open(&mut r, &[]);
+    read(&mut r, 350.0, 350.0, "page", &["page"], &["page"]);
+}
+
+#[test]
+fn a_native_backdrop_can_name_a_later_route_in_the_front_presentation() {
+    let mut r = fixture("", "popover=\"manual\"");
+    let lower = view_of(r.kernel(), "lower").unwrap();
+    let upper = view_of(r.kernel(), "upper").unwrap();
+    let pop = view_of(r.kernel(), "pop").unwrap();
+    measure_dialogs(&mut r, &[lower, upper].into_iter().collect());
+    r.top_layer_frames(
+        &[
+            (lower, [0.0, 0.0, 200.0, 200.0], None),
+            (upper, [100.0, 100.0, 200.0, 200.0], None),
+            (pop, [0.0, 0.0, 50.0, 50.0], None),
+        ],
+        Some(1),
+    );
+    let matches = ["upper", "upper-child", "pop"];
+    r.top_layer_backdrop(Some((pop, [0.0, 0.0, 400.0, 800.0], None)));
+    read(&mut r, 350.0, 350.0, "pop", &["pop"], &matches);
+    r.top_layer_backdrop(Some((lower, [0.0, 0.0, 400.0, 800.0], None)));
+    read(&mut r, 350.0, 350.0, "none", &[], &matches);
+}
+
+#[test]
+fn a_native_backdrop_is_independent_of_content_clips_and_pointer_events() {
+    let mut r = fixture("", "pointer-events=\"none\"");
+    let upper = view_of(r.kernel(), "upper").unwrap();
+    measure_dialogs(&mut r, &[upper].into_iter().collect());
+    r.top_layer_frames(
+        &[(
+            upper,
+            [100.0, 100.0, 200.0, 200.0],
+            Some([110.0, 110.0, 30.0, 20.0]),
+        )],
+        None,
+    );
+    r.top_layer_backdrop(Some((upper, [0.0, 0.0, 400.0, 800.0], None)));
+    read(
+        &mut r,
+        350.0,
+        350.0,
+        "upper",
+        &["upper"],
+        &["upper", "upper-child"],
+    );
+    read(
+        &mut r,
+        120.0,
+        120.0,
+        "upper",
+        &["upper"],
+        &["upper", "upper-child"],
+    );
+    r.top_layer_backdrop(Some((
+        upper,
+        [0.0, 0.0, 400.0, 800.0],
+        Some([100.0, 100.0, 200.0, 200.0]),
+    )));
+    let matches = ["upper", "upper-child"];
+    for (x, y) in [(99.0, 120.0), (300.0, 120.0), (120.0, 99.0), (120.0, 300.0)] {
+        read(&mut r, x, y, "upper", &["upper"], &matches);
+    }
+    for (x, y) in [
+        (100.0, 120.0),
+        (299.0, 120.0),
+        (120.0, 100.0),
+        (120.0, 299.0),
+    ] {
+        read(&mut r, x, y, "none", &[], &matches);
+    }
+    r.top_layer_backdrop(None);
+    read(&mut r, 120.0, 120.0, "none", &[], &["upper", "upper-child"]);
+}
+
+#[test]
 fn selectors_reach_modal_descendants_under_an_inert_ancestor() {
     let mut r = fixture("inert=true", "");
     open(&mut r, &["upper", "pop"]);
@@ -189,6 +318,7 @@ fn selectors_reach_modal_descendants_under_an_inert_ancestor() {
 #[test]
 fn a_top_layer_clip_bounds_reads_without_rescaling_descendants() {
     fn present(r: &mut Runner<NoData>, frames: &[TopLayerFrame], modal: Option<usize>) -> Scrolled {
+        measure_dialogs(r, &frames.iter().map(|(view, ..)| *view).collect());
         r.top_layer_frames(frames, modal);
         let mut scrolled = Scrolled::default();
         scrolled.top_layer_frames(r.kernel(), frames, modal);
@@ -313,6 +443,7 @@ fn a_lifted_popover_above_a_sheet_escapes_its_clip() {
     let mut r = fixture("", "");
     let upper = view_of(r.kernel(), "upper").unwrap();
     let pop = view_of(r.kernel(), "pop").unwrap();
+    measure_dialogs(&mut r, &[upper].into_iter().collect());
     r.top_layer_frames(
         &[
             (
@@ -353,6 +484,7 @@ fn a_native_content_viewport_scrolls_the_root_without_moving_its_clip() {
         .set_host_block(
             route,
             Some(exact_kernel::HostBlock {
+                tactic: Default::default(),
                 width: exact_kernel::BlockAxis::Is(200.0),
                 height: exact_kernel::BlockAxis::Is(200.0),
             }),

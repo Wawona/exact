@@ -62,9 +62,14 @@ fn an_enumerated_node_lowers_to_one_class_write() {
     // The rows are `style_row`'s own statements, on the arm's literals.
     assert!(!js.contains("S(e1,"), "{js}");
     assert!(
-        js.contains("S($e,\"color\",\"\",()=>($cm)(blank((()=>$b[0])())))"),
+        js.contains("S($e,\"color\",\"\",()=>mapped((()=>$b[0])(),$cm,\"unset\"))"),
         "{js}"
     );
+}
+
+#[test]
+fn an_enumerated_colour_above_a_symbol_lowers_to_one_class_write() {
+    lowered("column color=(s == \"a\" ? \"#000000\" : \"#007AFF\")\n        image \"symbol:star\"");
 }
 
 #[test]
@@ -78,7 +83,14 @@ fn the_bounded_feeds_text_run_lowers_with_seven_arms_and_ten_rows() {
     let js = emit(&source).js;
     assert_eq!(js.matches("Pc(").count(), 1, "{js}");
     let at = js.find("Pc(").unwrap();
-    assert!(js[at..].starts_with("Pc(e17,()=>(v=>v===\"code\"?0:v===\"bold\"?1:v===\"mention\"?2:v===\"italic\"?3:v===\"link\"?4:v===\"tag\"?5:6)(i3()[2])"), "{}", &js[at..at + 200]);
+    // The row's head, `(p,<item>,<index>)=>`, in place or lifted.
+    let head = [",(p,", "=(p,"]
+        .iter()
+        .filter_map(|h| js[..at].rfind(h))
+        .max()
+        .unwrap();
+    let item = js[head + 4..].split(',').next().unwrap();
+    assert!(js[at..].starts_with(&format!("Pc(v0,()=>(v=>v===\"code\"?0:v===\"bold\"?1:v===\"mention\"?2:v===\"italic\"?3:v===\"link\"?4:v===\"tag\"?5:6)({item}()[2])")), "{}", &js[at..at + 200]);
     assert!(js[at..].contains("[\"font-family\",\"font-size\",\"--exact-style-font-weight\",\"line-height\",\"background-color\",\"font-weight\",\"--exact-said-font-weight\",\"font-style\",\"color\",\"text-decoration-line\"]"), "{js}");
 }
 
@@ -111,9 +123,12 @@ fn r3_a_custom_property_a_reader_finds_inline_keeps_its_effects() {
     );
     // A companion only `var()` reads is refused too, while the type companions are not (the feed's).
     refused(
-        "column gap=(s == \"a\" ? 1 : 2)\n        text \"x\"",
+        "column accent-color=(s == \"a\" ? \"#ff0000\" : \"#0000ff\")\n        text \"x\"",
         Refusal::CustomProperty,
     );
+    // A native button's face rows are the button's alone (rows.rs), so a box's gap is one declaration.
+    let gap = lowered("column gap=(s == \"a\" ? 1 : 2)\n        text \"x\"");
+    assert!(!gap.contains("--exact-button-"), "{gap}");
 }
 
 #[test]
@@ -142,7 +157,7 @@ fn r6_a_modes_channel_keeps_its_effects() {
     let dir = std::env::temp_dir().join(format!("exact-web-js-lower-r6-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("app.tamber"), "tamber t\n\naxes\n  ink = tint | plain\n\ntheme\n  text.primary = #000001\n    when ink=plain: #000002\n").unwrap();
+    std::fs::write(dir.join("app.forma"), "forma t\n\naxes\n  ink = tint | plain\n\ntheme\n  text.primary = #000001\n    when ink=plain: #000002\n").unwrap();
     std::fs::write(
         dir.join("app.contract"),
         format!("{HEAD}      text \"x\" color=(s == \"a\" ? \"text.primary\" : \"#007AFF\")\n"),
@@ -289,7 +304,33 @@ fn a_development_build_lowers_and_counts_the_key() {
     assert!(!js.contains("const p1_"), "{js}");
 }
 
-/// Round 1 B1: a tinted image's template rows (symbols.js `template`) are
+/// Repeated component mounts under `--sites` share their lowered `Pc` helper
+/// and pass each instance's plan site to `pf`.
+#[test]
+fn repeated_development_mounts_share_lowered_styles_with_relative_sites() {
+    let source = r##"component App
+  state a = "a"
+  state b = "b"
+  view
+    column
+      Badge(mode=a)
+      Badge(mode=b)
+component Badge
+  props
+    mode: string
+  view
+    text "badge-label" color=(mode == "a" ? "#000000" : "#007AFF")
+"##;
+    let plan = contract::compile(source).unwrap();
+    let js = crate::emit::emit(&plan, true, true).unwrap().js;
+    assert_eq!(js.matches("\"badge-label\"").count(), 1, "{js}");
+    assert_eq!(js.matches("Pc(").count(), 1, "{js}");
+    assert!(js.contains("pf($site,"), "{js}");
+    assert!(js.contains("\"data-site\":$site"), "{js}");
+    assert!(!js.contains("pf(v"), "{js}");
+}
+
+/// Round 1 B1: a tinted image's template rows (image-pass.js `template`) are
 /// glue-written there; a dynamic source makes the tint a binding too.
 #[test]
 fn a_tinted_images_template_rows_keep_their_effects() {
@@ -305,6 +346,18 @@ fn a_tinted_images_template_rows_keep_their_effects() {
     );
     // An untinted image's background still lowers.
     lowered("image \"symbol:star\" width=20 height=20 background-color=(s == \"a\" ? \"#00FF00\" : \"#0000FF\")");
+}
+
+/// A source written before its tint would find none (image-pass.js `template`)
+/// and be no template until it changed.
+#[test]
+fn an_images_tint_is_written_before_its_source() {
+    let js = emit(&format!(
+        "{HEAD}      image (s == \"a\" ? \"assets/a.png\" : \"assets/b.png\") -exact-tint-color=\"currentcolor\" width=16 height=16\n"
+    ))
+    .js;
+    let (tint, source) = (js.find("\"--exact-tint\""), js.find(",\"src\","));
+    assert!(tint.is_some() && tint < source, "{js}");
 }
 
 /// Round 1 B2: `revert-layer` is refused; the CSS-wide keywords that mean
@@ -399,8 +452,14 @@ fn an_inline_read_property_keeps_its_effects() {
             "transform-origin",
         ),
     ] {
-        let _ = prop;
-        refused(&format!("{node}\n        text \"x\""), Refusal::GlueWritten);
+        refused(
+            &format!("{node}\n        text \"x\""),
+            if prop == "transition" {
+                Refusal::SidePath
+            } else {
+                Refusal::GlueWritten
+            },
+        );
     }
     // The rest no contract attribute here binds (mask-size, overflow-anchor,
     // view-transition-name: the compiler refuses the attribute), or only a
@@ -444,9 +503,112 @@ fn names_are_padded_and_revert_layer_is_a_token() {
     assert!(!lower::safe_text("a revert-layer"));
 }
 
-/// A `none` arm and a blank one write nothing there, as `S` removes the row.
+/// A `none` arm and a blank font-family arm can both lower.
 #[test]
 fn a_none_and_a_blank_arm_lower() {
     let js = lowered("text \"x\" font-weight=(s == \"a\" ? none : 700) font-family=(s == \"b\" ? \"\" : \"serif\")");
-    assert!(js.contains("[[null,4],[700,null],[700,4]]"), "{js}");
+    assert!(js.contains("[[null,4],[700,\"\"],[700,4]]"), "{js}");
+}
+
+/// @ref LLP 1123 D17 — a safe-area form the browser has no counterpart for writes nothing on the web, and the build
+/// warns once for it, declared alone or bound, on one node or several; one at its initial value, which every box has
+/// unsaid, is no warning, nor is a form with a browser counterpart, as a runtime custom property.
+#[test]
+fn a_safe_area_form_without_a_browser_counterpart_is_warned_for_once() {
+    let warned = |node: &str| {
+        let (out, _) = refusals(node);
+        (out.warnings.iter())
+            .filter(|w| w.contains(exact_web::css::NO_BROWSER_FORM))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    // The ignore sets its alignment's row too, and the inset each edge's: one form each
+    let ignore = warned("column -exact-safe-area-ignore=\"container bottom\"");
+    assert_eq!(ignore.len(), 1, "{ignore:?}");
+    assert!(
+        ignore[0].starts_with("`-exact-safe-area-ignore` on 1 node"),
+        "{ignore:?}"
+    );
+    assert_eq!(
+        warned("column overflow-y=\"scroll\" -exact-scroll-content-inset=\"10 0 30 0\"").len(),
+        1
+    );
+    assert_eq!(
+        warned("column -exact-safe-area-ignore=(on ? \"bottom\" : \"none\")").len(),
+        1
+    );
+    // A relative length is set, though it resolves to the initial 0 under a 0 font size
+    assert_eq!(
+        warned("column overflow-y=\"scroll\" font-size=0 -exact-keyboard-dismiss-padding=\"1em\"")
+            .len(),
+        1
+    );
+
+    // A zero relative length is the initial 0 at every size, a nonzero viewport length is not
+    for zero in ["0em", "0vw"] {
+        let tree =
+            format!("column overflow-y=\"scroll\" -exact-keyboard-dismiss-padding=\"{zero}\"");
+        assert!(warned(&tree).is_empty(), "{zero}");
+    }
+    assert_eq!(
+        warned("column overflow-y=\"scroll\" -exact-keyboard-dismiss-padding=\"1vw\"").len(),
+        1
+    );
+    let two = warned(
+        "column -exact-safe-area-reach=\"top\"\n      column -exact-safe-area-reach=\"bottom\"",
+    );
+    assert_eq!(two.len(), 1, "{two:?}");
+    // A node that binds a form comes before one that sets it literally, whose use the build collects first
+    let first = |w: &str| {
+        w.split(", node ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .map(str::to_owned)
+    };
+    let alone = warned("column -exact-safe-area-ignore=(on ? \"bottom\" : \"none\")");
+    let both = warned(
+        "column -exact-safe-area-ignore=(on ? \"bottom\" : \"none\")\n      column -exact-safe-area-ignore=\"top\"",
+    );
+    assert_eq!(both.len(), 1, "{both:?}");
+    assert_eq!(first(&both[0]), first(&alone[0]), "{both:?} {alone:?}");
+    assert!(
+        two[0].starts_with("`-exact-safe-area-reach` on 2 nodes"),
+        "{two:?}"
+    );
+    assert_eq!(
+        warned("column -exact-safe-area-track=\"live\""),
+        Vec::<String>::new()
+    );
+    // Both margin forms, which share the top and bottom rows, on two nodes; and a form in an `@media` rule
+    let margins = warned("column -exact-layout-margins=\"8 12\"\n      column -exact-directional-layout-margins=\"8 12\"");
+    assert_eq!(margins.len(), 1, "{margins:?}");
+    let named =
+        "`-exact-layout-margins or -exact-directional-layout-margins` on 2 nodes, node 1 first";
+    assert!(margins[0].starts_with(named), "{margins:?}");
+    let media = warned(
+        "column\n        @media (min-width: 600px)\n          -exact-safe-area-reach=\"top\"",
+    );
+    assert_eq!(media.len(), 1, "{media:?}");
+    assert_eq!(
+        warned("column padding-top=\"var(--exact-safe-area-inset-top)\""),
+        Vec::<String>::new()
+    );
+}
+
+/// @ref LLP 1123 D17 — the JS target writes the viewport meta once, from the first root's literal values, so it refuses
+/// a policy the first root binds and builds one it writes
+#[test]
+fn a_viewport_policy_bound_on_the_first_root_is_refused() {
+    let built = |root: &str| {
+        let source = format!("component App\n  state on = false\n  view\n    column {root}\n");
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false).map(|_| ())
+    };
+    let refused =
+        built("interactive-widget=(on ? \"overlays-content\" : \"resizes-visual\")").unwrap_err();
+    assert!(
+        refused.contains("`interactive-widget` is bound on the first root"),
+        "{refused}"
+    );
+    assert!(built("viewport-fit=(on ? \"cover\" : \"auto\")").is_err());
+    assert!(built("viewport-fit=\"cover\" interactive-widget=\"resizes-content\"").is_ok());
 }

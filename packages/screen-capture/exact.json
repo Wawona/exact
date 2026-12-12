@@ -1,0 +1,213 @@
+{
+  "kind": "interface",
+  "name": "@exact/screen-capture",
+  "version": "1.0.0",
+  "grants": [
+    "device.screen-recording"
+  ],
+  "substitute": "implementation",
+  "permission": {
+    "name": "screen-recording",
+    "targets": [
+      "macos"
+    ],
+    "status": "screenRecordingStatus",
+    "field": "state",
+    "denied": "NotAllowedError",
+    "whilePrompt": {
+      "error": "NotAllowedError",
+      "message": "requestScreenRecording first"
+    }
+  },
+  "agent": {
+    "screens": "ScreenInViewport[]"
+  },
+  "shapeImports": { "@exact/window-management": ["ScreenDetailed"] },
+  "shapes": {
+    "ScreenInViewport": {
+      "left": "number",
+      "top": "number",
+      "width": "number",
+      "height": "number",
+      "availLeft": "number",
+      "availTop": "number",
+      "availWidth": "number",
+      "availHeight": "number",
+      "devicePixelRatio": "number",
+      "isPrimary": "bool",
+      "isInternal": "bool",
+      "label": "string",
+      "clientRect": "option<DOMRect>"
+    },
+    "ScreenCapture": {
+      "path": "string",
+      "width": "number",
+      "height": "number",
+      "type": "string",
+      "screen": "ScreenInViewport",
+      "frame": "option<DOMRect>"
+    },
+    "ScreenCaptures": {
+      "captures": "ScreenCapture[]"
+    },
+    "ScreenRecordingStatus": {
+      "available": "bool",
+      "state": "enum<prompt|granted|denied>"
+    },
+    "CaptureWindowApp": {
+      "name": "string",
+      "bundleId": "option<string>",
+      "processName": "option<string>",
+      "pid": "number"
+    },
+    "CaptureWindow": {
+      "handle": "string",
+      "title": "string",
+      "frame": "DOMRect",
+      "app": "CaptureWindowApp"
+    }
+  },
+  "names": [
+    {
+      "send": "captureScreens",
+      "origin": "app",
+      "options": {
+        "directory": {
+          "type": "path",
+          "access": "write",
+          "directory": true
+        },
+        "type": "option<string>",
+        "quality": "option<number>",
+        "screen": "option<ScreenDetailed>",
+        "rect": "option<DOMRect>",
+        "window": "option<string>",
+        "cursor": "option<enum<always|never>>"
+      },
+      "answers": "ScreenCaptures",
+      "substitute": {
+        "from": "window-management.getScreenDetails",
+        "unsupported": [
+          "ios",
+          "android",
+          "tvos",
+          "watchos",
+          "visionos",
+          "terminal"
+        ]
+      },
+      "grants": [
+        "device.screen-recording"
+      ]
+    },
+    {
+      "send": "getWindowAtPoint",
+      "origin": "app",
+      "options": {
+        "x": "number",
+        "y": "number"
+      },
+      "answers": "CaptureWindow",
+      "substitute": {
+        "from": "window-management.getScreenDetails",
+        "unsupported": [
+          "ios",
+          "android",
+          "tvos",
+          "watchos",
+          "visionos",
+          "terminal"
+        ]
+      },
+      "grants": [
+        "device.screen-recording"
+      ]
+    },
+    {
+      "send": "getFrontmostWindow",
+      "origin": "app",
+      "answers": "CaptureWindow",
+      "substitute": {
+        "from": "window-management.getScreenDetails",
+        "unsupported": [
+          "ios",
+          "android",
+          "tvos",
+          "watchos",
+          "visionos",
+          "terminal"
+        ]
+      },
+      "grants": [
+        "device.screen-recording"
+      ]
+    },
+    {
+      "source": "screenRecordingStatus",
+      "live": true,
+      "answers": "ScreenRecordingStatus",
+      "substitute": {
+        "default": {
+          "available": true,
+          "state": "granted"
+        },
+        "targets": {
+          "web": {
+            "available": false,
+            "state": "denied"
+          },
+          "linux": {
+            "available": false,
+            "state": "denied"
+          },
+          "ios": {
+            "available": false,
+            "state": "denied"
+          },
+          "android": {
+            "available": false,
+            "state": "denied"
+          },
+          "tvos": {
+            "available": false,
+            "state": "denied"
+          },
+          "watchos": {
+            "available": false,
+            "state": "denied"
+          },
+          "visionos": {
+            "available": false,
+            "state": "denied"
+          },
+          "terminal": {
+            "available": false,
+            "state": "denied"
+          }
+        }
+      }
+    },
+    {
+      "send": "requestScreenRecording",
+      "origin": "app",
+      "foreground": true,
+      "request": true,
+      "answers": "ScreenRecordingStatus",
+      "substitute": {
+        "answers": "screenRecordingStatus",
+        "deniedAnswers": true,
+        "unsupported": [
+          "ios",
+          "android",
+          "tvos",
+          "watchos",
+          "visionos",
+          "terminal"
+        ]
+      },
+      "grants": [
+        "device.screen-recording"
+      ]
+    }
+  ]
+}

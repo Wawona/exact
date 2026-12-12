@@ -2,16 +2,10 @@
 //! `multiple`; `showPicker` is a host command; `change` carries a
 //! `Picked[]` and `cancel` nothing; `accept` is bounded at bake.
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, NodeType, PropId};
-use exact_runner::{ControlValue, DataError, DataSource, Event, Picked, Runner, Value};
-
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _args: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.to_string()))
-    }
-}
+use exact_runner::{ControlValue, Event, Picked, Runner, Value};
 
 const COMPOSE: &str = r#"component App
   state summary = ""
@@ -30,10 +24,10 @@ const COMPOSE: &str = r#"component App
         text "Add"
 "#;
 
-fn boot(src: &str) -> Runner<NoData> {
+fn boot(src: &str) -> Runner<Source> {
     Runner::boot(
         contract::compile(src).unwrap_or_else(|e| panic!("{e}")),
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -41,12 +35,12 @@ fn boot(src: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn view_of(r: &Runner<NoData>, test_id: &str) -> u32 {
+fn view_of(r: &Runner<Source>, test_id: &str) -> u32 {
     let key = r.kernel().find_by_test_id(test_id)[0];
     r.kernel().node_by_key(key).unwrap().id
 }
 
-fn slot(r: &Runner<NoData>, name: &str) -> String {
+fn slot(r: &Runner<Source>, name: &str) -> String {
     let state = exact_runner::agent::state(r);
     let v: serde_json::Value = serde_json::from_str(&state).unwrap();
     v["slots"][name].to_string()
@@ -186,4 +180,170 @@ fn literal_show_picker_targets_need_a_file_input_id_not_a_test_id() {
     assert!(contract::compile(&dynamic).is_ok());
     let dynamic_target = COMPOSE.replace("showPicker(\"attach\")", "showPicker(summary)");
     assert!(contract::compile(&dynamic_target).is_ok());
+}
+
+#[test]
+fn declared_audio_and_xhtml_types_compile_and_accept_agent_picks() {
+    let dir = Scratch::new(format!("exact-picker-types-{}", std::process::id()));
+    let result = std::panic::catch_unwind(|| {
+        for (mime, name) in [
+            ("audio/mpeg", "song.mp3"),
+            ("audio/wav", "take.wav"),
+            ("audio/mp4", "voice.m4a"),
+            ("audio/ogg", "clip.ogg"),
+            ("application/xhtml+xml", "page.xhtml"),
+        ] {
+            let manifest = serde_json::json!({
+                "name": "Picker", "app": {"id": "test.picker", "name": "Picker"},
+                "file_handlers": [{"action": "/", "accept": {(mime): []}}]
+            });
+            std::fs::write(dir.join("app.json"), manifest.to_string()).unwrap();
+            std::fs::write(
+                dir.join("app.contract"),
+                COMPOSE.replace("accept=\"image/png\"", &format!("accept=\"{mime}\"")),
+            )
+            .unwrap();
+            let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+            let mut r = Runner::boot(
+                plan,
+                boxed(NoData),
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            let ticket = r.hold_picker("one").unwrap();
+            r.answer_hold(
+                ticket,
+                &exact_runner::HoldAnswer::Value(format!("/a/{name}")),
+            )
+            .unwrap();
+            assert_eq!(exact_runner::picker_support::mime_for(name), mime);
+        }
+        std::fs::write(
+            dir.join("app.contract"),
+            COMPOSE.replace("image/png", "audio/*"),
+        )
+        .unwrap();
+        assert_eq!(
+            contract::compile_path(&dir.join("app.contract"))
+                .unwrap_err()
+                .id,
+            "bake-picker-accept"
+        );
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+/// LLP 1173 D2: `startIn=` trails each picker's arguments and makes either
+/// `saveFile` form five; a call without it lowers as before.
+#[test]
+fn start_in_trails_the_pickers_and_save_file() {
+    let src = r#"component App
+  state folder = "doc:/4/notes"
+  action a
+    showOpenFilePicker("x", startIn="pictures")
+  action b
+    showOpenFilePicker("x", true, startIn=folder)
+  action c
+    showDirectoryPicker("x", startIn="downloads")
+  action d
+    showSaveFilePicker("x", "a.png", startIn="screenshots")
+  action e
+    saveFile("x", "app:/data/a.png", "a.png", startIn="pictures")
+  action f
+    saveFile("x", text="t", suggestedName="a.md", startIn="documents")
+  action g
+    showSaveFilePicker("x", "a.png")
+  action h
+    saveFile("x", "app:/data/a.png", "a.png")
+  action openMessage
+    showOpenFilePicker("x", apple.message="Open a project")
+  action directoryMessage
+    showDirectoryPicker("x", apple.message=folder, startIn="downloads")
+  action project
+    showDirectoryPicker("x", apple.message=folder)
+  action saveMessage
+    showSaveFilePicker("x", "a.png", apple.message="Save a copy")
+  view
+    input id="x" display="none"
+"#;
+    let mut r = boot(src);
+    let (s, none) = (Value::str, Value::Option(None));
+    let cases = [
+        ("a", vec![s("x"), none.clone(), s("pictures")]),
+        ("b", vec![s("x"), Value::Bool(true), s("doc:/4/notes")]),
+        ("c", vec![s("x"), s("downloads")]),
+        ("project", vec![s("x"), none.clone(), s("doc:/4/notes")]),
+        ("d", vec![s("x"), s("a.png"), s("screenshots")]),
+        (
+            "e",
+            vec![
+                s("x"),
+                s("app:/data/a.png"),
+                s("a.png"),
+                none.clone(),
+                s("pictures"),
+            ],
+        ),
+        (
+            "f",
+            vec![s("x"), none.clone(), s("a.md"), s("t"), s("documents")],
+        ),
+        ("g", vec![s("x"), s("a.png")]),
+        ("h", vec![s("x"), s("app:/data/a.png"), s("a.png")]),
+        (
+            "openMessage",
+            vec![s("x"), none.clone(), none.clone(), s("Open a project")],
+        ),
+        (
+            "directoryMessage",
+            vec![s("x"), s("downloads"), s("doc:/4/notes")],
+        ),
+        (
+            "saveMessage",
+            vec![s("x"), s("a.png"), none.clone(), s("Save a copy")],
+        ),
+    ];
+    for (action, args) in cases {
+        r.act(action, vec![]).unwrap();
+        let commands = r.take_commands();
+        assert_eq!(commands.len(), 1, "{action}");
+        if let Some(kind) = exact_runner::file_pickers::Kind::of(&commands[0].name) {
+            // The painted hosts read this tuple directly, including its absent startIn slot.
+            exact_runner::file_pickers::Picker::from_args(kind, &commands[0].args).unwrap();
+        }
+        let got: Vec<_> = (commands[0].args.iter())
+            .map(|v| match v {
+                Value::Option(Some(v)) => (**v).clone(),
+                v => v.clone(),
+            })
+            .collect();
+        assert_eq!(got, args, "{action}");
+    }
+}
+
+#[test]
+fn document_picker_option_errors_name_the_argument() {
+    for (args, reason) in [
+        ("apple.message=1", "`apple.message=` is a string"),
+        (
+            r#"apple.message="a", apple.message="b""#,
+            "`apple.message=` is given twice",
+        ),
+        (r#"message="a""#, "does not take `message=`"),
+        (r#"prompt="a""#, "does not take `prompt=`"),
+        (r#"apple.prompt="a""#, "does not take `apple.prompt=`"),
+    ] {
+        let src = format!("component App\n  action pick\n    showDirectoryPicker(\"x\", {args})\n  view\n    input id=\"x\"\n");
+        let e = contract::compile(&src).unwrap_err();
+        assert_eq!(e.id, "type-file-picker-argument");
+        assert!(e.message.contains(reason), "{}", e.message);
+        if reason.starts_with("does not take") {
+            assert!(e.message.contains("`startIn=` and `apple.message=`"));
+        }
+    }
 }

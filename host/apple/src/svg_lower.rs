@@ -64,6 +64,13 @@ fn forward(frames: &[Keyframe], default: &Easing, property: Property, underlying
     if pts.last().is_none_or(|p| p.0 < 1.0) {
         pts.push((1.0, None, underlying));
     }
+    if property == Property::Rotate {
+        for (_, _, v) in &mut pts {
+            *v = exact_motion::rotation::presented(exact_motion::rotation::with_axis(
+                *v, underlying,
+            ));
+        }
+    }
     let mut t = Track {
         times: vec![pts[0].0],
         values: vec![pts[0].2],
@@ -86,7 +93,13 @@ fn forward(frames: &[Keyframe], default: &Easing, property: Property, underlying
                 begin(&mut t, a.0, a.2);
                 push(&mut t, b.0, b.2, c);
             }
-            None => stepped_keys(&mut t, a.0, b.0, easing, colour, |p| a.2.lerp(b.2, p)),
+            None => stepped_keys(&mut t, a.0, b.0, easing, colour, |p| {
+                if property == Property::Rotate {
+                    exact_motion::rotation::interpolate(a.2, b.2, p)
+                } else {
+                    a.2.lerp(b.2, p)
+                }
+            }),
         }
     }
     t
@@ -285,6 +298,11 @@ pub(crate) fn specs_in(
             // The engine samples every animation on this node.
             break;
         }
+        // A play held at an unresolved time (inactive or detached timeline) has
+        // no effect and must never serialize non-finite JSON.
+        if play.hold.is_some_and(|h| !h.is_finite()) || !play.start.is_finite() {
+            continue;
+        }
         for p in play.animation.keyframes.properties() {
             if !props.contains(&p) {
                 continue;
@@ -302,7 +320,7 @@ pub(crate) fn specs_in(
                 Property::Cy => &[(0, "position.y")],
                 Property::Fill => &[(0, "fillColor")],
                 Property::Stroke => &[(0, "strokeColor")],
-                Property::Scale => &[(0, "transform.scale")],
+                Property::Scale => &[(0, "transform.scale.x"), (1, "transform.scale.y")],
                 Property::Rotate => &[(0, "transform.rotation.z")],
                 Property::BackgroundColor => &[(0, "backgroundColor")],
                 _ => &[(0, "r")],
@@ -432,18 +450,20 @@ fn track_json(
 /// in the track, its underlying one included, has one alpha (then Core
 /// Animation's unpremultiplied interpolation is CSS's premultiplied one).
 ///
-/// A box's transform (`box_motion`, iOS) lowers when it turns about its
+/// A box's transform (`box_motion`) lowers when it turns about its
 /// centre, no layout transition moves it, and nothing in it takes input:
-/// Core Animation moves only the presentation, and UIKit hit-tests the
+/// Core Animation moves only the presentation, and the view hit-tests the
 /// model, where a browser hit-tests what it shows. Its background colour
 /// lowers when the layer paints it: no border and no `background-image`
 /// (else the view draws its box), every colour of one alpha. An SVG
-/// element's transform is its scene's, which samples it.
+/// element's transform lowers onto its outer layer when [`svg_turns`]
+/// permits it; otherwise its scene samples it.
 pub(crate) fn eligibility(
     kernel: &Kernel,
     engine: &mut Engine,
     sync: &MotionSync,
     box_motion: bool,
+    live_filters: bool,
     interactive: &dyn Fn(exact_kernel::ViewId) -> bool,
 ) {
     for (node, animations) in &sync.animations {
@@ -464,11 +484,14 @@ pub(crate) fn eligibility(
             )
         };
         // A `light-dark()` keyframe plays the appearance its animation
-        // started under (LLP 1062 D9), which a lowered track cannot say.
-        let paired = animations
-            .0
-            .iter()
-            .any(|a| a.keyframes.0.iter().any(|f| !f.dark.is_empty()));
+        // started under (LLP 1062 D9), and a modern colour's moves in Oklab
+        // (CSS Color 4 §12.1), neither of which a lowered track can say.
+        let paired = animations.0.iter().any(|a| {
+            a.keyframes
+                .0
+                .iter()
+                .any(|f| !f.dark.is_empty() || f.values.iter().any(|(_, v)| v.oklab))
+        });
         let svg = n.node_type.is_svg_element() || n.node_type == NodeType::Svg;
         let boxed = box_motion && props.iter().any(|p| super::svg::BOX_LOWERED.contains(p));
         // A drag timeline's consumer (LLP 1057.003 D2) runs on the drag,
@@ -490,19 +513,47 @@ pub(crate) fn eligibility(
                         .any(|(p, v)| *p == Property::Translate && (v.z != 0.0 || v.w != 0.0))
                 })
             });
+        // CSS plays an animation of no duration or no iterations at once
+        // and fills with its last or first frame; Core Animation plays
+        // neither (`SvgScene.swift` refuses the spec).
+        let instant = animations
+            .0
+            .iter()
+            .any(|a| a.duration <= 0.0 || a.iterations <= 0.0);
+        // A circle whose radius is nonpositive at every viewport size has
+        // no layer to animate. Eligibility runs before layout, so a positive
+        // percentage must not be resolved against an unlaid-out viewport.
+        let empty_circle = n.node_type == NodeType::SvgCircle
+            && props.contains(&Property::R)
+            && match n.style.r {
+                exact_kernel::Dimension::Points(r)
+                | exact_kernel::Dimension::Percent(r)
+                | exact_kernel::Dimension::Viewport(_, r) => r <= 0.0,
+                exact_kernel::Dimension::Calc(percent, points) => percent <= 0.0 && points <= 0.0,
+                _ => false,
+            };
         let sampled = if paired
+            || (props.contains(&Property::Rotate) && exact_kernel::motion::rotation_needs_sampling(n.style))
+            || instant
+            || empty_circle
+            // An inline run has no layer to play a spec on: its paragraph
+            // paints the engine's sample.
+            || n.is_inline_run()
             || (percent && !(boxed && !svg))
             || engine.timeline_bound(*node)
-            || under_box_filter(kernel, &n)
+            || under_box_filter(kernel, engine, &n)
             // A glass group ignores the opacity Core Animation plays between
-            // it and its glass; the host isolates on what it is told.
-            || (props.contains(&Property::Opacity) && in_glass_group(kernel, &n))
+            // it and its glass, and a lifted header's title mirrors opacity
+            // onto the native title view (LLP 1075.003 §9.10); both need the
+            // engine's sample.
+            || (props.contains(&Property::Opacity)
+                && (in_glass_group(kernel, &n) || in_header(kernel, &n)))
             // What the host paints over the node's own (a press, a look: LLP
             // 1061 D7, LLP 1121 D8) composes on the engine's sample.
             || props.iter().any(|p| crate::looks::paints_over(&n, *p))
             // Drawn into an island's pixels, which Core Animation does not
             // animate (except a live filter picture on iOS).
-            || (svg && in_picture(kernel, &n, box_motion))
+            || (svg && in_picture(kernel, engine, &n, live_filters))
             || (boxed && svg && !svg_turns(&n, &props))
             || (moves && !circle_moves(&n, &props))
         {
@@ -555,10 +606,11 @@ pub(crate) fn eligibility(
 /// main thread is doing. A shape keeps its sampled morph when Core
 /// Animation cannot draw what the engine would: a paint server (its parts
 /// are drawn by Core Graphics), a non-scaling stroke or markers (both
-/// follow the path's vertices), an island's pixels, a box filter, or two
+/// follow the path's vertices), an island's pixels, a box filter, two
 /// ends whose segments differ (an arc flattens to as many cubics as its
 /// sweep needs; Core Animation interpolates only paths of the same
-/// elements). An `svg`'s morphs go together or not at all, so a line never
+/// elements), or an arc where Core Animation would blend keys, as its
+/// cubics are not linear in its numbers (LLP 1003.003 §5). An `svg`'s morphs go together or not at all, so a line never
 /// runs on while the area under it is sampled (the chart's).
 pub(crate) fn hand_over_paths(kernel: &Kernel, engine: &mut Engine, live: bool) {
     use exact_kernel::svg::Paint;
@@ -588,18 +640,14 @@ pub(crate) fn hand_over_paths(kernel: &Kernel, engine: &mut Engine, live: bool) 
             && !served(&s.stroke)
             && s.vector_effect != exact_kernel::VectorEffect::NonScalingStroke
             && !marked(kernel, &n)
-            && !in_picture(kernel, &n, live)
-            && !under_box_filter(kernel, &n);
+            && !in_picture(kernel, engine, &n, live)
+            && !under_box_filter(kernel, engine, &n)
+            && !in_canvas(kernel, &n);
+        // @ref LLP 1003.003 §5 — a `d` plays as a clip does
         let same = engine.path_ends(node).is_some_and(|(from, to)| {
-            let (a, b) = (
-                exact_kernel::svg::parse_d(&from.to_d()),
-                exact_kernel::svg::parse_d(&to.to_d()),
-            );
-            a.0.len() == b.0.len()
-                && a.0
-                    .iter()
-                    .zip(&b.0)
-                    .all(|(x, y)| std::mem::discriminant(x) == std::mem::discriminant(y))
+            engine
+                .transition(node, Property::D)
+                .is_some_and(|(t, _)| super::clip_handover::paths_play(&from, &to, &t.curve))
         });
         let mut root = n.parent;
         while let Some(r) = root.and_then(|id| kernel.node(id)) {
@@ -628,8 +676,9 @@ pub(crate) fn hand_over_paths(kernel: &Kernel, engine: &mut Engine, live: bool) 
 }
 
 /// The properties whose transitions Core Animation plays for a box
-/// ([`hand_over_transitions`]).
-const BOX_PLAYED: [Property; 5] = [
+/// ([`hand_over_transitions`]), its clip's path among them (LLP 1003.003 D7).
+const BOX_PLAYED: [Property; 6] = [
+    Property::ClipPath,
     Property::Opacity,
     Property::BackgroundColor,
     Property::Translate,
@@ -637,7 +686,7 @@ const BOX_PLAYED: [Property; 5] = [
     Property::Rotate,
 ];
 
-/// LLP 1055.001 §3 — on iOS each running opacity transition of a box, and
+/// LLP 1055.001 §3 — each running opacity transition of a box, and
 /// each eligible transform or background-colour one, goes to Core Animation
 /// ([`Engine::play_transition`]) as LLP 1055.001 lowers a box's keyframes:
 /// the engine presents the target, the box's specs carry the transition
@@ -688,7 +737,8 @@ pub(crate) fn hand_over_transitions(
 /// Whether Core Animation can play the transition on `p` of box `key` as
 /// CSS does: not what a press or a look paints over, not a property an
 /// animation also plays (it composes over the transition), no box under a
-/// CSS filter (its picture is drawn from the model), no opacity in a glass
+/// CSS filter (its picture is drawn from the model) or inside a canvas
+/// (which may draw it into its own picture), no opacity in a glass
 /// group, a background colour only where the layer paints it with one alpha
 /// at both ends (Core Animation interpolates unpremultiplied), and no view
 /// `skip` names.
@@ -707,7 +757,8 @@ fn playable(
         || n.node_type == NodeType::Svg
         || skip(n.id)
         || crate::looks::paints_over(&n, p)
-        || under_box_filter(kernel, &n)
+        || under_box_filter(kernel, engine, &n)
+        || in_canvas(kernel, &n)
         || engine
             .animation_plays(key)
             .iter()
@@ -716,10 +767,15 @@ fn playable(
         return false;
     }
     match p {
-        Property::Opacity => !in_glass_group(kernel, &n),
+        Property::Opacity => !in_glass_group(kernel, &n) && !in_header(kernel, &n),
         Property::Translate | Property::Scale | Property::Rotate => {
             box_eligible(kernel, &n, &[p], interactive)
+                && (p != Property::Rotate
+                    || engine
+                        .transition_ends(key, p)
+                        .is_some_and(|t| exact_motion::rotation::planar(t.from, t.to)))
         }
+        Property::ClipPath => super::clip_handover::playable(engine, key, &n),
         Property::BackgroundColor => {
             layer_paints_background(&n)
                 && background_on_layer(kernel, &n)
@@ -732,19 +788,28 @@ fn playable(
 }
 
 /// Whether the background colour a box's layer would paint is the box's
-/// fill as UIKit shows it (`BoxLayerIOS.applyBoxLayer`'s `bg`): a fixed or
+/// fill as the presenter shows it (`BoxLayerIOS` and `BoxLayerMac`): a fixed or
 /// light-dark colour (a platform or role colour may draw as vibrancy, a wide
 /// one in its own space), over the border box, with one circular radius, a
 /// round or continuous corner, no material, no layout transition that moves
-/// it to a surface, and shown. Anything UIKit rasterizes stays sampled.
+/// it to a surface, and shown. Anything the view rasterizes stays sampled.
 fn background_on_layer(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
     use exact_kernel::{ColorValue, Dimension};
+    // BoxLayerMac.layerBoxEligible excludes backgrounds painted into content.
+    if cfg!(target_os = "macos")
+        && matches!(
+            n.node_type,
+            NodeType::Text | NodeType::Canvas | NodeType::WebView
+        )
+    {
+        return false;
+    }
     let s = n.style;
     let radii: Vec<Option<f32>> = [
-        s.border_radius_top_left,
-        s.border_radius_top_right,
-        s.border_radius_bottom_right,
-        s.border_radius_bottom_left,
+        s.border_radius_top_left.clone(),
+        s.border_radius_top_right.clone(),
+        s.border_radius_bottom_right.clone(),
+        s.border_radius_bottom_left.clone(),
     ]
     .iter()
     .map(|d| match d {
@@ -759,6 +824,11 @@ fn background_on_layer(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
         .copied()
         .filter(|r| *r > 0.0)
         .collect();
+    // AppKit can put a rounded fill on boxFill or draw it with an image;
+    // backgroundColor on the backing layer does not reach those paints.
+    if cfg!(target_os = "macos") && !set.is_empty() {
+        return false;
+    }
     let one_radius = radii.iter().all(Option::is_some)
         && set.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01)
         && set
@@ -825,6 +895,20 @@ pub(crate) fn transition_specs(
             out.push(spec.text.clone());
             continue;
         }
+        if p == Property::ClipPath {
+            if let Some(text) = super::clip_handover::spec(engine, key) {
+                made.insert(
+                    slot,
+                    PlayedSpec {
+                        ends,
+                        size,
+                        text: text.clone(),
+                    },
+                );
+                out.push(text);
+            }
+            continue;
+        }
         let Some((t, _)) = engine.transition(key, p) else {
             continue;
         };
@@ -849,13 +933,23 @@ pub(crate) fn transition_specs(
                 (*duration, track)
             }
         };
+        if p == Property::Rotate {
+            for v in &mut track.values {
+                *v = exact_motion::rotation::presented(*v);
+            }
+        }
+        let from = if p == Property::Rotate {
+            exact_motion::rotation::presented(t.from)
+        } else {
+            t.from
+        };
         // Backwards fill holds the uneased value through a transition's delay.
         // Keep the eased start just inside the active interval, as at a jump.
-        if track.values[0] != t.from && track.times.len() > 1 {
+        if track.values[0] != from && track.times.len() > 1 {
             track.times[0] = HAIR * track.times[1];
             track.values[0] = track.values[0].lerp(track.values[1], HAIR);
             track.times.insert(0, 0.0);
-            track.values.insert(0, t.from);
+            track.values.insert(0, from);
             track.curves.insert(0, LINEAR);
         }
         let parts: &[(usize, &str)] = match p {
@@ -863,7 +957,7 @@ pub(crate) fn transition_specs(
                 (0, "transform.translation.x"),
                 (1, "transform.translation.y"),
             ],
-            Property::Scale => &[(0, "transform.scale")],
+            Property::Scale => &[(0, "transform.scale.x"), (1, "transform.scale.y")],
             Property::Rotate => &[(0, "transform.rotation.z")],
             Property::Opacity => &[(0, "opacity")],
             _ => &[(0, "backgroundColor")],
@@ -931,7 +1025,7 @@ fn marked(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
 }
 
 /// Whether an SVG element's `translate`, `rotate` and `scale` animations
-/// play on its transform pair's outer layer (iOS; LLP 1055.001 as a box's):
+/// play on its transform pair's outer layer (LLP 1055.001 as a box's):
 /// an element, not the `svg` (a box), with nothing drawn for one scale: no
 /// non-scaling stroke, filter or mask.
 fn svg_turns(n: &exact_kernel::NodeRef<'_>, props: &[Property]) -> bool {
@@ -958,10 +1052,12 @@ fn circle_moves(n: &exact_kernel::NodeRef<'_>, props: &[Property]) -> bool {
         && s.translate.x == 0.0
         && s.translate.y == 0.0
         && s.rotate == 0.0
-        && s.scale == 1.0
+        && s.scale.x == 1.0
+        && s.scale.y == 1.0
         && exact_kernel::svg::transform::is_identity(s.transform.matrix())
         && s.vector_effect != exact_kernel::VectorEffect::NonScalingStroke
         && s.rare.clip_path.url().is_none()
+        && !s.rare.clip_path.has_path()
         && s.rare.svg_mask.url().is_none()
         && s.filter.is_none()
         && !served(&s.fill)
@@ -982,47 +1078,70 @@ fn in_glass_group(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
     false
 }
 
-/// LLP 1053.000.000 D4: every running opacity animation inside a glass
-/// group is sampled, not only the ones a commit touched, so a group set on
-/// an ancestor after the animation started reaches it too. Returns the views
-/// whose Core Animation specs must be withdrawn. A node that leaves every
-/// group stays sampled: its pixels are right, at a little more work.
-pub(crate) fn glass_sampling(kernel: &Kernel, engine: &mut Engine) -> Vec<exact_kernel::ViewId> {
+/// Whether an element is inside a `<header>` (LLP 1075.003 §9.10): a
+/// projected bar title mirrors its heading/wrapper/avatar opacity onto the
+/// native title view, so opacity transitions and keyframes inside `<header>`
+/// stay engine-sampled instead of lowering to Core Animation on the hidden
+/// node view.
+fn in_header(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
+    let mut up = n.parent;
+    while let Some(a) = up.and_then(|id| kernel.node(id)) {
+        if a.props.str(exact_kernel::PropId::SemanticTag) == Some("header") {
+            return true;
+        }
+        up = a.parent;
+    }
+    false
+}
+
+/// Recheck running animations even when their own rows did not change:
+/// ancestors can gain filters or glass groups (LLP 1053.000.000 D4), and
+/// boxes can gain interactive descendants or a different paint destination.
+/// Return the views whose Core Animation specs must be withdrawn. They stay
+/// sampled until eligibility is checked again for a changed animation row.
+pub(crate) fn resample(
+    kernel: &Kernel,
+    engine: &mut Engine,
+    live: bool,
+    interactive: &dyn Fn(exact_kernel::ViewId) -> bool,
+) -> Vec<exact_kernel::ViewId> {
     let lowered: Vec<u64> = engine
         .animated_nodes()
-        .filter(|&node| {
-            !engine.node_sampled(node)
-                && engine.animation_plays(node).iter().any(|play| {
-                    play.animation
-                        .keyframes
-                        .properties()
-                        .into_iter()
-                        .any(|p| p == Property::Opacity)
-                })
-        })
+        .filter(|&node| !engine.node_sampled(node))
         .collect();
     let mut switched = Vec::new();
     for node in lowered {
-        let key = NodeKey {
-            index: node as u32,
-            generation: (node >> 32) as u32,
+        let Some(n) = kernel.node_by_key(exact_kernel::motion::node_key(node)) else {
+            continue;
         };
-        if let Some(n) = kernel.node_by_key(key) {
-            if in_glass_group(kernel, &n) {
-                engine.set_node_sampled(node, true);
-                switched.push(n.id);
-            }
+        let svg = n.node_type.is_svg_element() || n.node_type == NodeType::Svg;
+        let props: Vec<Property> = engine
+            .animation_plays(node)
+            .iter()
+            .flat_map(|play| play.animation.keyframes.properties())
+            .collect();
+        if under_box_filter(kernel, engine, &n)
+            || (svg && in_picture(kernel, engine, &n, live))
+            || (props.contains(&Property::Opacity)
+                && (in_glass_group(kernel, &n) || in_header(kernel, &n)))
+            || (!svg && !box_eligible(kernel, &n, &props, interactive))
+        {
+            engine.set_node_sampled(node, true);
+            switched.push(n.id);
         }
     }
     switched
 }
 
 /// Whether a node is drawn into a filtered box's picture (CSS `filter` on
-/// a box, `BoxFilter` on Apple): it or a box above it has a filter, so its
-/// animations are sampled and each frame redraws the picture.
-fn under_box_filter(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
-    let filtered =
-        |a: &exact_kernel::NodeRef<'_>| !a.node_type.is_svg_element() && !a.style.filter.is_none();
+/// a box, `BoxFilter` on Apple): it or a box above it has a filter, or a
+/// filter transition running (LLP 1003.002 D8: `blur()` → `none` shows the
+/// picture until it ends), so its animations are sampled and each frame
+/// redraws the picture.
+fn under_box_filter(kernel: &Kernel, engine: &Engine, n: &exact_kernel::NodeRef<'_>) -> bool {
+    let filtered = |a: &exact_kernel::NodeRef<'_>| {
+        !a.node_type.is_svg_element() && (!a.style.filter.is_none() || filter_moves(engine, a))
+    };
     if filtered(n) {
         return true;
     }
@@ -1036,6 +1155,25 @@ fn under_box_filter(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
     false
 }
 
+/// Whether a box is inside a canvas, which may draw its children into its
+/// own picture (LLP 1014 D3) and draws them again only when they change: a
+/// layer's own animation would not reach that picture.
+fn in_canvas(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
+    let mut up = n.parent;
+    while let Some(a) = up.and_then(|id| kernel.node(id)) {
+        if a.node_type == NodeType::Canvas {
+            return true;
+        }
+        up = a.parent;
+    }
+    false
+}
+
+/// Whether `a`'s `filter` transition is running (LLP 1003.002 D8).
+fn filter_moves(engine: &Engine, a: &exact_kernel::NodeRef<'_>) -> bool {
+    engine.is_active(exact_kernel::motion::motion_node(a.key), Property::Filter)
+}
+
 /// Whether an element is drawn only into pixels, where a layer's own
 /// animation would not show: under a filtered or masked element (an
 /// island), or inside a definition (a mask's, pattern's, marker's or clip
@@ -1045,8 +1183,11 @@ fn under_box_filter(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
 /// is an exception on iOS (`live`): its picture follows its content on the
 /// GPU (`SvgFilterLive`), where Core Animation renders the content with its
 /// animations each frame, so what is inside it lowers as anywhere else.
-fn in_picture(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>, live: bool) -> bool {
+fn in_picture(kernel: &Kernel, engine: &Engine, n: &exact_kernel::NodeRef<'_>, live: bool) -> bool {
     use exact_kernel::svg::filter::FilterFn;
+    if crate::link::families::in_blended_scene(kernel, n) {
+        return true;
+    }
     let followed = |f: &exact_kernel::svg::filter::FilterList| {
         live && !f.0.iter().any(|x| matches!(x, FilterFn::Url(_)))
     };
@@ -1062,7 +1203,10 @@ fn in_picture(kernel: &Kernel, n: &exact_kernel::NodeRef<'_>, live: bool) -> boo
             | NodeType::SvgSymbol => return true,
             _ => {}
         }
+        // A moving filter is CSS functions (LLP 1003.002 D2), whatever its
+        // row says now.
         if (!a.style.filter.is_none() && !followed(&a.style.filter))
+            || (!live && filter_moves(engine, &a))
             || a.style.rare.svg_mask.url().is_some()
         {
             return true;
@@ -1084,8 +1228,13 @@ fn box_eligible(
     let turns = props
         .iter()
         .any(|p| matches!(p, Property::Translate | Property::Scale | Property::Rotate));
+    // AppKit's backdrop filter region follows the model transform (Backdrop.swift).
+    if turns && cfg!(target_os = "macos") && !s.backdrop_filter.is_none() {
+        return false;
+    }
     if turns
-        && (n.layout_position() == exact_kernel::PositionType::Sticky
+        && (exact_kernel::motion::rotation_needs_sampling(s)
+            || n.layout_position() == exact_kernel::PositionType::Sticky
             || !s.transform_origin.centred()
             || !s.rare.layout_transition.0.is_empty()
             || subtree_any(kernel, n.id, &|id| {
@@ -1198,5 +1347,139 @@ mod stepped_cost_tests {
         assert_eq!(track.times.len(), 131071);
         assert_eq!(track.values.last(), Some(&Value::scalar(1.0)));
         assert!(track.times.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn detached_paused_play_reattached_to_auto_never_serializes_nan() {
+        exact_motion::link_animations();
+        let mut engine = Engine::new();
+        let kf = exact_motion::Keyframes::parse("from{opacity:0}to{opacity:1}").unwrap();
+        let row = |text: &str| {
+            let mut a = exact_motion::Animations::parse(text).unwrap();
+            a.resolve(|_| Some(&kf));
+            a
+        };
+        engine
+            .set_animations(1, &row("fade 1s linear both"))
+            .unwrap();
+        engine.frame();
+        engine.advance(0.4).unwrap();
+        engine.set_animation_timeline(
+            1,
+            Some((exact_motion::NamedTimeline::Missing, [0.0, 100.0])),
+        );
+        engine
+            .set_animations(1, &row("fade 1s linear both paused"))
+            .unwrap();
+        engine.set_animation_timeline(1, None);
+        let json = specs(&engine, 1, &[Property::Opacity], &|_| {
+            (Value::scalar(1.0), 1.0)
+        });
+        assert!(!json.contains("NaN"), "invalid JSON: {json}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 1);
+        assert_eq!(parsed[0]["h"].as_f64(), Some(0.0));
+
+        // An inactive timeline paused and reattached still holds NaN and must
+        // skip emitting a spec rather than serializing `"h":NaN`.
+        let mut inactive = Engine::new();
+        inactive
+            .set_animations(1, &row("fade 1s linear both"))
+            .unwrap();
+        inactive.set_animation_timeline(
+            1,
+            Some((exact_motion::NamedTimeline::Inactive, [0.0, 100.0])),
+        );
+        inactive
+            .set_animations(1, &row("fade 1s linear both paused"))
+            .unwrap();
+        inactive.set_animation_timeline(1, None);
+        let inactive_json = specs(&inactive, 1, &[Property::Opacity], &|_| {
+            (Value::scalar(1.0), 1.0)
+        });
+        assert!(
+            !inactive_json.contains("NaN"),
+            "invalid JSON: {inactive_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&inactive_json).unwrap(),
+            serde_json::json!([])
+        );
+
+        // End-to-end Apple host handoff: `animation-timeline: none` stays sampled
+        // via `eligibility` (no Core Animation spec while bound), then hands off to
+        // Core Animation with a finite hold when paused and reattached to `auto`.
+        let app = r#"keyframes fade
+  from opacity=0
+  to opacity=1
+component App
+  state mode = 0
+  action step
+    mode = mode + 1
+  view
+    column
+      button "Step" press=step testId="step"
+      box testId="box" width=40 height=40 opacity=0.9 animation=(mode >= 2 ? "fade 1s linear both paused" : "fade 1s linear both") animation-timeline=(mode == 1 || mode == 2 ? "none" : "auto")
+"#;
+        struct NoData;
+        impl exact_runner::DataSource for NoData {
+            fn query(
+                &mut self,
+                source: &str,
+                _: &[exact_plan::Value],
+            ) -> Result<exact_plan::Value, exact_runner::DataError> {
+                Err(exact_runner::DataError::UnknownSource(source.into()))
+            }
+        }
+        let plan = contract::compile(app).unwrap().encode();
+        let (mut host, _) = crate::Host::boot(
+            &plan,
+            NoData,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            390.0,
+            844.0,
+        )
+        .unwrap();
+        let step = (1..=host.runner.kernel().live_count() as u32)
+            .find(|&id| {
+                host.runner
+                    .kernel()
+                    .node(id)
+                    .and_then(|n| n.props.str(exact_kernel::PropId::TestId))
+                    == Some("step")
+            })
+            .unwrap();
+        let view = (1..=host.runner.kernel().live_count() as u32)
+            .find(|&id| {
+                host.runner
+                    .kernel()
+                    .node(id)
+                    .and_then(|n| n.props.str(exact_kernel::PropId::TestId))
+                    == Some("box")
+            })
+            .unwrap();
+        let node = exact_kernel::motion::motion_node(host.runner.kernel().node(view).unwrap().key);
+        // Mode 0 (`auto`, running): lowered to Core Animation (not sampled).
+        assert!(!host.engine.timeline_bound(node));
+        assert!(!host.engine.node_sampled(node));
+        // Mode 1 (`none`, detached from clock): bound & sampled by Rust engine.
+        host.dispatch_at(step, exact_runner::Event::Press, 400.0);
+        assert!(host.engine.timeline_bound(node));
+        assert!(host.engine.node_sampled(node));
+        // Mode 2 (`none`, paused): hold resolves to 0.0, still sampled.
+        host.dispatch_at(step, exact_runner::Event::Press, 500.0);
+        assert!(host.engine.timeline_bound(node));
+        assert!(host.engine.node_sampled(node));
+        // Mode 3 (`auto`, paused): unbound & handed back to Core Animation with finite hold 0.0.
+        host.dispatch_at(step, exact_runner::Event::Press, 600.0);
+        assert!(!host.engine.timeline_bound(node));
+        assert!(!host.engine.node_sampled(node));
+        let handoff = specs(&host.engine, node, &[Property::Opacity], &|_| {
+            (Value::scalar(0.9), 1.0)
+        });
+        assert!(!handoff.contains("NaN"), "invalid JSON: {handoff}");
+        let handoff_parsed: serde_json::Value = serde_json::from_str(&handoff).unwrap();
+        assert_eq!(handoff_parsed.as_array().unwrap().len(), 1);
+        assert_eq!(handoff_parsed[0]["h"].as_f64(), Some(0.0));
     }
 }

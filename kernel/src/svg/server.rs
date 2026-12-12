@@ -87,9 +87,10 @@ pub enum Resolved {
     Server(Server),
     /// One colour (a gradient with one stop).
     Color(ColorValue, f32),
-    /// Nothing paints: no stops, or a degenerate bounding box.
+    /// Nothing paints: no stops, or no bounding box.
     Nothing,
-    /// The reference did not name a paint server: use the fallback.
+    /// The reference did not name a paint server, or the server is not
+    /// rendered on a box with no width or height: use the fallback.
     Fallback,
 }
 
@@ -144,8 +145,12 @@ pub fn resolve(
     let (base, w, h) = if obb {
         match bbox {
             Some((x, y, w, h)) if w > 0.0 && h > 0.0 => ([w, 0.0, 0.0, h, x, y], 1.0, 1.0),
-            // SVG 2: a server on a box with no width or height paints nothing.
-            _ => return Resolved::Nothing,
+            // SVG 2: a server on a box with no width or height is not
+            // rendered, so the paint's fallback paints, as in Chrome and
+            // Firefox. No box at all (text, which the host measures) paints
+            // nothing.
+            Some(_) => return Resolved::Fallback,
+            None => return Resolved::Nothing,
         }
     } else {
         (tf::IDENTITY, vp.width, vp.height)
@@ -173,12 +178,12 @@ pub fn resolve(
             y2: coord(prop(PropId::Y2), 0.0, h),
         }
     } else {
-        let cx = dim(row(StyleId::Cx).map(|n| n.style.cx), 0.5, w);
-        let cy = dim(row(StyleId::Cy).map(|n| n.style.cy), 0.5, h);
+        let cx = dim(row(StyleId::Cx).map(|n| n.style.cx.clone()), 0.5, w);
+        let cy = dim(row(StyleId::Cy).map(|n| n.style.cy.clone()), 0.5, h);
         ServerKind::Radial {
             cx,
             cy,
-            r: dim(row(StyleId::R).map(|n| n.style.r), 0.5, diag),
+            r: dim(row(StyleId::R).map(|n| n.style.r.clone()), 0.5, diag),
             fx: prop(PropId::Fx).map_or(cx, |t| coord(Some(t), 0.0, w)),
             fy: prop(PropId::Fy).map_or(cy, |t| coord(Some(t), 0.0, h)),
             fr: coord(prop(PropId::Fr), 0.0, diag),
@@ -192,6 +197,26 @@ pub fn resolve(
         Some("repeat") => Spread::Repeat,
         _ => Spread::Pad,
     };
+    // Equal end points (SVG 2 §14.2.2.2), or a zero radius about the focus
+    // (SVG 1.1 §13.2.3, `r`), paint the last stop. Chrome does so under `pad`
+    // and paints the stops' average under `reflect` and `repeat`, which a
+    // colour role cannot express. A zero radius with a focal radius or an
+    // off-centre focus stays a two-circle gradient, as Chrome draws it.
+    let degenerate = match kind {
+        ServerKind::Linear { x1, y1, x2, y2 } => x1 == x2 && y1 == y2,
+        ServerKind::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            fr,
+        } => r <= 0.0 && fr <= 0.0 && fx == cx && fy == cy,
+    };
+    if degenerate && spread == Spread::Pad {
+        let last = stops.last().expect("two or more stops");
+        return Resolved::Color(last.color, last.opacity);
+    }
     Resolved::Server(Server {
         kind,
         stops,

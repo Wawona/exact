@@ -1,4 +1,17 @@
+// The app opens on its first section (`start_url`), which a narrow window
+// pushes over the list, so a test that chooses sections starts at the list
+// (`at "/"`). A section's views are on screen only once it is chosen, so a
+// test taps inside a section only after choosing it, and goes back to the
+// list before choosing the next.
+
+test "the app opens on its first section" on macos, ios
+  clock settle
+  expect tree has "intro-typography"
+
 test "text styles and color samples are present and animate"
+  at "/"
+  tap "sidebar-typography"
+  clock settle
   clock data
   expect tree has "text-styles"
   expect tree has "text-underlined"
@@ -22,6 +35,61 @@ test "text styles and color samples are present and animate"
   expect tree has "text-tall"
   expect text "text-changing" == "Original words"
   expect text "text-numeric" == "109.01"
+  back
+  clock settle
+  tap "sidebar-textcolors"
+  clock settle
+  clock data
+  expect tree has "text-color-srgb-red-light"
+  expect tree has "text-color-display-p3-red-dark"
+  expect tree has "text-color-oklch-red-light"
+  back
+  clock settle
+  tap "sidebar-css"
+  clock settle
+  clock data
+  expect tree has "srgb"
+  back
+  clock settle
+  tap "sidebar-profiles"
+  clock settle
+  clock data
+  back
+  clock settle
+  tap "sidebar-images"
+  clock settle
+  clock data
+  expect tree has "pictures"
+  back
+  clock settle
+  tap "sidebar-hdr"
+  clock settle
+  clock data
+  back
+  clock settle
+  tap "sidebar-effects"
+  clock settle
+  clock data
+  expect tree has "transition-toggle"
+  back
+  clock settle
+  tap "sidebar-media"
+  clock settle
+  clock data
+  expect tree has "canvas-p3"
+  back
+  clock settle
+  tap "sidebar-menus"
+  clock settle
+  clock data
+  expect tree has "lift-picked"
+  back
+  clock settle
+  tap "sidebar-typography"
+  clock settle
+  clock data
+  expect text "text-changing" == "Original words"
+  expect text "text-numeric" == "109.01"
   tap "text-animate"
   clock settle
   expect text "text-changing" == "Changed words"
@@ -30,107 +98,147 @@ test "text styles and color samples are present and animate"
   clock settle
   expect text "text-changing" == "Original words"
   expect text "text-numeric" == "109.01"
-  tap "section-textcolors"
-  clock data
-  expect tree has "text-color-srgb-red-light"
-  expect tree has "text-color-display-p3-red-dark"
-  expect tree has "text-color-oklch-red-light"
-  tap "section-css"
-  clock data
-  expect tree has "srgb"
-  tap "section-profiles"
-  clock data
-  tap "section-images"
-  clock data
-  expect tree has "pictures"
-  tap "section-hdr"
-  clock data
-  tap "section-effects"
-  clock data
-  expect tree has "transition-toggle"
-  tap "section-media"
-  clock data
-  expect tree has "canvas-p3"
-  tap "section-menus"
-  clock data
-  expect tree has "lift-picked"
-  tap "section-typography"
-  clock data
-  expect text "text-changing" == "Original words"
 
 test "HDR range choices stay enabled across native sections" on ios
+  at "/"
+  tap "sidebar-typography"
+  clock settle
   clock data
   expect tree has "range-typography"
   expect text "range-typography-title" == "Dynamic range limit"
   expect tree missing "range-typography-note"
-  tap "range-typography-standard"
-  expect state limit == "standard"
-  tap "section-textcolors"
+  expect state limit == "no-limit"
+  back
+  clock settle
+  tap "sidebar-textcolors"
+  clock settle
   clock data
-  expect enabled "range-textcolors-no-limit"
+  tap "range-textcolors-standard"
   expect state limit == "standard"
+  expect enabled "range-textcolors-no-limit"
   tap "range-textcolors-no-limit"
   expect state limit == "no-limit"
-  tap "section-css"
+  back
+  clock settle
+  tap "sidebar-css"
+  clock settle
   clock data
   expect state limit == "no-limit"
   tap "range-css-constrained"
-  tap "section-profiles"
+  back
+  clock settle
+  tap "sidebar-profiles"
+  clock settle
   clock data
   expect state limit == "constrained"
   tap "range-profiles-standard"
-  tap "section-images"
+  back
+  clock settle
+  tap "sidebar-images"
+  clock settle
   clock data
   expect state limit == "standard"
-  tap "section-hdr"
+  back
+  clock settle
+  tap "sidebar-hdr"
+  clock settle
   clock data
   expect tree missing "range-hdr"
-  tap "section-effects"
+  back
+  clock settle
+  tap "sidebar-effects"
+  clock settle
   clock data
   expect state limit == "standard"
-  tap "section-media"
+  back
+  clock settle
+  tap "sidebar-media"
+  clock settle
   clock data
   expect state limit == "standard"
   tap "range-media-no-limit"
-  tap "section-menus"
+  back
+  clock settle
+  tap "sidebar-menus"
+  clock settle
   clock data
   expect tree missing "range-menus"
-  tap "section-typography"
+  back
+  clock settle
+  tap "sidebar-typography"
+  clock settle
   clock data
   expect state limit == "no-limit"
+  expect enabled "range-typography-standard"
+  tap "range-typography-standard"
+  expect state limit == "standard"
 
-test "the browser offers range choices only for HDR images" on web
+test "the browser offers range choices only for HDR images and for video" on web
+  at "/"
+  tap "sidebar-typography"
+  clock settle
   clock data
+  expect tree has "text-styles"
   expect tree missing "range-typography"
-  tap "section-textcolors"
+  back
+  clock settle
+  tap "sidebar-textcolors"
+  clock settle
   clock data
   expect tree missing "range-textcolors"
-  tap "section-css"
+  back
+  clock settle
+  tap "sidebar-css"
+  clock settle
   clock data
   expect tree missing "range-css"
-  tap "section-profiles"
+  back
+  clock settle
+  tap "sidebar-profiles"
+  clock settle
   clock data
   expect tree missing "range-profiles"
-  tap "section-images"
+  back
+  clock settle
+  tap "sidebar-images"
+  clock settle
   clock data
   expect text "range-images-title" == "Dynamic range limit"
   expect tree missing "range-images-note"
   tap "range-images-standard"
   expect state limit == "standard"
-  tap "section-hdr"
+  back
+  clock settle
+  tap "sidebar-hdr"
+  clock settle
   clock data
   expect tree missing "range-hdr"
-  tap "section-effects"
+  back
+  clock settle
+  tap "sidebar-effects"
+  clock settle
   clock data
   expect tree missing "range-effects"
-  tap "section-media"
+  back
+  clock settle
+  tap "sidebar-media"
+  clock settle
   clock data
-  expect tree missing "range-media"
-  tap "section-images"
-  clock data
+  expect text "range-media-title" == "Dynamic range limit"
   expect state limit == "standard"
+  tap "range-media-constrained"
+  expect state limit == "constrained"
+  back
+  clock settle
+  tap "sidebar-images"
+  clock settle
+  clock data
+  expect state limit == "constrained"
   tap "range-images-no-limit"
   expect state limit == "no-limit"
-  tap "section-menus"
+  back
+  clock settle
+  tap "sidebar-menus"
+  clock settle
   clock data
   expect tree missing "range-menus"

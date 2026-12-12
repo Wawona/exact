@@ -2,6 +2,7 @@
 //! empty, driven through the runner's session with no host: the previews
 //! on both lists, the drop on the target with its `ReorderEvent`, the hold
 //! and its endings, the keyboard's steps, and the compiler's refusals.
+use crate::source::{boxed, Source};
 use exact_kernel::{Kernel, NodeKey};
 use exact_runner::{
     Answer, CollectionFeedback, DataError, DataSource, Outcome, ReorderEnding, ReorderPhase,
@@ -141,14 +142,18 @@ impl DataSource for Board {
     }
 }
 
-fn boot(mode: Mode) -> Runner<Board> {
+fn boot(mode: Mode) -> Runner<Source> {
     boot_with(Board::new(mode))
 }
 
-fn boot_with(board: Board) -> Runner<Board> {
+fn boot_with(board: Board) -> Runner<Source> {
+    boot_source(board, BOARD)
+}
+
+fn boot_source(board: Board, source: &str) -> Runner<Source> {
     let mut r = Runner::boot(
-        contract::compile(BOARD).unwrap_or_else(|e| panic!("{e}")),
-        board,
+        contract::compile(source).unwrap_or_else(|e| panic!("{e}")),
+        boxed(board),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -291,8 +296,8 @@ fn a_grouped_list_is_accepted_and_each_refusal_is_whole() {
         ("lower-reorder-group".into(), group.into())
     );
     let (id, message) = refused("key=card.id", "key=card.id.length");
-    assert_eq!(id, "lower-reorder-group");
-    assert_eq!(message, "a grouped list's rows move between lists by their keys, so its `for` is keyed by a string, not a number: key it by the item's string id");
+    assert_eq!(id, "lower-reorder-key");
+    assert_eq!(message, "`reorderdrop` passes row keys as strings, so key this `for` by a string that identifies the item, not by a `number`");
     // A row list keeps its own reorder refusal (LLP 1094 §7).
     let (id, _) = refused(
         "height=100 width=100",
@@ -798,4 +803,30 @@ fn a_hold_on_a_live_clock_starts_when_the_drop_arrives() {
     r.set_live_clock(Some(Box::new(|| 5000.)));
     assert!(drop_on(&mut r, token, "list-c"));
     assert_eq!(r.timer_due_ms(), Some(6000.));
+}
+
+#[test]
+fn the_target_changes_once_per_crossing_and_clears_on_drop_or_cancel() {
+    let source = BOARD
+        .replace("  state log", "  state targets = \"\"\n  state log")
+        .replace("  action dropCard", "  action highlight(col: string, targeted: bool)\n    targets = `${targets}${col}${targeted ? \"+\" : \"-\"} `\n  action dropCard")
+        .replace("reorderdrop=dropCard(col)", "reorderdrop=dropCard(col) reordertargetchange=highlight(col)");
+    for drop in [true, false] {
+        let mut r = boot_source(Board::new(Mode::Later), &source);
+        let token = lift(&mut r, "a1", false);
+        r.advance(0.).unwrap();
+        assert_eq!(text(&r, "targets"), "a+ ");
+        into(&mut r, token, "list-b", 0.);
+        into(&mut r, token, "list-b", 5.);
+        r.reorder_step(token, ReorderStep::NextList).unwrap();
+        r.advance(0.).unwrap();
+        assert_eq!(text(&r, "targets"), "a+ a- b+ b- c+ ");
+        if drop {
+            assert!(drop_on(&mut r, token, "list-c"));
+        } else {
+            r.cancel_reorder(token).unwrap();
+        }
+        r.advance(0.).unwrap();
+        assert_eq!(text(&r, "targets"), "a+ a- b+ b- c+ c- ");
+    }
 }

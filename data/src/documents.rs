@@ -94,6 +94,90 @@ pub fn mint(real: &Path, owner: u64) -> Option<String> {
     mint_as(real, owner, true)
 }
 
+/// A document grant held for the lifetime of a host's temporary file.
+pub struct Temporary {
+    number: u64,
+    path: String,
+}
+
+impl Temporary {
+    /// Mint a handle for a newly created temporary file. The caller owns the file.
+    pub fn new(real: &Path, owner: u64) -> Option<Self> {
+        let path = mint_as(real, owner, false)?;
+        let number = number(&path)?;
+        Some(Self { number, path })
+    }
+
+    /// The document path the app can read.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        table().entries.remove(&self.number);
+    }
+}
+
+/// A path a host checked as spelled, free of links, with its folder (for a
+/// file, its parent) held open and its leaf seen through that folder as no
+/// link: what [`mint_checked`] enters without reading the file system
+/// again (a Flatpak sandbox's drop, LLP 1094.001 D8).
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub struct Checked {
+    real: PathBuf,
+    folder: bool,
+    directory: File,
+}
+
+#[cfg(target_os = "linux")]
+impl Checked {
+    /// `real` checked, for a thread that may wait on the file system: none
+    /// when it now resolves elsewhere, when the folder opened for it is not
+    /// the one at that path (`/proc/self/fd`), as a link put in place
+    /// meanwhile would make it, or when its leaf, seen through that folder,
+    /// is a link.
+    pub fn of(real: &Path) -> Option<Checked> {
+        use std::os::fd::AsRawFd;
+        if std::fs::canonicalize(real).ok()? != real {
+            return None;
+        }
+        let folder = std::fs::symlink_metadata(real).ok()?.is_dir();
+        let opened = if folder { real } else { real.parent()? };
+        let directory = retain(opened, folder)?;
+        let held = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        if std::fs::read_link(&held).ok()? != opened {
+            return None;
+        }
+        if !folder
+            && std::fs::symlink_metadata(held.join(real.file_name()?))
+                .ok()?
+                .is_symlink()
+        {
+            return None;
+        }
+        Some(Checked {
+            real: real.to_path_buf(),
+            folder,
+            directory,
+        })
+    }
+}
+
+/// The handle for a [`Checked`] path, as [`mint`] gives one for a path.
+#[cfg(target_os = "linux")]
+pub fn mint_checked(checked: Checked, owner: u64) -> Option<String> {
+    enter(
+        &checked.real,
+        checked.folder,
+        checked.directory,
+        owner,
+        true,
+    )
+}
+
 /// [`mint`], reusing an entry for the same path when `reuse` says so; a
 /// kept entry another object now stands at gives way to a new number.
 pub(crate) fn mint_as(real: &Path, owner: u64, reuse: bool) -> Option<String> {
@@ -101,15 +185,22 @@ pub(crate) fn mint_as(real: &Path, owner: u64, reuse: bool) -> Option<String> {
     // on a Mac); a file that does not exist yet (a save) keeps its spelling.
     let canonical = std::fs::canonicalize(real).ok();
     let real = canonical.as_deref().unwrap_or(real);
+    // Open before deduplication: a pathname may now name a replacement folder.
+    let folder = std::fs::metadata(real).is_ok_and(|m| m.is_dir());
+    let directory = retain(if folder { real } else { real.parent()? }, folder)?;
+    enter(real, folder, directory, owner, reuse)
+}
+
+/// The handle for `real`, its folder or, for a file, its parent held open
+/// as `directory`: an entry for the same path and folder when `reuse` says
+/// so, else a new one.
+fn enter(real: &Path, folder: bool, directory: File, owner: u64, reuse: bool) -> Option<String> {
     // The relative leaf must name the selected entry exactly. Lossy conversion
     // could instead read or overwrite a different file containing U+FFFD.
     let name = real.file_name()?.to_str()?.to_owned();
     if name.is_empty() || name == "." || name == ".." {
         return None;
     }
-    // Open before deduplication: a pathname may now name a replacement folder.
-    let folder = std::fs::metadata(real).is_ok_and(|m| m.is_dir());
-    let directory = retain(if folder { real } else { real.parent()? }, folder)?;
     let selected = same_file::Handle::from_file(directory.try_clone().ok()?).ok()?;
     let leaf = (!folder).then(|| name.clone());
     let mut t = table();
@@ -377,6 +468,24 @@ pub fn resolve(path: &str, owner: u64) -> std::io::Result<Resolved> {
     })
 }
 
+/// The folder a picker opens at for `path` (LLP 1173 D2, `startIn`): a
+/// chosen folder, or one beneath it, itself; a chosen file's, or a file
+/// beneath a chosen folder's, parent. `None` for a path `owner` does not
+/// hold, or a folder that is no longer there.
+pub fn folder(path: &str, owner: u64) -> Option<PathBuf> {
+    resolve(path, owner).ok()?;
+    let (real, _, chosen_folder) = entry(number(path)?)?;
+    let beneath = path.trim_end_matches('/').splitn(4, '/').nth(3);
+    let at = match beneath {
+        Some(beneath) if chosen_folder => real.join(beneath),
+        _ => real,
+    };
+    if at.is_dir() {
+        return Some(at);
+    }
+    at.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
 /// The topic an answer watches for a document (LLP 1069.010.000 D1): the
 /// runner asks it again when the host announces this topic.
 pub fn watch_topic(path: &str, recursive: bool) -> String {
@@ -458,8 +567,9 @@ mod tests {
     fn a_selected_file_does_not_require_listing_its_parent() {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::io::AsRawFd;
-        let root =
-            std::env::temp_dir().join(format!("exact-docs-file-scope-{}", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-file-scope-{}", std::process::id())),
+        );
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("selected.md"), "selected").unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o111)).unwrap();
@@ -496,8 +606,80 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_checked_path_is_minted_from_the_folder_its_check_held() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::io::AsRawFd;
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-checked-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/a.md"), "a").unwrap();
+        std::fs::write(root.join("secret.md"), "secret").unwrap();
+        let shared = std::fs::canonicalize(root.join("shared")).unwrap();
+        symlink(&shared, root.join("link")).unwrap();
+        let minted =
+            Checked::of(&shared.join("a.md")).and_then(|checked| mint_checked(checked, 7205));
+        assert!(minted.is_some());
+        assert!(Checked::of(&shared).is_some(), "a folder");
+        let through = std::fs::canonicalize(&root).unwrap().join("link/a.md");
+        assert!(Checked::of(&through).is_none(), "a path through a link");
+        symlink(root.join("secret.md"), shared.join("b.md")).unwrap();
+        assert!(
+            Checked::of(&shared.join("b.md")).is_none(),
+            "a leaf that is a link"
+        );
+        // The folder moves, and another takes its path, between the check and the mint
+        let checked = Checked::of(&shared.join("a.md")).unwrap();
+        std::fs::rename(&shared, root.join("moved")).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("a.md"), "replacement").unwrap();
+        let doc = mint_checked(checked, 7205).unwrap();
+        let Resolved::Real {
+            directory, path, ..
+        } = resolve(&doc, 7205).unwrap()
+        else {
+            panic!("a checked file resolves to its folder")
+        };
+        let read =
+            std::fs::read_to_string(format!("/proc/self/fd/{}/{path}", directory.as_raw_fd()));
+        assert_eq!(
+            read.unwrap(),
+            "a",
+            "the folder the check held, not the one now at its path"
+        );
+        forget(7205);
+    }
+
+    #[test]
+    fn a_picker_starts_in_a_handles_folder() {
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-start-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(root.join("notes/deep")).unwrap();
+        std::fs::write(root.join("notes/a.md"), "a").unwrap();
+        let real = std::fs::canonicalize(root.join("notes")).unwrap();
+        let notes = mint(&root.join("notes"), 7204).unwrap();
+        let file = mint(&root.join("notes/a.md"), 7204).unwrap();
+        assert_eq!(folder(&notes, 7204), Some(real.clone()));
+        assert_eq!(
+            folder(&format!("{notes}/deep"), 7204),
+            Some(real.join("deep"))
+        );
+        assert_eq!(folder(&format!("{notes}/a.md"), 7204), Some(real.clone()));
+        assert_eq!(folder(&file, 7204), Some(real.clone()));
+        assert_eq!(folder(&notes, 7205), None, "another session's handle");
+        assert_eq!(folder(&format!("{notes}/../x"), 7204), None);
+        assert_eq!(folder("doc:/999999/notes", 7204), None);
+        forget(7204);
+        assert_eq!(folder(&notes, 7204), None, "a forgotten handle");
+    }
+
+    #[test]
     fn a_watch_covers_its_file_its_folders_entries_or_its_subtree() {
-        let root = std::env::temp_dir().join(format!("exact-docs-watch-{}", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-watch-{}", std::process::id())),
+        );
         std::fs::create_dir_all(root.join("notes/deep")).unwrap();
         std::fs::write(root.join("notes/a.md"), "a").unwrap();
         let folder = mint(&root.join("notes"), 7201).unwrap();
@@ -529,7 +711,9 @@ mod tests {
 
     #[test]
     fn a_document_handle_belongs_to_its_minting_session() {
-        let folder = std::env::temp_dir().join(format!("exact-docs-owner-{}", std::process::id()));
+        let folder = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-owner-{}", std::process::id())),
+        );
         std::fs::create_dir_all(&folder).unwrap();
         let doc = mint(&folder, 7101).unwrap();
         assert!(matches!(resolve(&doc, 7101), Ok(Resolved::Real { .. })));
@@ -548,8 +732,10 @@ mod tests {
 
     #[test]
     fn a_minted_path_resolves_beneath_its_handle_and_nowhere_else() {
-        let folder =
-            std::env::temp_dir().join(format!("exact-docs-test-{}/notes", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-test-{}", std::process::id())),
+        );
+        let folder = root.join("notes");
         std::fs::create_dir_all(&folder).unwrap();
         let doc = mint(&folder, 7001).unwrap();
         assert!(doc.starts_with("doc:/") && doc.ends_with("/notes"), "{doc}");
@@ -583,7 +769,9 @@ mod tests {
     #[cfg(unix)]
     fn an_open_route_selects_a_file_symlinks_target() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("exact-docs-route-{}", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-route-{}", std::process::id())),
+        );
         std::fs::create_dir_all(root.join("chosen")).unwrap();
         std::fs::create_dir_all(root.join("outside")).unwrap();
         let target = root.join("outside/note.md");
@@ -607,7 +795,9 @@ mod tests {
 
     #[test]
     fn selecting_a_replacement_folder_mints_its_own_handle() {
-        let root = std::env::temp_dir().join(format!("exact-docs-repick-{}", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-repick-{}", std::process::id())),
+        );
         let chosen = root.join("chosen");
         let moved = root.join("moved");
         std::fs::create_dir_all(&chosen).unwrap();
@@ -643,7 +833,9 @@ mod tests {
     fn a_selected_name_that_is_not_utf8_never_addresses_its_lossy_spelling() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
-        let root = std::env::temp_dir().join(format!("exact-docs-name-{}", std::process::id()));
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-name-{}", std::process::id())),
+        );
         std::fs::create_dir_all(&root).unwrap();
         let invalid = root.join(OsString::from_vec(b"note-\xff.md".to_vec()));
         let other = root.join("note-\u{fffd}.md");

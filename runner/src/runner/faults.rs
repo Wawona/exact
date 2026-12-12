@@ -1,59 +1,408 @@
 //! Driver faults (LLP 1103): a fetch whose URL starts with an armed prefix
 //! fails as a refused connection does, without going out. The table is the
-//! session's: one per runner, shared by every source, placement and lane,
-//! and consulted where the host would hand a plain request to its transport
-//! (`Runner::fault_dispatch`), so each request is counted once. It is the
-//! driver's alone: armed by `EXACT_AGENT_FAIL_FETCH` at launch under the
-//! agent, or by the agent's `faults` operation.
+//! session's: one per runner (a native reload's replacement takes over its
+//! predecessor's), shared by every source, placement and lane, and consulted
+//! where the host would hand a plain request to its transport
+//! (`Runner::fault_dispatch`) and before each long-poll attempt
+//! (`Runner::fetch_fault`), so each request is counted once. It is the driver's alone: armed by
+//! `EXACT_AGENT_FAIL_FETCH` at launch under the agent, or by the agent's
+//! `faults` operation.
 
+#[path = "fetch_log.rs"]
+mod fetch_log;
+use super::stream_fixture_spec::{
+    headers_to_json, parse_fixture_headers, parse_stream_fixture, stream_fixture_json,
+    StreamFixture,
+};
 use super::Runner;
-use crate::{DataSource, Dispatch, FailureKind, Outcome, RequestOut, Work};
-use std::sync::Mutex;
+use crate::{
+    Advanced, DataSource, Dispatch, FailureKind, Outcome, Request, RequestOut, Response, Timed,
+    Work,
+};
+use fetch_log::{FetchLog, RecordedRequest};
+use std::sync::{Arc, Mutex};
+
+/// A long poll's check before each HTTP attempt: a matching fault's network error.
+pub type FetchFault = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+pub(super) fn stream_url(request: &Request) -> Option<Box<str>> {
+    let network = request.url.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https", "ws", "wss"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    });
+    (request.stream
+        && network
+        && request.long_poll.is_none()
+        && !request.upload_progress
+        && request.listen.is_none())
+    .then(|| request.url.as_str().into())
+}
+
+impl<D: DataSource> Runner<D> {
+    pub(crate) fn drop_streams(&mut self, prefix: &str) -> Result<Advanced, String> {
+        let tickets: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|p| {
+                p.completion.is_some()
+                    && p.refusal.is_none()
+                    && !p.refused
+                    && p.stream_url
+                        .as_deref()
+                        .is_some_and(|url| url.starts_with(prefix))
+            })
+            .map(|p| p.ticket)
+            .collect();
+        if tickets.is_empty() {
+            return Err(format!("drop stream {prefix:?} matched no open stream"));
+        }
+        let mut receipts = Vec::new();
+        let mut error = None;
+        for ticket in tickets {
+            let message = "stream dropped by test";
+            self.cancel_stream_fixture(ticket);
+            // The injected end overtakes any frames waiting on an unfinished mapper.
+            self.fail_mapper_turn(ticket, message);
+            self.explicit_aborts.push(ticket);
+            match self.fulfill(
+                ticket,
+                Outcome::Failed {
+                    kind: FailureKind::Network,
+                    message: message.into(),
+                },
+            ) {
+                Ok(Some(receipt)) => receipts.push(Timed {
+                    at_ms: self.now_ms,
+                    receipt,
+                }),
+                Ok(None) => {}
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        Ok(Advanced {
+            receipts,
+            now_ms: self.now_ms,
+            error,
+            stopped_on_request: false,
+            needs_apply: false,
+        })
+    }
+}
+
+/// Which request family a fault table entry governs (LLP 1103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FaultFamily {
+    /// Plain HTTP fetches (`fail fetch`, `answer fetch`, `pass fetch`).
+    #[default]
+    Fetch,
+    /// Parked HTTP fetches (`hold fetch`, `release fetch`; LLP 1158.000).
+    Hold,
+    /// HTTP(S) `exactStream` requests (`answer stream`, `pass stream`).
+    Stream,
+    /// Source-boundary failures (`fail source`, `pass source`).
+    Source,
+    /// Source result holds (`hold source`, `release source`; LLP 1103 D5a).
+    HoldSource,
+}
 
 /// One armed prefix (D3): how many matching fetches it fails yet (`None`:
 /// every one until `pass`), whether it still matches, and how many it has
 /// failed since it was armed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Fault {
-    /// Matches a URL that starts with it.
+    /// Request family (`fetch`, `stream`, or `source`).
+    pub family: FaultFamily,
+    /// Matches a URL prefix (`Fetch`/`Stream`) or exact source name (`Source`).
     pub prefix: String,
+    /// The HTTP method selected by this response fixture.
+    pub method: Option<String>,
+    /// Delay before this fixture answers, in milliseconds on the session clock.
+    pub after_ms: u32,
     /// The count given at arming, if any.
     pub times: Option<u32>,
     /// What is left of it.
     pub left: Option<u32>,
-    /// Fetches it has failed since it was armed; `pass` keeps it.
+    /// Fetches it has failed or answered since it was armed; `pass` keeps it.
     pub hits: u32,
+    /// Injected failures across replacements, independent of this entry’s response hits.
+    pub failure_hits: u32,
     /// `pass` clears it.
     pub armed: bool,
+    /// A final HTTP response instead of a connection failure.
+    pub response: Option<Arc<Response>>,
+    /// A scripted HTTP stream schedule or buffered stream reply (`family == Stream`).
+    pub stream: Option<Arc<StreamFixture>>,
+    /// Optional custom error message (`family == Source`, `fail source`).
+    pub message: Option<String>,
+    /// Scripted JSON answer (`family == Source`, `answer source`, #2322).
+    pub source_value: Option<serde_json::Value>,
+}
+
+/// Outcome of a live source-boundary fault or answer fixture (`family == Source`).
+pub(crate) enum SourceFault {
+    Fail(String),
+    Answer(serde_json::Value),
+}
+
+fn response_json(response: &Response, after_ms: u32) -> serde_json::Value {
+    let mut value = serde_json::json!({"status": response.status,
+        "headers": headers_to_json(&response.headers),
+        "body": String::from_utf8_lossy(&response.body)});
+    if after_ms != 0 {
+        value["afterMs"] = after_ms.into();
+    }
+    value
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn check_method(method: &str) -> Result<String, String> {
+    if !is_http_token(method) {
+        return Err("answer fetch: method must be an HTTP token".into());
+    }
+    Ok(method.into())
+}
+
+pub(super) fn check_hold_method(method: &str) -> Result<String, String> {
+    if !is_http_token(method) {
+        return Err("hold fetch: method must be an HTTP token".into());
+    }
+    Ok(method.to_ascii_uppercase())
+}
+
+fn check_hold_source(source: &str) -> Result<(), String> {
+    if source.is_empty() || source.contains(['\t', '\r', '\n']) {
+        return Err("hold source needs a source name without tabs or newlines".into());
+    }
+    let fact = if exact_plan::runner_owned_source(source) {
+        "a runner-owned source"
+    } else if crate::native_geometry::is_geometry(source) {
+        "a geometry fact"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "hold source {source}: `{source}` is {fact} and cannot be held"
+    ))
+}
+
+fn parse_response(value: &serde_json::Value) -> Result<(Response, u32), String> {
+    let bad = || {
+        "answer fetch needs a status (200–599, excluding redirects), string headers and a text body of at most 64 KiB".to_string()
+    };
+    let status = value["status"]
+        .as_u64()
+        .filter(|n| (200..=599).contains(n) && ![301, 302, 303, 307, 308].contains(n))
+        .ok_or_else(bad)? as u16;
+    let body = value["body"].as_str().ok_or_else(bad)?;
+    if body.len() > 64 * 1024 || ([204, 205, 304].contains(&status) && !body.is_empty()) {
+        return Err(bad());
+    }
+    let headers = parse_fixture_headers(value.get("headers"), "answer fetch")?;
+    let after_ms = value
+        .get("afterMs")
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "answer fetch: invalid delay in milliseconds".to_string())
+        })
+        .transpose()?
+        .unwrap_or(0);
+    Ok((
+        Response {
+            status,
+            headers,
+            body: body.as_bytes().to_vec(),
+        },
+        after_ms,
+    ))
+}
+
+const PAYLOAD_KEYS: &[&str] = &[
+    "status",
+    "headers",
+    "body",
+    "afterMs",
+    "hold",
+    "holdSource",
+    "source",
+    "answer",
+    "message",
+    "stream",
+];
+
+fn table_spec(entries: &[Fault]) -> String {
+    let n = |c: Option<u32>| c.map_or("-".to_string(), |n| n.to_string());
+    entries
+        .iter()
+        .map(|f| {
+            let escape_prefix = f.escapes_prefix();
+            let payload = if escape_prefix {
+                serde_json::json!({ "prefix": f.prefix }).to_string()
+            } else if f.family == FaultFamily::Hold {
+                r#"{"hold":true}"#.to_string()
+            } else if f.family == FaultFamily::HoldSource {
+                r#"{"holdSource":true}"#.to_string()
+            } else if f.family == FaultFamily::Source {
+                if let Some(answer) = &f.source_value {
+                    serde_json::json!({ "source": true, "answer": answer }).to_string()
+                } else {
+                    match &f.message {
+                        Some(msg) => {
+                            serde_json::json!({ "source": true, "message": msg }).to_string()
+                        }
+                        None => serde_json::json!({ "source": true }).to_string(),
+                    }
+                }
+            } else if let Some(stream) = &f.stream {
+                serde_json::json!({ "stream": stream_fixture_json(stream) }).to_string()
+            } else {
+                f.response
+                    .as_ref()
+                    .map(|r| response_json(r, f.after_ms).to_string())
+                    .unwrap_or_default()
+            };
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}{}\n",
+                if escape_prefix { "" } else { f.prefix.as_str() },
+                n(f.times),
+                n(f.left),
+                f.hits,
+                u8::from(f.armed),
+                payload,
+                f.failure_hits,
+                f.method
+                    .as_ref()
+                    .map(|m| format!("\t{m}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn table_fits(entries: &[Fault]) -> Result<(), String> {
+    // Both cumulative counts can grow while the table must remain reloadable.
+    let growth: usize = entries
+        .iter()
+        .map(|f| 20 - f.hits.to_string().len() - f.failure_hits.to_string().len())
+        .sum();
+    if entries.iter().any(Fault::has_payload) && table_spec(entries).len() + growth > 65536 {
+        return Err("answer fetch: launch fixtures exceed 64 KiB".into());
+    }
+    Ok(())
 }
 
 impl Fault {
+    fn escapes_prefix(&self) -> bool {
+        self.family == FaultFamily::Fetch
+            && self.response.is_none()
+            && self.stream.is_none()
+            && self.prefix.contains(['\t', '\n'])
+    }
+
+    fn has_payload(&self) -> bool {
+        self.family == FaultFamily::Hold
+            || self.family == FaultFamily::HoldSource
+            || self.response.is_some()
+            || self.stream.is_some()
+            || self.source_value.is_some()
+            || self.escapes_prefix()
+    }
+
+    fn matches(&self, url: &str, method: &str, answers: bool) -> bool {
+        self.family == FaultFamily::Fetch
+            && self.live()
+            && (answers || self.response.is_none())
+            && url.starts_with(&self.prefix)
+            && self
+                .method
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case(method))
+    }
+
+    fn is_source_hold(&self, source: &str) -> bool {
+        self.family == FaultFamily::HoldSource && self.armed && self.prefix == source
+    }
+
+    fn matches_hold(&self, url: &str, method: &str) -> bool {
+        self.family == FaultFamily::Hold
+            && self.live()
+            && url.starts_with(&self.prefix)
+            && self
+                .method
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case(method))
+    }
+
+    pub(super) fn matches_stream(&self, url: &str, method: &str) -> bool {
+        self.family == FaultFamily::Stream
+            && self.live()
+            && self.stream.is_some()
+            && url.starts_with(&self.prefix)
+            && self
+                .method
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case(method))
+    }
+
+    pub(super) fn priority(&self) -> (usize, bool) {
+        (self.prefix.len(), self.method.is_some())
+    }
+
     fn live(&self) -> bool {
         self.armed && self.left != Some(0)
     }
 }
 
 /// The session's fault table.
-#[derive(Debug, Default)]
-pub struct Faults(Mutex<Vec<Fault>>);
+#[derive(Debug, Default, Clone)]
+pub struct Faults {
+    entries: Arc<Mutex<Vec<Fault>>>,
+    lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+    fetches: Arc<Mutex<FetchLog>>,
+}
+
+fn counts_as_failure(response: Option<&Response>) -> bool {
+    response.is_none_or(|r| r.status >= 400)
+}
 
 impl Faults {
+    /// Boot table: carried faults across reload, else explicit launch faults,
+    /// else `EXACT_AGENT_FAIL_FETCH`.
+    pub(crate) fn for_boot(carried: Option<&str>) -> Result<Faults, String> {
+        if let Some(spec) = carried {
+            Faults::parse(spec)
+        } else if let Some(spec) = crate::time::launch_faults() {
+            Faults::parse(&spec)
+        } else {
+            Faults::from_env()
+        }
+    }
+
     /// The table a launch names: `EXACT_AGENT_FAIL_FETCH`, in
-    /// [`Faults::parse`]'s lines, read only under the agent
-    /// (`EXACT_AGENT=1`), as its other launch facts are.
-    pub fn from_env() -> Faults {
-        let agent = std::env::var("EXACT_AGENT").is_ok_and(|v| v == "1");
-        let spec = std::env::var("EXACT_AGENT_FAIL_FETCH").ok();
-        match spec.filter(|_| agent) {
-            Some(spec) => Faults::parse(&spec).unwrap_or_default(),
-            None => Faults::default(),
+    /// [`Faults::parse`]'s lines, read only in an agent launch.
+    pub fn from_env() -> Result<Faults, String> {
+        match std::env::var("EXACT_AGENT_FAIL_FETCH")
+            .ok()
+            .filter(|_| crate::agent::carried())
+        {
+            Some(spec) => Faults::parse(&spec),
+            None => Ok(Faults::default()),
         }
     }
 
     /// A table from its launch lines, one prefix each: `<prefix>` fails
     /// every fetch, `<prefix>\t<times>` that many; a reload carries the rest
-    /// as `<prefix>\t<times>\t<left>\t<hits>\t<armed>` (`-` for no count,
-    /// `armed` 1 or 0), which [`Faults::spec`] writes.
+    /// as `<prefix>\t<times>\t<left>\t<hits>\t<armed>\t<response>\t<failureHits>`
+    /// (`-` for no count, `armed` 1 or 0, empty response for a failure),
+    /// which [`Faults::spec`] writes.
     pub fn parse(spec: &str) -> Result<Faults, String> {
         let count = |field: Option<&str>| -> Result<Option<u32>, String> {
             match field.unwrap_or("-") {
@@ -67,52 +416,208 @@ impl Faults {
         let mut faults: Vec<Fault> = Vec::new();
         for line in spec.lines().filter(|l| !l.trim().is_empty()) {
             let mut fields = line.split('\t');
-            let prefix = fields.next().unwrap_or_default();
+            let mut prefix = fields.next().unwrap_or_default().to_string();
+            let times_field = fields.next();
+            let left_field = fields.next();
+            let hits_field = fields.next();
+            let armed_field = fields.next();
+            let mut payload_field = fields.next().filter(|s| !s.is_empty());
+            if prefix.is_empty() {
+                let Some(raw) = payload_field else {
+                    return Err("fail fetch: each line names a non-empty prefix".into());
+                };
+                let value: serde_json::Value =
+                    serde_json::from_str(raw).map_err(|e| e.to_string())?;
+                if let Some(object) = value.as_object() {
+                    if let Some(key) = object.keys().find(|key| {
+                        key.as_str() != "prefix" && !PAYLOAD_KEYS.contains(&key.as_str())
+                    }) {
+                        return Err(format!("fault entry kind `{key}` is unavailable"));
+                    }
+                    if object.len() == 1 {
+                        if let Some(decoded) = object
+                            .get("prefix")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| s.contains(['\t', '\n']))
+                        {
+                            prefix = decoded.to_string();
+                            payload_field = None;
+                        }
+                    }
+                }
+            }
             if prefix.is_empty() {
                 return Err("fail fetch: each line names a non-empty prefix".into());
             }
-            let times = count(fields.next())?;
+            let times = count(times_field)?;
             if times == Some(0) {
                 return Err("fail fetch: `times` is a positive integer".into());
             }
-            let left = match fields.next() {
+            let left = match left_field {
                 Some(field) => count(Some(field))?,
                 None => times,
             };
-            let hits = count(fields.next())?.unwrap_or(0);
-            let armed = fields.next() != Some("0");
-            faults.retain(|f| f.prefix != prefix);
+            let hits = count(hits_field)?.unwrap_or(0);
+            let armed = armed_field != Some("0");
+            let payload = payload_field
+                .map(|s| serde_json::from_str::<serde_json::Value>(s).map_err(|e| e.to_string()))
+                .transpose()?;
+            if let Some(object) = payload.as_ref().and_then(serde_json::Value::as_object) {
+                if let Some(key) = object
+                    .keys()
+                    .find(|key| !PAYLOAD_KEYS.contains(&key.as_str()))
+                {
+                    return Err(format!("fault entry kind `{key}` is unavailable"));
+                }
+            }
+            let (family, response, after_ms, stream, message, source_value) = match payload {
+                None => (FaultFamily::Fetch, None, 0, None, None, None),
+                Some(v) if v.get("holdSource").is_some() => {
+                    if v.get("holdSource") != Some(&serde_json::Value::Bool(true))
+                        || v.as_object().is_none_or(|o| o.len() != 1)
+                    {
+                        return Err("hold source: invalid launch fixture".into());
+                    }
+                    check_hold_source(&prefix)?;
+                    (FaultFamily::HoldSource, None, 0, None, None, None)
+                }
+                Some(v) if v.get("hold") == Some(&serde_json::Value::Bool(true)) => {
+                    (FaultFamily::Hold, None, 0, None, None, None)
+                }
+                Some(v) if v.get("source") == Some(&serde_json::Value::Bool(true)) => {
+                    if let Some(answer) = v.get("answer") {
+                        (
+                            FaultFamily::Source,
+                            None,
+                            0,
+                            None,
+                            None,
+                            Some(answer.clone()),
+                        )
+                    } else {
+                        let message = match v.get("message") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(serde_json::Value::String(s)) => Some(s.clone()),
+                            Some(_) => return Err("fail source: message must be a string".into()),
+                        };
+                        (FaultFamily::Source, None, 0, None, message, None)
+                    }
+                }
+                Some(v) if v.get("stream").is_some() && v.get("status").is_none() => {
+                    let parsed = parse_stream_fixture(&v["stream"])?;
+                    (
+                        FaultFamily::Stream,
+                        None,
+                        0,
+                        Some(Arc::new(parsed)),
+                        None,
+                        None,
+                    )
+                }
+                Some(v) => {
+                    let (r, ms) = parse_response(&v)?;
+                    (FaultFamily::Fetch, Some(Arc::new(r)), ms, None, None, None)
+                }
+            };
+            let default_failures = match family {
+                FaultFamily::Fetch => {
+                    if counts_as_failure(response.as_deref()) {
+                        hits
+                    } else {
+                        0
+                    }
+                }
+                FaultFamily::Hold | FaultFamily::HoldSource => 0,
+                FaultFamily::Stream => {
+                    if stream
+                        .as_deref()
+                        .is_some_and(StreamFixture::is_buffered_failure)
+                    {
+                        hits
+                    } else {
+                        0
+                    }
+                }
+                FaultFamily::Source => {
+                    if source_value.is_some() {
+                        0
+                    } else {
+                        hits
+                    }
+                }
+            };
+            let failure_hits = count(fields.next())?.unwrap_or(default_failures);
+            let method = fields
+                .next()
+                .map(|m| {
+                    if family == FaultFamily::Hold {
+                        check_hold_method(m)
+                    } else {
+                        check_method(m)
+                    }
+                })
+                .transpose()?;
+            if fields.next().is_some()
+                || (method.is_some()
+                    && (matches!(family, FaultFamily::Source | FaultFamily::HoldSource)
+                        || (family != FaultFamily::Hold && response.is_none() && stream.is_none())))
+            {
+                return Err("answer fetch: invalid method in launch fixture".into());
+            }
+            if family == FaultFamily::HoldSource && (times.is_some() || left.is_some()) {
+                return Err("hold source does not take a count".into());
+            }
+            if family == FaultFamily::Stream
+                && method
+                    .as_deref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"))
+                && stream.as_deref().is_some_and(StreamFixture::is_streaming)
+            {
+                return Err(
+                    "answer stream: explicit `method HEAD` cannot declare a streaming 2xx schedule"
+                        .into(),
+                );
+            }
+            faults.retain(|f| f.family != family || f.prefix != prefix || f.method != method);
             faults.push(Fault {
+                family,
                 prefix: prefix.to_string(),
+                method,
+                after_ms,
                 times,
                 left,
                 hits,
+                failure_hits,
                 armed,
+                response,
+                stream,
+                message,
+                source_value,
             });
         }
-        Ok(Faults(Mutex::new(faults)))
+        table_fits(&faults)?;
+        Ok(Faults {
+            entries: Arc::new(Mutex::new(faults)),
+            lines: Default::default(),
+            fetches: Default::default(),
+        })
     }
 
     /// The table as launch lines, for a reload to carry as it is.
     pub fn spec(&self) -> String {
-        let n = |c: Option<u32>| c.map_or("-".to_string(), |n| n.to_string());
-        self.table()
-            .iter()
-            .map(|f| {
-                format!(
-                    "{}\t{}\t{}\t{}\t{}\n",
-                    f.prefix,
-                    n(f.times),
-                    n(f.left),
-                    f.hits,
-                    u8::from(f.armed)
-                )
-            })
-            .collect()
+        table_spec(&self.table())
     }
 
-    fn table(&self) -> std::sync::MutexGuard<'_, Vec<Fault>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    pub(super) fn table(&self) -> std::sync::MutexGuard<'_, Vec<Fault>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn push_log(&self, line: String) {
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.push_back(line);
+        if lines.len() > super::JOURNAL_RING {
+            lines.pop_front();
+        }
     }
 
     /// Arms `prefix` for `times` fetches, or every one; arming it again
@@ -125,47 +630,475 @@ impl Faults {
             return Err("fail fetch: `times` is a positive integer".into());
         }
         let mut table = self.table();
-        table.retain(|f| f.prefix != prefix);
-        table.push(Fault {
+        let mut next = table.clone();
+        next.retain(|f| f.family != FaultFamily::Fetch || f.prefix != prefix || f.method.is_some());
+        next.push(Fault {
+            family: FaultFamily::Fetch,
             prefix: prefix.to_string(),
+            method: None,
+            after_ms: 0,
             times,
             left: times,
             hits: 0,
+            failure_hits: table
+                .iter()
+                .find(|f| {
+                    f.family == FaultFamily::Fetch && f.prefix == prefix && f.method.is_none()
+                })
+                .map_or(0, |f| f.failure_hits),
             armed: true,
+            response: None,
+            stream: None,
+            message: None,
+            source_value: None,
         });
+        table_fits(&next)?;
+        *table = next;
         Ok(())
     }
 
-    /// Stops `prefix` failing; its hits stay for the test's check. Whether
-    /// it was in the table.
+    /// Replace a prefix with an immediate response. Validation precedes mutation.
+    pub fn answer(&self, prefix: &str, value: &serde_json::Value) -> Result<(), String> {
+        self.answer_method(prefix, None, value)
+    }
+
+    /// Install a response for a prefix and an optional HTTP method.
+    pub fn answer_method(
+        &self,
+        prefix: &str,
+        method: Option<&str>,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let method = method.map(check_method).transpose()?;
+        let (response, after_ms) = parse_response(value)?;
+        if prefix.is_empty() || prefix.contains(['\t', '\r', '\n']) {
+            return Err("answer fetch needs a URL prefix without tabs or newlines".into());
+        }
+        let mut table = self.table();
+        let mut next = table.clone();
+        next.retain(|f| f.family != FaultFamily::Fetch || f.prefix != prefix || f.method != method);
+        next.push(Fault {
+            family: FaultFamily::Fetch,
+            prefix: prefix.into(),
+            times: None,
+            left: None,
+            hits: 0,
+            failure_hits: table
+                .iter()
+                .find(|f| {
+                    f.family == FaultFamily::Fetch && f.prefix == prefix && f.method == method
+                })
+                .map_or(0, |f| f.failure_hits),
+            armed: true,
+            method,
+            after_ms,
+            response: Some(Arc::new(response)),
+            stream: None,
+            message: None,
+            source_value: None,
+        });
+        table_fits(&next)?;
+        *table = next;
+        Ok(())
+    }
+
+    /// Install a scripted HTTP stream fixture for a prefix and optional HTTP method (LLP 1103).
+    pub fn answer_stream_method(
+        &self,
+        prefix: &str,
+        method: Option<&str>,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let method = method
+            .map(check_method)
+            .transpose()?
+            .map(|m| m.to_ascii_uppercase());
+        let parsed = parse_stream_fixture(value)?;
+        if prefix.is_empty() || prefix.contains(['\t', '\r', '\n']) {
+            return Err("answer stream needs a URL prefix without tabs or newlines".into());
+        }
+        if method.as_deref() == Some("HEAD") && parsed.is_streaming() {
+            return Err(
+                "answer stream: explicit `method HEAD` cannot declare a streaming 2xx schedule"
+                    .into(),
+            );
+        }
+        let mut table = self.table();
+        let mut next = table.clone();
+        next.retain(|f| {
+            f.family != FaultFamily::Stream || f.prefix != prefix || f.method != method
+        });
+        next.push(Fault {
+            family: FaultFamily::Stream,
+            prefix: prefix.into(),
+            method: method.clone(),
+            after_ms: 0,
+            times: None,
+            left: None,
+            hits: 0,
+            failure_hits: table
+                .iter()
+                .find(|f| {
+                    f.family == FaultFamily::Stream && f.prefix == prefix && f.method == method
+                })
+                .map_or(0, |f| f.failure_hits),
+            armed: true,
+            response: None,
+            stream: Some(Arc::new(parsed)),
+            message: None,
+            source_value: None,
+        });
+        table_fits(&next)?;
+        *table = next;
+        Ok(())
+    }
+
+    /// Arm a prefix-scoped fetch hold (`hold fetch "<prefix>" [method <M>]`; LLP 1158.000).
+    /// Lives in `FaultFamily::Hold`, orthogonal to `answer`/`fail`/`pass` fetch rules.
+    pub fn hold_method(&self, prefix: &str, method: Option<&str>) -> Result<(), String> {
+        let method = method.map(check_hold_method).transpose()?;
+        if prefix.is_empty() || prefix.contains(['\t', '\r', '\n']) {
+            return Err("hold fetch needs a URL prefix without tabs or newlines".into());
+        }
+        let mut table = self.table();
+        let mut next = table.clone();
+        next.retain(|f| f.family != FaultFamily::Hold || f.prefix != prefix || f.method != method);
+        next.push(Fault {
+            family: FaultFamily::Hold,
+            prefix: prefix.into(),
+            method: method.clone(),
+            after_ms: 0,
+            times: None,
+            left: None,
+            hits: 0,
+            failure_hits: table
+                .iter()
+                .find(|f| f.family == FaultFamily::Hold && f.prefix == prefix && f.method == method)
+                .map_or(0, |f| f.failure_hits),
+            armed: true,
+            response: None,
+            stream: None,
+            message: None,
+            source_value: None,
+        });
+        table_fits(&next)?;
+        *table = next;
+        Ok(())
+    }
+
+    /// Disarm armed `hold fetch` rule(s) for exact `prefix` (and optional `method`).
+    pub(super) fn disarm_hold(&self, prefix: &str, method: Option<&str>) -> bool {
+        let mut table = self.table();
+        let mut found = false;
+        for entry in table.iter_mut().filter(|f| {
+            f.family == FaultFamily::Hold
+                && f.armed
+                && f.prefix == prefix
+                && method.is_none_or(|m| f.method.as_deref() == Some(m))
+        }) {
+            entry.armed = false;
+            found = true;
+        }
+        found
+    }
+
+    pub(super) fn match_hold(&self, url: &str, method: &str) -> Option<(String, Option<String>)> {
+        self.table()
+            .iter()
+            .filter(|f| f.matches_hold(url, method))
+            .max_by_key(|f| f.priority())
+            .map(|f| (f.prefix.clone(), f.method.clone()))
+    }
+
+    pub(super) fn count_hold_hit(&self, prefix: &str, method: Option<&str>) {
+        if let Some(entry) = self.table().iter_mut().find(|f| {
+            f.family == FaultFamily::Hold && f.prefix == prefix && f.method.as_deref() == method
+        }) {
+            entry.hits += 1;
+        }
+    }
+
+    pub(super) fn count_hold_timeout(&self, prefix: &str, method: Option<&str>) {
+        if let Some(entry) = self.table().iter_mut().find(|f| {
+            f.family == FaultFamily::Hold && f.prefix == prefix && f.method.as_deref() == method
+        }) {
+            entry.failure_hits += 1;
+        }
+    }
+
+    pub(super) fn count_fetch_delivery(
+        &self,
+        prefix: &str,
+        fixture: &Arc<Response>,
+        timed_out: bool,
+        url: &str,
+    ) {
+        if let Some(entry) = self.table().iter_mut().find(|f| {
+            f.family == FaultFamily::Fetch
+                && f.prefix == prefix
+                && f.response.as_ref().is_some_and(|r| Arc::ptr_eq(r, fixture))
+        }) {
+            entry.hits += 1;
+            if timed_out || counts_as_failure(Some(fixture)) {
+                entry.failure_hits += 1;
+            }
+        }
+        self.push_log(if timed_out {
+            format!("fetch timed out (driver fixture): {url}")
+        } else {
+            format!("fetch answered (driver fixture): {url}")
+        });
+    }
+
+    /// Stops `prefix` failing or answering plain fetches; its hits stay for the test's check.
     pub fn pass(&self, prefix: &str) -> bool {
         let mut table = self.table();
-        let entry = table.iter_mut().find(|f| f.prefix == prefix);
-        entry.map(|f| f.armed = false).is_some()
+        let mut found = false;
+        for entry in table
+            .iter_mut()
+            .filter(|f| f.family == FaultFamily::Fetch && f.prefix == prefix)
+        {
+            entry.armed = false;
+            found = true;
+        }
+        found
+    }
+
+    /// Stops `prefix` answering HTTP streams; its hits stay for the test's check.
+    pub fn pass_stream(&self, prefix: &str) -> bool {
+        let mut table = self.table();
+        let mut found = false;
+        for entry in table
+            .iter_mut()
+            .filter(|f| f.family == FaultFamily::Stream && f.prefix == prefix)
+        {
+            entry.armed = false;
+            found = true;
+        }
+        found
+    }
+
+    /// Arms a source-boundary fault for `source` with an optional error message and count.
+    pub(crate) fn arm_source(
+        &self,
+        source: &str,
+        message: Option<&str>,
+        times: Option<u32>,
+    ) -> Result<(), String> {
+        if source.is_empty() || source.contains(['\t', '\r', '\n']) {
+            return Err("fail source needs a source name without tabs or newlines".into());
+        }
+        if times == Some(0) {
+            return Err("fail source: `times` is a positive integer".into());
+        }
+        let mut table = self.table();
+        let mut next = table.clone();
+        next.retain(|f| f.family != FaultFamily::Source || f.prefix != source);
+        next.push(Fault {
+            family: FaultFamily::Source,
+            prefix: source.to_string(),
+            method: None,
+            after_ms: 0,
+            times,
+            left: times,
+            hits: 0,
+            failure_hits: table
+                .iter()
+                .find(|f| f.family == FaultFamily::Source && f.prefix == source)
+                .map_or(0, |f| f.failure_hits),
+            armed: true,
+            response: None,
+            stream: None,
+            message: message.map(str::to_string),
+            source_value: None,
+        });
+        table_fits(&next)?;
+        *table = next;
+        Ok(())
+    }
+
+    /// Install a scripted JSON answer for `source` (#2322).
+    pub(crate) fn answer_source(
+        &self,
+        source: &str,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        if source.is_empty() || source.contains(['\t', '\r', '\n']) {
+            return Err("answer source needs a source name without tabs or newlines".into());
+        }
+        let mut table = self.table();
+        let mut next = table.clone();
+        next.retain(|f| f.family != FaultFamily::Source || f.prefix != source);
+        next.push(Fault {
+            family: FaultFamily::Source,
+            prefix: source.to_string(),
+            method: None,
+            after_ms: 0,
+            times: None,
+            left: None,
+            hits: 0,
+            failure_hits: table
+                .iter()
+                .find(|f| f.family == FaultFamily::Source && f.prefix == source)
+                .map_or(0, |f| f.failure_hits),
+            armed: true,
+            response: None,
+            stream: None,
+            message: None,
+            source_value: Some(value),
+        });
+        table_fits(&next)?;
+        *table = next;
+        Ok(())
+    }
+
+    /// Arms `hold source <source>` (LLP 1103 D5a). Arming an armed hold
+    /// changes nothing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the agent wire arms it (#3073)")
+    )]
+    pub(crate) fn hold_source(&self, source: &str) -> Result<(), String> {
+        check_hold_source(source)?;
+        let mut table = self.table();
+        if table.iter().any(|f| f.is_source_hold(source)) {
+            return Ok(());
+        }
+        let mut next = table.clone();
+        next.retain(|f| f.family != FaultFamily::HoldSource || f.prefix != source);
+        next.push(Fault {
+            family: FaultFamily::HoldSource,
+            prefix: source.into(),
+            armed: true,
+            ..Default::default()
+        });
+        table_fits(&next)?;
+        *table = next;
+        Ok(())
+    }
+
+    /// Whether `source` is held (LLP 1103 D5a).
+    pub(super) fn source_held(&self, source: &str) -> bool {
+        self.table().iter().any(|f| f.is_source_hold(source))
+    }
+
+    /// Whether the table holds a source: a render, which cannot keep a
+    /// result, refuses such a table.
+    pub fn has_source_hold(&self) -> bool {
+        (self.table().iter()).any(|f| f.family == FaultFamily::HoldSource && f.armed)
+    }
+
+    /// Removes `source`'s hold; whether one was armed.
+    pub(super) fn release_source_hold(&self, source: &str) -> bool {
+        let mut table = self.table();
+        let before = table.len();
+        table.retain(|f| !f.is_source_hold(source));
+        table.len() < before
+    }
+
+    /// One more result kept under `source`'s hold. A carried table may
+    /// already hold the largest count, which then stays.
+    pub(super) fn count_hold_source_hit(&self, source: &str) {
+        if let Some(f) = self.table().iter_mut().find(|f| f.is_source_hold(source)) {
+            f.hits = f.hits.saturating_add(1);
+        }
+    }
+
+    /// Stops failing `source`; its hits stay for the test's check.
+    pub(crate) fn pass_source(&self, source: &str) -> bool {
+        let mut table = self.table();
+        let mut found = false;
+        for entry in table
+            .iter_mut()
+            .filter(|f| f.family == FaultFamily::Source && f.prefix == source)
+        {
+            entry.armed = false;
+            found = true;
+        }
+        found
+    }
+
+    /// Consume a live source-boundary fault or scripted answer for `source`.
+    /// When `answers_only` is true, `fail source` entries are ignored (reserved sources).
+    pub(crate) fn take_source(&self, source: &str, answers_only: bool) -> Option<SourceFault> {
+        let mut table = self.table();
+        let entry = table.iter_mut().find(|f| {
+            f.family == FaultFamily::Source
+                && f.live()
+                && f.prefix == source
+                && (!answers_only || f.source_value.is_some())
+        })?;
+        entry.hits += 1;
+        entry.left = entry.left.map(|n| n - 1);
+        if let Some(value) = entry.source_value.clone() {
+            drop(table);
+            self.push_log(format!("source answered (driver fixture): {source}"));
+            return Some(SourceFault::Answer(value));
+        }
+        entry.failure_hits += 1;
+        let msg = entry
+            .message
+            .clone()
+            .unwrap_or_else(|| "source failed (driver fault)".into());
+        drop(table);
+        self.push_log(format!("source failed (driver fault): {source}: {msg}"));
+        Some(SourceFault::Fail(msg))
+    }
+
+    pub(super) fn count_stream_hit(&self, prefix: &str, method: Option<&str>, is_failure: bool) {
+        if let Some(entry) = self.table().iter_mut().find(|f| {
+            f.family == FaultFamily::Stream && f.prefix == prefix && f.method.as_deref() == method
+        }) {
+            entry.hits += 1;
+            if is_failure {
+                entry.failure_hits += 1;
+            }
+        }
+    }
+
+    pub(super) fn count_stream_failure(&self, prefix: &str, method: Option<&str>) {
+        if let Some(entry) = self.table().iter_mut().find(|f| {
+            f.family == FaultFamily::Stream && f.prefix == prefix && f.method.as_deref() == method
+        }) {
+            entry.failure_hits += 1;
+        }
     }
 
     /// Whether a fetch of `url` fails, counting it: the longest live prefix
     /// it starts with decides.
     pub fn take(&self, url: &str) -> bool {
+        self.take_response(url, false).is_some()
+    }
+
+    fn take_response(&self, url: &str, answers: bool) -> Option<Option<Response>> {
+        self.take_method(url, "GET", answers)
+    }
+
+    fn take_method(&self, url: &str, method: &str, answers: bool) -> Option<Option<Response>> {
         let mut table = self.table();
         let hit = table
             .iter_mut()
-            .filter(|f| f.live() && url.starts_with(&f.prefix))
-            .max_by_key(|f| f.prefix.len());
+            .filter(|f| f.matches(url, method, answers))
+            .max_by_key(|f| f.priority());
         match hit {
             Some(f) => {
                 f.hits += 1;
+                if counts_as_failure(f.response.as_deref()) {
+                    f.failure_hits += 1;
+                }
                 f.left = f.left.map(|n| n - 1);
-                true
+                Some(f.response.as_deref().cloned())
             }
-            None => false,
+            _ => None,
         }
     }
 
     /// Whether a live fault is armed for exactly `point`, uncounted: it holds
     /// a presence move there until it is passed (LLP 1133.010 §9, drive 4).
     pub fn holds(&self, point: &str) -> bool {
-        self.table().iter().any(|f| f.live() && f.prefix == point)
+        self.table().iter().any(|f| {
+            f.family == FaultFamily::Fetch && f.live() && f.response.is_none() && f.prefix == point
+        })
     }
 
     /// Whether the table holds nothing.
@@ -174,8 +1107,13 @@ impl Faults {
     }
 
     /// The table as `state.faults` shows it: `prefix`, `times`, `left`
-    /// (`null` without a count), `hits` and `armed`.
+    /// (`null` without a count), `hits`, cumulative `failureHits`, `armed`
+    /// and, for an answer, `response`.
     pub fn json(&self) -> String {
+        self.json_with_parked(|_, _| 0)
+    }
+
+    pub(super) fn json_with_parked(&self, parked: impl Fn(&str, Option<&str>) -> u32) -> String {
         let n = |c: Option<u32>| c.map_or("null".to_string(), |n| n.to_string());
         let mut out = String::from("[");
         for (i, f) in self.table().iter().enumerate() {
@@ -183,17 +1121,94 @@ impl Faults {
                 out.push(',');
             }
             out.push_str("{\"prefix\":");
-            crate::agent::quote(&f.prefix, &mut out);
+            crate::json::quote(&f.prefix, &mut out);
+            if f.family == FaultFamily::Hold {
+                out.push_str(",\"family\":\"hold\"");
+            } else if f.family == FaultFamily::Stream {
+                out.push_str(",\"family\":\"stream\"");
+            } else if f.family == FaultFamily::Source {
+                out.push_str(",\"family\":\"source\"");
+            } else if f.family == FaultFamily::HoldSource {
+                out.push_str(",\"family\":\"holdSource\"");
+            }
+            if let Some(message) = &f.message {
+                out.push_str(",\"message\":");
+                crate::json::quote(message, &mut out);
+            }
+            if let Some(method) = &f.method {
+                out.push_str(",\"method\":");
+                crate::json::quote(method, &mut out);
+            }
             out.push_str(&format!(
-                ",\"times\":{},\"left\":{},\"hits\":{},\"armed\":{}}}",
+                ",\"times\":{},\"left\":{},\"hits\":{},\"armed\":{}",
                 n(f.times),
                 n(f.left),
                 f.hits,
                 f.armed
             ));
+            out.push_str(&format!(",\"failureHits\":{}", f.failure_hits));
+            if f.family == FaultFamily::Hold {
+                out.push_str(&format!(
+                    ",\"parked\":{}",
+                    parked(&f.prefix, f.method.as_deref())
+                ));
+            }
+            if let Some(response) = &f.response {
+                out.push_str(&format!(
+                    ",\"response\":{}",
+                    response_json(response, f.after_ms)
+                ));
+            }
+            if let Some(stream) = &f.stream {
+                out.push_str(&format!(",\"stream\":{}", stream_fixture_json(stream)));
+            }
+            if let Some(answer) = &f.source_value {
+                out.push_str(",\"hasAnswer\":true,\"answer\":");
+                out.push_str(&answer.to_string());
+            }
+            out.push('}');
         }
         out.push(']');
         out
+    }
+
+    /// Share the live fault table across an in-process reload while starting a
+    /// fresh fetch log isolated from retiring requests of the replaced runner.
+    pub(crate) fn share_table(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+            lines: self.lines.clone(),
+            fetches: Default::default(),
+        }
+    }
+
+    pub(crate) fn fetches_empty(&self) -> bool {
+        self.fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// `state.fetches` (#3518): each `answer fetch` fixture's count, and with
+    /// `reveal` its last request, which only the test runner's revealed read sees.
+    pub(crate) fn fetches_json(&self, reveal: bool) -> String {
+        self.fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_json(reveal)
+    }
+
+    fn record_fetch(
+        &self,
+        prefix: &str,
+        method: Option<&str>,
+        seq: u64,
+        request: Arc<RecordedRequest>,
+    ) {
+        self.fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(prefix, method, seq, request);
     }
 }
 
@@ -203,19 +1218,218 @@ impl<D: DataSource> Runner<D> {
         &self.faults
     }
 
+    /// `state.faults` JSON including live `parked` counts for `hold fetch` entries.
+    pub fn faults_json(&self) -> String {
+        self.faults
+            .json_with_parked(|prefix, method| self.held_fetch_parked_count(prefix, method))
+    }
+
+    fn request_admits_hold(&self, request: &Request, answers: bool) -> bool {
+        if !answers
+            || request.storage.is_some()
+            || request.continuation.is_some()
+            || (!request.url.starts_with("http://") && !request.url.starts_with("https://"))
+        {
+            return false;
+        }
+        if !is_http_token(&request.method)
+            || ["CONNECT", "TRACE", "TRACK"]
+                .iter()
+                .any(|m| request.method.eq_ignore_ascii_case(m))
+        {
+            return false;
+        }
+        if request.headers.iter().any(|(name, value)| {
+            !is_http_token(name) || value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+        }) {
+            return false;
+        }
+        if request.body_from_refusal().is_some()
+            || request.body_to_refusal().is_some()
+            || request.long_poll_refusal().is_some()
+        {
+            return false;
+        }
+        if let Some(path) = request.body_from.as_deref() {
+            if !self.covers_in(&self.grants(), "fs.read", path)
+                || request
+                    .grants
+                    .as_deref()
+                    .is_some_and(|g| !self.covers_in(g, "fs.read", path))
+            {
+                return false;
+            }
+        }
+        if let Some(path) = request.body_to.as_deref() {
+            if !self.covers_in(&self.grants(), "fs.write", path)
+                || request
+                    .grants
+                    .as_deref()
+                    .is_some_and(|g| !self.covers_in(g, "fs.write", path))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Share the live fault table with the executor's long-poll attempts.
+    /// Their journal lines join the runner's at its next pump.
+    pub fn fetch_fault(&self) -> FetchFault {
+        let faults = self.faults.clone();
+        Arc::new(move |url| {
+            if !faults.take(url) {
+                return None;
+            }
+            let message = format!("fetch failed (driver fault): {url}");
+            let mut lines = faults.lines.lock().unwrap_or_else(|e| e.into_inner());
+            lines.push_back(message.clone());
+            if lines.len() > super::JOURNAL_RING {
+                lines.pop_front();
+            }
+            Some(message)
+        })
+    }
+
+    /// Take over the live table of the session this runner replaces in the
+    /// same process. The old executor's long polls take from that table until
+    /// they are let go, so a fault one takes after the reload carried the
+    /// table stays spent here.
+    pub fn share_faults(&mut self, live: &Faults) {
+        self.faults = live.share_table();
+    }
+
+    /// Drain executor fault messages before a pump or an agent inspection.
+    pub fn take_fault_logs(&mut self) {
+        let lines =
+            std::mem::take(&mut *self.faults.lines.lock().unwrap_or_else(|e| e.into_inner()));
+        for line in lines {
+            self.log(line);
+        }
+    }
+
     /// What a host runs for a plain request instead of its transport, when
     /// a driver fault matches its URL (LLP 1103 D1, D2): the failure a
     /// refused connection is, `Failed { kind: Network }`, which a
     /// TypeScript source's `fetch` rejects with as `FetchError('Network')`.
-    /// A stream is not matched (D5). The journal says so.
+    /// Long polls check each attempt through [`Runner::fetch_fault`]; other
+    /// streams are not matched (D5). The journal says so.
     pub fn fault_dispatch(&mut self, r: &RequestOut) -> Option<Dispatch> {
         let request = &r.request;
-        if request.stream || request.is_native() || request.is_auth() || request.surface.is_some() {
+        if request.is_native()
+            || request.is_auth()
+            || request.is_share_ack()
+            || request.surface.is_some()
+        {
             return None;
         }
-        if self.faults.is_empty() || !self.faults.take(&request.url) {
+        if self.faults.is_empty() {
             return None;
         }
+        if request.stream {
+            return self.stream_fault_dispatch(r);
+        }
+        // A fixture must not turn an ungranted request into a successful one.
+        let answers = self.links.grants.is_some_and(|link| {
+            (link.admitting)(&self.grants(), request.grants.as_deref(), &request.url).is_some()
+        });
+        // `hold fetch` sits in its own orthogonal family and wins before `answer`/`fail`,
+        // after grants and request validation pass (LLP 1158.000, #2899).
+        if let Some((hold_prefix, hold_method)) =
+            self.faults.match_hold(&request.url, &request.method)
+        {
+            if !self.request_admits_hold(request, answers) {
+                return None;
+            }
+            self.park_held_fetch(r.clone(), hold_prefix, hold_method);
+            return Some(Dispatch::Held);
+        }
+        let (prefix, rule_method, response, after_ms) = self
+            .faults
+            .table()
+            .iter()
+            .filter(|f| f.matches(&request.url, &request.method, answers))
+            .max_by_key(|f| f.priority())
+            .map(|f| {
+                (
+                    f.prefix.clone(),
+                    f.method.clone(),
+                    f.response.clone(),
+                    f.after_ms,
+                )
+            })?;
+        if let Some(fixture) = response {
+            let seq = r.ticket;
+            let deferred = after_ms > 0 && self.now_ms.is_finite() && self.holds(r.ticket);
+            if deferred {
+                self.delay_fetch_fixture_credit(
+                    r.ticket,
+                    self.now_ms,
+                    after_ms,
+                    request.timeout_ms,
+                    Some(super::advance::fixture_replies::FetchCredit {
+                        prefix: prefix.clone(),
+                        fixture: fixture.clone(),
+                        url: request.url.clone(),
+                    }),
+                );
+            }
+            let will_timeout = after_ms > 0 && request.timeout_ms.is_some_and(|ms| ms <= after_ms);
+            let (faults, request) = (self.faults.clone(), request.clone());
+            return Some(Dispatch::Run(Work::HttpResponse(Arc::new(move || {
+                // Record the validated request when it reaches the substitute, before
+                // checking response limits or parking an `after_ms` reply, using the
+                // issue ticket so held/delayed completions preserve issue order.
+                faults.record_fetch(
+                    &prefix,
+                    rule_method.as_deref(),
+                    seq,
+                    Arc::new(RecordedRequest::from_request(&request)),
+                );
+                let mut response = (*fixture).clone();
+                if request.method.eq_ignore_ascii_case("HEAD") {
+                    response.body.clear();
+                }
+                let ceiling = match request.http {
+                    crate::HttpScheduling::Independent { max_response_bytes } => {
+                        max_response_bytes as usize
+                    }
+                    _ if request.body_to.is_some() => {
+                        if (200..300).contains(&response.status) {
+                            crate::MAX_BODY_TO_BYTES as usize
+                        } else {
+                            crate::BODY_TO_HELD_BYTES as usize
+                        }
+                    }
+                    _ => 64 * 1024 * 1024,
+                };
+                if response.body.len() > ceiling {
+                    return Outcome::Failed {
+                        kind: FailureKind::Refused,
+                        message: "answer fetch exceeds the request's maxResponseBytes".into(),
+                    };
+                }
+                // A delayed `exactBodyTo` fixture whose request timeout beats
+                // `after_ms` skips writing the destination file; `park_fixture_reply`
+                // holds this timeout until the virtual clock reaches `timeout_ms`.
+                if request.body_to.is_some() && will_timeout {
+                    let ms = request.timeout_ms.unwrap_or(0);
+                    return Outcome::Failed {
+                        kind: FailureKind::Timeout,
+                        message: format!("the request timed out after {ms} ms"),
+                    };
+                }
+                // Immediate fixtures credit hits/failures now; delayed fixtures
+                // defer accounting until delivery/timeout in `fixture_replies.rs`
+                // so a timeout credits `failureHits` once and an abort credits 0.
+                if !deferred {
+                    faults.count_fetch_delivery(&prefix, &fixture, false, &request.url);
+                }
+                Outcome::Response(response)
+            }))));
+        }
+        self.faults
+            .take_method(&request.url, &request.method, answers)?;
         let message = format!("fetch failed (driver fault): {}", request.url);
         self.log(message.clone());
         Some(Dispatch::Run(Work::Now(Box::new(move || {
@@ -228,62 +1442,5 @@ impl<D: DataSource> Runner<D> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_longest_prefix_decides_counts_run_out_and_pass_keeps_hits() {
-        let f = Faults::default();
-        f.arm("https://api.test/", None).unwrap();
-        f.arm("https://api.test/recipes", Some(1)).unwrap();
-        assert!(f.take("https://api.test/recipes/3"));
-        let json = f.json();
-        assert!(
-            json.contains("\"prefix\":\"https://api.test/recipes\""),
-            "{json}"
-        );
-        assert!(json.contains("\"left\":0"), "{json}");
-        // Its count spent, the shorter prefix decides.
-        assert!(f.take("https://api.test/recipes/3"));
-        assert!(!f.take("https://other.test/"));
-        assert!(f.pass("https://api.test/"));
-        assert!(!f.take("https://api.test/x"));
-        assert!(
-            f.json()
-                .contains("\"left\":null,\"hits\":1,\"armed\":false"),
-            "{}",
-            f.json()
-        );
-        // Arming again replaces the entry.
-        f.arm("https://api.test/", Some(2)).unwrap();
-        assert!(f.json().contains("\"left\":2,\"hits\":0"), "{}", f.json());
-        assert!(f.arm("", None).is_err());
-        assert!(f.arm("x", Some(0)).is_err());
-    }
-
-    #[test]
-    fn a_reload_carries_the_table_as_it_is() {
-        let f = Faults::default();
-        f.arm("https://a.test/", Some(1)).unwrap();
-        assert!(f.take("https://a.test/1"));
-        f.arm("https://b.test/", None).unwrap();
-        f.pass("https://b.test/");
-        let carried = Faults::parse(&f.spec()).unwrap();
-        assert_eq!(carried.json(), f.json());
-        assert!(
-            !carried.take("https://a.test/2"),
-            "a spent count stays spent"
-        );
-        assert!(
-            !carried.take("https://b.test/"),
-            "a passed prefix stays passed"
-        );
-        assert!(Faults::parse("\t2").is_err());
-        assert!(Faults::parse("x\t0").is_err());
-        assert!(Faults::parse("x\tmany").is_err());
-        let launch = Faults::parse("https://c.test/\nhttps://d.test/\t2\n").unwrap();
-        assert!(launch
-            .json()
-            .contains("\"prefix\":\"https://d.test/\",\"times\":2,\"left\":2"));
-    }
-}
+#[path = "faults_tests.rs"]
+mod tests;

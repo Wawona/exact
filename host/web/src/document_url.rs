@@ -77,7 +77,7 @@ pub fn frame_app_source(src: &str) -> bool {
 
 /// `href` as the URL parser reads it: surrounding C0 controls and spaces
 /// stripped, tabs and newlines removed anywhere.
-fn parsed(href: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn parsed(href: &str) -> std::borrow::Cow<'_, str> {
     let trimmed = href.trim_matches(|c: char| c <= ' ');
     if trimmed.contains(['\t', '\n', '\r']) {
         trimmed
@@ -88,6 +88,25 @@ fn parsed(href: &str) -> std::borrow::Cow<'_, str> {
     } else {
         trimmed.into()
     }
+}
+
+/// LLP 1007 §4: an HTML anchor's page-relative reference and its authored value.
+pub(super) fn anchor_href(
+    attrs: &mut Vec<(String, Option<String>)>,
+    authored: &str,
+    location: &str,
+) {
+    let href = parsed(authored);
+    if !href.starts_with(['#', '?']) {
+        attrs.push(("href".into(), Some(authored.into())));
+        return;
+    }
+    let mut resolved = exact_route::web_reference(location, &href);
+    if resolved.starts_with("//") {
+        resolved.insert_str(0, "/.");
+    }
+    attrs.push(("href".into(), Some(resolved)));
+    attrs.push(("data-exact-href".into(), Some(authored.into())));
 }
 
 /// Where a scheme's `:` is: a letter, then letters, digits, `+`, `-` or

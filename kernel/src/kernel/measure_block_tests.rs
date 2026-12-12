@@ -87,12 +87,14 @@ fn page(rows: &[(StyleId, StyleValue)], text: &str) -> Kernel {
 
 fn fit(w: f32, h: f32) -> HostBlock {
     HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Fit(w),
         height: BlockAxis::Fit(h),
     }
 }
 fn region(w: f32, h: f32) -> HostBlock {
     HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Region(w),
         height: BlockAxis::Region(h),
     }
@@ -150,10 +152,17 @@ fn a_measure_is_the_used_size_the_block_would_give() {
             region(90.0, 20.0),
             region(250.0, 600.0),
             HostBlock {
+                tactic: Default::default(),
+                width: BlockAxis::Region(250.0),
+                height: BlockAxis::Content(600.0),
+            },
+            HostBlock {
+                tactic: Default::default(),
                 width: BlockAxis::AtMost(200.0),
                 height: BlockAxis::AtMost(40.0),
             },
             HostBlock {
+                tactic: Default::default(),
                 width: BlockAxis::Is(300.0),
                 height: BlockAxis::Is(500.0),
             },
@@ -202,6 +211,104 @@ fn a_region_is_fit_content_with_its_minimum_winning() {
     );
 }
 
+/// On a `Content` axis (an arranged pane sized to its content, LLP 1123 D7)
+/// the box's own percentages there have no basis (CSS Sizing 3 §5.2.1): a
+/// percentage size and maximum, a calculation with one among them, a zero
+/// one too, measure as
+/// `auto` and `none` do, and a minimum is resolved against 0, so a
+/// `calc()`'s fixed part stays and a percentage alone leaves the content's
+/// own percentages without a basis too. A length and a sizing keyword are
+/// the author's, a percentage across keeps its basis, and a region still
+/// gives one its length.
+#[test]
+fn a_content_axis_takes_the_boxs_own_percentages_as_cyclic() {
+    let block = |width, height| HostBlock {
+        tactic: Default::default(),
+        width,
+        height,
+    };
+    let content = block(BlockAxis::Region(300.0), BlockAxis::Content(600.0));
+    let used = |k: &mut Kernel, block| k.measure_block(3, block).unwrap().used;
+    let short = |rows: &[(StyleId, StyleValue)]| page(rows, "a b");
+    let auto = used(&mut short(&[]), content);
+    for rows in [
+        vec![(StyleId::Height, t("100%"))],
+        vec![(StyleId::Height, t("calc(100% - 10px)"))],
+        vec![(StyleId::Height, t("calc(100px + 0%)"))],
+        vec![(
+            StyleId::Height,
+            t("max(80px, min(100%, calc(400px - 100%)))"),
+        )],
+        vec![(StyleId::MinHeight, t("50%"))],
+        vec![(StyleId::Height, t("100%")), (StyleId::MaxHeight, t("20%"))],
+    ] {
+        assert_eq!(used(&mut short(&rows), content), auto, "{rows:?}");
+    }
+    let rows = [(StyleId::Height, n(200.0)), (StyleId::MaxHeight, t("20%"))];
+    assert_eq!(used(&mut short(&rows), content).1, 200.0, "no maximum");
+    let rows = [(StyleId::MinHeight, t("calc(100px + 50%)"))];
+    assert_eq!(used(&mut short(&rows), content).1, 100.0, "a fixed part");
+    // A percentage minimum alone is zero, not `auto`, whose automatic minimum
+    // would let a ratio's box grow to its 200-point content
+    let rows = [
+        (StyleId::Width, n(100.0)),
+        (StyleId::AspectRatio, t("1 / 1")),
+        (StyleId::MinHeight, t("50%")),
+    ];
+    let mut k = short(&rows);
+    let tall = vec![style(5, &[(StyleId::Height, n(200.0))])];
+    k.apply(0, 2, &tall).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(used(&mut k, content).1, 100.0, "the ratio's height");
+    let rows = [(StyleId::Height, n(200.0))];
+    assert_eq!(used(&mut short(&rows), content).1, 200.0, "a length");
+    let rows = [(StyleId::Width, t("50%"))];
+    assert_eq!(used(&mut short(&rows), content).0, 150.0, "across");
+    let rows = [(StyleId::Height, t("50%"))];
+    let region = block(BlockAxis::Region(300.0), BlockAxis::Region(600.0));
+    assert_eq!(used(&mut short(&rows), region).1, 300.0, "a region's");
+    // Across, a sizing keyword is the author's: `max-content` past the offer,
+    // as a region gives it
+    let text = "one two three four five six seven eight nine ten";
+    let keyword = |width| {
+        let mut k = page(&[(StyleId::Width, t("max-content"))], text);
+        used(&mut k, block(width, BlockAxis::Region(600.0))).0
+    };
+    let max_content = keyword(BlockAxis::Content(100.0));
+    assert_eq!(max_content, keyword(BlockAxis::Region(100.0)));
+    assert!(
+        max_content > 130.0,
+        "max-content, not the offer: {max_content}"
+    );
+    // The content's own percentage height has no basis under a percentage
+    // minimum: the 120-point box at `height: 50%` holding a 60-point one
+    // takes 60, as it does with no minimum
+    let nested = |rows: &[(StyleId, StyleValue)]| {
+        let mut k = short(rows);
+        let ops = vec![
+            Op::CreateView {
+                id: 6,
+                node_type: NodeType::View,
+            },
+            style(6, &[(StyleId::Height, n(60.0))]),
+            style(5, &[(StyleId::Height, t("50%"))]),
+            Op::SetChildren {
+                id: 5,
+                children: vec![6],
+            },
+        ];
+        k.apply(0, 2, &ops).unwrap();
+        k.compute_layout(1, OFFER).unwrap();
+        used(&mut k, content).1
+    };
+    assert_eq!(
+        nested(&[(StyleId::MinHeight, t("50%"))]),
+        nested(&[]),
+        "no basis"
+    );
+    assert!(nested(&[]) >= 60.0);
+}
+
 /// Nothing the kernel holds changes (theme2's condition a): frames, blocks
 /// and the engine's state are the same by digest, its whole tree with its
 /// caches among it, with columns (fragmentation's records) and without, and
@@ -220,6 +327,7 @@ fn a_measure_changes_nothing() {
             fit(90.0, 600.0),
             region(60.0, 50.0),
             HostBlock {
+                tactic: Default::default(),
                 width: BlockAxis::Is(300.0),
                 height: BlockAxis::AtMost(10.0),
             },
@@ -306,7 +414,9 @@ fn a_measure_reads_whether_it_shows_now() {
 
 /// A measurer that keeps paragraphs by stamp, as the Mac's reader does: the
 /// stamps it is asked with.
-struct Stamps(std::rc::Rc<std::cell::RefCell<Vec<crate::text::ParagraphStamp>>>);
+pub(super) struct Stamps(
+    pub(super) std::rc::Rc<std::cell::RefCell<Vec<crate::text::ParagraphStamp>>>,
+);
 impl TextMeasurer for Stamps {
     fn measure(&mut self, request: &TextMeasureRequest<'_>) -> TextMetrics {
         MonospaceMeasurer::default().measure(request)
@@ -335,6 +445,36 @@ fn a_measure_asks_with_the_paragraphs_own_stamps() {
     let asked = seen.borrow();
     assert!(!asked.is_empty(), "the paragraph measured at a new width");
     assert!(asked.iter().all(|s| *s == live), "{asked:?} {live:?}");
+}
+
+/// A measurer whose heights are nonfinite while `failing` is set.
+struct Failing(std::rc::Rc<std::cell::Cell<bool>>);
+impl TextMeasurer for Failing {
+    fn measure(&mut self, request: &TextMeasureRequest<'_>) -> TextMetrics {
+        let metrics = MonospaceMeasurer::default().measure(request);
+        match self.0.get() {
+            true => TextMetrics {
+                height: f32::NAN,
+                ..metrics
+            },
+            false => metrics,
+        }
+    }
+}
+
+/// A trial that fails leaves the kernel as it was: its own arena, engine
+/// tree and content region are back before the error returns.
+#[test]
+fn a_failed_measure_changes_nothing() {
+    let failing = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut k = page(&[], "one two three").rehydrate(Box::new(Failing(failing.clone())));
+    k.compute_layout(1, OFFER).unwrap();
+    let before = digest(&k, true);
+    failing.set(true);
+    assert!(k.measure_block(3, region(60.0, 50.0)).is_err());
+    failing.set(false);
+    assert_eq!(digest(&k, true), before);
+    assert!(k.measure_block(3, region(60.0, 50.0)).is_ok());
 }
 
 /// What only the next layout prepares is refused, not guessed: a box that
@@ -404,4 +544,81 @@ fn a_measure_refuses_what_is_no_blocks_root() {
     assert!(k.measure_block(3, fit(f32::NAN, 100.0)).is_err());
     assert!(k.measure_block(3, fit(-1.0, 100.0)).is_err());
     assert!(k.measure_block(99, fit(100.0, 100.0)).is_err());
+}
+
+#[test]
+fn flip_start_sizes_the_trial_and_final_box_with_transformed_rows() {
+    let mut k = page(
+        &[
+            (StyleId::Width, n(60.0)),
+            (StyleId::Height, n(180.0)),
+            (StyleId::MinWidth, n(90.0)),
+            (StyleId::MinHeight, n(140.0)),
+            (StyleId::MaxWidth, n(110.0)),
+            (StyleId::MaxHeight, n(160.0)),
+            (StyleId::MarginTop, n(4.0)),
+            (StyleId::MarginRight, t("5%")),
+            (StyleId::MarginBottom, n(8.0)),
+            (StyleId::MarginLeft, t("10%")),
+        ],
+        "",
+    );
+    let mut block = region(260.0, 100.0);
+    block.tactic = crate::position_try::BlockTactic::from_sides([3, 2, 1, 0]).unwrap();
+    let before = digest(&k, true);
+    let measured = k.measure_block(3, block).unwrap();
+    assert_eq!(digest(&k, true), before, "the trial changes nothing");
+    assert_eq!(measured.border, (160.0, 90.0));
+    assert_eq!(measured.margin, [26.0, 8.0, 13.0, 4.0]);
+    k.set_host_block(3, Some(block)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    let frame = k.node(3).unwrap().frame;
+    assert_eq!((frame.width, frame.height), measured.border);
+    assert_eq!((frame.x, frame.y), (4.0, 26.0));
+    assert_eq!(k.host_block_size(3), Some(measured.used));
+    k.set_host_block(3, None).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    let frame = k.node(3).unwrap().frame;
+    assert_eq!(
+        (frame.width, frame.height),
+        (90.0, 160.0),
+        "authored rows survive the tactic"
+    );
+}
+
+/// A trial places the box as giving the block does: its readers of an owner
+/// segment take none once their host places it (LLP 1123 D16), so 5, which
+/// pads by the document's second column, 410, under the block the kernel
+/// implies, measures as it lays out once given the block.
+#[test]
+fn a_measure_places_the_box_for_its_owner_segment_readers() {
+    let mut k = page(&[], "one two three");
+    let padding = t("var(--exact-viewport-segment-left-1-0, 7px)");
+    let rows = [
+        (StyleId::Width, n(120.0)),
+        (StyleId::Height, n(10.0)),
+        (StyleId::PaddingTop, padding),
+    ];
+    k.apply(0, 2, &[style(5, &rows)]).unwrap();
+    let rects = vec![
+        crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 390.0,
+            height: 844.0,
+        },
+        crate::style::Rect {
+            x: 410.0,
+            y: 0.0,
+            width: 390.0,
+            height: 844.0,
+        },
+    ];
+    k.set_segments(2, 1, rects).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    let block = region(250.0, 600.0);
+    let measured = k.measure_block(3, block).unwrap().used;
+    k.set_host_block(3, Some(block)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(Some(measured), k.host_block_size(3));
 }

@@ -61,12 +61,14 @@ fn children(id: ViewId, children: impl IntoIterator<Item = ViewId>) -> Op {
 }
 fn is(width: f32, height: f32) -> Option<HostBlock> {
     Some(HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::Is(width),
         height: BlockAxis::Is(height),
     })
 }
 fn at_most(width: f32, height: f32) -> Option<HostBlock> {
     Some(HostBlock {
+        tactic: Default::default(),
         width: BlockAxis::AtMost(width),
         height: BlockAxis::AtMost(height),
     })
@@ -128,6 +130,71 @@ fn page(counts: &Rc<RefCell<BTreeMap<char, usize>>>) -> Kernel {
     ]);
     k.apply(0, 1, &ops).unwrap();
     k
+}
+
+#[test]
+fn a_pane_sizes_its_roots_border_box_and_releases_it_to_the_row() {
+    let mut k = Kernel::with_monospace();
+    let mut ops = Vec::from(view(
+        1,
+        NodeType::View,
+        &[(StyleId::Display, t("flex")), (StyleId::Height, n(400.0))],
+    ));
+    ops.extend(view(
+        2,
+        NodeType::View,
+        &[(StyleId::Width, n(200.0)), (StyleId::PaddingLeft, n(20.0))],
+    ));
+    ops.extend([children(1, [2]), Op::AttachRoot { id: 1 }]);
+    k.apply(0, 1, &ops).unwrap();
+    let size = |k: &mut Kernel| {
+        k.compute_layout(1, OFFER).unwrap();
+        let rect = k.node(2).unwrap().frame;
+        (rect.width, rect.height)
+    };
+    assert_eq!(size(&mut k), (220.0, 400.0));
+    for width in [260.0, 170.0] {
+        k.set_host_block(
+            2,
+            Some(HostBlock {
+                tactic: Default::default(),
+                width: BlockAxis::Fill(width),
+                height: BlockAxis::Fill(500.0),
+            }),
+        )
+        .unwrap();
+        assert_eq!(size(&mut k), (width, 500.0));
+    }
+    k.set_host_block(2, None).unwrap();
+    assert_eq!(size(&mut k), (220.0, 400.0));
+}
+
+#[test]
+fn laid_out_node_ignores_unrelated_host_blocks() {
+    use super::block::HELD_COMPARISONS;
+    let mut k = Kernel::with_monospace();
+    let children_ids = 2..402;
+    let mut ops = Vec::from(view(1, NodeType::View, &[]));
+    for id in children_ids.clone() {
+        ops.extend(view(id, NodeType::View, &[]));
+    }
+    ops.extend([children(1, children_ids.clone()), Op::AttachRoot { id: 1 }]);
+    k.apply(0, 1, &ops).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    let root = k.node(1).unwrap();
+    let (key, frame) = (root.key, root.frame);
+    let root_comparisons = |k: &Kernel| {
+        HELD_COMPARISONS.set(0);
+        assert_eq!(k.laid_out_node(key).unwrap().frame, frame);
+        HELD_COMPARISONS.get()
+    };
+    let before = root_comparisons(&k);
+    for id in children_ids {
+        k.set_host_block(id, is(10.0, 10.0)).unwrap();
+    }
+    k.compute_layout(1, OFFER).unwrap();
+    let after = root_comparisons(&k);
+    assert_eq!([before, after], [0, 0]);
 }
 
 /// D8.3: when one block's constraints change, the other subtrees and the
@@ -253,6 +320,45 @@ fn a_block_that_changes_lays_out_its_subtree_alone() {
 /// A route with a block inside a box the host replaced whole (a tab not
 /// yet built, LLP 1075.003 §9.12) is not laid out: none of its text is
 /// measured. Given back, it is laid out as one never replaced is.
+/// A route its host will present with a block of its own waits for it (LLP 1123, "a presented owner waits for its
+/// block"): until the host gives the block, none of it is laid out, measured or placed, and its geometry is
+/// unavailable; given the block, it is laid out there once, as a layout that had the block from the start lays it out.
+#[test]
+fn a_pending_route_is_laid_out_only_in_its_block() {
+    let counts = Rc::new(RefCell::new(BTreeMap::new()));
+    let mut k = page(&counts);
+    let (route, letter) = ROUTES[0];
+    assert!(k.set_pending(route, true).unwrap());
+    k.compute_layout(1, OFFER).unwrap();
+    assert!(
+        !counts.borrow().contains_key(&letter),
+        "{:?}",
+        counts.borrow()
+    );
+    for id in std::iter::once(route).chain(rows_of(route)) {
+        assert!(k.laid_out_frame(k.node(id).unwrap().key).is_none(), "{id}");
+    }
+    counts.borrow_mut().clear();
+    k.set_host_block(route, is(300.0, 500.0)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert!(
+        counts.borrow().contains_key(&letter),
+        "{:?}",
+        counts.borrow()
+    );
+    // The block ended the wait
+    assert!(!k.set_pending(route, false).unwrap());
+    let mut fresh = page(&Rc::new(RefCell::new(BTreeMap::new())));
+    fresh.set_host_block(route, is(300.0, 500.0)).unwrap();
+    fresh.compute_layout(1, OFFER).unwrap();
+    for id in std::iter::once(route).chain(rows_of(route)) {
+        let (a, b) = (k.node(id).unwrap().frame, fresh.node(id).unwrap().frame);
+        assert!(a.bits_eq(b), "{id}: {a:?} {b:?}");
+    }
+    // A route its host has placed does not wait
+    assert!(!k.set_pending(route, true).unwrap());
+}
+
 #[test]
 fn a_block_in_a_box_replaced_whole_waits_for_the_box() {
     let counts = Rc::new(RefCell::new(BTreeMap::new()));
@@ -324,11 +430,100 @@ fn a_shown_block_replaced_whole_is_hidden_and_given_back_as_it_was() {
     }
 }
 
+/// LLP 1141.004 D2: a box a bar replaces takes no space, as one replaced
+/// whole does, and what it holds is hidden, but a block its host gives a node
+/// inside it is laid out and shown, since the bar shows that node in a view
+/// of its own. Replaced whole instead, the block waits; covered by the bar
+/// again, it is as it was; taken back, it is hidden with the box.
+#[test]
+fn a_block_given_inside_a_bars_box_is_laid_out_and_shown() {
+    let mut k = laid_out(small());
+    let hidden = |k: &Kernel, id| {
+        k.arena
+            .flags(k.arena.slot_of(id).unwrap())
+            .has(NodeFlags::HIDDEN)
+    };
+    let width = |k: &Kernel, id| k.node(id).unwrap().frame.width;
+    k.set_host_cover(2, Some(HostCover::Bar)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(width(&k, 4), 0.0, "no block: hidden with the box");
+    k.set_host_block(3, at_most(300.0, 200.0)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(k.host_block_size(3), Some((150.0, 40.0)));
+    assert!(!hidden(&k, 3) && !hidden(&k, 4));
+    let shown = k.node(4).unwrap().frame;
+    assert_eq!((shown.width, shown.height), (150.0, 40.0));
+    assert_eq!(
+        k.node(2).unwrap().frame.height,
+        0.0,
+        "the box takes no space"
+    );
+    k.set_host_cover(2, Some(HostCover::Whole)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(
+        k.host_block_size(3),
+        Some((0.0, 0.0)),
+        "replaced whole: waits"
+    );
+    assert!(hidden(&k, 4));
+    k.set_host_cover(2, Some(HostCover::Bar)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert!(k.node(4).unwrap().frame.bits_eq(shown), "the bar's again");
+    assert!(!hidden(&k, 4));
+    k.set_host_block(3, None).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(width(&k, 4), 0.0, "taken back: hidden with the box");
+}
+
 fn laid_out(ops: Vec<Op>) -> Kernel {
     let mut k = Kernel::with_monospace();
     k.apply(0, 1, &ops).unwrap();
     k.compute_layout(1, OFFER).unwrap();
     k
+}
+
+#[test]
+fn a_stretched_results_root_bounds_an_auto_height_scroller() {
+    let mut ops = Vec::new();
+    ops.extend(view(1, NodeType::View, &[]));
+    ops.extend(view(
+        2,
+        NodeType::View,
+        &[
+            (StyleId::Display, t("flex")),
+            (StyleId::FlexDirection, t("column")),
+            (StyleId::MarginTop, n(8.0)),
+            (StyleId::PaddingTop, n(10.0)),
+        ],
+    ));
+    ops.extend(view(
+        3,
+        NodeType::ScrollView,
+        &[(StyleId::FlexGrow, n(1.0)), (StyleId::MinHeight, n(0.0))],
+    ));
+    ops.extend(view(4, NodeType::View, &[(StyleId::Height, n(500.0))]));
+    ops.extend([
+        children(3, [4]),
+        children(2, [3]),
+        children(1, [2]),
+        Op::AttachRoot { id: 1 },
+    ]);
+    let mut k = laid_out(ops);
+    let viewport = |height| HostBlock {
+        width: BlockAxis::Stretch(300.0),
+        height: BlockAxis::Stretch(height),
+        tactic: Default::default(),
+    };
+    for height in [300.0, 200.0] {
+        k.set_host_block(2, Some(viewport(height))).unwrap();
+        k.compute_layout(1, OFFER).unwrap();
+        assert_eq!(k.node(3).unwrap().frame.height, height - 18.0);
+        assert_eq!(k.node(4).unwrap().frame.height, 500.0);
+    }
+    k.apply(0, 2, &[style(2, &[(StyleId::Height, n(120.0))])])
+        .unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(k.node(3).unwrap().frame.height, 120.0);
 }
 
 /// A root, a holder and a route with one child, 150 by 40.
@@ -541,6 +736,7 @@ fn route_fitting_tracks_retained_sizes_clears_and_its_own_basis() {
     let mut k = laid_out(small());
     let fit = |width, height| {
         Some(HostBlock {
+            tactic: Default::default(),
             width: BlockAxis::Fit(width),
             height: BlockAxis::Fit(height),
         })
@@ -660,4 +856,433 @@ fn a_blocks_root_fits_its_content_at_the_blocks_width() {
     k.set_host_block(3, is(300.0, 50.0)).unwrap();
     k.compute_layout(1, OFFER).unwrap();
     assert_eq!(fit(&mut k), wide, "nor its own measure");
+    let sheet = HostBlock {
+        width: BlockAxis::Is(300.0),
+        height: BlockAxis::Fit(20.0),
+        tactic: Default::default(),
+    };
+    k.set_host_block(3, Some(sheet)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(
+        fit(&mut k),
+        wide,
+        "a dialog can grow beyond its current detent"
+    );
+    k.apply(
+        0,
+        k.epoch() + 1,
+        &[style(3, &[(StyleId::MaxHeight, n(30.0))])],
+    )
+    .unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(fit(&mut k), 30.0, "the author's maximum still applies");
+}
+
+/// A page written at 30 px in red, serif, italic, condensed, light by its
+/// `wght` axis, at its own optical size, uppercase, spaced and at twice its
+/// line height; a header 2 holding readout 3 (`role="status"`), its text 4,
+/// "Updating", and text 6 at `2em`. The readout is the bar's item once
+/// `hosted` gives it a block and says so.
+fn readout_page() -> Kernel {
+    let mut ops = Vec::new();
+    ops.extend(view(
+        1,
+        NodeType::View,
+        &[
+            (StyleId::FontSize, n(30.0)),
+            (StyleId::TextColor, t("#ff0000")),
+            (StyleId::FontFamily, n(3.0)),
+            (StyleId::FontStyle, t("italic")),
+            (StyleId::FontStretch, t("75%")),
+            (StyleId::FontVariationSettings, t(r#""wght" 300"#)),
+            (StyleId::FontOpticalSizing, t("none")),
+            (StyleId::TextTransform, t("uppercase")),
+            (StyleId::LetterSpacing, n(2.0)),
+            (StyleId::LineHeight, n(2.0)),
+        ],
+    ));
+    ops.extend(view(2, NodeType::View, &[]));
+    ops.extend(view(3, NodeType::View, &[]));
+    ops.push(Op::SetProp {
+        id: 3,
+        prop: PropId::AccessibilityRole,
+        value: "status".into(),
+    });
+    ops.extend(text(4, "Updating"));
+    ops.extend(text(6, "now"));
+    ops.push(style(6, &[(StyleId::FontSize, t("2em"))]));
+    ops.extend([
+        children(3, [4, 6]),
+        children(2, [3]),
+        children(1, [2]),
+        Op::AttachRoot { id: 1 },
+    ]);
+    laid_out(ops)
+}
+fn bar_font(k: &mut Kernel, size: f32, weight: u16) {
+    let mut env = k.arena.env().clone();
+    env.bar_item_font = Some(crate::ControlFont {
+        family: "system-ui".into(),
+        family_id: 0,
+        size,
+        weight,
+        style: crate::FontStyle::Normal,
+    });
+    k.set_env(env).unwrap();
+}
+/// The header covered by the bar, and readout 3 its item.
+fn hosted(k: &mut Kernel) {
+    k.set_host_cover(2, Some(HostCover::Bar)).unwrap();
+    k.set_host_block(3, at_most(300.0, 44.0)).unwrap();
+    k.set_bar_item(3, true).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+}
+fn computed(k: &Kernel, id: ViewId) -> StyleProps {
+    let rows = crate::arena::bar_text::rows();
+    k.arena.computed_style(k.arena.slot_of(id).unwrap(), rows)
+}
+
+/// LLP 1141.004 D3: what a readout the bar hosts leaves unsaid is the bar's,
+/// a plain bar item title's face, size, weight and style, the face's own
+/// width, axes and line height, no added spacing or case, and the label
+/// colour, not the page's;
+/// what is written on it or inside it, an `inherit` included, wins; Bold Text
+/// steps the weight once; a new font measures its text and the lengths that
+/// read it again; and the host is told which readout to send again.
+#[test]
+fn a_hosted_readout_takes_the_bars_type_for_what_it_leaves_unsaid() {
+    let mut k = readout_page();
+    let face_rows = [
+        StyleId::FontStretch,
+        StyleId::FontVariationSettings,
+        StyleId::FontOpticalSizing,
+    ];
+    let text_rows = |k: &Kernel, id| k.node(id).unwrap().computed_style(crate::StyleMask::TEXT);
+    let page = k.node(1).unwrap();
+    let unhosted = text_rows(&k, 4);
+    let initial = StyleProps::default();
+    for row in face_rows {
+        assert_eq!(unhosted.get(row), page.style.get(row), "{row:?}");
+        assert_ne!(unhosted.get(row), initial.get(row), "{row:?}");
+    }
+    assert_eq!(computed(&k, 6).font_size, 60.0, "2em of the page's 30");
+    bar_font(&mut k, 17.0, 500);
+    hosted(&mut k);
+    let label = crate::ColorValue::Role(crate::style::roles::role("-exact-label").unwrap());
+    let s = computed(&k, 4);
+    assert_eq!((s.font_size, s.font_weight, s.font_family), (17.0, 500, 0));
+    assert_ne!(unhosted.font_family, 0, "the page's family is another");
+    assert_eq!(s.font_style, crate::FontStyle::Normal);
+    assert_eq!(s.line_height, crate::LineHeight::Normal);
+    assert_eq!(s.letter_spacing, 0.0);
+    assert_eq!(s.text_transform, crate::TextTransform::None);
+    assert_eq!(s.text_color, label, "the label's, not the page's red");
+    let hosted_rows = text_rows(&k, 4);
+    for row in face_rows {
+        assert_eq!(hosted_rows.get(row), initial.get(row), "{row:?}");
+        assert!(hosted_rows.mask.has(row), "{row:?} said, for the hosts");
+    }
+    for id in [
+        StyleId::FontFamily,
+        StyleId::FontSize,
+        StyleId::FontWeight,
+        StyleId::FontStyle,
+        StyleId::LineHeight,
+        StyleId::LetterSpacing,
+        StyleId::TextTransform,
+        StyleId::TextColor,
+    ] {
+        assert!(s.mask.has(id), "{id:?} said, for the hosts");
+    }
+    assert_eq!(computed(&k, 6).font_size, 34.0, "2em of the bar's 17");
+    assert_eq!(
+        k.take_bar_text_flips(),
+        [3],
+        "the host sends the readout again"
+    );
+    assert!(k.take_bar_text_flips().is_empty());
+    let at17 = k.node(4).unwrap().frame.width;
+    bar_font(&mut k, 20.0, 500);
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 20.0);
+    assert_eq!(computed(&k, 6).font_size, 40.0);
+    assert!(
+        k.node(4).unwrap().frame.width > at17,
+        "measured again at the new size"
+    );
+    k.apply(
+        0,
+        2,
+        &[
+            style(
+                3,
+                &[
+                    (StyleId::FontSize, n(13.0)),
+                    (StyleId::FontStretch, t("87.5%")),
+                ],
+            ),
+            style(4, &[(StyleId::TextColor, t("#0000ff"))]),
+        ],
+    )
+    .unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    let s = computed(&k, 4);
+    assert_eq!(s.font_size, 13.0, "a size written on the readout");
+    assert_eq!(text_rows(&k, 4).font_stretch, 87.5);
+    assert_ne!(s.text_color, label, "a colour written inside it");
+    assert_eq!(
+        s.font_weight, 500,
+        "a row it does not write is still the bar's"
+    );
+    let symbol = Op::SetProp {
+        id: 5,
+        prop: PropId::ImageSource,
+        value: "symbol:checkmark".into(),
+    };
+    let ops = [
+        Op::CreateView {
+            id: 5,
+            node_type: NodeType::Image,
+        },
+        symbol,
+        children(3, [4, 5, 6]),
+    ];
+    k.apply(0, 3, &ops).unwrap();
+    assert!(
+        k.node(5).unwrap().symbol_color_said(),
+        "a symbol draws in the label colour the bar gives, not the tint"
+    );
+    let inherit = Op::ClearStyle {
+        id: 3,
+        mask: crate::StyleMask::of(StyleId::FontSize)
+            .union(crate::StyleMask::of(StyleId::FontStretch)),
+        written: true,
+    };
+    k.apply(0, 4, &[inherit]).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(
+        computed(&k, 4).font_size,
+        30.0,
+        "an `inherit` written on the readout keeps the page's"
+    );
+    assert_eq!(text_rows(&k, 4).font_stretch, 75.0);
+    assert!(k.set_bold_text(true));
+    k.apply(0, 5, &[]).unwrap();
+    assert_eq!(
+        computed(&k, 4).font_weight,
+        700,
+        "Bold Text steps the bar's weight once"
+    );
+}
+
+/// Only a readout its host calls a bar item takes the bar's type: none
+/// without the host's font, once the host says it no longer is, or once its
+/// block is taken back; each change measures it again and is reported. A
+/// readout that is itself a symbol is measured again too. No view is an item
+/// without a block.
+#[test]
+fn only_a_hosted_readout_takes_the_bars_type() {
+    let mut k = readout_page();
+    hosted(&mut k);
+    assert_eq!(
+        computed(&k, 4).font_size,
+        30.0,
+        "a host that gives no font: the page's"
+    );
+    bar_font(&mut k, 17.0, 400);
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 17.0);
+    let hosted_width = k.node(4).unwrap().frame.width;
+    k.take_bar_text_flips();
+    k.set_bar_item(3, false).unwrap();
+    assert_eq!(k.take_bar_text_flips(), [3]);
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 30.0, "no item");
+    assert_eq!(computed(&k, 6).font_size, 60.0);
+    assert!(
+        k.node(4).unwrap().frame.width > hosted_width,
+        "measured again in the page's type"
+    );
+    k.set_bar_item(3, true).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 17.0);
+    assert_eq!(
+        k.node(4).unwrap().frame.width,
+        hosted_width,
+        "measured again in the bar's"
+    );
+    k.take_bar_text_flips();
+    k.set_host_block(3, None).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 30.0, "its block taken back");
+    assert_eq!(k.take_bar_text_flips(), [3]);
+    k.set_host_cover(2, None).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert!(
+        k.node(4).unwrap().frame.width > hosted_width,
+        "measured again in the page"
+    );
+    assert!(
+        k.set_bar_item(3, true).is_err(),
+        "a bar item is a block its host gives"
+    );
+    let ops = [
+        Op::CreateView {
+            id: 7,
+            node_type: NodeType::Image,
+        },
+        Op::SetProp {
+            id: 7,
+            prop: PropId::ImageSource,
+            value: "symbol:wifi".into(),
+        },
+        Op::SetProp {
+            id: 7,
+            prop: PropId::AccessibilityRole,
+            value: "status".into(),
+        },
+        children(2, [3, 7]),
+    ];
+    k.apply(0, 2, &ops).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    k.set_host_block(7, at_most(44.0, 44.0)).unwrap();
+    let slot = k.arena.slot_of(7).unwrap();
+    k.arena.symbols_owed.remove(slot);
+    k.set_bar_item(7, true).unwrap();
+    assert!(
+        k.arena.symbols_owed.contains(slot),
+        "a symbol readout is measured again in the bar's size"
+    );
+}
+
+/// LLP 1141.004 D3: an `em` size written on a hosted readout reads the bar's
+/// size, as one on a control reads its own type's, and follows the bar's font
+/// and whether the readout is an item.
+#[test]
+fn an_em_size_on_a_hosted_readout_reads_the_bars() {
+    let mut k = readout_page();
+    bar_font(&mut k, 17.0, 500);
+    hosted(&mut k);
+    let half = style(3, &[(StyleId::FontSize, t("0.5em"))]);
+    k.apply(0, 2, &[half]).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 8.5, "not the page's 30");
+    bar_font(&mut k, 20.0, 500);
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 10.0, "a new bar font");
+    k.set_bar_item(3, false).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 4).font_size, 15.0, "no item: the page's");
+}
+
+/// LLP 1141.004 D3: a hosted readout's unsaid colour is the label's in the
+/// bar's traits, so a `color-scheme` it would only inherit from the header or
+/// the page does not reach it, and a change to the page's stops at it. One
+/// written on it or inside it wins, an `inherit` on it included. A readout
+/// the bar gives back takes the page's again.
+#[test]
+fn a_hosted_readout_takes_no_color_scheme_from_the_page() {
+    let mut k = readout_page();
+    let dark = style(1, &[(StyleId::ColorScheme, t("dark"))]);
+    k.apply(0, 2, &[dark]).unwrap();
+    let scheme = |k: &Kernel, id| k.node(id).unwrap().color_scheme_dark();
+    assert_eq!(scheme(&k, 4), Some(true), "in the page, the page's");
+    bar_font(&mut k, 17.0, 500);
+    hosted(&mut k);
+    assert_eq!(scheme(&k, 2), Some(true), "the header keeps the page's");
+    assert_eq!(scheme(&k, 3), None, "the readout takes the bar's");
+    assert_eq!(scheme(&k, 4), None, "its text too");
+    k.set_bar_item(3, false).unwrap();
+    assert_eq!(scheme(&k, 4), Some(true), "no item: the page's again");
+    k.set_bar_item(3, true).unwrap();
+    let light = style(6, &[(StyleId::ColorScheme, t("light"))]);
+    k.apply(0, 3, &[light]).unwrap();
+    assert_eq!(scheme(&k, 6), Some(false), "one written inside it");
+    assert_eq!(scheme(&k, 4), None);
+    let light = style(3, &[(StyleId::ColorScheme, t("light"))]);
+    k.apply(0, 4, &[light]).unwrap();
+    assert_eq!(scheme(&k, 4), Some(false), "one written on the readout");
+    let unsaid = Op::ClearStyle {
+        id: 3,
+        mask: crate::StyleMask::of(StyleId::ColorScheme),
+        written: false,
+    };
+    let page = style(1, &[(StyleId::ColorScheme, t("light"))]);
+    k.apply(0, 5, &[unsaid, page]).unwrap();
+    assert_eq!(scheme(&k, 2), Some(false), "the page's new scheme");
+    assert_eq!(scheme(&k, 4), None, "which stops at the readout");
+    let inherit = Op::ClearStyle {
+        id: 3,
+        mask: crate::StyleMask::of(StyleId::ColorScheme),
+        written: true,
+    };
+    k.apply(0, 6, &[inherit]).unwrap();
+    assert_eq!(scheme(&k, 4), Some(false), "an `inherit` on the readout");
+}
+
+/// The root font size, display scale and Bold Text a host set wait for the
+/// next commit, whose receipt names what they changed (LLP 1069.000 D3).
+/// What the host changes first resolves only the lengths that read it, at
+/// the sizes the last commit applied: a readout made a bar's item, a new bar
+/// font, a block taken back.
+#[test]
+fn what_a_host_sets_for_the_next_commit_waits_through_a_bar_items_claim() {
+    use crate::Dimension::Points;
+    let mut k = readout_page();
+    // 6 in the readout and 7 outside it are `2rem` wide, 7 under a hairline
+    let hairline = [
+        (StyleId::Width, t("2rem")),
+        (StyleId::BorderWidthTop, t("-exact-hairline")),
+        (StyleId::BorderStyleTop, t("solid")),
+    ];
+    let mut ops = Vec::from(view(7, NodeType::View, &hairline));
+    ops.extend(view(8, NodeType::View, &[(StyleId::FontSize, t("10cqw"))]));
+    ops.push(style(6, &[(StyleId::Width, t("2rem"))]));
+    ops.extend([children(3, [4, 6, 8]), children(1, [2, 7])]);
+    k.apply(0, 2, &ops).unwrap();
+    bar_font(&mut k, 17.0, 500);
+    k.set_host_cover(2, Some(HostCover::Bar)).unwrap();
+    k.set_host_block(3, is(300.0, 44.0)).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert_eq!(computed(&k, 8).font_size, 30.0, "a tenth of its block");
+    let slot = |k: &Kernel, id| k.arena.slot_of(id).unwrap();
+    let lengths = |k: &Kernel| {
+        let rem = [6, 7].map(|id| k.arena.style(slot(k, id)).width.clone());
+        (rem, k.arena.style(slot(k, 7)).border_widths()[0])
+    };
+    let waits = |k: &mut Kernel, px: f32, scale: f32, change: &dyn Fn(&mut Kernel)| {
+        let before = lengths(k);
+        assert!(k.set_root_font_size(px).unwrap());
+        assert!(k.set_display_scale(scale).unwrap());
+        change(k);
+        assert_eq!(lengths(k), before, "as the last commit left them");
+        let receipt = k.apply(0, k.epoch() + 1, &[]).unwrap();
+        let rem = Points(2.0 * px);
+        assert_eq!(lengths(k), ([rem.clone(), rem], 1.0 / scale));
+        for id in [6, 7] {
+            let key = k.arena.key(slot(k, id));
+            assert!(receipt.touched.contains(&key), "{id} published at {px}");
+        }
+        assert!(receipt.layout_invalidated);
+        receipt
+    };
+    waits(&mut k, 20.0, 2.0, &|k| {
+        crate::txn::relative::RESOLVED.set(0);
+        k.set_bar_item(3, true).unwrap();
+        let resolved = crate::txn::relative::RESOLVED.get();
+        assert_eq!(resolved, 1, "6 alone, whose `2em` reads the bar's size");
+        assert_eq!(computed(k, 6).font_size, 34.0, "2em of the bar's 17");
+    });
+    let bold = waits(&mut k, 24.0, 3.0, &|k| {
+        assert!(k.set_bold_text(true));
+        bar_font(k, 20.0, 500);
+        assert_eq!(computed(k, 6).font_size, 40.0, "2em of the bar's 20");
+        assert_eq!(computed(k, 4).font_weight, 500, "Bold Text waits too");
+    });
+    assert_eq!(computed(&k, 4).font_weight, 700);
+    assert!(bold.touched.contains(&k.arena.key(slot(&k, 4))));
+    k.set_bar_item(3, false).unwrap();
+    waits(&mut k, 16.0, 1.0, &|k| {
+        k.set_host_block(3, None).unwrap();
+        assert_eq!(computed(k, 8).font_size, 80.0, "of the viewport again");
+    });
 }

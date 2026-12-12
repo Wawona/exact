@@ -76,17 +76,12 @@ final class ExactWebView: WKWebView {
         super.layout()
         pinInsets()
     }
-    func pinInsets() {
-        func walk(_ v: NSView) {
-            if let s = v as? NSScrollView {
-                if s.automaticallyAdjustsContentInsets { s.automaticallyAdjustsContentInsets = false }
-                if s.contentInsets.top != 0 || s.contentInsets.left != 0 || s.contentInsets.bottom != 0 || s.contentInsets.right != 0 {
-                    s.contentInsets = NSEdgeInsetsZero
-                }
-            }
-            v.subviews.forEach(walk)
-        }
-        walk(self)
+    var magnificationWord: String?
+    var authoredMagnification: CGFloat?
+    override func setFrameSize(_ newSize: NSSize) {
+        let previous = frame.size
+        super.setFrameSize(newSize)
+        if frame.size != previous { restoreMagnification() }
     }
 }
 #else
@@ -269,7 +264,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     /// a web view's delegate, and a PDF's links' confirmation without one.
     @discardableResult func makeUI() -> FrameUI {
         if let ui { return ui }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         let made = agent ? FrameUIAgent(arm: self) : FrameUI(arm: self)
         #else
         let made = FrameUI(arm: self)
@@ -340,6 +335,8 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     var suppressLoad = false
     var recovering = false
     var invalidated = false
+    /// Whether the current web view draws a transparent background (`buildFrame`, not partitioned).
+    var transparent = false
     /// The guest is the web view's own document, not a frame in a wrapper
     /// (see `serve`).
     var direct = false
@@ -361,7 +358,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     /// A bundled page's origin: loopback HTTP, a secure context (as the web
     /// dev loop's `http://127.0.0.1` page is) that WebKit holds to no
     /// mixed-content blocking. Under an `https:` origin WebKit refuses every
-    /// `http:` sub-resource, loopback included, which Chrome loads (#135).
+    /// `http:` sub-resource, loopback included, which Chrome loads.
     static let localOrigin = "http://exact.localhost"
     static let template: WKWebViewConfiguration = {
         let template = WKWebViewConfiguration()
@@ -370,6 +367,9 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         _ = template.defaultWebpagePreferences
         return template
     }()
+    /// Unpartitioned agent frames share one process store, outside the
+    /// named partitions and the person's persistent default store.
+    static let agentStore = WKWebsiteDataStore.nonPersistent()
     /// Unsaid, as Safari has them (@ref LLP 1020.002 D1, D5): a scripted
     /// window needs a person's gesture, and a page's `requestFullscreen()`
     /// takes the screen.
@@ -400,8 +400,8 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         #if EXACT_DEVELOPMENT
         // Safari's platform inspector sees only this guest, not Exact's
         // native tree. Unasked, only a development arm makes a frame
-        // inspectable (#101); any arm does when the app calls
-        // `openDevTools` (LLP 1020.002 D11, which supersedes #101 there).
+        // inspectable; any arm does when the app calls
+        // `openDevTools` (LLP 1020.002 D11).
         web.isInspectable = true
         #endif
         #if os(macOS)
@@ -413,7 +413,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         applied = []
         applyOptions(to: web)
         // Preload scripts are a partitioned frame's: an unpartitioned one may be a wrapper's child.
-        if partition != nil { automation?.attached(controller) }
+        if partition != nil { automation?.attached(web) }
         ownScripts = controller.userScripts.count
         return web
     }
@@ -427,6 +427,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         // and cookies) and default preferences. The script bridge stays per
         // view (@ref LLP 1020 D2, LLP 1068 §0.1 Q3: views are not pooled).
         let configuration = WebArm.template.copy() as! WKWebViewConfiguration
+        if agent { configuration.websiteDataStore = Self.agentStore }
         // A copy shares the template's preference objects: a frame whose
         // hatch may write on them, or that says its own scheduling policy,
         // has its own, so no other frame's change.
@@ -482,6 +483,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         webView.scrollView.backgroundColor = .clear
         if #available(iOS 15.0, *) { webView.underPageBackgroundColor = .clear }
         #endif
+        transparent = true
         return webView
     }
 
@@ -497,7 +499,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let preferences = WebArm.preferences()
         if #available(macOS 14.0, iOS 17.0, *) { preferences.inactiveSchedulingPolicy = .throttle }
         configuration.preferences = preferences
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         configuration.allowsInlineMediaPlayback = true
         #endif
         let browser = FrameBrowser(emit: { [weak self] name, record in self?.emitNavigation(name, record) },
@@ -506,15 +508,20 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             guard let self, let web = self.built else { return }
             self.ui?.confirmExternal(url, from: web, byApp: true)
         }
+        let driver = automation ?? FrameAutomation(arm: self)
+        automation = driver
         browser.install(on: controller)
         self.browser = browser
         configuring(configuration)
+        driver.installPageSeed(configuration.userContentController)
         #if os(macOS)
         let webView: WKWebView = ExactWebView(frame: .zero, configuration: configuration)
         #else
         let webView = WKWebView(frame: .zero, configuration: configuration)
         #endif
+        driver.seedInitialDocument(webView)
         browser.attach(webView)
+        transparent = false
         return webView
     }
 
@@ -532,9 +539,13 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     /// back to it.
     func applyOptions(to web: WKWebView) {
         let said = { (key: String) in self.options[key] != nil || self.applied.contains(key) }
+        // On macOS a snapshot can complete offscreen. Public WebKit API leaves the first
+        // displayed frame after a zoom unobservable (LLP 1020.002 D6).
         if said("zoom") { web.pageZoom = CGFloat((options["zoom"] as? NSNumber)?.doubleValue ?? 1) }
         if said("allowsBackForwardNavigationGestures") { web.allowsBackForwardNavigationGestures = options["allowsBackForwardNavigationGestures"] as? Bool ?? false }
+        applyInsets(to: web, said: said)
         #if os(macOS)
+        (web as? ExactWebView)?.configureMagnification(options["magnification"] as? String, id: id)
         if said("allowsMagnification") { web.allowsMagnification = options["allowsMagnification"] as? Bool ?? false }
         #endif
         // Never on the template's shared preferences: a policy said after the
@@ -589,18 +600,20 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         session = values["session"] as? String ?? ""
         handlesNewWindow = values["newwindow"] as? Bool ?? false
         hatched = values["hatched"] as? Bool ?? false
-        element = values["element"] as? String ?? ""
+        let newElement = values["element"] as? String ?? ""
         owner = values["owner"] as? String ?? ""
         Automations.arms.add(self)
         let name = values["partition"] as? String
         options = values
         pdf?.view.zoom = CGFloat((options["zoom"] as? NSNumber)?.doubleValue ?? 1)
         guard name != partition || (built == nil && pdf == nil) else {
+            element = newElement
             if let built { applyOptions(to: built) }
             return
         }
         let replacing = built != nil || pdf != nil
         if replacing { teardown() }
+        element = newElement
         partition = name
         if replacing {
             // A local PDF's frame losing its partition shows the PDF's view, and makes no web view for `serve` to drop.
@@ -706,7 +719,8 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
         guard let refusal else {
             serving = true
-            webView.load(URLRequest(url: src.flatMap(GuestURL.web) ?? URL(string: "about:blank")!))
+            browser?.cancelRecovery()
+            webView.load(GuestURL.request(src.flatMap(GuestURL.web) ?? URL(string: "about:blank")!))
             return
         }
         FileHandle.standardError.write(Data("exact: iframe \(id): \(refusal)\n".utf8))
@@ -806,6 +820,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     func serve(error: String? = nil) {
         guard !invalidated else { return }
         checkOwned()
+        let src = src.flatMap { $0.isEmpty ? nil : $0 }
         if partition == nil, error == nil, sandbox == nil, let file = src.flatMap(localFile), file.1 == "application/pdf", showPDF(file.0) { return }
         closePDF()
         if partition != nil { return servePartitioned() }
@@ -818,8 +833,16 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             serveFile(file.0, type: file.1)
             return
         }
-        let local = error.map(errorDocument) ?? src.flatMap(localDocument)
-        let remote = local == nil ? src.flatMap(remoteSource) : nil
+        let found = error == nil ? src.flatMap(localDocument) : nil
+        let remote = error == nil && found == nil ? src.flatMap(remoteSource) : nil
+        var error = error
+        // A `src` that is neither a file under the asset root nor a URL WebKit loads would otherwise be an empty
+        // document with nothing said; a browser shows its 404.
+        if error == nil, found == nil, remote == nil, let src, !src.isEmpty {
+            error = "\(src) is not a file under \(WebArm.assetBase.path)"
+            FileHandle.standardError.write(Data("exact: iframe \(id): \(error!)\n".utf8))
+        }
+        let local = error.map(errorDocument) ?? found
         let web = remote.flatMap(URL.init(string:)).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
         // An HTTPS wrapper would block an HTTP guest as mixed content even
         // when the app explicitly allows it through ATS. Match the remote
@@ -832,7 +855,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         // Every serve gives the page's files anew, so the last serve's end.
         assetPage = files.give(localGuest ? src.flatMap(WebArm.assetURL) : nil, source: src)
         if assetPage != nil { wrapperURL = URL(string: "\(AssetScheme.origin)/.exact/frame/\(id)/index.html")! }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         // iOS lays a top-level document out by its viewport `<meta>` (980
         // CSS px without one); a frame ignores it and takes its box. Only a
         // document that asks for its box's width is laid out the same
@@ -855,7 +878,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
         expectedOrigin = guestOrigin(remote: remote, local: local != nil)
         if let web, local == nil {
-            webView.load(URLRequest(url: web))
+            webView.load(GuestURL.request(web))
             return
         }
         if let assetPage {
@@ -872,7 +895,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     /// A non-HTML local file (plain text, a PDF, an image) is the web view's
     /// own document under its content type, as Chrome shows such
     /// a frame by the type its server sent: WebKit's PDF view for a PDF, not
-    /// its bytes as HTML text (#115, @ref LLP 1020 §10).
+    /// its bytes as HTML text (@ref LLP 1020 §10).
     func serveFile(_ bytes: Data, type: String) {
         let url = URL(string: "\(WebArm.localOrigin)/frame/\(id)/index.html")!
         wrapperURL = url
@@ -1016,35 +1039,6 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         return url
     }
 
-    func localDocument(_ source: String) -> String? {
-        localBytes(source).map { String(decoding: $0, as: UTF8.self) }
-    }
-
-    func localBytes(_ source: String) -> Data? {
-        if let suppliedDocument { return suppliedDocument }
-        // Hosted http(s) decks keep their URL. A scheme-less src — including
-        // `URL(string:)` returning nil for a leading-dot relative path — is a
-        // file under EXACT_ASSETS. An HTML one is then served by URL under
-        // `AssetScheme`; these bytes decide only how it is placed on iOS
-        // (`fitsItsBox`). Another is served under its type. Query and
-        // fragment are URL metadata, not part of the filesystem path.
-        if let scheme = URL(string: source)?.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" || scheme == "data" || scheme == "about" || scheme == "blob" {
-            return nil
-        }
-        let path = source.split(separator: "?", maxSplits: 1)[0].split(separator: "#", maxSplits: 1)[0]
-        let relative = path.drop(while: { $0 == "/" })
-        let base = ProcessInfo.processInfo.environment["EXACT_ASSETS"]
-            .map { URL(fileURLWithPath: $0) }
-            ?? Bundle.main.resourceURL
-            ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        let root = base.resolvingSymlinksInPath().standardizedFileURL.path
-        let file = base.appendingPathComponent(String(relative))
-            .resolvingSymlinksInPath().standardizedFileURL
-        guard file.path == root || file.path.hasPrefix(root.hasSuffix("/") ? root : root + "/") else { return nil }
-        return try? Data(contentsOf: file)
-    }
-
     /// What most likely refused a bundled page's sub-resource. The page sees
     /// only that it failed; ATS applies in an app bundle (not the bare
     /// executable the agent runs) to `http:` on a named, non-local host.
@@ -1121,6 +1115,7 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard !invalidated, webView === built else { return }
+        automation?.terminated()
         if let browser {
             emit(kind: 2)
             return browser.crashed()
@@ -1150,9 +1145,10 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         if direct {
             // The guest navigates itself, as a frame may; its later
             // documents are not the committed `src` (@ref LLP 1020 D2).
-            if navigationAction.targetFrame?.isMainFrame == true, !serving {
+            if navigationAction.targetFrame?.isMainFrame == true, !serving, !revoked {
                 revoked = true
                 guestFrame = nil
+                if !servePending { emit(kind: 8) }
             }
             decisionHandler(.allow)
             return
@@ -1203,8 +1199,9 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         ui?.committed(webView)
-        guard !invalidated, !isBlank(navigation) else { return }
+        guard !invalidated, webView === built else { return }
         automation?.committed()
+        guard !isBlank(navigation) else { return }
         browser?.committed(navigation)
     }
 
@@ -1238,6 +1235,9 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         serving = false
         recovering = false
+        #if os(macOS)
+        (webView as? ExactWebView)?.restoreMagnification()
+        #endif
         guard direct, !invalidated else { return }
         if isBlank(navigation) { blank = nil; return }
         // A direct guest's document loaded: the iframe's `load`.
@@ -1270,31 +1270,14 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             sendReply(token: token, kind: 2, text: "iframe has no snapshot box")
             return
         }
-        let configuration = WKSnapshotConfiguration()
-        configuration.rect = webView.bounds
-        configuration.afterScreenUpdates = true
-        webView.takeSnapshot(with: configuration) { [weak self] image, error in
+        snapshotForHost(webView) { [weak self] image, error in
             guard let self else { return }
-            guard let image, let data = self.png(image) else {
-                self.sendReply(token: token, kind: 2, text: error?.localizedDescription ?? "WebKit returned no snapshot")
+            guard let image, let data = FrameCaptures.png(image) else {
+                self.sendReply(token: token, kind: 2, text: error ?? "WebKit returned no snapshot")
                 return
             }
             self.sendReply(token: token, kind: 0, data: data)
         }
-    }
-
-    func evaluate(token: UInt32, script: String) {
-        guard pdf == nil else { return sendReply(token: token, kind: 2, text: "a PDF frame has no document to script") }
-        if direct {
-            guard !serving else { sendReply(token: token, kind: 2, text: "guest frame is not ready"); return }
-            webView.evaluateJavaScript(script, in: nil, in: world) { [weak self] result in self?.evaluated(token: token, result) }
-            return
-        }
-        guard let guestFrame else {
-            sendReply(token: token, kind: 2, text: "guest frame is not ready")
-            return
-        }
-        webView.evaluateJavaScript(script, in: guestFrame, in: world) { [weak self] result in self?.evaluated(token: token, result) }
     }
 
     func evaluated(token: UInt32, _ result: Result<Any, Error>) {
@@ -1306,15 +1289,6 @@ final class WebArm: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         case .failure(let error):
             sendReply(token: token, kind: 2, text: error.localizedDescription)
         }
-    }
-
-    func png(_ image: PlatformImage) -> Data? {
-        #if os(macOS)
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
-        #else
-        return image.pngData()
-        #endif
     }
 
     func emit(kind: UInt32, text: String = "") {
@@ -1370,7 +1344,11 @@ public func exactWebSetConfiguring(_ handle: UnsafeMutableRawPointer?, _ hook: C
 
 @_cdecl("exact_web_set_document")
 public func exactWebSetDocument(_ handle: UnsafeMutableRawPointer?, _ bytes: UnsafePointer<UInt8>?, _ length: UInt32, _ present: UInt32) {
-    arm(handle)?.suppliedDocument = present == 0 ? nil : Data(UnsafeBufferPointer(start: bytes, count: Int(length)))
+    guard let frame = arm(handle) else { return }
+    frame.suppliedDocument = present == 0 ? nil : Data(UnsafeBufferPointer(start: bytes, count: Int(length)))
+    // The host follows the document with its URL. A new publication can
+    // replace both the document and its subresources under the same URL.
+    frame.srcInitialized = false
 }
 
 /// Before `exact_web_set_src`: `{"app:/cache/a.pdf": "/…/cache"}`, each
@@ -1398,8 +1376,11 @@ public func exactWebSnapshot(_ handle: UnsafeMutableRawPointer?, _ token: UInt32
 
 @_cdecl("exact_web_agent_eval")
 public func exactWebAgentEval(_ handle: UnsafeMutableRawPointer?, _ token: UInt32, _ bytes: UnsafePointer<UInt8>?, _ length: UInt32) {
-    let script = String(decoding: UnsafeBufferPointer(start: bytes, count: Int(length)), as: UTF8.self)
-    arm(handle)?.evaluate(token: token, script: script)
+    guard let arm = arm(handle), let bytes else { return }
+    guard let request = try? JSONDecoder().decode(GuestEvaluation.self, from: Data(bytes: bytes, count: Int(length))) else {
+        return arm.sendReply(token: token, kind: 2, text: "invalid guest evaluation")
+    }
+    arm.evaluate(token: token, request: request)
 }
 
 @_cdecl("exact_web_destroy")
@@ -1420,7 +1401,7 @@ private func json(_ bytes: UnsafePointer<UInt8>?, _ length: UInt32) -> [String: 
 }
 
 /// `{partition, agent, zoom, allowsBackForwardNavigationGestures,
-/// allowsMagnification, inactiveSchedulingPolicy}`: before the first
+/// allowsMagnification, magnification, inactiveSchedulingPolicy}`: before the first
 /// `exact_web_platform_view`, and again when any changes (a new partition
 /// makes a new web view, which that call then returns).
 @_cdecl("exact_web_configure")
@@ -1462,24 +1443,26 @@ public func exactWebAnswer(_ handle: UnsafeMutableRawPointer?, _ bytes: UnsafePo
 
 public typealias ClearFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32) -> Void
 
+public typealias AutomationMessage = @convention(block) (NSDictionary) -> Void
+
 /// A call of `@exact/browser-automation` (@ref LLP 1020.002 D9), its options
 /// with `op`, `id` and `owner` (the session's module folder): `done` receives
 /// the answer's JSON, `{error, message}` when it failed.
 @_cdecl("exact_web_automation")
 public func exactWebAutomation(_ bytes: UnsafePointer<UInt8>?, _ length: UInt32, _ context: UnsafeMutableRawPointer?, _ done: ClearFn?) {
-    let request = json(bytes, length)
+    // Byte 2 selects the message-capable ABI. Its context retains [completion, message block].
+    // A plain JSON request keeps its opaque context, even when its JSON is malformed.
+    let extended = length > 0 && bytes?.pointee == 2
+    let request = extended ? json(bytes?.advanced(by: 1), length - 1) : json(bytes, length)
+    let message: AutomationMessage? = extended ? context.map {
+        let callbacks = Unmanaged<NSArray>.fromOpaque($0).takeUnretainedValue()
+        return unsafeBitCast(callbacks.object(at: 1) as AnyObject, to: AutomationMessage.self)
+    } : nil
     let finish: ([String: Any]) -> Void = { answer in
         let data = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data("{}".utf8)
         data.withUnsafeBytes { done?(context, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(data.count)) }
     }
-    let run = {
-        let id = request["id"] as? String ?? ""
-        let found = Automations.find(owner: request["owner"] as? String ?? "", id: id)
-        guard found.count == 1, let arm = found.first else { return finish(["error": "NotFoundError", "message": "no unique live iframe with id \(id)"]) }
-        let automation = arm.automation ?? FrameAutomation(arm: arm)
-        arm.automation = automation
-        automation.run(request, reply: finish)
-    }
+    let run = { Automations.run(request, message: message, finish: finish) }
     if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
 }
 

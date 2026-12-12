@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactControls
 
 /// LLP 1021 §5.1 on AppKit: a context menu is its popover's menu rows as an
 /// NSMenu (a Mac's has no preview, so the `contextPreview` row is no item),
@@ -404,7 +405,7 @@ final class ContextMenuMacTests: XCTestCase {
     /// highlighted, where a right release half a second after the press
     /// chooses it. The release is measured with real input: NSMenu's tracking
     /// reads no event posted to the app. A request from the keyboard still
-    /// puts the menu's top left at the middle of the node (#235).
+    /// puts the menu's top left at the middle of the node.
     func testAPointersMenuIsPlacedAsAppKitPlacesAContextMenu() throws {
         try XCTSkipIf(ExactEnv.agentMode, "the agent presents painted popovers")
         let p = presenter(), window = try XCTUnwrap(windows.last), source = try XCTUnwrap(p.views[1])
@@ -736,15 +737,6 @@ final class ContextMenuMacTests: XCTestCase {
         XCTAssertEqual(heard, 0)
     }
 
-    /// The action names AppKit's accessibility server gives an assistive
-    /// app for `element`: its `CopyActionNames` handler calls this function.
-    /// The in-process `accessibilityActionNames()` lists legacy ones only.
-    private func offered(_ element: Any) throws -> Set<String> {
-        typealias Names = @convention(c) (AnyObject) -> Unmanaged<NSArray>?
-        let symbol = try XCTUnwrap(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "NSAccessibilityEntryPointActionNames"))
-        return Set(unsafeBitCast(symbol, to: Names.self)(element as AnyObject)?.takeUnretainedValue() as? [String] ?? [])
-    }
-
     /// X84: VoiceOver's show menu (AXShowMenu, VO-⇧-M) takes the ContextMenu
     /// key's path at the node, as Chrome sends both through
     /// `ShowNonLocatedContextMenu`: its `contextmenu` at its drawn middle,
@@ -831,7 +823,7 @@ final class ContextMenuMacTests: XCTestCase {
         let button = try XCTUnwrap(p.views[21]), plain = try XCTUnwrap(p.views[7])
         func link(_ paragraph: UInt32, _ id: UInt32) throws -> NSAccessibilityElement {
             let elements = try XCTUnwrap(p.views[paragraph]?.accessibilityChildren() as? [NSAccessibilityElement])
-            return try XCTUnwrap(elements.first { ($0 as? AgentOwned)?.agentViewId == id })
+            return try XCTUnwrap(elements.first { ($0 as? InspectionOwned)?.inspectionViewId == id })
         }
         let list = try link(8, 82), docs = try link(10, 103)
         XCTAssertEqual(try offered(button), ["AXPress", "AXShowMenu"], "its row answers")
@@ -951,7 +943,7 @@ final class ContextMenuMacTests: XCTestCase {
     /// native button whose `contextmenu` or `contextPopover` answers, it runs
     /// that as a right-click does and presses nothing. On selectable text
     /// with no authored handler it selects the word and opens the text menu
-    /// (#454), and a plain click still presses.
+    /// and a plain click still presses.
     func testAControlClickIsTheContextClickWhereOneAnswers() throws {
         try XCTSkipIf(ExactEnv.agentMode, "the agent opens no native menu")
         let p = presenter(inSession: true), window = try XCTUnwrap(windows.last)
@@ -999,7 +991,7 @@ final class ContextMenuMacTests: XCTestCase {
         XCTAssertEqual(try controlClick(23), ["contextmenu 22"], "a drawn button's")
         XCTAssertEqual(try controlClick(24), ["menu Pin"], "a box's contextPopover")
         XCTAssertEqual(try controlClick(25), ["menu Pin"], "a native button's contextPopover")
-        XCTAssertEqual(try controlClick(26, at: NSPoint(x: 6, y: 15)), ["menu Look Up “Alpha”"], "plain text: the word's text menu (#454)")
+        XCTAssertEqual(try controlClick(26, at: NSPoint(x: 6, y: 15)), ["menu Look Up “Alpha”"], "plain text: the word's text menu")
         XCTAssertEqual(p.selection.selectedText(), "Alpha")
         heard = []
         click(window, at: try XCTUnwrap(p.views[21]).convert(NSPoint(x: 50, y: 15), to: nil))
@@ -1032,7 +1024,8 @@ final class ContextMenuMacTests: XCTestCase {
             + node(43, "text", ["text": "One"], [], x: 0, y: 0) + node(44, "text", ["text": "Two"], [], x: 0, y: 0)
             + node(37, "control", ["type": "checkbox", "checked": "false"], ["change", "contextmenu"], x: 20, y: 160)
             + [["op": "children", "id": 41, "ids": [43]], ["op": "children", "id": 42, "ids": [44]], ["op": "children", "id": 40, "ids": [41, 42]],
-               ["op": "children", "id": 30, "ids": [31, 32, 33, 34, 35, 36, 40]], ["op": "children", "id": 9, "ids": [1, 2, 30, 37]]]))
+               ["op": "children", "id": 30, "ids": [31, 32, 33, 34, 35, 36, 40]], ["op": "children", "id": 9, "ids": [1, 2, 30, 37]]],
+            segments: [segmented(40, [41, 42])]))
         p.viewport.layoutSubtreeIfNeeded()
         window.orderFrontRegardless()
         var heard: [String] = []
@@ -1176,7 +1169,7 @@ final class ContextMenuMacTests: XCTestCase {
         click(window, at: alpha.convert(word, to: nil), flags: .control)
         let deadline = Date(timeIntervalSinceNow: 5)
         while heard.isEmpty && Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
-        XCTAssertEqual(heard, ["menu Look Up “Alpha”"], "plain words: the word's text menu (#454)")
+        XCTAssertEqual(heard, ["menu Look Up “Alpha”"], "plain words: the word's text menu")
         // Show menu on the runs' elements: each one's own, its contextPopover
         // too; "the team" has none and its paragraph's answers.
         let elements = try XCTUnwrap(p.views[8]?.accessibilityChildren() as? [NSAccessibilityElement])
@@ -1294,6 +1287,37 @@ final class ContextMenuMacTests: XCTestCase {
         XCTAssertEqual(p.selection.range(text), NSRange(location: 9, length: 8), "the selection is kept")
     }
 
+    /// In a right-to-left paragraph the key lands at the right edge of the
+    /// selection's first line, where a selection that starts in its
+    /// right-to-left text starts, not at the edge of its left-to-right word.
+    func testTheKeyInARightToLeftParagraphOpensAtTheSelectionStart() throws {
+        let p = presenter(inSession: true), window = try XCTUnwrap(windows.last)
+        p.apply(wireBatch([
+            ["op": "create", "id": 8, "kind": "text", "props": ["text": "אבג abc דהו"], "style": ["font_size": 18.0, "direction": "rtl"]],
+            ["op": "frame", "id": 8, "x": 20, "y": 80, "w": 400, "h": 28],
+            ["op": "children", "id": 9, "ids": [1, 2, 8]],
+        ]))
+        p.viewport.layoutSubtreeIfNeeded()
+        let text = try XCTUnwrap(p.views[8]), paragraph = try XCTUnwrap(text.paragraphLayout()), box = text.paragraphBox()
+        p.selection.set(text, FieldSelection(start: 1, end: 6))
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        let (_, at) = try XCTUnwrap(p.selection.keyboardMenuPoint(in: window))
+        let x = box.minX + paragraph.origin(0, align: text.paragraphSpec().align, width: box.width)
+            + CTLineGetOffsetForStringIndex(paragraph.lines[0], 1, nil)
+        XCTAssertEqual(at.x, text.drawnRect(CGRect(x: x, y: box.minY, width: 0, height: 1)).minX - 1, accuracy: 0.01)
+        // One line a column: the second shares the first's band, not its line.
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "text", "props": ["text": "אבג\nדהו\n"], "style": ["font_size": 18.0, "direction": "rtl", "white_space": "pre", "line_height": "24px"]],
+            ["op": "frame", "id": 10, "x": 20, "y": 160, "w": 400, "h": 24], ["op": "children", "id": 9, "ids": [1, 2, 8, 10]],
+            ["op": "fragments", "id": 10, "fragments": [[0, 0, 150, 24, 0, 1, 0, 0], [250, 0, 150, 24, 1, 2, 250, -24]]],
+        ]))
+        let split = try XCTUnwrap(p.views[10]), lines = try XCTUnwrap(split.paragraphLayout()), splitBox = split.paragraphBox()
+        p.selection.set(split, FieldSelection(start: 0, end: 8))
+        let (_, top) = try XCTUnwrap(p.selection.keyboardMenuPoint(in: window))
+        let edge = splitBox.minX + lines.origin(0, align: split.paragraphSpec().align, width: splitBox.width) + CTLineGetOffsetForStringIndex(lines.lines[0], 0, nil)
+        XCTAssertEqual(top.x, split.drawnRect(CGRect(x: edge, y: splitBox.minY, width: 0, height: 1)).minX - 1, accuracy: 0.01)
+    }
+
     /// A source made disabled, inert, hidden or removed is no focus: the
     /// key lands at (1,1), as Chrome's does with no focus, where nothing
     /// answers, and goes on there as a secondary click past the session's
@@ -1336,7 +1360,7 @@ final class ContextMenuMacTests: XCTestCase {
         }
     }
 
-    /// LLP 1021 §5, "Submenus" (#141): a source (1) naming popover `row-menu`
+    /// LLP 1021 §5, "Submenus": a source (1) naming popover `row-menu`
     /// (2): Pinned (4, checked), Copy (7, opening `copy-menu`), an `hr` (6),
     /// Delete (5). `copy-menu` (8): Copy path (10), Copy link (11), an `hr`
     /// (12), Absolute paths (13, checked). `inside` authors `copy-menu` as a

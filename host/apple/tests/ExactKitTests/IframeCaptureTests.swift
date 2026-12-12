@@ -3,6 +3,7 @@ import PDFKit
 import WebKit
 import XCTest
 @testable import ExactKit
+@testable import ExactWebViews
 #if os(macOS)
 import AppKit
 #else
@@ -162,10 +163,11 @@ final class IframeCaptureTests: XCTestCase {
         return seen.records.first { $0.event == "capture" }?.record
     }
 
-    private func temporary(_ name: String) -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("iframe-capture-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
-        return folder.appendingPathComponent(name)
-    }
+    /// The pictures' folder, removed after the class.
+    private static let folder = FileManager.default.temporaryDirectory.appendingPathComponent("iframe-capture-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+    override class func tearDown() { try? FileManager.default.removeItem(at: folder); super.tearDown() }
+
+    private func temporary(_ name: String) -> URL { Self.folder.appendingPathComponent(name) }
 
     /// The written PNG's pixels as RGBA, and its size.
     private func pixels(_ file: URL) throws -> (width: Int, height: Int, at: (Double, Double) -> [Int]) {
@@ -225,15 +227,23 @@ final class IframeCaptureTests: XCTestCase {
         let handle = try mount(arm, seen, configuration: ["partition": "memory-pinch", "allowsMagnification": true], src: "\(baseURL)/target")
         defer { arm.destroy(handle) }
         spin { seen.records.contains { $0.event == "navigatesuccess" } }
+        #if os(macOS)
         pause(0.3)
         let web = current(arm, handle) as! WKWebView
-        #if os(macOS)
         web.setMagnification(1.5, centeredAt: .zero)
         // A pan, by the page's own scroll: WebKit on macOS moves the visual viewport with it.
         web.evaluateJavaScript("scrollBy(60, 40)") { _, _ in }
         #else
-        web.scrollView.setZoomScale(1.5, animated: false)
-        web.scrollView.setContentOffset(CGPoint(x: 90, y: 60), animated: false)
+        let web = current(arm, handle) as! WKWebView
+        // The load can end before WebKit gives the scroll view the page's zoom limits and size. Until
+        // then the limits are UIScrollView's default 1 to 1, which clamp a zoom away, and the page's
+        // arrival puts the offset back at the top.
+        let scroll = web.scrollView
+        waitFor("the page's zoom limits and size in the scroll view", facts: { "zoom \(scroll.minimumZoomScale) to \(scroll.maximumZoomScale), content \(scroll.contentSize)" }) {
+            scroll.maximumZoomScale >= 1.5 && scroll.contentSize.height > scroll.bounds.height
+        }
+        scroll.setZoomScale(1.5, animated: false)
+        scroll.setContentOffset(CGPoint(x: 90, y: 60), animated: false)
         #endif
         // WebKit hands the zoom and the offset to the page a few frames later, later still under
         // load (a fixed 0.8 s failed twice in full parallel runs): read until the page has both.
@@ -383,6 +393,18 @@ final class IframeCaptureTests: XCTestCase {
         XCTAssertFalse(WebViews.localPDF(nil))
     }
 
+    func testTheSamePDFURLDisplaysItsReplacementDocument() throws {
+        let arm = try arm(), seen = Seen(), path = "assets/report.pdf"
+        let handle = try mount(arm, seen, configuration: ["pdf": true], src: path, document: Self.document(pages: 2))
+        defer { arm.destroy(handle) }
+        let view = try XCTUnwrap(current(arm, handle) as? PDFView)
+        waitFor("first PDF") { view.document?.pageCount == 2 }
+        sendData(Self.document(pages: 3), arm.setDocument, handle)
+        send(path, arm.setSrc, handle)
+        waitFor("replacement PDF at the same URL") { view.document?.pageCount == 3 }
+        XCTAssertTrue(current(arm, handle) === view)
+    }
+
     func testALocalPDFIsAPDFView() throws {
         #if os(iOS)
         guard hostedWindowScene() != nil else { throw missing("scene", "WebKit paints a snapshot only in an app's window scene") }
@@ -509,6 +531,76 @@ final class IframeCaptureTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testAuthoredMagnificationAcrossLoadsResizesAndValueChanges() throws {
+        let arm = try arm(), seen = Seen()
+        var options: [String: Any] = ["partition": "magnification", "magnification": "2", "allowsMagnification": true]
+        let handle = try mount(arm, seen, configuration: options, src: nil)
+        defer { arm.destroy(handle) }
+        let web = try XCTUnwrap(current(arm, handle) as? WKWebView)
+        func pinch() { web.setMagnification(1.5, centeredAt: .zero) }
+        func loaded(_ count: Int, at factor: CGFloat) {
+            spin { seen.loads >= count }
+            XCTAssertEqual(seen.loads, count)
+            XCTAssertEqual(web.magnification, factor)
+        }
+        pinch()
+        XCTAssertEqual(seen.loads, 0)
+        send("\(baseURL)/target", arm.setSrc, handle)
+        loaded(1, at: 2)
+        XCTAssertTrue(web.allowsMagnification)
+        options["magnification"] = "4"
+        json(options, arm.configure, handle)
+        XCTAssertEqual(web.magnification, 4)
+        pinch()
+        options["allowsBackForwardNavigationGestures"] = true
+        json(options, arm.configure, handle)
+        web.setFrameOrigin(NSPoint(x: 4, y: 3))
+        XCTAssertEqual(web.magnification, 1.5, "moving the view or changing another option preserves the pinch")
+        web.frame.size.width += 20
+        XCTAssertEqual(web.magnification, 4)
+        XCTAssertEqual(seen.loads, 1)
+        pinch()
+        web.load(URLRequest(url: URL(string: "\(baseURL)/target?next")!))
+        loaded(2, at: 4)
+        pinch()
+        web.reload()
+        loaded(3, at: 4)
+        options.removeValue(forKey: "magnification")
+        json(options, arm.configure, handle)
+        XCTAssertEqual(web.magnification, 1)
+        pinch()
+        web.frame.size.height += 10
+        XCTAssertEqual(web.magnification, 1.5, "an unsaid factor leaves the view to WebKit")
+    }
+
+    func testInvalidMagnificationReportsTheFactorAndKeepsTheLastValidValue() throws {
+        let arm = try arm(), seen = Seen()
+        let handle = try mount(arm, seen, configuration: ["magnification": "2"], src: "\(baseURL)/target")
+        defer { arm.destroy(handle) }
+        spin { seen.loads > 0 }
+        let web = try XCTUnwrap(current(arm, handle) as? WKWebView)
+        let pipe = Pipe(), saved = dup(STDERR_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        let invalid = ["0", "-1", "nan", "inf", "256.000000001", "0.00099"]
+        for word in invalid { json(["magnification": word], arm.configure, handle) }
+        dup2(saved, STDERR_FILENO)
+        close(saved)
+        try pipe.fileHandleForWriting.close()
+        let log = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        for word in invalid {
+            XCTAssertTrue(log.contains("apple.magnification needs a finite number from 0.001 through 256, got \(word)\n"), log)
+        }
+        web.frame.size.width += 1
+        XCTAssertEqual(web.magnification, 2)
+        web.setMagnification(1.5, centeredAt: .zero)
+        json(["magnification": "2"], arm.configure, handle)
+        XCTAssertEqual(web.magnification, 2, "returning from a refused binding reapplies the valid value")
+        for word in ["0.001", "256"] {
+            json(["magnification": word], arm.configure, handle)
+            XCTAssertEqual(web.magnification, CGFloat(Double(word)!))
+        }
+    }
+
     /// A frame under the opaque titlebar of a full-size-content window with
     /// a toolbar, as an app's top-right panel is, fills its box: WebKit's
     /// automatic content insets would lay the page out below the titlebar
@@ -669,8 +761,9 @@ final class CapturePages {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
             guard let data, let line = String(decoding: data, as: UTF8.self).split(separator: "\r\n").first else { return connection.cancel() }
             let path = line.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-            let body = path == "/target" ? target : ""
-            let status = path == "/target" ? "200 OK" : "404 Not Found"
+            let found = path.split(separator: "?").first == "/target"
+            let body = found ? target : ""
+            let status = found ? "200 OK" : "404 Not Found"
             let response = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
         }

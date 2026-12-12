@@ -5,7 +5,7 @@
 
 use crate::tags::Tag;
 use crate::{err, LowerError, Lowerer};
-use contract_syntax::{Expr, Span};
+use contract_syntax::{Binds, Expr, Span};
 use exact_kernel::{NodeType, PropId, StyleId};
 use exact_plan::{BindingKind, BindingsRow, Value};
 
@@ -47,8 +47,91 @@ fn canonical_type_expr(value: &Expr) -> Option<Expr> {
             Box::new(canonical_type_expr(no)?),
             *span,
         )),
+        Expr::Let {
+            name,
+            value,
+            body,
+            span,
+        } => Some(Expr::Let {
+            name: name.clone(),
+            value: value.clone(),
+            body: Box::new(canonical_type_expr(body)?),
+            span: *span,
+        }),
         _ => None,
     }
+}
+
+pub(crate) fn check_search_results_placement(
+    tag: &str,
+    parent: Option<&str>,
+    attrs: &[contract_syntax::Attr],
+) -> Result<(), LowerError> {
+    let Some(placement) = attrs.iter().find(|a| a.name == "searchResultsPlacement") else {
+        return Ok(());
+    };
+    let search = attrs
+        .iter()
+        .rev()
+        .find(|a| a.name == "type")
+        .is_some_and(|a| matches!(&a.value, Expr::Str(kind, _) if kind == "search"));
+    if tag != "input" || parent != Some("header") || !search {
+        return err(
+            "lower-attr-tag",
+            "`searchResultsPlacement` belongs on a header's `input type=\"search\"`",
+            placement.span,
+        );
+    }
+    if !attrs.iter().any(|a| a.name == "aria-controls") {
+        return err(
+            "lower-attr-tag",
+            "`searchResultsPlacement` requires `aria-controls` to name the results root",
+            placement.span,
+        );
+    }
+    if !matches!(&placement.value, Expr::Str(value, _) if value == "detail") {
+        return err(
+            "lower-attr-value",
+            "`searchResultsPlacement` accepts only `detail`. Omit it for list-local results",
+            placement.span,
+        );
+    }
+    Ok(())
+}
+
+/// @ref LLP 1141.002 D1 — `rel` has HTML's meaning on a `link` or `form`,
+/// and on a tab, where `search` names the app's search tab; anywhere else it
+/// is refused. `role="search"` on a tab (a control that names a panel) is
+/// refused with the reason, so the tab keeps its role.
+fn search_tab_words(tag: &str, attrs: &[contract_syntax::Attr]) -> Result<(), LowerError> {
+    let role = attrs
+        .iter()
+        .find(|a| a.name == "role")
+        .and_then(|a| match &a.value {
+            Expr::Str(s, _) => Some(s.as_str()),
+            _ => None,
+        });
+    if role == Some("search") && attrs.iter().any(|a| a.name == "aria-controls") {
+        let a = attrs
+            .iter()
+            .find(|a| a.name == "role")
+            .expect("found above");
+        return err(
+            "lower-attr-value",
+            "a tablist owns only tabs (WAI-ARIA), so keep `role=\"tab\"`; write `rel=\"search\"` to make this the app's search tab",
+            a.span,
+        );
+    }
+    if let Some(a) = attrs.iter().find(|a| a.name == "rel") {
+        if !matches!(tag, "link" | "form") && role != Some("tab") {
+            return err(
+                "lower-attr-tag",
+                "`rel` belongs to `link` and `form` (HTML's link types), or to a `role=\"tab\"` of the root tablist, where `rel=\"search\"` makes it the app's search tab",
+                a.span,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The form control an element is (LLP 1069.001 D1), refusing a bound
@@ -60,6 +143,7 @@ pub(crate) fn control(
     attrs: &[contract_syntax::Attr],
     native_button: bool,
 ) -> Result<Option<&'static str>, LowerError> {
+    search_tab_words(tag, attrs)?;
     if tag != "textarea" {
         if let Some(a) = attrs.iter().find(|a| a.name == "rows") {
             return err("lower-attr-tag", "HTML rows belongs to textarea", a.span);
@@ -87,19 +171,23 @@ pub(crate) fn control(
     }
     // An author's: the grouped sheet sizes a row's switch by the platform's
     // metric (LLP 1115.002 D6), which is the compiler's row and not theirs.
+    // A segmented control, a tablist or a radiogroup, takes a size too (LLP
+    // 1069.011.001 D8).
+    let segmented = attrs.iter().any(|a| {
+        a.name == "role"
+            && matches!(&a.value, Expr::Str(v, _) if v == "tablist" || v == "radiogroup")
+    });
     if let Some(a) = attrs.iter().find(|a| {
         a.written
-            && matches!(
-                a.name.as_str(),
-                "-exact-control-size" | "-exact-corner-style"
-            )
+            && (a.name == "-exact-corner-style" || (a.name == "-exact-control-size" && !segmented))
     }) {
+        let owners = match a.name.as_str() {
+            "-exact-control-size" => "a native button, `button appearance=\"auto\"`, or a segmented control, `role=\"tablist\"` or `role=\"radiogroup\"`",
+            _ => "a native button: `button appearance=\"auto\"`",
+        };
         return err(
             "lower-button-style-attr",
-            format!(
-                "`{}` belongs to a native button: `button appearance=\"auto\"`",
-                a.name
-            ),
+            format!("`{}` belongs to {owners}", a.name),
             a.span,
         );
     }
@@ -147,9 +235,28 @@ pub(crate) fn control(
                 a.span,
             );
         }
+        // HTML's `textarea` takes none of `input`'s `type`, range or file picker.
+        if tag == "textarea" {
+            if let Some(a) = attrs.iter().find(|a| {
+                matches!(
+                    a.name.as_str(),
+                    "type" | "min" | "max" | "step" | "accept" | "multiple" | "capture"
+                )
+            }) {
+                return err(
+                    "lower-attr-tag",
+                    format!(
+                        "`textarea` takes no `{}`, which is `input`'s in HTML",
+                        a.name
+                    ),
+                    a.span,
+                );
+            }
+        }
         return Ok(None);
     }
     if let Some(a) = attrs.iter().find(|a| a.name == "type") {
+        crate::handlers::check_composition_type(attrs, &a.value)?;
         if let Some(kind) = contract_syntax::unsupported_input_type(&a.value) {
             return err(
                 "lower-input-type",
@@ -276,6 +383,9 @@ pub fn media_accept(token: &str) -> bool {
 /// falls back to its intrinsic size: 129 for a range, `10em` by `1em` for a
 /// progress (`kernel/src/control.rs`). No host widens either itself.
 pub(crate) const FULL_WIDTH: &[(StyleId, &str)] = &[(StyleId::Width, "100%")];
+
+/// A `select` is no wider than what holds it (LLP 1115.000 D10.4).
+pub(crate) const CONTAINED: &[(StyleId, &str)] = &[(StyleId::MaxWidth, "100%")];
 
 /// The tag an `input` control lowers with (a `select` keeps its own).
 pub(crate) fn tag(kind: &str, t: Tag) -> Tag {
@@ -522,9 +632,8 @@ pub(crate) fn native_tag() -> Tag {
 
 /// What makes a place one a native button may not be (LLP 1069.011.000
 /// D9), for the children of the element being lowered; `None` when it adds
-/// nothing. `menu_row` is whether that element is a popover's direct child —
-/// a menu row, which may be a native button but whose own children are not
-/// rows (a host makes a menu item of a popover's direct children only).
+/// nothing. A menu row may itself be a native button. Its children form the
+/// item's face.
 pub(crate) fn button_context(
     tag: &str,
     control: Option<&str>,
@@ -542,17 +651,18 @@ pub(crate) fn button_context(
         return Some("a custom `button`");
     }
     if menu_row {
-        return Some("a menu row (a native button can be a popover's direct child, not below one)");
+        return Some("a menu row (put the button directly in the popover or its section)");
     }
     None
 }
 
 /// The style rows a native button's box may carry (LLP 1069.011 D6): where it
-/// sits and how big it is, whether it shows (`display` is checked to be its
-/// own `flex` or `none`), its opacity and transforms, its clip, its accent,
-/// and `outline: none`, which takes the platform's focus ring off (LLP 1104
-/// D6). Its semantic content rows are LLP 1069.011.001 D2–D9, D14–D17;
-/// chrome and arbitrary inner layout remain the platform's to draw.
+/// sits and how big it is, and the layout transition that moves it there (LLP
+/// 1063), whether it shows (`display` is checked to be its own `flex` or
+/// `none`), its opacity and transforms, its clip, its accent, and `outline:
+/// none`, which takes the platform's focus ring off (LLP 1104 D6). Its semantic
+/// content rows are LLP 1069.011.001 D2–D9, D14–D17; chrome and arbitrary inner
+/// layout remain the platform's to draw.
 const NATIVE_ROWS: &[StyleId] = &[
     StyleId::ControlSize,
     StyleId::ControlCornerStyle,
@@ -603,6 +713,7 @@ const NATIVE_ROWS: &[StyleId] = &[
     StyleId::Opacity,
     StyleId::Visibility,
     StyleId::Translate,
+    StyleId::TranslateVelocity,
     StyleId::TranslatePercent,
     StyleId::TranslateZ,
     StyleId::Scale,
@@ -615,13 +726,17 @@ const NATIVE_ROWS: &[StyleId] = &[
     StyleId::OutlineStyle,
     StyleId::Appearance,
     StyleId::Transition,
+    StyleId::LayoutTransition,
     StyleId::Animation,
     StyleId::ExitAnimation,
     StyleId::PressScale,
+    StyleId::PressTranslate,
+    StyleId::PressTranslatePercent,
     StyleId::PressOpacity,
     StyleId::PressOpacityTo,
     StyleId::PressBackgroundColor,
     StyleId::PressColor,
+    StyleId::PressTransition,
 ];
 
 /// Whether a native button's box may carry row `id` ([`NATIVE_ROWS`]): what
@@ -639,12 +754,58 @@ fn native_motion(p: exact_motion::Property) -> bool {
 /// Whether a value can be empty: a blank literal, `none`, or an arm of a
 /// choice that is one.
 fn may_be_empty(e: &Expr) -> bool {
+    may_be_empty_unless(e, false)
+}
+
+pub(crate) fn without_ascriptions(mut e: &Expr) -> &Expr {
+    while let Expr::Typed(inner, _, _) = e {
+        e = inner;
+    }
+    e
+}
+
+/// The operands a view `if` requires to differ from `""`. In `"" != ""`,
+/// either side may be the inlined argument, so keep both.
+pub(crate) fn ruled_out(cond: &Expr) -> Vec<&Expr> {
+    let Expr::Binary(contract_syntax::BinOp::Ne, a, b, _) = cond else {
+        return Vec::new();
+    };
+    [(a, b), (b, a)]
+        .into_iter()
+        .filter_map(|(e, other)| {
+            matches!(without_ascriptions(other), Expr::Str(s, _) if s.is_empty()).then_some(&**e)
+        })
+        .collect()
+}
+
+/// Whether a matching guard rules out every blank result of `value`.
+/// Forwarding a prop can add ascriptions to the inlined argument. Its
+/// original span still distinguishes it from a separate blank literal.
+pub(crate) fn guarded<'e>(value: &Expr, mut guards: impl Iterator<Item = &'e Expr>) -> bool {
+    let value = without_ascriptions(value);
+    guards.any(|e| without_ascriptions(e) == value) && !may_be_empty_unless(value, true)
+}
+
+/// An inlined operand can keep its spelling and span under a shadowing binding.
+pub(crate) fn guard_survives(guard: &Expr, bindings: Binds<'_>) -> bool {
+    if bindings.is_empty() {
+        return true;
+    }
+    let mut reads = Vec::new();
+    crate::disabled_look::free_reads(guard, &mut Vec::new(), &mut reads);
+    !reads.iter().any(|name| bindings.contains(name))
+}
+
+fn may_be_empty_unless(e: &Expr, empty_ruled_out: bool) -> bool {
     match e {
-        Expr::Str(s, _) => s.trim().is_empty(),
+        Expr::Str(s, _) => s.trim().is_empty() && !(s.is_empty() && empty_ruled_out),
         Expr::None(_) => true,
-        Expr::Ternary(_, a, b, _) => may_be_empty(a) || may_be_empty(b),
-        Expr::Typed(x, _, _) => may_be_empty(x),
-        _ => false,
+        Expr::Ternary(_, a, b, _) => {
+            may_be_empty_unless(a, empty_ruled_out) || may_be_empty_unless(b, empty_ruled_out)
+        }
+        Expr::Typed(x, _, _) | Expr::Let { body: x, .. } => may_be_empty_unless(x, empty_ruled_out),
+        // A guard exemption requires proof for every remaining arm.
+        _ => empty_ruled_out,
     }
 }
 
@@ -654,25 +815,71 @@ fn always_empty(e: &Expr) -> bool {
         Expr::Str(s, _) => s.trim().is_empty(),
         Expr::None(_) => true,
         Expr::Ternary(_, a, b, _) => always_empty(a) && always_empty(b),
-        Expr::Typed(x, _, _) => always_empty(x),
+        Expr::Typed(x, _, _) | Expr::Let { body: x, .. } => always_empty(x),
         _ => false,
     }
 }
 
 /// Every literal a value can be: itself, or each arm of a choice.
-fn literals(e: &Expr) -> Option<Vec<&str>> {
+pub(crate) fn literals(e: &Expr) -> Option<Vec<&str>> {
+    string_literals(e, false)
+}
+
+fn string_literals(e: &Expr, allow_absent: bool) -> Option<Vec<&str>> {
     match e {
         Expr::Str(s, _) => Some(vec![s.as_str()]),
+        Expr::None(_) if allow_absent => Some(Vec::new()),
         Expr::Ternary(_, a, b, _) => {
-            let mut out = literals(a)?;
-            out.extend(literals(b)?);
+            let mut out = string_literals(a, allow_absent)?;
+            out.extend(string_literals(b, allow_absent)?);
             Some(out)
         }
+        Expr::Let { body, .. } => string_literals(body, allow_absent),
         _ => None,
     }
 }
 
 impl Lowerer<'_> {
+    /// `lower`, with what a view `if`'s condition rules out held in `guards`.
+    pub(crate) fn under_guard<T>(&mut self, cond: &Expr, lower: impl FnOnce(&mut Self) -> T) -> T {
+        let held = self.guards.len();
+        self.guards.extend(ruled_out(cond).into_iter().cloned());
+        let lowered = lower(self);
+        self.guards.truncate(held);
+        lowered
+    }
+
+    pub(crate) fn under_bindings<T>(
+        &mut self,
+        bindings: Binds<'_>,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if self.guards.is_empty() || bindings.is_empty() {
+            return lower(self);
+        }
+        let held = std::mem::take(&mut self.guards);
+        self.guards = held
+            .iter()
+            .filter(|guard| guard_survives(guard, bindings))
+            .cloned()
+            .collect();
+        let lowered = lower(self);
+        self.guards = held;
+        lowered
+    }
+
+    /// `under_bindings` for a `for`'s body, where a route's own child is a row (`NavPlace::repeat`).
+    pub(crate) fn under_repeat<T>(
+        &mut self,
+        bindings: Binds<'_>,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let place = self.nav_place.repeat();
+        let lowered = self.under_bindings(bindings, lower);
+        self.nav_place = place;
+        lowered
+    }
+
     /// A native button's attributes, face and place (LLP 1069.011 D2, D5,
     /// D6, D11), after class merging.
     pub(crate) fn check_native_button(
@@ -735,7 +942,7 @@ impl Lowerer<'_> {
                         format!("a native button's role is `button`, `tab`, `radio`, `menuitem`, `menuitemcheckbox` or `menuitemradio`, written as a literal or a choice: {alternative}"),
                     )
                 }
-                "backgroundMaterial" | "glassGroup" => {
+                "backgroundMaterial" | "glassGroup" | "glassInteractive" | "-exact-glass-tint" => {
                     return refuse(
                         "lower-button-style-attr",
                         format!("a native button draws its own glass: no `{name}` on it (put a `glassGroup` on its parent); {alternative}"),
@@ -798,8 +1005,10 @@ impl Lowerer<'_> {
                             format!("a native button draws its own `{name}`: {alternative}"),
                         );
                     }
-                    if rows.contains(&StyleId::Transition) {
-                        self.check_native_transition(a)?;
+                    if rows.contains(&StyleId::PressTransition) {
+                        self.check_native_transition(a, true)?;
+                    } else if rows.contains(&StyleId::Transition) {
+                        self.check_native_transition(a, false)?;
                     }
                     if rows.contains(&StyleId::Animation) || rows.contains(&StyleId::ExitAnimation)
                     {
@@ -815,6 +1024,12 @@ impl Lowerer<'_> {
                         "lower-button-style-attr",
                         format!("a native button draws its own `{name}`: {alternative}"),
                     );
+                }
+                // Nothing fires `toggle` at a button: say that, not that a native one refuses it.
+                Some(crate::tags::AttrTarget::Handler("toggle")) => {
+                    if let Some(e) = crate::handlers::unheard_toggle("button", attrs, a) {
+                        return Err(e);
+                    }
                 }
                 Some(crate::tags::AttrTarget::Handler(h))
                     if !matches!(
@@ -838,10 +1053,28 @@ impl Lowerer<'_> {
                 _ => {}
             }
         }
-        let labelled = attrs
-            .iter()
-            .any(|a| a.name == "aria-label" && !may_be_empty(&a.value));
-        let faces = face_counts(self, children)?;
+        let labelled = attrs.iter().any(|a| {
+            a.name == "aria-label"
+                && (!may_be_empty(&a.value) || guarded(&a.value, self.guards.iter()))
+        });
+        // A tab that names its panel, or a button in a navigation bar/toolbar,
+        // may hold one badge beside its face (LLP 1075.003 §9.9, #2489).
+        let panel_tab = attrs.iter().any(|a| a.name == "aria-controls")
+            && attrs
+                .iter()
+                .rev()
+                .find(|a| a.name == "role")
+                .and_then(|a| literals(&a.value))
+                .is_some_and(|roles| roles == ["tab"]);
+        let allows_badge = panel_tab || self.bar_context;
+        if allows_badge && badges(&self.styles, children) > 1 {
+            return err(
+                "lower-button-style-attr",
+                "a tab or bar button shows one badge: a filled box (empty for an indicator dot, or holding one `text`); write a custom `button` for more",
+                span,
+            );
+        }
+        let faces = face_counts(self, children, allows_badge)?;
         if faces.contains(&(0, 0)) {
             return err(
                 "lower-button-content",
@@ -867,8 +1100,12 @@ impl Lowerer<'_> {
     }
 
     /// A native button's `transition`: only its opacity and transforms.
-    fn check_native_transition(&self, a: &contract_syntax::Attr) -> Result<(), LowerError> {
-        let Some(texts) = literals(&a.value) else {
+    fn check_native_transition(
+        &self,
+        a: &contract_syntax::Attr,
+        allow_absent: bool,
+    ) -> Result<(), LowerError> {
+        let Some(texts) = string_literals(&a.value, allow_absent) else {
             return err(
                 "lower-button-style-attr",
                 "a native button's `transition` is a literal, so its properties can be checked; write a custom `button` for other motion",
@@ -912,7 +1149,7 @@ impl Lowerer<'_> {
                     || self
                         .keyframes
                         .get(&anim.name)
-                        .is_some_and(|ps| ps.iter().all(|p| native_motion(*p)));
+                        .is_some_and(|frames| frames.properties().into_iter().all(native_motion));
                 if !ok {
                     return err(
                         "lower-button-style-attr",
@@ -936,12 +1173,98 @@ fn symbol_source(source: &Expr) -> bool {
     }
 }
 
+/// A tab or bar button's badge (LLP 1075.003 §9.9, #2489): a box, not a text,
+/// an image or a control, whose only child is one `text` with nothing inside it
+/// (a string badge) or that has no children and writes a `background-color` (an
+/// indicator dot). It stands beside the button's face.
+pub(crate) fn is_badge(
+    styles: &std::collections::BTreeMap<String, Vec<contract_syntax::Attr>>,
+    node: &contract_syntax::Node,
+) -> bool {
+    use contract_syntax::Node;
+    let Node::Element {
+        tag,
+        attrs: badge_attrs,
+        children,
+        ..
+    } = node
+    else {
+        return false;
+    };
+    if matches!(
+        tag.as_str(),
+        "text" | "image" | "button" | "link" | "input" | "select" | "textarea"
+    ) {
+        return false;
+    }
+    if matches!(
+        children.as_slice(),
+        [Node::Element { tag, children, .. }] if tag == "text" && children.is_empty()
+    ) {
+        return true;
+    }
+    children.is_empty() && has_background_fill(styles, badge_attrs)
+}
+
+fn attr_sets_bg(a: &contract_syntax::Attr) -> bool {
+    matches!(
+        a.name.as_str(),
+        "background" | "background-color" | "backgroundColor"
+    )
+}
+
+fn class_expr_has_bg(
+    styles: &std::collections::BTreeMap<String, Vec<contract_syntax::Attr>>,
+    expr: &Expr,
+) -> bool {
+    match expr {
+        Expr::Ident(style_name, _) => styles
+            .get_key_value(style_name.as_str())
+            .is_some_and(|(_, rows)| rows.iter().any(attr_sets_bg)),
+        Expr::Ternary(_, yes, no, _) => {
+            class_expr_has_bg(styles, yes) || class_expr_has_bg(styles, no)
+        }
+        _ => false,
+    }
+}
+
+fn has_background_fill(
+    styles: &std::collections::BTreeMap<String, Vec<contract_syntax::Attr>>,
+    badge_attrs: &[contract_syntax::Attr],
+) -> bool {
+    badge_attrs.iter().any(attr_sets_bg)
+        || badge_attrs
+            .iter()
+            .find(|a| a.name == "class")
+            .is_some_and(|c| class_expr_has_bg(styles, &c.value))
+}
+
+/// The most badges any arm of `nodes` shows.
+fn badges(
+    styles: &std::collections::BTreeMap<String, Vec<contract_syntax::Attr>>,
+    nodes: &[contract_syntax::Node],
+) -> usize {
+    use contract_syntax::Node;
+    nodes
+        .iter()
+        .map(|node| match node {
+            Node::When {
+                then, otherwise, ..
+            } => badges(styles, then).max(badges(styles, otherwise)),
+            Node::Match { some, none, .. } => badges(styles, &some.1).max(badges(styles, none)),
+            node => usize::from(is_badge(styles, node)),
+        })
+        .sum()
+}
+
 /// Every face a native button's children can show, as (texts, images),
 /// saturated above two texts/one image; refusing what a face cannot hold (LLP 1069.011.001 D3, D12): repeated/arbitrary children and non-face
-/// rows, after each child's class merge.
+/// rows, after each child's class merge. A tab that names its panel
+/// (`badge`) may also hold a badge, which is no part of its face.
 fn face_counts(
     lower: &Lowerer<'_>,
     nodes: &[contract_syntax::Node],
+    badge: bool,
 ) -> Result<Vec<(u8, u8)>, LowerError> {
     use contract_syntax::Node;
     let mut faces = vec![(0u8, 0u8)];
@@ -959,6 +1282,7 @@ fn face_counts(
     };
     for node in nodes {
         let here: Vec<(u8, u8)> = match node {
+            node if badge && is_badge(&lower.styles, node) => vec![(0, 0)],
             Node::Element {
                 tag,
                 positional,
@@ -976,13 +1300,14 @@ fn face_counts(
                 }
                 let class = lower.class_rows(attrs)?.map(|(_, rows)| rows).unwrap_or_default();
                 for a in class.iter().chain(attrs) {
-                    if matches!(a.name.as_str(), "class" | "testId") { continue; }
+                    // An image's `disclosure` is its row's chevron's, which `disclosure.rs` judges
+                    if matches!(a.name.as_str(), "class" | "testId") || tag == "image" && a.name == "disclosure" { continue; }
                     let allowed = match crate::tags::attr(&a.name) {
                         Some(crate::tags::AttrTarget::Styles(rows)) => rows.iter().all(|r| {
                             if tag == "text" {
                                 matches!(r, StyleId::FontSize | StyleId::FontWeight | StyleId::TextColor | StyleId::WhiteSpace | StyleId::LineClamp | StyleId::TextAlign)
                             } else {
-                                matches!(r, StyleId::TintColor | StyleId::FontSize | StyleId::FontWeight)
+                                matches!(r, StyleId::TintColor | StyleId::FontSize | StyleId::FontWeight | StyleId::SymbolRendering)
                             }
                         }),
                         _ => false,
@@ -1072,8 +1397,8 @@ fn face_counts(
             Node::When {
                 then, otherwise, ..
             } => {
-                let mut out = face_counts(lower, then)?;
-                for f in face_counts(lower, otherwise)? {
+                let mut out = face_counts(lower, then, badge)?;
+                for f in face_counts(lower, otherwise, badge)? {
                     if !out.contains(&f) {
                         out.push(f);
                     }
@@ -1081,8 +1406,8 @@ fn face_counts(
                 out
             }
             Node::Match { some, none, .. } => {
-                let mut out = face_counts(lower, &some.1)?;
-                for f in face_counts(lower, none)? {
+                let mut out = face_counts(lower, &some.1, badge)?;
+                for f in face_counts(lower, none, badge)? {
                     if !out.contains(&f) {
                         out.push(f);
                     }
@@ -1115,6 +1440,8 @@ pub(crate) fn check_zero_size(
         "width",
         "height",
         "flex",
+        "flex-grow",
+        "flex-basis",
         "padding",
         "padding-top",
         "padding-right",
@@ -1146,4 +1473,22 @@ pub(crate) fn check_zero_size(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contract_syntax::BinOp;
+
+    #[test]
+    fn only_the_empty_string_produces_a_label_guard() {
+        let span = Span::default();
+        let label = Expr::Ident("label".into(), span);
+        let none = Expr::None(span);
+        let empty = Expr::Str(String::new(), span);
+        let unequal = |a: Expr, b: Expr| Expr::Binary(BinOp::Ne, a.into(), b.into(), span);
+        assert_eq!(ruled_out(&unequal(label.clone(), empty)), [&label]);
+        assert!(ruled_out(&unequal(label.clone(), none.clone())).is_empty());
+        assert!(ruled_out(&unequal(none, label)).is_empty());
+    }
 }

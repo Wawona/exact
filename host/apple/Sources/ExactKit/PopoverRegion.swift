@@ -11,6 +11,28 @@ import UIKit
 #endif
 
 extension Presenter {
+    /// Native region publications omit top-layer subtrees. Their ordinary
+    /// views keep the authored parent as their home for lifting and dismissal.
+    func regionPopoverChildren(_ ids: [UInt32], of parent: NodeView) -> [UInt32] {
+        let extra = carrying("popover").filter {
+            $0.props["popoverParent"] == String(parent.id) && !ids.contains($0.id)
+        }.sorted { $0.id < $1.id }
+        return extra.isEmpty ? ids : ids + extra.map(\.id)
+    }
+
+    func attachRegionPopovers() {
+        for pop in carrying("popover") {
+            guard let id = pop.props["popoverParent"].flatMap(UInt32.init), let parent = views[id] else { continue }
+            #if os(macOS)
+            if menus.owns(pop) { continue }
+            #else
+            if menus.lifted(pop) { continue }
+            #endif
+            let container = parent.container
+            if pop.superview !== container { container.addSubview(pop) }
+        }
+    }
+
     /// Where painted popover `pop` goes, against `anchor` in `bounds`: each
     /// option measured in its region by the kernel, what the kernel laid out
     /// (`laid`) standing in where it can't measure; the chosen region is told
@@ -29,14 +51,14 @@ extension Presenter {
             return PositionArea.Placement(origin: origin, size: laid, region: bounds)
         }
         let at = PositionArea.place(placed.area, anchor: anchor, margins: margins, fallbacks: placed.fallbacks,
-                                    overflow: overflow, rtl: rtl, scroll: scroll, pageScroll: pageScroll, history: &history, in: bounds) { region in
+                                    overflow: overflow, rtl: rtl, scroll: scroll, pageScroll: pageScroll, history: &history, in: bounds) { region, tactic in
             guard let session = self.session else { return PositionArea.Measured(size: laid, margins: margins) }
             let stamp = session.runtime.layoutStamp()
-            return self.regionMeasures.measured(id, region, batch: session.appliedBatches, stamp: stamp) {
-                session.runtime.measureBlock(id, in: .region(region))
+            return self.regionMeasures.measured(id, region, tactic: tactic, batch: session.appliedBatches, stamp: stamp) {
+                session.runtime.measureBlock(id, in: .region(region, tactic: tactic))?.box
             } ?? PositionArea.Measured(size: laid, margins: margins)
         }
-        tellRegion(id, .region(at.region.size), told: &told)
+        tellRegion(id, .region(at.region.size, tactic: at.tactic), told: &told)
         return at
     }
 
@@ -68,7 +90,8 @@ extension Presenter {
             }
             #else
             if let scroller = view as? UIScrollView, !layer.isDescendant(of: scroller) || layer.superview === scroller {
-                sum.x += scroller.contentOffset.x
+                // A side inset that comes or goes scrolls nothing
+                sum.x += scroller.contentOffset.x + scroller.adjustedContentInset.left
                 sum.y += scroller.contentOffset.y
             }
             #endif
@@ -80,7 +103,9 @@ extension Presenter {
     /// The kernel told the region a painted popover is sized in (nil: back to
     /// the viewport its top layer implies): after the batch being applied, or
     /// on the next turn when none is, since a placement runs inside the menus'
-    /// layout, which the batch's own layout would enter again. The latest
+    /// layout, which the batch's own layout would enter again. Queued through
+    /// `ExactSession.whenIdle` so a block release from `BlockHost` during the
+    /// same batch runs before the painted region that replaces it. The latest
     /// for a popover is what is told, once, however the waits interleave (a
     /// close's next turn and a reopening's batch end), and only to the view
     /// it was for: not to another the id names by then.
@@ -95,12 +120,22 @@ extension Presenter {
             guard let session = self.session, let now = self.views[id], ObjectIdentifier(now) == pending.view else { return }
             session.applyUnlessEmpty(session.runtime.blocks([(id, pending.block)]))
         }
+        let enqueue = { [weak self] in
+            guard let self else { return }
+            if let session = self.session {
+                session.whenIdle(bound: true, tell, cancelled: { [weak self] in
+                    if self?.regionsUntold[id]?.view == view { self?.regionsUntold.removeValue(forKey: id) }
+                })
+            } else {
+                tell()
+            }
+        }
         #if os(macOS)
         let inBatch = isApplying
         #else
         let inBatch = applying
         #endif
-        if inBatch { afterBatch(tell) } else { DispatchQueue.main.async(execute: tell) }
+        if inBatch { afterBatch(enqueue) } else { DispatchQueue.main.async(execute: enqueue) }
     }
 }
 
@@ -112,14 +147,14 @@ extension PositionArea {
     /// popover opens, and what the kernel answers for a region stands until
     /// then. A refusal is not kept.
     struct MeasureCache {
-        private struct Key: Hashable { let view: UInt32, width: CGFloat, height: CGFloat }
+        private struct Key: Hashable { let view: UInt32, width: CGFloat, height: CGFloat, tactic: HostBlock.Tactic }
         private var batch = -1, stamp: UInt64 = 0, kept: [Key: Measured] = [:]
 
         /// `view`'s measure in a region `region` big, asked of `measure` only
         /// when it hasn't been asked since the batch and stamp were these.
-        mutating func measured(_ view: UInt32, _ region: CGSize, batch: Int, stamp: UInt64, _ measure: () -> Measured?) -> Measured? {
+        mutating func measured(_ view: UInt32, _ region: CGSize, tactic: HostBlock.Tactic = .none, batch: Int, stamp: UInt64, _ measure: () -> Measured?) -> Measured? {
             if batch != self.batch || stamp != self.stamp { (self.batch, self.stamp, kept) = (batch, stamp, [:]) }
-            let key = Key(view: view, width: region.width, height: region.height)
+            let key = Key(view: view, width: region.width, height: region.height, tactic: tactic)
             if let known = kept[key] { return known }
             let answer = measure()
             if let answer { kept[key] = answer }

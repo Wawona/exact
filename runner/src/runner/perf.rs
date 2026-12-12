@@ -13,6 +13,9 @@ impl<D: DataSource> Runner<D> {
     pub fn measure(&mut self, on: bool, moves: bool) {
         if !on {
             self.ids.work = Default::default();
+            for row in &mut self.resources {
+                row.inspection = Default::default();
+            }
             return;
         }
         if self.ids.work.sites.is_empty() {
@@ -147,11 +150,22 @@ impl<D: DataSource> Runner<D> {
     /// writes it, and while measuring also queued for the host, which writes
     /// it to its platform's log (the unified log, stderr, the console).
     pub fn alert(&mut self, line: impl Into<String>) {
-        let line = line.into();
+        self.source_alert(line.into(), false);
+    }
+
+    pub(super) fn source_alert(&mut self, line: String, overrun: bool) {
         if !self.ids.work.sites.is_empty() {
+            if overrun {
+                self.ids.work.budget_warning.replace(Some(line.clone()));
+            }
             crate::perf::queue(&self.ids.work.alerts, line.clone());
         }
         self.journal_only(line);
+    }
+
+    /// The latest source turn that exceeded its budget since the host last read it.
+    pub fn take_budget_warning(&self) -> Option<String> {
+        self.ids.work.budget_warning.take()
     }
 
     /// The alert lines queued since the last call, oldest first, each once:
@@ -173,6 +187,7 @@ impl<D: DataSource> Runner<D> {
         if self.ids.work.sites.is_empty() {
             return;
         }
+        let i = self.resource_site(i);
         let (n, now) = (self.plan.resources.len(), self.now_ms);
         let failures = &mut self.ids.work.failures;
         if failures.len() < n {
@@ -191,9 +206,10 @@ impl<D: DataSource> Runner<D> {
         if self.ids.work.sites.is_empty() {
             return;
         }
+        let i = self.resource_site(i);
         let asked = &mut self.ids.work.asked;
         if asked.len() <= i {
-            asked.resize(self.plan.resources.len().max(i + 1), 0);
+            asked.resize(self.plan.resources.len(), 0);
         }
         asked[i] += 1;
     }

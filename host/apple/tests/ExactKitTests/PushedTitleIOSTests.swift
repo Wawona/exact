@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 import ExactGroupedLists
 
 /// LLP 1115.000 D11.1 over `scripts/fixtures/pushed-title.contract`: a pushed
@@ -58,7 +59,7 @@ final class PushedTitleIOSTests: XCTestCase {
         XCTAssertNil(session.boot(plan: try Data(contentsOf: URL(fileURLWithPath: path)), size: CGSize(width: 402, height: 874)).error)
         view.frame = host.view.bounds
         view.layoutIfNeeded()
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
         let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
         until("Home shown") { rests(nav, 1) }
         settle()
@@ -78,7 +79,7 @@ final class PushedTitleIOSTests: XCTestCase {
     /// A stack at rest with `depth` routes: no transition of UIKit's or
     /// Exact's in flight, its top route in the window.
     private func rests(_ nav: UINavigationController, _ depth: Int) -> Bool {
-        nav.viewControllers.count == depth && nav.transitionCoordinator == nil && session?.presenter.navigation.transitioning == false
+        nav.viewControllers.count == depth && nav.transitionCoordinator == nil && session?.presenter.navigationHost.transitioning == false
             && nav.topViewController?.viewIfLoaded?.window != nil
     }
 
@@ -131,7 +132,7 @@ final class PushedTitleIOSTests: XCTestCase {
     /// below the bar its first line (`top`, else `<route>-top`) is.
     private func state(_ nav: UINavigationController, _ route: String, _ scroller: String, top: String? = nil) throws -> (bar: CGFloat, large: Bool, scrolled: CGFloat, below: CGFloat) {
         let node = try node(scroller)
-        let sv = try XCTUnwrap(session?.presenter.navigation.shownScroll(node))
+        let sv = try XCTUnwrap(session?.presenter.navigationHost.shownScroll(node))
         let bar = nav.navigationBar
         let first = try top.map { try self.node($0) } ?? find("\(route)-top")
         let below = first.map { $0.convert($0.bounds, to: nil).minY - bar.convert(bar.bounds, to: nil).maxY } ?? 0
@@ -195,8 +196,8 @@ final class PushedTitleIOSTests: XCTestCase {
 
         // Back at the top as a reselected tab takes a screen there under the
         // agent's frozen clock: unanimated (`restAtTop`).
-        session.presenter.navigation.scrollsToTopAnimated = false
-        session.presenter.navigation.scrollToTop(route)
+        session.presenter.navigationHost.scrollsToTopAnimated = false
+        session.presenter.navigationHost.scrollToTop(route)
         settle()
         long = try state(nav, "long", "long-scroll")
         XCTAssertEqual(long.bar, expanded, accuracy: 0.5, "and expands again at the top")
@@ -212,7 +213,7 @@ final class PushedTitleIOSTests: XCTestCase {
         sv.contentOffset.y = -sv.adjustedContentInset.top
         settle()
         XCTAssertFalse(try state(nav, "long", "long-scroll").large, "collapsed, at its top")
-        session.presenter.navigation.scrollToTop(route)
+        session.presenter.navigationHost.scrollToTop(route)
         settle()
         long = try state(nav, "long", "long-scroll")
         XCTAssertEqual(long.bar, expanded, accuracy: 0.5, "the title open again")
@@ -224,7 +225,7 @@ final class PushedTitleIOSTests: XCTestCase {
     func testAPushWithoutAnimationArrivesExpandedToo() throws {
         let (session, _, nav) = try fixture()
         let (expanded, _) = try heights(nav)
-        session.presenter.navigation.unanimated = true
+        session.presenter.navigationHost.unanimated = true
         try tap("home-open-long", in: nav, depth: 2)
         let long = try state(nav, "long", "long-scroll")
         XCTAssertEqual(long.bar, expanded, accuracy: 0.5, "expanded, and still so once `didShow` has run")
@@ -287,6 +288,31 @@ final class PushedTitleIOSTests: XCTestCase {
         XCTAssertFalse(plain.large)
     }
 
+    /// A list built in slices, pushed after other pushes and pops, enters the window under its open title: the push
+    /// waits until the runtime's answer to the lifted header is applied (`liftHeld`), and the list is at the route's
+    /// top under the bar from UIKit's first layout of it.
+    func testAListBuiltInSlicesEntersUnderItsOpenTitle() throws {
+        let (_, _, nav) = try fixture()
+        let (expanded, _) = try heights(nav)
+        for route in ["short", "rows"] {
+            try tap("home-open-\(route)", in: nav, depth: 2)
+            try back(nav, depth: 1)
+        }
+        try press("home-open-plain")
+        let sv = try XCTUnwrap(session?.presenter.views.values.first { $0.props["testId"] == "plain-scroll" }?.scrollView)
+        var bars: [CGFloat] = []
+        let sample = { if sv.window != nil { bars.append(nav.navigationBar.frame.height) } }
+        // The bar as the list is now, then at each layout of the list in the window, then at rest
+        sample()
+        let observation = sv.observe(\.contentOffset, options: [.new]) { _, _ in sample() }
+        defer { observation.invalidate() }
+        until("Plain shown") { rests(nav, 2) }
+        settle()
+        sample()
+        XCTAssertEqual(bars.filter { abs($0 - expanded) > 0.5 }, [], "every layout of the list has the open title")
+        XCTAssertTrue(largeTitleShows("plain"))
+    }
+
     func testTheScreenUnderneathIsAsItWasLeft() throws {
         let (_, _, nav) = try fixture()
         let (expanded, inline) = try heights(nav)
@@ -321,12 +347,13 @@ final class PushedTitleIOSTests: XCTestCase {
     }
 
     func testATabSwitchAContentSwapAndAReplaceKeepIt() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "on iOS 26.5 UIKit finishes an animated tab selection only in a connected scene's window") }
         let (session, tabs, nav) = try fixture()
         let (expanded, inline) = try heights(nav)
         func select(_ index: Int) {
-            let controller = tabs.viewControllers![index]
-            if tabs.delegate?.tabBarController?(tabs, shouldSelect: controller) ?? true { tabs.selectedIndex = index }
-            until("tab \(index) selected") { tabs.selectedIndex == index && session.presenter.navigation.transitioning == false }
+            tapTab(tabs, index)
+            let navigation = session.presenter.navigationHost
+            until("tab \(index) selected") { tabs.selectedIndex == index && !navigation.transitioning && !navigation.tabSelectionInFlight }
             settle()
         }
 
@@ -417,8 +444,8 @@ final class PushedTitleIOSTests: XCTestCase {
         try scroll("long-scroll", to: 300)
         try tap("long-replace-short", in: nav, depth: 2)
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
-        session.presenter.navigation.scrollsToTopAnimated = false
-        session.presenter.navigation.scrollToTop(route)
+        session.presenter.navigationHost.scrollsToTopAnimated = false
+        session.presenter.navigationHost.scrollToTop(route)
         settle()
         XCTAssertEqual(nav.navigationBar.frame.height, expanded, accuracy: 0.5)
         XCTAssertTrue(largeTitleShows("short"))
@@ -431,12 +458,12 @@ final class PushedTitleIOSTests: XCTestCase {
         try tap("home-open-rows", in: nav, depth: 2)
         let rows = try node("rows-scroll")
         let agent = Agent(session: session)
-        let down = agent.tap(["id": Int(rows.id), "scrollDrag": [0.0, -300.0]])
+        let down = agent.tap(["id": Int(rows.id), "scrollDrag": [0.0, -300.0], "ms": 100.0])
         XCTAssertNil(down["error"], "\(down)")
         settle()
         XCTAssertGreaterThan(try state(nav, "rows", "rows-scroll").scrolled, 200)
         XCTAssertEqual(nav.navigationBar.frame.height, inline, accuracy: 0.5)
-        let up = agent.tap(["id": Int(rows.id), "scrollDrag": [0.0, 600.0]])
+        let up = agent.tap(["id": Int(rows.id), "scrollDrag": [0.0, 600.0], "ms": 100.0])
         XCTAssertNil(up["error"], "\(up)")
         settle()
         XCTAssertEqual(nav.navigationBar.frame.height, expanded, accuracy: 0.5)
@@ -480,7 +507,7 @@ final class PushedTitleIOSTests: XCTestCase {
         XCTAssertEqual(state["searchChanges"] as? Int, 1)
         XCTAssertEqual(state["committedQuery"] as? String, "nonanimated")
         XCTAssertEqual(state["query"] as? String, "nonanimated", "dismissal does not clear the typed input")
-        XCTAssertEqual(session.presenter.navigation.selectedKey, (nav.topViewController as? RouteController)?.key)
+        XCTAssertEqual(session.presenter.navigationHost.selectedKey, (nav.topViewController as? RouteController)?.key)
         XCTAssertEqual((nav.topViewController as? RouteController)?.node.props["testId"], "route-home")
         try tap("home-open-find", in: nav, depth: 2)
         XCTAssertFalse(try XCTUnwrap(nav.topViewController?.navigationItem.searchController).searchBar.searchTextField.isFirstResponder,
@@ -525,7 +552,7 @@ final class PushedTitleIOSTests: XCTestCase {
         let search = try XCTUnwrap(nav.topViewController?.navigationItem.searchController)
         until("the bar's search field takes the autofocus") { search.searchBar.searchTextField.isFirstResponder }
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
-        let size = route.node.bounds.size, cover = p.navigation.covers[route.node.id]
+        let size = route.node.bounds.size, cover = p.navigationHost.covers[route.node.id]
         guard case .edges(let edges)? = cover else { return XCTFail("the route is covered by its bars: \(String(describing: cover))") }
         let keys: CGFloat = 300
         setKeyboard(p, top: 874 - keys, responder: search.searchBar.searchTextField)
@@ -533,11 +560,11 @@ final class PushedTitleIOSTests: XCTestCase {
         XCTAssertTrue(p.editsInBar(of: route.view))
         XCTAssertEqual(route.node.bounds.size, size, "the bar's search does not shorten the route")
         if policy == "resizes-visual" {
-            XCTAssertEqual(p.navigation.covers[route.node.id], cover, "the keys reflow nothing")
+            XCTAssertEqual(p.navigationHost.covers[route.node.id], cover, "the keys reflow nothing")
             XCTAssertEqual(try XCTUnwrap(route.contentViewport).contentInset.bottom, keys, accuracy: 0.5)
         } else {
             XCTAssertNil(route.contentViewport)
-            XCTAssertEqual(p.navigation.covers[route.node.id], .edges(.init(top: edges.top, right: edges.right, bottom: keys, left: edges.left)),
+            XCTAssertEqual(p.navigationHost.covers[route.node.id], .edges(.init(top: edges.top, right: edges.right, bottom: keys, left: edges.left)),
                            "the keys are the route's safe area")
         }
     }
@@ -561,17 +588,121 @@ final class PushedTitleIOSTests: XCTestCase {
                 }
                 nav.popViewController(animated: animated)
                 until("the blur handler preserves the intended visit") {
-                    rests(nav, depth) && !session.presenter.navigation.inTransition
-                        && session.presenter.navigation.selectedKey == (nav.topViewController as? RouteController)?.key
+                    rests(nav, depth) && !session.presenter.navigationHost.inTransition
+                        && session.presenter.navigationHost.selectedKey == (nav.topViewController as? RouteController)?.key
                         && (nav.topViewController as? RouteController)?.node.props["testId"] == route
                 }
                 let state = try XCTUnwrap(slots(session), "the fixture exposes its runtime state")
                 XCTAssertEqual(nav.viewControllers.count, depth)
                 XCTAssertEqual((nav.topViewController as? RouteController)?.node.props["testId"], route)
-                XCTAssertEqual(session.presenter.navigation.selectedKey, (nav.topViewController as? RouteController)?.key)
+                XCTAssertEqual(session.presenter.navigationHost.selectedKey, (nav.topViewController as? RouteController)?.key)
                 XCTAssertEqual(state["searchBlurs"] as? Int, 1)
                 XCTAssertEqual(state["committedQuery"] as? String, query)
             }
+        }
+    }
+
+    /// An animated push inside a presented sheet defers `autofocus` (and explicit `focusNode`) until the push
+    /// transition finishes, without polluting `pendingFocusNode` for `autofocus`, so UIKit never raises a previously
+    /// split keyboard mid-push (which crashes CoreAutoLayout on iOS 27).
+    func testSheetPushDefersAutofocusUntilTransitionCompletes() throws {
+        guard hostedWindowScene() != nil else {
+            throw missing("scene", "a sheet presentation needs the hosted app's window scene")
+        }
+        let (session, _, _) = try fixture()
+        let p = session.presenter
+        try press("home-open-sheet")
+        until("the sheet is presented") {
+            p.modalHost.presentation == "modal" && !p.modalHost.inTransition && p.navigationHost.modalNavigation?.viewControllers.count == 1
+        }
+        let modalNav = try XCTUnwrap(p.navigationHost.modalNavigation)
+        try press("sheet-open-edit")
+        until("the push starts inside the sheet") {
+            modalNav.viewControllers.count == 2 && self.session?.presenter.views.values.contains { $0.props["testId"] == "edit-draft" } == true
+        }
+        let draft = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "edit-draft" })
+        let field = try XCTUnwrap(draft.field)
+        XCTAssertNotNil(modalNav.transitionCoordinator, "the sheet push runs animated")
+        XCTAssertFalse(p.navigationHost.isArriving(draft), "a push inside a presented sheet does not focus mid-push")
+        XCTAssertTrue(p.navigationHost.defersAutofocus(draft), "autofocus defers until the sheet push settles")
+        XCTAssertFalse(field.isFirstResponder, "the autofocused field waits until the sheet push settles")
+        XCTAssertNil(p.pendingFocusNode, "deferred autofocus does not queue an authored pendingFocus")
+        until("the sheet push settles and focuses the field") {
+            self.rests(modalNav, 2) && field.isFirstResponder && !p.navigationHost.defersAutofocus(draft)
+        }
+        // Explicit `focusNode` mid-sheet-push also waits via `pendingFocusNode`, and settles cleanly.
+        modalNav.popViewController(animated: false)
+        until("back at the sheet root") { self.rests(modalNav, 1) }
+        try press("sheet-open-edit")
+        until("the second push starts inside the sheet") {
+            modalNav.viewControllers.count == 2 && self.session?.presenter.views.values.contains { $0.props["testId"] == "edit-draft" && $0 !== draft } == true
+        }
+        let second = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "edit-draft" && $0 !== draft })
+        let secondField = try XCTUnwrap(second.field)
+        p.focusNode(second)
+        XCTAssertTrue(p.pendingFocusNode === second, "explicit focus queues pendingFocus mid-sheet-push")
+        XCTAssertFalse(secondField.isFirstResponder, "explicit focus waits until the sheet push settles")
+        until("the second sheet push settles and flushes pending focus") {
+            self.rests(modalNav, 2) && secondField.isFirstResponder && p.pendingFocusNode == nil
+        }
+    }
+
+    /// A push inside a `fullscreen` modal still permits immediate arrival focus (`isArriving == true`,
+    /// `defersAutofocus == false`), unlike a non-fullscreen sheet push.
+    func testFullscreenModalPushAllowsImmediateArrivalFocus() throws {
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "a fullscreen modal push needs the hosted app's window scene")
+        }
+        let session = ExactApp.shared.makeSession(label: "fullscreen-push-focus")
+        self.session = session
+        XCTAssertNotNil(session.boot(plan: Data(), size: CGSize(width: 402, height: 874)).error)
+        let view = ExactView(session: session), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        view.frame = host.view.bounds
+        self.window = window
+        let p = session.presenter
+        p.viewport.frame = host.view.bounds
+        session.firstDrawMs = ExactEnv.wall()
+        func frame(_ id: Int, _ height: Double = 874) -> [String: Any] {
+            ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 402.0, "h": height]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationBack": "back", "navigationKey": "home"]], frame(1),
+            ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home"]], frame(2),
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        p.apply(wireBatch([
+            ["op": "create", "id": 3, "kind": "view", "props": ["navigationKey": "full", "navigationPresentation": "fullscreen"]], frame(3),
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "props", "id": 1, "set": ["navigationKey": "full"]],
+        ]))
+        until("the fullscreen modal is presented") {
+            p.modalHost.presentation == "fullscreen" && !p.modalHost.inTransition && p.navigationHost.modalNavigation?.viewControllers.count == 1
+        }
+        let modalNav = try XCTUnwrap(p.navigationHost.modalNavigation)
+        p.apply(wireBatch([
+            ["op": "create", "id": 4, "kind": "view", "props": ["navigationKey": "child"]], frame(4),
+            ["op": "create", "id": 5, "kind": "input", "props": ["autofocus": "true", "testId": "full-input"]], frame(5, 44),
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4]],
+            ["op": "props", "id": 1, "set": ["navigationKey": "child"]],
+        ]))
+        until("the push starts inside the fullscreen modal") {
+            modalNav.viewControllers.count == 2 && p.views[5] != nil
+        }
+        let input = try XCTUnwrap(p.views[5])
+        let field = try XCTUnwrap(input.field)
+        XCTAssertNotNil(modalNav.transitionCoordinator, "the fullscreen modal push runs animated")
+        XCTAssertTrue(p.navigationHost.isArriving(input), "a push inside a fullscreen modal allows arrival focus")
+        XCTAssertFalse(p.navigationHost.defersAutofocus(input), "a push inside a fullscreen modal does not defer autofocus")
+        until("the fullscreen modal push focuses immediately on arrival") {
+            field.isFirstResponder
+        }
+        until("the fullscreen modal push settles with focus") {
+            self.rests(modalNav, 2) && field.isFirstResponder
         }
     }
 

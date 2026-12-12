@@ -13,16 +13,17 @@
 //! substitute's payment sheet runs the app's handlers the same way
 //! (`sheet.rs`), each answer going to the sheet.
 //!
-//! The handler runs as a fresh answer that fills no slot,
-//! under the less privileged of `tool` and the origin of the call that made
-//! the handle, and each module call it makes is admitted under that origin
-//! (`data_origin`). As the background round's (`background.rs`), the
+//! The handler runs as a fresh answer that fills no slot, under the join
+//! of `tool` and the origin of the call that made the handle (LLP 1133.023
+//! D7a), and each module call it makes is admitted under that cause
+//! (`data_cause`). As the background round's (`background.rs`), the
 //! requests it awaits go out under tickets of their own, no target's: no
 //! commit, no `then`.
 
+use super::super::provenance::Cause;
 use super::super::{DataError, DataSource, Runner};
 use super::handles::{collect, ids_in};
-use super::{CallOrigin, Json, ModulesRow};
+use super::{Json, ModulesRow};
 use crate::request::{Answer, Dispatch, Outcome, Reply, RequestOut, Work};
 use exact_plan::Value;
 use serde_json::json;
@@ -36,12 +37,12 @@ const NAME: &str = "tool";
 const KEPT: usize = 256;
 
 /// A handle's grant: the extension whose call made it, the handlers that
-/// call listed, and its origin.
+/// call listed, and that call's cause.
 #[derive(Clone)]
 pub(super) struct Grant {
     extension: String,
     handlers: BTreeSet<String>,
-    origin: CallOrigin,
+    cause: Cause,
 }
 
 /// The grants, by handle id, in the order they were made. Filled as a
@@ -49,12 +50,12 @@ pub(super) struct Grant {
 pub(super) type Granted = Arc<Mutex<Vec<(String, Grant)>>>;
 
 /// A pending send's grant: its extension, the handlers its `callbacks`
-/// options named (each with whether it is `final`), its origin, and the
+/// options named (each with whether it is `final`), its cause, and the
 /// budget of a final one, ms.
 pub(super) struct Anchor {
     extension: String,
     handlers: BTreeMap<String, bool>,
-    origin: CallOrigin,
+    cause: Cause,
     budget: f64,
 }
 
@@ -71,10 +72,14 @@ pub(super) enum To {
 
 /// A handler awaiting a request of its own.
 struct Running {
+    completion: Option<crate::CompletionReply>,
+    module: Option<crate::ModuleInstance>,
+    fetch: Option<u64>,
+    continuation: Option<u64>,
     at: String,
     source: String,
     args: Value,
-    origin: CallOrigin,
+    cause: Cause,
     started: f64,
     to: Option<To>,
     /// The send it is the final handler of, by number.
@@ -99,16 +104,22 @@ pub(in crate::runner) struct Invocations {
     running: BTreeMap<u64, Running>,
     /// Requests the host refused at admission, settled in their turn, and
     /// whether each was ordered.
-    refused: Vec<(u64, &'static str, bool)>,
+    refused: Vec<(u64, String, bool)>,
     anchors: Anchors,
     /// The sends whose final handler runs, with when its budget ends.
     finals: BTreeMap<u64, f64>,
 }
 
 impl<D: DataSource> Runner<D> {
-    /// The grant a call of `row` with the implementation's `body` makes for
-    /// the handles its reply carries, if its declaration lists handlers.
-    pub(super) fn handler_grant(&self, row: &ModulesRow, body: &Json) -> Option<Grant> {
+    /// The grant a call of `row` under `cause` with the implementation's
+    /// `body` makes for the handles its reply carries, if its declaration
+    /// lists handlers.
+    pub(super) fn handler_grant(
+        &self,
+        row: &ModulesRow,
+        body: &Json,
+        mut cause: Cause,
+    ) -> Option<Grant> {
         let sub = self.substitute(row);
         let args = &body["args"];
         let handlers: BTreeSet<String> = if let Some(path) = sub["handlers"].as_str() {
@@ -120,19 +131,15 @@ impl<D: DataSource> Runner<D> {
             let granted = self.extensions.invocations.granted.lock();
             let granted = granted.unwrap_or_else(|e| e.into_inner());
             let (_, grant) = granted.iter().rev().find(|(h, _)| h == id)?;
+            // Its handlers keep the call that granted them (LLP 1133.023 D7a).
+            cause = self.join_causes(grant.cause, cause);
             grant.handlers.clone()
-        };
-        let origin = match body["origin"].as_str() {
-            Some("device") => CallOrigin::Device,
-            Some("wake") => CallOrigin::Wake,
-            Some("tool") => CallOrigin::Tool,
-            _ => CallOrigin::App,
         };
         let extension = self.plan.str(row.extension).to_owned();
         Some(Grant {
             extension,
             handlers,
-            origin,
+            cause,
         })
     }
 
@@ -141,14 +148,20 @@ impl<D: DataSource> Runner<D> {
         self.extensions.invocations.granted.clone()
     }
 
-    /// `work`, a data-code call of `row` with `body`, whose reply grants
-    /// the handles it carries as it leaves the implementation.
-    pub(super) fn granting(&self, row: &ModulesRow, body: &[u8], work: Dispatch) -> Dispatch {
+    /// `work`, a data-code call of `row` under `cause` with `body`, whose
+    /// reply grants the handles it carries as it leaves the implementation.
+    pub(super) fn granting(
+        &self,
+        row: &ModulesRow,
+        body: &[u8],
+        cause: Cause,
+        work: Dispatch,
+    ) -> Dispatch {
         let body: Json = serde_json::from_slice(body).unwrap_or_default();
         let paths: Vec<String> = (self.substitute(row)["handles"].as_object())
             .map(|h| h.keys().cloned().collect())
             .unwrap_or_default();
-        let (Some(grant), false) = (self.handler_grant(row, &body), paths.is_empty()) else {
+        let (Some(grant), false) = (self.handler_grant(row, &body, cause), paths.is_empty()) else {
             return work;
         };
         let Dispatch::Run(Work::Later(run)) = work else {
@@ -167,10 +180,61 @@ impl<D: DataSource> Runner<D> {
     /// "handle", "handler", "args"}`: refused unless the call that made
     /// `handle` listed `handler`, else run; `reply` is given `{"text"}`,
     /// the handler's value as JSON, or `{"error", "message"}`, once.
-    pub fn invoke_module(&mut self, body: &str, reply: Box<dyn FnOnce(String) + Send>) {
+    pub(super) fn invoke_module_linked(
+        &mut self,
+        body: &str,
+        reply: Box<dyn FnOnce(String) + Send>,
+    ) {
         let v: Json = serde_json::from_str(body).unwrap_or_default();
         let text = |field: &str| v[field].as_str().unwrap_or_default().to_owned();
         let (extension, handle, handler) = (text("extension"), text("handle"), text("handler"));
+        if extension == "browser-automation"
+            && handle == "script.message"
+            && handler == "script.message"
+        {
+            if !self.declares("browser.automation") {
+                return reply(json!({"error": "NotAllowedError", "message": "script.message requires browser.automation"}).to_string());
+            }
+            if v["args"]["retiredPost"] == true {
+                self.log("script.message: dropped a post from a retired web view");
+                return reply("{}".into());
+            }
+            if v["args"]["overflow"] == true {
+                self.log("script.message: dropped oldest unsent messages (queue limit 32)");
+                return reply("{}".into());
+            }
+            // Keep the guest's JSON as text through the native bridges. Valid data can exceed
+            // a native dictionary decoder's nesting limit or its range of representable numbers.
+            let params = &v["args"]["params"];
+            let Some(data) = params["json"].as_str().filter(|s| s.len() <= 65_536) else {
+                return reply(json!({"error": "QuotaExceededError"}).to_string());
+            };
+            let Ok(data) = serde_json::from_str::<&serde_json::value::RawValue>(data) else {
+                return reply(
+                    json!({"error": "TypeError", "message": "script.message needs JSON"})
+                        .to_string(),
+                );
+            };
+            let channel = &params["channel"];
+            let source = &params["source"];
+            if !channel.is_string()
+                || !["realm", "context", "origin"]
+                    .iter()
+                    .all(|key| source[key].is_string())
+            {
+                return reply(json!({"error":"TypeError", "message":"script.message needs a channel and a source with realm, context and origin strings"}).to_string());
+            }
+            let args = format!(r#"{{"channel":{channel},"source":{source},"data":{data}}}"#);
+            self.run_handler(
+                "script.message".into(),
+                crate::SCRIPT_MESSAGE.into(),
+                args,
+                Cause::device(),
+                To::Implementation(reply),
+                None,
+            );
+            return;
+        }
         let at = format!("{extension}: {handler} for {handle}");
         if let Some(n) = handle
             .strip_prefix("request:")
@@ -192,10 +256,20 @@ impl<D: DataSource> Runner<D> {
             let message = format!("no call that made {handle} lists {handler}");
             return reply(json!({ "error": "NotAllowedError", "message": message }).to_string());
         };
-        let origin = grant.origin.min(CallOrigin::Tool);
-        self.log(format!("{at}: run, {}:model:{handle}", origin.word()));
+        let cause = self.handler_cause(grant.cause);
+        self.log(format!(
+            "{at}: run, {}:model:{handle}",
+            cause.origin().word()
+        ));
         let to = To::Implementation(reply);
-        self.run_handler(at, &handler, &v["args"], origin, to, None);
+        self.run_handler(
+            at,
+            format!("tool:{handler}"),
+            v["args"].to_string(),
+            cause,
+            to,
+            None,
+        );
     }
 
     /// [`Self::invoke_module`] for the send numbered `n`, while it is pending.
@@ -212,9 +286,9 @@ impl<D: DataSource> Runner<D> {
             let anchors = anchors.unwrap_or_else(|e| e.into_inner());
             (anchors.get(&n))
                 .filter(|a| Some(a.extension.as_str()) == extension)
-                .and_then(|a| Some((*a.handlers.get(handler?)?, a.origin, a.budget)))
+                .and_then(|a| Some((*a.handlers.get(handler?)?, a.cause, a.budget)))
         };
-        let Some((last, origin, budget)) = grant else {
+        let Some((last, granted, budget)) = grant else {
             self.log(format!(
                 "{at}: refused, no pending call numbered {n} names the handler"
             ));
@@ -224,53 +298,72 @@ impl<D: DataSource> Runner<D> {
             );
             return reply(json!({ "error": "NotAllowedError", "message": message }).to_string());
         };
-        let origin = origin.min(CallOrigin::Tool);
-        self.log(format!("{at}: run, {}", origin.word()));
+        let cause = self.handler_cause(granted);
+        self.log(format!("{at}: run, {}", cause.origin().word()));
         if last {
             let ends = self.now_ms + budget;
             self.extensions.invocations.finals.insert(n, ends);
         }
         let to = To::Implementation(reply);
         let handler = handler.unwrap_or_default().to_owned();
-        self.run_handler(at, &handler, &v["args"], origin, to, last.then_some(n));
+        self.run_handler(
+            at,
+            format!("tool:{handler}"),
+            v["args"].to_string(),
+            cause,
+            to,
+            last.then_some(n),
+        );
     }
 
-    /// Run the data module's handler `handler` with `args` as a fresh answer
-    /// of `origin`, its answer to `to`.
+    /// The cause a handler that a call of `cause` granted runs under: no
+    /// more than a tool's and no invocation's, with that call's rules too.
+    pub(super) fn handler_cause(&self, cause: Cause) -> Cause {
+        self.join_causes(cause.without_invocation(), Cause::model_tool())
+    }
+
+    /// Run the data module's handler `source` with JSON arguments as a fresh answer
+    /// of `cause`, its answer to `to`.
     pub(super) fn run_handler(
         &mut self,
         at: String,
-        handler: &str,
-        args: &Json,
-        origin: CallOrigin,
+        source: String,
+        args: String,
+        cause: Cause,
         to: To,
         final_of: Option<u64>,
     ) {
         let run = Running {
+            completion: None,
+            module: self.data.module_identity(&source).map(|m| m.instance()),
+            fetch: None,
+            continuation: None,
             at,
-            source: format!("tool:{handler}"),
-            args: Value::from(args.to_string()),
-            origin,
+            source,
+            args: Value::from(args),
+            cause,
             started: self.now_ms,
             to: Some(to),
             final_of,
             effects: false,
         };
-        let answer = self.as_origin(origin, |r| {
-            r.store.set_clock_ms(r.now_ms);
-            (r.data).answer(&mut r.store, &run.source, std::slice::from_ref(&run.args))
-        });
+        // A source its host holds answers no handler, as one not loaded.
+        let answer = match self.source_held() {
+            true => Err(DataError::Unavailable(
+                "the data source is not active yet".into(),
+            )),
+            false => self.as_cause(cause, |r| {
+                r.sync_store_clock();
+                (r.data).answer(&mut r.store, &run.source, std::slice::from_ref(&run.args))
+            }),
+        };
         self.tool_step(run, answer);
     }
 
-    /// A send with `body` went to its implementation: its handlers are
-    /// granted while it is pending, by its number, which is returned.
-    pub(super) fn anchor_body(
-        &self,
-        row: &ModulesRow,
-        body: &[u8],
-        origin: CallOrigin,
-    ) -> Option<u64> {
+    /// A send of `cause` with `body` went to its implementation: its
+    /// handlers are granted while it is pending, by its number, which is
+    /// returned.
+    pub(super) fn anchor_body(&self, row: &ModulesRow, body: &[u8], cause: Cause) -> Option<u64> {
         let sub = self.substitute(row);
         let callbacks = sub["callbacks"].as_object()?;
         let body: Json = serde_json::from_slice(body).ok()?;
@@ -284,7 +377,7 @@ impl<D: DataSource> Runner<D> {
         let anchor = Anchor {
             extension: self.plan.str(row.extension).to_owned(),
             handlers,
-            origin,
+            cause,
             budget: sub["ceremony"]["budget"].as_f64().unwrap_or(25_000.0),
         };
         let anchors = self.extensions.invocations.anchors.lock();
@@ -345,14 +438,22 @@ impl<D: DataSource> Runner<D> {
             Ok(Answer::Later(mut request)) => {
                 let ticket = self.next_ticket;
                 self.next_ticket += 1;
-                request.reach = self.reach_of(run.origin);
+                request.reach = self.reach_of(run.cause);
+                if request.module.is_some() {
+                    run.module = request.module.clone();
+                }
+                run.completion = None;
                 run.effects = request.has_effects();
+                run.fetch = request.fetch;
+                run.continuation = request.continuation;
                 // A program starts only from the app's origin (LLP 1133.007
                 // D13): a handler's is refused before it reaches the host,
                 // so no ordered work waits on it.
                 match self.process_refusal(&request) {
-                    Some(why) => self.refuse_tool(ticket, why, false),
+                    Some(why) => self.refuse_tool(ticket, why.into(), false),
                     None => self.requests.push(RequestOut {
+                        completion: None,
+                        class: crate::RequestClass::Ordered,
                         ticket,
                         target: NAME.into(),
                         request,
@@ -395,13 +496,56 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
+    pub(super) fn failed_tool_tickets_linked(&self) -> Vec<(u64, String)> {
+        self.extensions
+            .invocations
+            .running
+            .iter()
+            .filter_map(|(ticket, run)| Some((*ticket, run.module.as_ref()?.failure()?.to_owned())))
+            .collect()
+    }
+
+    pub(super) fn discard_failed_tools_linked(&mut self) {
+        let tokens: Vec<_> = self
+            .extensions
+            .invocations
+            .running
+            .values()
+            .filter(|run| run.module.as_ref().and_then(|m| m.failure()).is_some())
+            .filter_map(|run| run.continuation)
+            .collect();
+        for token in tokens {
+            self.data.discard(token);
+        }
+    }
+
+    pub(super) fn fail_tool_linked(&mut self, ticket: u64, message: &str) {
+        if let Some(run) = self.extensions.invocations.running.remove(&ticket) {
+            self.tool_step(run, Err(DataError::Unavailable(message.into())));
+        }
+    }
+
+    pub(super) fn tool_completion_linked(
+        &mut self,
+        ticket: u64,
+    ) -> Option<&mut Option<crate::CompletionReply>> {
+        Some(
+            &mut self
+                .extensions
+                .invocations
+                .running
+                .get_mut(&ticket)?
+                .completion,
+        )
+    }
+
     /// Whether `ticket` is a handler's request.
-    pub(in crate::runner) fn is_tool(&self, ticket: u64) -> bool {
+    pub(super) fn is_tool_linked(&self, ticket: u64) -> bool {
         self.extensions.invocations.running.contains_key(&ticket)
     }
 
     /// The handlers' requests in flight, for `pending` and `in_flight`.
-    pub(in crate::runner) fn tool_tickets(&self) -> Vec<(String, u64)> {
+    pub(super) fn tool_tickets_linked(&self) -> Vec<(String, u64)> {
         (self.extensions.invocations.running.keys())
             .map(|t| (NAME.to_owned(), *t))
             .collect()
@@ -409,28 +553,36 @@ impl<D: DataSource> Runner<D> {
 
     /// Whether a handler's request with effects is in flight, one the host
     /// refused at admission aside.
-    pub(in crate::runner) fn tool_effects(&self) -> bool {
+    pub(super) fn tool_effects_linked(&self) -> bool {
         let invocations = &self.extensions.invocations;
         (invocations.running.iter())
             .any(|(t, r)| r.effects && !invocations.refused.iter().any(|(x, ..)| x == t))
     }
 
-    /// The least privileged origin of a handler running now, if one is.
-    pub(in crate::runner) fn tool_origin(&self) -> Option<CallOrigin> {
+    /// The cause of the least privileged handler running now, with every
+    /// running handler's causes, if one is.
+    pub(super) fn tool_cause_linked(&self) -> Option<Cause> {
         (self.extensions.invocations.running.values())
-            .map(|r| r.origin)
-            .min()
+            .map(|r| r.cause)
+            .reduce(|a, b| self.join_causes(a, b))
     }
 
     /// A handler's request came back: its turn resumes.
-    pub(in crate::runner) fn tool_landed(&mut self, ticket: u64, outcome: Outcome) {
+    pub(super) fn tool_landed_linked(&mut self, ticket: u64, outcome: Outcome) {
         let Some(run) = self.extensions.invocations.running.remove(&ticket) else {
             return;
         };
-        let answer = self.as_invocation(run.origin, 0, |r| {
+        let answer = self.as_cause(run.cause, |r| {
             let args = std::slice::from_ref(&run.args);
-            r.store.set_clock_ms(r.now_ms);
-            (r.data).parse(&mut r.store, &run.source, args, outcome)
+            r.sync_store_clock();
+            (r.data).parse_tool(
+                run.fetch,
+                run.continuation,
+                &mut r.store,
+                &run.source,
+                args,
+                outcome,
+            )
         });
         self.tool_step(run, answer);
     }
@@ -438,12 +590,7 @@ impl<D: DataSource> Runner<D> {
     /// The host refused a handler's request at admission: it settles in
     /// its turn, as a failure, an ordered one only once earlier ordered work
     /// has.
-    pub(in crate::runner) fn refuse_tool(
-        &mut self,
-        ticket: u64,
-        reason: &'static str,
-        ordered: bool,
-    ) {
+    pub(super) fn refuse_tool_linked(&mut self, ticket: u64, reason: String, ordered: bool) {
         self.extensions
             .invocations
             .refused
@@ -451,21 +598,18 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Whether a handler's refused request may settle now.
-    pub(in crate::runner) fn has_tool_refusal(&self, allow_ordered: bool) -> bool {
+    pub(super) fn has_tool_refusal_linked(&self, allow_ordered: bool) -> bool {
         (self.extensions.invocations.refused.iter())
             .any(|(_, _, ordered)| !ordered || allow_ordered)
     }
 
     /// Whether an ordered handler request's refusal is waiting: it fences ordered work.
-    pub(in crate::runner) fn has_ordered_tool_refusal(&self) -> bool {
+    pub(super) fn has_ordered_tool_refusal_linked(&self) -> bool {
         (self.extensions.invocations.refused.iter()).any(|(_, _, ordered)| *ordered)
     }
 
     /// A handler's refused request that may settle now.
-    pub(in crate::runner) fn tool_refusal(
-        &mut self,
-        allow_ordered: bool,
-    ) -> Option<(u64, &'static str)> {
+    pub(super) fn tool_refusal_linked(&mut self, allow_ordered: bool) -> Option<(u64, String)> {
         let refused = &mut self.extensions.invocations.refused;
         let at = refused
             .iter()
@@ -485,6 +629,10 @@ pub(super) fn grant_handles(granted: &Granted, ids: &[String], grant: &Grant) {
     let over = granted.len().saturating_sub(KEPT);
     granted.drain(..over);
 }
+
+#[cfg(test)]
+#[path = "processes_tests.rs"]
+mod process_tests;
 
 #[cfg(test)]
 mod tests {
@@ -522,7 +670,9 @@ mod tests {
     fn boot() -> Runner<Source> {
         let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
         b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
-        let plan = b.finish().unwrap();
+        let mut plan = b.finish().unwrap();
+        // A package's handlers are the module seam's: the plan names one.
+        plan.add_view("probe", ("probe", "@fixture/probe"), false, &[], "{}");
         Runner::boot(
             plan,
             Source,
@@ -536,10 +686,14 @@ mod tests {
     /// Handler `h`'s run, answering `to`.
     fn running(to: Option<To>) -> Running {
         Running {
+            completion: None,
+            module: None,
+            fetch: None,
+            continuation: None,
             at: "test: h".into(),
             source: "tool:h".into(),
             args: Value::str("{}"),
-            origin: CallOrigin::Tool,
+            cause: Cause::model_tool(),
             started: 0.0,
             to,
             final_of: None,
@@ -562,6 +716,56 @@ mod tests {
         let reply: Box<dyn FnOnce(String) + Send> =
             Box::new(move |answer| said.lock().unwrap().push((ticket, answer)));
         (r.extensions.invocations.running).insert(ticket, running(Some(To::Implementation(reply))));
+    }
+
+    #[test]
+    fn handler_authority_is_issued_at_handoff_and_spent_once_by_either_entry() {
+        for typed in [false, true] {
+            let mut r = boot();
+            let said = Arc::new(Mutex::new(Vec::new()));
+            let received = said.clone();
+            let reply = To::Implementation(Box::new(move |answer| {
+                received.lock().unwrap().push(answer)
+            }));
+            r.tool_step(
+                running(Some(reply)),
+                Ok(Answer::Later(Request::get("https://example.test/tool"))),
+            );
+            let ticket = r.tool_tickets()[0].1;
+            assert!(r.tool_completion(ticket).unwrap().is_none());
+            assert!(r.completion_identity.get().is_none());
+            let out = r.take_requests().pop().unwrap();
+            let slot = out.completion.as_ref().unwrap();
+            let outcome = Outcome::Failed {
+                kind: crate::FailureKind::Network,
+                message: "offline".into(),
+            };
+            assert!(matches!(
+                slot.completion(outcome.clone(), None),
+                crate::Completion::DurableOperation { .. }
+            ));
+            if typed {
+                let cap = slot.take().unwrap();
+                assert!(out.clone().completion.unwrap().take().is_none());
+                assert!(r
+                    .deliver(
+                        cap,
+                        crate::Completion::DurableOperation {
+                            outcome,
+                            timing: None
+                        }
+                    )
+                    .unwrap()
+                    .is_none());
+            } else {
+                r.fulfill(ticket, outcome).unwrap();
+                assert!(slot.take().is_none());
+            }
+            assert!(!r.holds(ticket));
+            assert_eq!(said.lock().unwrap().len(), 1);
+            r.fulfill(ticket, Outcome::Storage(vec![])).unwrap();
+            assert_eq!(said.lock().unwrap().len(), 1);
+        }
     }
 
     /// Two handlers' requests refused together each settle once, the second

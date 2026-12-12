@@ -223,25 +223,40 @@ pub(crate) fn value_edit(
     }
 }
 
-/// The forms a `font-size` takes, for a CSS math function it does not
-/// (`min(1.25rem, 24px)`): its one `min()` is a text style held to a pixel cap
-/// (`exact_kernel::style::relative`, `Unit::TextStyleAtMost`).
+/// The forms a `font-size` takes, for a rejected CSS math expression (such as
+/// one using `%`, `em`, `env()`, or `var()`).
 fn font_size_edit(text: &str) -> Option<String> {
     let t = text.trim().to_ascii_lowercase();
     ["min(", "max(", "clamp(", "calc("]
         .iter()
         .any(|f| t.starts_with(f))
-        .then(|| format!("`font-size=\"{text}\"` is not a valid `font-size`: a `font-size` is a number, a `px`, `rem` or `em` length, a text style (`-exact-title3`), or `min(<text style>, <px cap>)`, which grows with the reader's text size up to the cap (`min(-exact-title3, 24px)`)"))
+        .then(|| format!("`font-size=\"{text}\"` is not a valid `font-size`: a `font-size` is a number, a `px`, `rem`, `em` or viewport length, a `calc()`/`min()`/`max()`/`clamp()` expression over `px`, `rem`, or viewport/container units (not `%`, `em`, `env()`, or `var()`), a text style (`-exact-title3`), or `min(<text style>, <px cap>)` (`min(-exact-title3, 24px)`)"))
 }
 
+/// What a refused `list-style` that says a position adds to its refusal (CSS Lists 3 §3.3):
+/// the shorthand is the marker's type alone here.
+pub(crate) fn list_style_hint(name: &str, text: &str) -> Option<String> {
+    let position = |word: &str| {
+        ["inside", "outside"]
+            .iter()
+            .any(|p| word.eq_ignore_ascii_case(p))
+    };
+    (name == "list-style" && text.split_whitespace().any(position))
+        .then(|| format!("; the shorthand takes the marker's type alone: {MARKER_POSITION}"))
+}
+
+/// Where a list item's marker is drawn, for a refused `list-style-position` in either spelling.
+pub(crate) const MARKER_POSITION: &str =
+    "a marker is drawn outside its item (CSS's initial `list-style-position: outside`), and `inside` is not taken here";
+
 /// The edit for a CSS `display` that has no box here (CSS Display 3 §2): an inline box, which
-/// a flex item's sizing stands in for, and a list item, whose marker is not drawn.
+/// a flex item's sizing stands in for, and a list item, which is an `li` (CSS Lists 3 §3).
 fn display_edit(text: &str) -> Option<String> {
     let text = text.trim();
     let why = match text {
         "inline" | "inline-block" => "a box here is a block, or a flex or grid item; an item of a `row` (`display=\"flex\"`) is as wide as its content, as an inline-block is, so leave `display` off there, and in block flow put the box in a `row`; a `text` inside a `text` is a run of its line",
         "inline-flex" | "inline-grid" => "write `display=\"flex\"` (or `grid`), and to size it to its content make it an item of a `row`",
-        "list-item" => "a list here draws no marker; a bullet is a `text \"•\"` before the item's text in a row",
+        "list-item" => "a list item is an `li` in a `ul` (bullets) or an `ol` (numbers), which draws its marker: write those tags and leave `display` off; `list-style-type` on the list or an item chooses the marker (`contract vocab list-style-type` lists them)",
         _ => return None,
     };
     Some(format!(
@@ -266,9 +281,9 @@ fn mix_edit(name: &str, text: &str) -> Option<String> {
             }
             (depth == 0).then_some(start + k + 1)
         })?;
-        let design = format!("tamber t\n\ntheme\n  mixed = {}\n", &text[start..end]);
-        let folds = exact_tamber::parse(&design)
-            .is_ok_and(|d| exact_tamber::check_design(d, &crate::theme::vocab()).is_ok());
+        let design = format!("forma t\n\ntheme\n  mixed = {}\n", &text[start..end]);
+        let folds = exact_forma::parse(&design)
+            .is_ok_and(|d| exact_forma::check_design(d, &crate::theme::vocab()).is_ok());
         if folds {
             break (start, end);
         }
@@ -279,7 +294,7 @@ fn mix_edit(name: &str, text: &str) -> Option<String> {
         format!("{}mixed{}", &text[..start], &text[end..]),
     );
     Some(format!(
-        "declare the mix as a token in app.tamber's `theme` (a new app.tamber's first line is `tamber <name>`), `mixed = {mix}`, and write `\"{written}\"` for `\"{text}\"` in `{name}`: the build folds `color-mix()` only over the design's tokens, as `color-mix(in srgb, <token> 35%, transparent)`, and a mix of colours alone is no colour a host reads"
+        "declare the mix as a token in app.forma's `theme` (a new app.forma's first line is `forma <name>`), `mixed = {mix}`, and write `\"{written}\"` for `\"{text}\"` in `{name}`: the build folds `color-mix()` only over the design's tokens, as `color-mix(in srgb, <token> 35%, transparent)`, and a mix of colours alone is no colour a host reads"
     ))
 }
 

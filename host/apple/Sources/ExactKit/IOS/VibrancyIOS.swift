@@ -10,7 +10,7 @@
 //   (`TextRasterIOS.swift`) inside a vibrancy effect view of that colour's
 //   style, which takes the ink's shape and draws it as UIKit draws the
 //   label: blended with what the material blurs.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// A paragraph's vibrancy effect view: its ink is drawn in the content view.
@@ -34,13 +34,80 @@ extension NodeView {
         return clips(style["overflow_x"]?.string) && clips(style["overflow_y"]?.string)
     }
 
+    var materialView: UIVisualEffectView? {
+        get { extras?.materialView }
+        set {
+            if newValue != nil || extras != nil { more.materialView = newValue }
+            if materialView == nil { presenter?.materialNodes.remove(id) }
+            else { presenter?.materialNodes.insert(id) }
+        }
+    }
+    /// Updates the material of a node that has one or asks for one (`materialRequest`). `always` updates any node,
+    /// which syncs a glass group's props on a node with no material too.
+    func syncMaterial(always: Bool = false) {
+        let request = materialRequest
+        if always || materialView != nil || request != nil { updateMaterial(request) }
+    }
+
+    func updateMaterial() { updateMaterial(materialRequest) }
+
+    /// `kind` is the node's `materialRequest`, which a caller may have read already
+    func updateMaterial(_ kind: String?) {
+        defer { syncGlassSlot(); syncGlassGroup(); settleVibrancy(); syncScrollCorner() }
+        let supported = kind != nil
+        let interactive = Materials.glass(kind) && glassInteracts
+        if materialKind != (supported ? kind : nil) {
+            let children = container.subviews.compactMap { $0 as? NodeView }
+            let old = materialView
+            materialView = nil
+            materialKind = nil
+            if supported {
+                let effect = kind == "backdrop" ? BackdropEffectView() : UIVisualEffectView()
+                effect.isUserInteractionEnabled = Materials.glass(kind)
+                effect.frame = materialFrame
+                effect.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                (glassSlot?.contentView ?? self).insertSubview(effect, at: 0)
+                materialView = effect
+                materialKind = kind
+            }
+            // The children move before the old effect goes, so they never
+            // leave the window: UIKit cancels the touches of a view that
+            // does, and a press held inside would end at the swap (euxy's
+            // dice, whose charge turned the capsule's glass off).
+            GlassGroups.moving(in: self) {
+                for (index, child) in children.enumerated() { container.insertSubview(child, at: index) }
+                old?.removeFromSuperview()
+            }
+            presenter?.flats.containerChanged(id)
+        }
+        guard let materialView else { rehomeMaterialChildren(); return }
+        if cssVisibilityHidden { materialView.effect = nil }
+        else if materialView.effect == nil || materialInteractive != interactive || materialTint != glassTint || backdropStale {
+            showMaterialEffect(backdropEffect() ?? materialEffect(kind ?? "ultra-thin", interactive: interactive))
+            materialInteractive = interactive; materialTint = glassTint
+        }
+        applyMaterialRadius()
+        rehomeMaterialChildren()
+    }
+    func applyMaterialRadius() {
+        guard let materialView else { return }
+        let radius = BorderPaint.clip(materialView.layer, in: materialBox, radii: effectiveCornerSizes(in: materialBox))
+        if #available(iOS 26.0, tvOS 26.0, *) {
+            materialView.cornerConfiguration = .corners(radius: .fixed(Double(radius)))
+        } else {
+            materialView.layer.cornerRadius = radius
+            materialView.clipsToBounds = true
+        }
+        if style["mask_image"] != nil { applyBoxMask() }
+    }
+
     /// The children back where `container` says, after a material, its
     /// clip or a scroll changed which view holds them, in their order. Flat
     /// leaves (`presenter.flats`) follow the container even when no view
     /// moves, and every descendant re-decides whether it is vibrant.
     func rehomeMaterialChildren() {
         let target = container
-        let holders = [self, materialView?.contentView].compactMap { $0 }
+        let holders = [self, materialView?.contentView, clipBox].compactMap { $0 }
         let strays = holders.filter { $0 !== target }.flatMap(\.subviews).compactMap { $0 as? NodeView }
         if !strays.isEmpty { GlassGroups.moving(in: self) { for child in strays { target.addSubview(child) } } }
         // No record is a view holding its own children, unhosted, as every
@@ -97,6 +164,7 @@ extension NodeView {
         // tvOS has no vibrancy styles; the paragraph draws plainly.
         return nil
         #else
+        if vibrancyView == nil, presenter?.materialNodes.isEmpty == true { return nil }
         let style = (isParagraph ? systemColor("text_color") : vibrantFill ? systemColor("background_color") : nil)
             .flatMap(Self.vibrancyStyle)
         let blur = style == nil ? nil : enclosingBlur.flatMap { host -> UIBlurEffect? in
@@ -131,13 +199,14 @@ extension NodeView {
             if !isParagraph { setNeedsDisplay() }
             // A paragraph's text paints over its box (CSS): above its
             // border and fill layers; a vibrant fill is the box's back.
-            if isParagraph, let top = [boxBorder, imageLayer, insetCaster, boxGradient, shadowCaster].compactMap({ $0 }).first(where: { $0.superlayer === layer }) {
+            if isParagraph, let top = [boxBorder, imageLayer, insetCaster, boxPattern, boxGradient, shadowCaster].compactMap({ $0 }).first(where: { $0.superlayer === layer }) {
                 layer.insertSublayer(v.layer, above: top)
             }
         }
         if v.effect != effect { v.effect = effect }
         if v.frame != bounds { v.frame = bounds }
         if isParagraph {
+            promoteTextToBox()
             if let view = specs?.rasterView, view.superview !== v.contentView { v.contentView.addSubview(view) }
         } else if v.contentView.backgroundColor != .white {
             v.contentView.backgroundColor = .white

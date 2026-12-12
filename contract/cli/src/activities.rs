@@ -14,6 +14,16 @@ pub(super) fn shape(plan: &Plan) -> Result<(), BakeError> {
             let ty = plan.type_(field.ty);
             let valid = if name == "activities" {
                 ty.kind == TypeKind::List && ty.elem.is_some_and(|item| item_shape(plan, item))
+            } else if name == "pushToStartToken" {
+                ty.kind == TypeKind::Option
+                    && ty
+                        .elem
+                        .is_some_and(|id| plan.type_(id).kind == TypeKind::String)
+            } else if name == "pushToStartActivities" {
+                ty.kind == TypeKind::List
+                    && ty
+                        .elem
+                        .is_some_and(|item| push_to_start_item_shape(plan, item))
             } else {
                 ty.kind == TypeKind::Bool
             };
@@ -21,12 +31,22 @@ pub(super) fn shape(plan: &Plan) -> Result<(), BakeError> {
                 return Err(BakeError::Lint {
                     site: None,
                     id: "bake-activities-field",
-                    message: format!("`{}`: exactActivities.{name} needs activities: Activity[] or a bool fact; Activity fields are id, kind, state, activityState (string), token (option<string>)", plan.str(resource.name)),
+                    message: format!("`{}`: exactActivities.{name} needs activities: Activity[], pushToStartToken: option<string>, pushToStartActivities: PushStartActivity[], or a bool fact; Activity fields are id, kind, state, activityState (string), token (option<string>), promoted (bool); PushStartActivity fields are kind, generation, shape (string)", plan.str(resource.name)),
                 });
             }
         }
     }
     Ok(())
+}
+
+fn push_to_start_item_shape(plan: &Plan, id: TypesId) -> bool {
+    let ty = plan.type_(id);
+    ty.kind == TypeKind::Record
+        && ty.fields.iter().all(|id| {
+            let field = plan.field(id);
+            matches!(plan.str(field.name), "kind" | "generation" | "shape")
+                && plan.type_(field.ty).kind == TypeKind::String
+        })
 }
 
 fn item_shape(plan: &Plan, id: TypesId) -> bool {
@@ -37,6 +57,9 @@ fn item_shape(plan: &Plan, id: TypesId) -> bool {
             let ty = plan.type_(field.ty);
             match plan.str(field.name) {
                 "id" | "kind" | "state" | "activityState" => ty.kind == TypeKind::String,
+                // Android's word that the system promoted its notification
+                // to a Live Update (LLP 1126 D13); false elsewhere.
+                "promoted" => ty.kind == TypeKind::Bool,
                 "token" => {
                     ty.kind == TypeKind::Option
                         && ty

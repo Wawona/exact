@@ -13,8 +13,10 @@
 //! it is one evaluation, and passes the bound at 1,000 × 1,000.
 
 use crate::LowerError;
-use contract_syntax::{Expr, Node, Span, TemplatePart};
-use contract_types::{infer, Checked, Ref, Scope, Shapes, Ty};
+use contract_checking::{Checking, View};
+use contract_syntax::inline::calls::shown;
+use contract_syntax::{Expr, Span};
+use contract_types::{infer, Ref, Scope, Shapes, Ty};
 use std::collections::BTreeSet;
 
 #[path = "own_list.rs"]
@@ -97,136 +99,28 @@ impl Rows<'_> {
                 }
             }
         }
-        match e {
-            Expr::Template(parts, _) => {
-                for p in parts {
-                    if let TemplatePart::Expr(x) = p {
-                        self.expr(x, scope, outer);
-                    }
-                }
-            }
-            Expr::Ternary(a, b, c, _) => {
-                for x in [a, b, c] {
-                    self.expr(x, scope, outer);
-                }
-            }
-            Expr::Binary(_, a, b, _) => {
-                self.expr(a, scope, outer);
-                self.expr(b, scope, outer);
-            }
-            Expr::Unary(_, inner, _)
-            | Expr::Some(inner, _)
-            | Expr::NamedArg(_, inner, _)
-            | Expr::Typed(inner, _, _)
-            | Expr::Member(inner, _, _) => self.expr(inner, scope, outer),
-            Expr::Call(_, items, _) | Expr::List(items, _) => {
-                for x in items {
-                    self.expr(x, scope, outer);
-                }
-            }
-            Expr::Match {
-                subject,
-                some,
-                none,
-                ..
-            } => {
-                self.expr(subject, scope, outer);
-                self.expr(some, scope, outer);
-                self.expr(none, scope, outer);
-            }
-            Expr::Let { value, body, .. } => {
-                self.expr(value, scope, outer);
-                self.expr(body, scope, outer);
-            }
-            Expr::Arrow { body, .. } => self.expr(body, scope, outer),
-            Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) | Expr::Ident(..) => {
-            }
+        for x in e.operands() {
+            self.expr(x, scope, outer);
         }
     }
 
-    /// `outer` is the data list the innermost enclosing row iterates, if any.
-    fn nodes(&mut self, nodes: &[Node], scope: &Scope, outer: Option<&str>) {
-        for node in nodes {
-            match node {
-                Node::Element {
-                    positional,
-                    attrs,
-                    children,
-                    ..
-                } => {
-                    if let Some(outer) = outer {
-                        for e in positional.iter().chain(attrs.iter().map(|a| &a.value)) {
-                            self.expr(e, scope, outer);
-                        }
-                    }
-                    self.nodes(children, scope, outer);
+    /// `outer` is the innermost enclosing data list, when known.
+    fn nodes(&mut self, view: &View<'_>) {
+        let shapes = self.shapes;
+        let declared = self.declared.clone();
+        for (node, scope, outer) in view.scoped_with(None::<String>, |node, scope, outer, _| {
+            let Some((_, _, _, list, _)) = node.repetition() else { return outer.clone(); };
+            let records = matches!(infer(list, scope, shapes), Ok(Ty::List(t)) if matches!(*t, Ty::Record(ref n) if declared.contains(n.as_str())));
+            path(list).filter(|(_, root)| records && data(root, scope)).map(|(list, _)| list).or_else(|| outer.clone())
+        }) {
+            if let Some((_, _, _, list, _)) = node.repetition() {
+                let records = matches!(infer(list, &scope, self.shapes), Ok(Ty::List(t)) if matches!(*t, Ty::Record(ref n) if self.declared.contains(n.as_str())));
+                let listed = path(list).filter(|(_, root)| data(root, &scope));
+                if let (Some(outer), Some((inner, _)), true) = (&outer, listed, records) {
+                    if &inner != outer { self.warn(outer, &inner, "a nested `for`", node.span()); }
                 }
-                Node::When {
-                    cond,
-                    then,
-                    otherwise,
-                    ..
-                } => {
-                    if let Some(outer) = outer {
-                        self.expr(cond, scope, outer);
-                    }
-                    self.nodes(then, scope, outer);
-                    self.nodes(otherwise, scope, outer);
-                }
-                Node::Each {
-                    var,
-                    index,
-                    list,
-                    body,
-                    span,
-                    ..
-                } => {
-                    let item = match infer(list, scope, self.shapes) {
-                        Ok(Ty::List(t)) => *t,
-                        _ => Ty::Unknown,
-                    };
-                    let records =
-                        matches!(&item, Ty::Record(n) if self.declared.contains(n.as_str()));
-                    let listed = path(list).filter(|(_, root)| data(root, scope));
-                    if let (Some(outer), Some((inner, _)), true) = (outer, &listed, records) {
-                        if inner != outer {
-                            self.warn(outer, inner, "a nested `for`", *span);
-                        }
-                    }
-                    let mut inner = scope.clone();
-                    inner.push_each(var, index.as_deref(), item);
-                    let rows = listed.filter(|_| records).map(|(p, _)| p);
-                    self.nodes(body, &inner, rows.as_deref().or(outer));
-                }
-                Node::Match {
-                    subject,
-                    some,
-                    none,
-                    ..
-                } => {
-                    if let Some(outer) = outer {
-                        self.expr(subject, scope, outer);
-                    }
-                    let bound = match infer(subject, scope, self.shapes) {
-                        Ok(Ty::Option(t)) => *t,
-                        _ => Ty::Unknown,
-                    };
-                    let mut inner = scope.clone();
-                    inner.push_region(Some((some.0.clone(), Ref::Bound(0), bound)));
-                    self.nodes(&some.1, &inner, outer);
-                    let mut none_scope = scope.clone();
-                    none_scope.push_region(None);
-                    self.nodes(none, &none_scope, outer);
-                }
-                Node::Use { args, children, .. } => {
-                    if let Some(outer) = outer {
-                        for a in args {
-                            self.expr(&a.value, scope, outer);
-                        }
-                    }
-                    self.nodes(children, scope, outer);
-                }
-                Node::Children { .. } => {}
+            } else if let Some(outer) = outer {
+                for expr in node.expressions() { self.expr(expr, &scope, &outer); }
             }
         }
     }
@@ -234,26 +128,19 @@ impl Rows<'_> {
 
 /// `lower-row-lookup`'s sites in the expanded root's view, then
 /// `lower-row-own-list`'s and `lower-key-position`'s ([`key_position`]).
-pub(super) fn row_lookup(checked: &Checked<'_>) -> Vec<LowerError> {
-    let root = &checked.expanded.root;
-    let keys = key_position(checked);
-    let Some(types) = checked.types.components.first() else {
+pub(super) fn row_lookup(checking: &Checking<'_>) -> Vec<LowerError> {
+    let keys = key_position(checking);
+    let Some(_) = checking.declarations().next() else {
         return keys;
     };
     let mut rows = Rows {
-        shapes: &checked.types.shapes,
-        declared: checked
-            .file
-            .shapes
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect(),
+        shapes: checking.shapes(),
+        declared: checking.declared_shapes().collect(),
         seen: BTreeSet::new(),
         out: Vec::new(),
     };
-    let scope = checked.types.component_scope(root, types);
-    rows.nodes(&root.view, &scope, None);
-    rows.out.extend(own_list::own_list(checked));
+    rows.nodes(&checking.expanded());
+    rows.out.extend(own_list::own_list(checking));
     rows.out.extend(keys);
     rows.out
 }
@@ -263,72 +150,167 @@ pub(super) fn row_lookup(checked: &Checked<'_>) -> Vec<LowerError> {
 fn reads(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Ident(n, _) => n == name,
-        Expr::Template(parts, _) => parts
-            .iter()
-            .any(|p| matches!(p, TemplatePart::Expr(x) if reads(x, name))),
-        Expr::Ternary(a, b, c, _) => [a, b, c].iter().any(|x| reads(x, name)),
-        Expr::Binary(_, a, b, _) => reads(a, name) || reads(b, name),
-        Expr::Unary(_, inner, _)
-        | Expr::Some(inner, _)
-        | Expr::NamedArg(_, inner, _)
-        | Expr::Typed(inner, _, _)
-        | Expr::Member(inner, _, _) => reads(inner, name),
-        Expr::Call(_, items, _) | Expr::List(items, _) => items.iter().any(|x| reads(x, name)),
-        Expr::Match {
-            subject,
-            var,
-            some,
-            none,
-            ..
-        } => reads(subject, name) || (var != name && reads(some, name)) || reads(none, name),
-        Expr::Let {
-            name: bound,
-            value,
-            body,
-            ..
-        } => reads(value, name) || (bound != name && reads(body, name)),
-        Expr::Arrow { params, body, .. } => !params.iter().any(|p| p == name) && reads(body, name),
-        Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) => false,
+        _ => e
+            .scoped_operands()
+            .any(|(x, binds)| !binds.contains(name) && reads(x, name)),
     }
 }
 
-/// `lower-key-position` (LLP 1142 D6): a `for` whose `key=` reads its
-/// position variable. After an insertion or a removal before them, rows keep
-/// a key that now names another record: what an instance holds (its state, a
-/// field's text, its motion) goes with the position, not the record, and rows
-/// may be built again. An append-only list keyed so is correct, so it warns.
-fn key_position(checked: &Checked<'_>) -> Vec<LowerError> {
-    fn walk(nodes: &[Node], out: &mut Vec<LowerError>) {
-        for node in nodes {
-            match node {
-                Node::Element { children, .. } | Node::Use { children, .. } => walk(children, out),
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    walk(then, out);
-                    walk(otherwise, out);
+/// `lower-key-position` (LLP 1142 D6, as LLP 1156.005 D2 narrows it): a
+/// `for` whose `key=` reads its position variable, over rows that hold
+/// something ([`holds`]). After an insertion or a removal before them, rows
+/// keep a key that now names another record: what an instance holds goes with
+/// the position, not the record. A row that holds nothing (a waveform's bars,
+/// text over plain values) has nothing to follow, and its position may be all
+/// the identity its items have.
+fn key_position(checking: &Checking<'_>) -> Vec<LowerError> {
+    let held = Held::new(checking);
+    let mut out = Vec::new();
+    held.walk(&checking.expanded(), &mut out);
+    out
+}
+
+/// What makes a row's identity matter: state the row owns, a control
+/// that keeps focus or its own value, motion, a scroll offset. Conservative:
+/// a tag or a component it cannot see into holds.
+struct Held<'c> {
+    /// The tags of the regions owning state (`Owner::Arm`).
+    owning: BTreeSet<u32>,
+    /// The `style` declarations whose rows hold.
+    styles: BTreeSet<&'c str>,
+}
+
+/// Elements that keep nothing of their own: layout, text, images, vector
+/// drawing. Every other tag holds.
+const PLAIN: &[&str] = &[
+    "view",
+    "box",
+    "column",
+    "row",
+    "hr",
+    "main",
+    "header",
+    "nav",
+    "section",
+    "footer",
+    "article",
+    "aside",
+    "time",
+    "text",
+    "span",
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "strong",
+    "em",
+    "b",
+    "i",
+    "u",
+    "s",
+    "small",
+    "code",
+    "mark",
+    "sub",
+    "sup",
+    "br",
+    "image",
+    "img",
+    "figure",
+    "figcaption",
+    "svg",
+    "g",
+    "path",
+    "polyline",
+    "polygon",
+    "circle",
+    "ellipse",
+    "line",
+    "rect",
+    "defs",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "clipPath",
+    "tspan",
+];
+
+/// An attribute that gives its element something to keep: a handler, a
+/// Tab stop, editing, motion (CSS's, and Exact's `-exact-` motion rows such
+/// as `-exact-layout-transition` and `-exact-symbol-effect`), a scroll
+/// offset.
+fn holding_attr(name: &str) -> bool {
+    let name = contract_syntax::media::base_attr(name);
+    let name = name.strip_prefix("-exact-").unwrap_or(name);
+    exact_plan::EventKind::from_name(name).is_some()
+        || matches!(
+            name,
+            "tabindex" | "contenteditable" | "autofocus" | "popover"
+        )
+        || name.contains("transition")
+        || name.contains("animation")
+        || name.ends_with("effect")
+        || name.starts_with("overflow")
+        || name.starts_with("scroll-snap")
+}
+
+impl<'c> Held<'c> {
+    fn new(checking: &Checking<'c>) -> Self {
+        let owning = checking.state_regions().collect();
+        let styles = checking
+            .styles()
+            .iter()
+            .filter(|s| s.attrs.iter().any(|a| holding_attr(&a.name)))
+            .map(|s| s.name.as_str())
+            .collect();
+        Held { owning, styles }
+    }
+
+    /// Whether any descendant keeps state or another instance-owned value.
+    fn holds<'a>(&self, mut body: impl Iterator<Item = contract_checking::Visit<'a>>) -> bool {
+        body.any(|node| {
+            if node.region().is_some_and(|tag| self.owning.contains(&tag)) {
+                return true;
+            }
+            if let Some((tag, _, attrs)) = node.element() {
+                !PLAIN.contains(&tag)
+                    || attrs.iter().any(|a| {
+                        holding_attr(&a.name) || a.name == "class" && self.class_holds(&a.value)
+                    })
+            } else {
+                node.component_use().is_some() || node.is_slot()
+            }
+        })
+    }
+
+    /// `class=Name`, `class=none`, or a nested ternary naming a style that holds.
+    fn class_holds(&self, value: &Expr) -> bool {
+        match value {
+            Expr::Ident(name, _) => self.styles.contains(name.as_str()),
+            Expr::None(_) => false,
+            Expr::Ternary(_, a, b, _) => self.class_holds(a) || self.class_holds(b),
+            _ => !self.styles.is_empty(),
+        }
+    }
+
+    fn walk(&self, view: &View<'_>, out: &mut Vec<LowerError>) {
+        for node in view.walk() {
+            if let Some((tag, _, index, _, key)) = node.repetition() {
+                if let Some(i) = index
+                    .filter(|i| reads(key, i))
+                    .filter(|_| self.owning.contains(&tag) || self.holds(node.repetition_body()))
+                {
+                    let i = shown(i);
+                    out.push(LowerError {
+                        id: "lower-key-position",
+                        message: format!("this key reads `{i}`, the row's position: after a row is inserted or removed before others, their keys name other records, so what a row holds (its state, a field's focus or text, its motion) follows the position; key by something the record keeps, such as its id"),
+                        span: key.span(),
+                    });
                 }
-                Node::Each {
-                    index, key, body, ..
-                } => {
-                    if let Some(i) = index.as_deref().filter(|i| reads(key, i)) {
-                        out.push(LowerError {
-                            id: "lower-key-position",
-                            message: format!("this key reads `{i}`, the row's position: after a row is inserted or removed before others, their keys name other records, so what a row holds (its state, a field's text, its motion) follows the position and rows may be built again; key by something the record keeps, such as its id"),
-                            span: key.span(),
-                        });
-                    }
-                    walk(body, out);
-                }
-                Node::Match { some, none, .. } => {
-                    walk(&some.1, out);
-                    walk(none, out);
-                }
-                Node::Children { .. } => {}
             }
         }
     }
-    let mut out = Vec::new();
-    walk(&checked.expanded.root.view, &mut out);
-    out
 }

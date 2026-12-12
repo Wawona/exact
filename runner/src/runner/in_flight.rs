@@ -4,17 +4,96 @@
 
 use super::*;
 
+impl PendingReq {
+    /// The arguments its source was last asked at, which it answers at.
+    pub(super) fn source_args(&self) -> &[Value] {
+        self.asked_args.as_deref().unwrap_or(&self.args)
+    }
+
+    /// The request as its source knows it.
+    pub(super) fn source_flight(&self) -> InFlight<'_> {
+        InFlight {
+            target: self.target,
+            source: &self.source,
+            args: self.source_args(),
+            fetch: self.fetch,
+            continuation: self.continuation,
+        }
+    }
+
+    /// An upload the host has not refused at admission, through its reply's
+    /// turns. It holds the app open as a request with effects does, but one
+    /// let go is aborted, never kept (LLP 1133.008.000 D8).
+    fn admitted_upload(&self) -> bool {
+        self.upload && self.refusal.is_none() && !self.refused
+    }
+}
+
 impl<D: DataSource> Runner<D> {
+    /// Whether resource `i` has a stream open that has committed a value: it is not
+    /// pending, but a newer answer must still let its ticket go.
+    pub(super) fn streaming(&self, i: usize) -> bool {
+        self.pending
+            .iter()
+            .any(|p| p.target == Target::Resource(i) && !p.in_flight())
+    }
+
+    /// The flags `current(x)` reads (LLP 1161.001 D1), from the shown
+    /// answers and the arguments of the last settlement.
+    pub(super) fn sync_current_flags(&mut self) {
+        let now = self.settled.as_ref().map(|s| &s.resource_args);
+        for i in 0..self.resources.len() {
+            let args = now.and_then(|a| a.get(i)).map_or(&[][..], Vec::as_slice);
+            self.resources[i].current = self.is_current(i, self.resources[i].state.as_ref(), args);
+        }
+        // A family is current when every member it lists is.
+        for i in 0..self.resources.len() {
+            if self.is_family(i) {
+                let members: Vec<usize> = (0..self.resources.len())
+                    .filter(|&m| self.member(m).is_some_and(|x| x.family == i && !x.gone))
+                    .collect();
+                let all = members.iter().all(|&m| self.resources[m].current);
+                self.resources[i].current = self.list_current(i, &members, all);
+            }
+        }
+    }
+
+    /// Whether `state` answers resource `i`'s arguments `now`: an answer, not
+    /// its placeholder, asked with the call arguments it has now. `with`
+    /// values are context, not identity (LLP 1027.005 D1), so they are not
+    /// compared.
+    pub(super) fn is_current(
+        &self,
+        i: usize,
+        state: Option<&ResourceState>,
+        now: &[Value],
+    ) -> bool {
+        if let Some(current) = self.geometry_current(i, state, now) {
+            return current;
+        }
+        let Some(s) = state else { return false };
+        if s.placeholder || s.slept {
+            return false;
+        }
+        // The row's count, not each list's: a kept seed's list holds only
+        // the identifying arguments (LLP 1027.005 D6).
+        let n = self.identity_len(i);
+        let asked = s.answered_args().get(..n);
+        asked.is_some_and(|asked| now.get(..n) == Some(asked))
+    }
+
     /// The pending flags `pending(x)` reads, from the tickets in flight and
     /// what waits for its source.
     pub(super) fn sync_pending_flags(&mut self) {
-        self.pending_res = vec![false; self.plan.resources.len()];
-        self.pending_mut = vec![false; self.plan.mutations.len()];
-        // A stream is pending until its first message (LLP 1016.000 D1).
+        for row in &mut self.resources {
+            row.pending = false;
+        }
+        self.pending_mut = vec![false; self.mutation_rows()];
+        // A stream is pending until its first value commits (LLP 1016.000 D1).
         for p in self.pending.iter().filter(|p| p.in_flight()) {
             match p.target {
-                Target::Resource(i) => self.pending_res[i] = true,
-                Target::Mutation(m) => self.pending_mut[m] = true,
+                Target::Resource(i) => self.resources[i].pending = true,
+                Target::Mutation(m) | Target::Sent(m, _) => self.pending_mut[m] = true,
             }
         }
         // A queue's waiting send is pending too (LLP 1092 D4).
@@ -23,13 +102,56 @@ impl<D: DataSource> Runner<D> {
         }
         // A placeholder shown until the source can answer is pending too,
         // and so is a send waiting for it.
-        for (i, awaiting) in self.awaiting.iter().enumerate() {
-            self.pending_res[i] |= *awaiting;
+        for row in &mut self.resources {
+            row.pending |= row.awaiting;
         }
-        for (m, ..) in &self.unsent {
-            self.pending_mut[*m] = true;
+        for m in self.unsent.iter().filter_map(|u| u.0.mutation()) {
+            self.pending_mut[m] = true;
         }
         self.pending_families();
+        self.sync_current_flags();
+    }
+
+    /// A target's resource or mutation name.
+    pub(super) fn target_name(&self, t: Target) -> String {
+        match t {
+            // A child's resource by the name its component declares
+            // (LLP 1035.005.004 D8).
+            Target::Resource(i) if self.owned_row(i).is_some() => {
+                crate::agent::declared_name(self.plan.str(self.resource_row(i).name)).to_string()
+            }
+            Target::Resource(i) => self.plan.str(self.resource_row(i).name).to_string(),
+            Target::Mutation(m) | Target::Sent(m, _) => self.mutation_name(m).to_string(),
+        }
+    }
+
+    /// Drop the requests in flight for `target`: their replies are dropped too
+    /// (a `POST` already sent is not unsent — LLP 1016 D5).
+    pub(super) fn forget(&mut self, target: Target) {
+        self.forget_ticket(target);
+        if let Target::Mutation(_) = target {
+            self.unsent.retain(|u| u.0 != target);
+        }
+        self.sync_pending_flags();
+    }
+
+    /// Let go of `target`'s requests in flight, keeping a send that waits
+    /// for the source; `false` keeps a child (LLP 1133.007 D13).
+    pub(super) fn forget_ticket(&mut self, target: Target) -> bool {
+        if self.holds_child(target) {
+            return false;
+        }
+        while let Some(pos) = self.pending.iter().position(|p| p.target == target) {
+            let p = self.pending.remove(pos);
+            self.note_retired(&p);
+            let t = p.ticket;
+            self.cancel_stream_fixture(t);
+            self.note_let_go(t, target);
+            self.let_go_request(p);
+            self.forgot = true;
+            self.log(super::lines::forgot(t, &self.target_name(target)));
+        }
+        true
     }
 
     /// Every request in flight: the resource's or mutation's name and its ticket.
@@ -46,17 +168,23 @@ impl<D: DataSource> Runner<D> {
         );
         out.extend(self.tool_tickets());
         out.extend(self.module_work_tickets());
+        out.extend(self.mapper_turn_tickets());
         out
     }
 
     /// Work an answer started that the app must finish before it is
     /// suspended or ends: a request with effects in flight, an answer's, a
-    /// kept one or a handler's (LLP 1146 D2), or the module's storage still
-    /// landing (LLP 1097 D10). A host keeps the app running while there is
-    /// (an iOS background task, a quit held), so a reply lands and what its
-    /// turn writes is persisted.
+    /// kept one or a handler's (LLP 1146 D2), an upload the host admitted
+    /// (LLP 1133.008.000 D8), an unfinished `queue` mutation (LLP 1092 D2),
+    /// or the module's storage still landing (LLP 1097 D10). A host keeps
+    /// the app running while there is (an iOS background task, a quit held),
+    /// so replies, queued turns and what they write are persisted.
     pub fn must_finish(&self) -> bool {
-        self.effects_in_flight() || self.background_operations() > 0
+        !self.poisoned
+            && (self.effects_in_flight()
+                || self.pending.iter().any(PendingReq::admitted_upload)
+                || self.has_unfinished_queues()
+                || self.background_operations() > 0)
     }
 
     /// Whether a request with effects the host has not refused is in flight
@@ -68,7 +196,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Whether any request is in flight (the agent's `settle` waits on it).
-    /// An open stream counts only until its first message (LLP 1016.000
+    /// An open stream counts until its first value commits (LLP 1016.000
     /// D5): after that it is open, not in flight, or `settle` never ends.
     /// A request held for the agent (LLP 1069.007 D3) is not I/O either: no
     /// clock waits on it, nor on one the server holds (LLP 1016.000 D9,
@@ -76,14 +204,50 @@ impl<D: DataSource> Runner<D> {
     /// (`data_timers.rs`). The module's background round is (LLP 1097 D9).
     pub fn has_pending(&self) -> bool {
         self.background_ticket().is_some()
-            || (self.tool_tickets().iter()).any(|(_, t)| !self.data_timer_held(*t))
-            || !self.module_work_tickets().is_empty()
+            || (self.tool_tickets().iter())
+                .any(|(_, t)| !self.data_timer_held(*t) && !self.is_held_fetch(*t))
+            || (self.module_work_tickets().iter()).any(|(_, t)| !self.is_held_fetch(*t))
+            || !self.mapper_turn_tickets().is_empty()
             // A child's outcomes its work owes on the agent's clock (LLP 1133.007 §7).
             || self.work_owed()
-            || self
-                .pending
-                .iter()
-                .any(|p| p.waited() && !self.held_for_agent(p) && !self.data_timer_held(p.ticket))
+            || self.pending.iter().any(|p| {
+                p.waited()
+                    && !self.held_for_agent(p)
+                    && !self.data_timer_held(p.ticket)
+                    && !self.is_held_fetch(p.ticket)
+            })
+    }
+
+    /// Whether a module replacement waits: for a request in flight
+    /// ([`Self::has_pending`]), a send made before its source or its module
+    /// could answer, a `queue` mutation's send waiting for its turn with no
+    /// request of that queue in flight, or a statement waiting for its
+    /// module ([`Self::hold_modules`]). They hold the replacement back and
+    /// are not carried across it: a waiting send is the runner's that
+    /// accepted it (its mutation row, its optimistic write, its cause), and
+    /// the wait ends at activation, soon after first pixel. `let_go` drops
+    /// them as it drops requests in flight, and the new runner says what was
+    /// let go (`Carried::forgot_waiting`). A host whose activation failed
+    /// asks [`Self::has_pending`] instead: its waiting sends would hold for
+    /// the rest of the session.
+    pub fn holds_replacement(&self) -> bool {
+        self.has_pending()
+            || !self.unsent.is_empty()
+            || self.has_waiting_queue_heads()
+            || !self.waiting_statements().is_empty()
+    }
+
+    /// Whether one-shot work is armed (LLP 1101.003 D2): an `after` timer
+    /// not yet fired (a spent one is set to infinity), a mutation's `then`,
+    /// or a queued mutation's next send. A repeating timer is not: an
+    /// `every` spinner never ends, so it cannot hold a run open.
+    pub fn one_shot_armed(&self) -> bool {
+        self.timers
+            .iter()
+            .enumerate()
+            .any(|(i, t)| self.timer_row(i).once && t.next_ms.is_finite())
+            || self.then_due.iter().any(Option::is_some)
+            || self.queues.next_due.iter().any(|due| due.is_finite())
     }
 
     /// Replies landed for held requests, by target, whatever they said (LLP
@@ -104,10 +268,21 @@ impl<D: DataSource> Runner<D> {
             .collect()
     }
 
+    /// The results kept while their source is held (LLP 1103 D5a): pending,
+    /// but no clock waits on them, nor are they a server's held requests.
+    pub(crate) fn kept_requests(&self) -> Vec<(String, u64)> {
+        self.pending
+            .iter()
+            .filter(|p| p.kept.is_some())
+            .map(|p| (self.target_name(p.target), p.ticket))
+            .collect()
+    }
+
     /// A request held for the agent: a device's, or a module's (LLP 1133.002 §6).
     fn held_for_agent(&self, p: &PendingReq) -> bool {
         self.device_holds.iter().any(|h| h.ticket == p.ticket)
-            || self.extensions.holds_token(p.continuation)
+            || self.holds_token(p.continuation)
+            || self.holds_data_request(p.ticket)
             || self.presence_holds(p.ticket)
     }
 
@@ -118,7 +293,12 @@ impl<D: DataSource> Runner<D> {
         let mut out: Vec<(String, u64)> = self
             .pending
             .iter()
-            .filter(|p| p.waited() && !self.held_for_agent(p) && !self.data_timer_held(p.ticket))
+            .filter(|p| {
+                p.waited()
+                    && !self.held_for_agent(p)
+                    && !self.data_timer_held(p.ticket)
+                    && !self.is_held_fetch(p.ticket)
+            })
             .map(|p| (self.target_name(p.target), p.ticket))
             .collect();
         // Child processes' outcomes their work owes on the agent's clock
@@ -130,8 +310,16 @@ impl<D: DataSource> Runner<D> {
             self.background_ticket()
                 .map(|t| (super::background::NAME.to_string(), t)),
         );
-        out.extend((self.tool_tickets().into_iter()).filter(|(_, t)| !self.data_timer_held(*t)));
-        out.extend(self.module_work_tickets());
+        out.extend(
+            (self.tool_tickets().into_iter())
+                .filter(|(_, t)| !self.data_timer_held(*t) && !self.is_held_fetch(*t)),
+        );
+        out.extend(
+            self.module_work_tickets()
+                .into_iter()
+                .filter(|(_, t)| !self.is_held_fetch(*t)),
+        );
+        out.extend(self.mapper_turn_tickets());
         out
     }
 

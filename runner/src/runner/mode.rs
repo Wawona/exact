@@ -6,13 +6,64 @@
 //! reload carries the window's.
 
 use super::{DataSource, Runner, RunnerError};
-use exact_kernel::CommitReceipt;
+use exact_kernel::style::theme;
+use exact_kernel::{CommitReceipt, StyleId, StyleProps, ViewId};
 use exact_plan::Value;
+use std::borrow::Cow;
 
 impl<D: DataSource> Runner<D> {
-    /// The window's app modes: each axis of the plan with its value.
+    /// The app tuple `view` is in: the nearest pin's at or above it, else
+    /// the window's.
+    pub fn tuple_at(&self, view: ViewId) -> u32 {
+        let kernel = self.kernel();
+        let mut at = kernel.node(view);
+        while let Some(node) = at {
+            // A pin's row holds the tuple it makes, plus one (bridge.rs).
+            if node.style.mask.has(StyleId::Mode) && node.style.mode > 0 {
+                return node.style.mode - 1;
+            }
+            at = node.parent.and_then(|p| kernel.node(p));
+        }
+        self.ids.theme.window
+    }
+
+    /// Whether `view` is a mode boundary (LLP 1121 D7): in a plan with a
+    /// theme, its site pins modes or sets a scheme, so it writes the colours
+    /// it inherits again in its own tuple, whatever its pin or scheme is now.
+    pub fn is_boundary(&self, view: ViewId) -> bool {
+        if self.plan.theme.is_empty() {
+            return false;
+        }
+        (self.ids.site(view))
+            .is_some_and(|n| crate::instance::theme::boundary(&self.plan, &self.plan.node(n)))
+    }
+
+    /// `view`'s state looks resolved in `tuple` (LLP 1121 D7, D8): a
+    /// boundary below `view` takes a look's colour in its own tuple. The
+    /// kernel's when they read no token, as they are the same in every
+    /// tuple.
+    pub fn looks_in(&self, view: ViewId, tuple: u32) -> Cow<'_, [(u8, StyleProps)]> {
+        match self.ids.theme.look(view) {
+            Some(looks) => Cow::Owned(theme::recorded(|| looks.resolve_in(&self.plan, tuple).0).0),
+            None => Cow::Borrowed(self.kernel().node(view).map_or(&[][..], |n| n.looks())),
+        }
+    }
+
+    /// `view`'s row `style` resolved in `tuple`, when its text read a token
+    /// (LLP 1121 D7): a boundary below `view` takes `view`'s press colour in
+    /// its own tuple. `None` when it read none, or the row refuses its text
+    /// there.
+    pub fn row_in(&self, view: ViewId, style: StyleId, tuple: u32) -> Option<StyleProps> {
+        let row = self.ids.theme.row(view, style)?;
+        theme::recorded(|| row.resolve_in(&self.plan, tuple)).0
+    }
+
+    /// The window's app modes: each declared app axis of the plan with its value.
     pub fn modes(&self) -> Vec<(String, String)> {
         self.modes_of(self.ids.theme.window)
+            .into_iter()
+            .filter(|(a, _)| a != "contrast")
+            .collect()
     }
 
     /// Tuple `tuple`'s modes: each axis of the plan with its value.
@@ -51,6 +102,10 @@ impl<D: DataSource> Runner<D> {
         }
         let mut seen = vec![false; axes.len()];
         for (axis, value) in pins {
+            // `contrast` is the host's trait, never set by `setMode` or `prefer mode` (LLP 1121 D5).
+            if *axis == "contrast" {
+                return None;
+            }
             let i = axes.iter().position(|(name, _)| name == axis)?;
             if std::mem::replace(&mut seen[i], true) {
                 return None;
@@ -75,6 +130,17 @@ impl<D: DataSource> Runner<D> {
         if let Some(tuple) = self.window_with(&pins) {
             self.set_window(tuple);
         }
+        self.sync_contrast_window();
+    }
+
+    /// Synchronize the window tuple's trailing `contrast` bit with `viewport.preferences.contrast` (LLP 1121 D5).
+    pub(super) fn sync_contrast_window(&mut self) -> bool {
+        if !crate::bridge::has_contrast(&self.plan) {
+            return false;
+        }
+        let bit = u32::from(self.viewport.preferences.contrast == crate::Contrast::More);
+        let next = (self.ids.theme.window & !1) | bit;
+        self.set_window(next)
     }
 
     /// Set the window's tuple, to be set again in the next visit.
@@ -88,6 +154,10 @@ impl<D: DataSource> Runner<D> {
     /// The commit's `setMode`s from `from` on, each applied and taken out:
     /// the runner's alone, set in this commit's update; no host is told.
     pub(super) fn take_set_modes(&mut self, from: usize) {
+        // A call's work leaves it to D4a's filter, which refuses it (`calls.rs`).
+        if self.cause().is_call() {
+            return;
+        }
         let mut i = from;
         while i < self.commands.len() {
             match self.commands[i].name == "setMode" {
@@ -134,7 +204,7 @@ impl<D: DataSource> Runner<D> {
                     if i > 0 {
                         said.push_str(", ");
                     }
-                    crate::agent::untyped_json(a, &mut said);
+                    crate::json::untyped_json(a, &mut said);
                 }
                 self.log(format!(
                     "setMode({said}) refused: an axis of the app's design and one of its values"
@@ -227,11 +297,12 @@ impl<D: DataSource> Runner<D> {
             t @ exact_plan::str_value!() => t.text().to_string(),
             other => {
                 let mut s = String::new();
-                crate::agent::untyped_json(other, &mut s);
+                crate::json::untyped_json(other, &mut s);
                 s
             }
         };
         let modes = (self.modes_of(looks.tuple).into_iter())
+            .filter(|(a, v)| !(a == "contrast" && v == "no-preference"))
             .map(|(a, v)| format!("{a}={v}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -271,22 +342,18 @@ impl<D: DataSource> Runner<D> {
             t @ exact_plan::str_value!() => t.text().to_string(),
             other => {
                 let mut s = String::new();
-                crate::agent::untyped_json(other, &mut s);
+                crate::json::untyped_json(other, &mut s);
                 s
             }
         };
         // The entries a parse of its text reads in its tuple, each by its
         // token's name (an override read by a role's spelling too).
-        let tuple = crate::bridge::set_tuple(row.tuple);
-        let mut scratch = exact_kernel::StyleProps::default();
-        let (_, read) = exact_kernel::style::theme::recorded(|| {
-            crate::bridge::set_plan_style(&mut scratch, style as u16, &row.text, &self.plan)
-        });
-        crate::bridge::set_tuple(tuple);
+        let (_, read) = theme::recorded(|| row.resolve_in(&self.plan, row.tuple));
         let names = self.token_names(read);
         let modes = self
             .modes_of(row.tuple)
             .into_iter()
+            .filter(|(a, v)| !(a == "contrast" && v == "no-preference"))
             .map(|(a, v)| format!("{a}={v}"))
             .collect::<Vec<_>>()
             .join(",");
@@ -296,10 +363,12 @@ impl<D: DataSource> Runner<D> {
     /// The app modes `view`'s node is in, `[(axis, value)]` (LLP 1121 D5):
     /// the window's, overridden by the pins above it.
     pub fn modes_of_view(&self, view: exact_kernel::ViewId) -> Option<Vec<(String, String)>> {
-        self.tree
-            .as_ref()
-            .and_then(|t| t.tuple_of(view))
-            .map(|tuple| self.modes_of(tuple))
+        self.tree.as_ref().and_then(|t| t.tuple_of(view)).map(|t| {
+            self.modes_of(t)
+                .into_iter()
+                .filter(|(a, _)| a != "contrast")
+                .collect()
+        })
     }
 
     /// Every remembered instance view with its plan site and the plan's
@@ -308,7 +377,7 @@ impl<D: DataSource> Runner<D> {
     /// in one read.
     pub fn view_sites_json(&self) -> String {
         let mut out = String::from("{\"planDigest\":");
-        crate::agent::quote(self.inspection_digest(), &mut out);
+        crate::json::quote(self.inspection_digest(), &mut out);
         out.push_str(",\"sites\":[");
         for (i, (view, site)) in self.ids.sites().enumerate() {
             if i > 0 {
@@ -328,9 +397,9 @@ impl<D: DataSource> Runner<D> {
             if i > 0 {
                 out.push(',');
             }
-            crate::agent::quote(axis, &mut out);
+            crate::json::quote(axis, &mut out);
             out.push(':');
-            crate::agent::quote(value, &mut out);
+            crate::json::quote(value, &mut out);
         }
         out.push('}');
         Some(out)
@@ -343,9 +412,9 @@ impl<D: DataSource> Runner<D> {
             if i > 0 {
                 out.push(',');
             }
-            crate::agent::quote(&axis, &mut out);
+            crate::json::quote(&axis, &mut out);
             out.push(':');
-            crate::agent::quote(&value, &mut out);
+            crate::json::quote(&value, &mut out);
         }
         out.push('}');
         out

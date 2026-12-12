@@ -25,6 +25,15 @@ pub use darwin::DarwinTransport;
     feature = "portable-http"
 ))]
 pub mod rustls_http;
+#[cfg(any(
+    not(target_vendor = "apple"),
+    test,
+    feature = "test-support",
+    feature = "portable-http"
+))]
+mod tls;
+#[cfg(target_os = "android")]
+pub use tls::initialize_android;
 // A system name lookup an abort or a deadline can leave (rustls_http, websocket).
 #[cfg(any(
     not(target_vendor = "apple"),
@@ -34,7 +43,7 @@ pub mod rustls_http;
 ))]
 pub(crate) mod lookup;
 #[cfg(any(not(target_vendor = "apple"), feature = "portable-http"))]
-pub use rustls_http::RustlsHttpTransport;
+pub use rustls_http::{retire_idle_http_pools, RustlsHttpTransport};
 // A listening WebSocket (LLP 0059.000 §3.12): the platform's own on Apple,
 // TCP and rustls elsewhere (and in tests everywhere).
 #[cfg(all(feature = "websocket", target_vendor = "apple"))]
@@ -49,8 +58,25 @@ pub mod darwin_websocket;
     )
 ))]
 pub mod websocket;
+#[cfg(all(
+    feature = "websocket",
+    any(not(target_vendor = "apple"), feature = "portable-http")
+))]
+pub use websocket::close_live_websockets;
 #[cfg(windows)]
 mod windows_connect;
+
+pub(crate) struct NoNetwork;
+
+impl crate::stdlib::fetch::Transport for NoNetwork {
+    fn open(
+        &self,
+        _: &crate::stdlib::fetch::Request,
+        _: &crate::stdlib::abort::AbortSignal,
+    ) -> Result<crate::stdlib::fetch::StreamingResponse, crate::boundary::HostError> {
+        Err(crate::boundary::HostError::Unavailable { feature: "fetch" })
+    }
+}
 
 /// The transport this build uses by default.
 ///
@@ -103,3 +129,5 @@ impl crate::stdlib::fetch::Transport for LazyDefaultTransport {
 
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod trust_tests;

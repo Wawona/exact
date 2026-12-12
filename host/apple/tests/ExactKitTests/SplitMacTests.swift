@@ -8,9 +8,10 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
 final class SplitMacTests: XCTestCase {
-    private var window: NSWindow?
+    var window: NSWindow?
     private var session: ExactSession?
     override func tearDown() {
         window?.close(); window = nil
@@ -20,12 +21,12 @@ final class SplitMacTests: XCTestCase {
     /// A library of books under a root tab bar: its rows link to a book,
     /// a book pushes its notes, and + opens a sheet. `tabs: false` is the
     /// same stack with no tab bar.
-    private func app(tabs: Bool) -> String {
+    func app(tabs: Bool) -> String {
         let routes = """
                       if e.name == "library"
                         column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" testId="route-library"
                           header display="flex" align-items="center"
-                            text "Library" role="heading" aria-level=1 flex=1
+                            text "Library" role="heading" aria-level=1 flex=1 testId="title-library"
                             button press=openAdd aria-label="Add Book" aria-keyshortcuts="Meta+N" testId="add-book"
                               image "symbol:add"
                             input type="search" value=query input=search placeholder="Search" testId="search"
@@ -43,6 +44,7 @@ final class SplitMacTests: XCTestCase {
                               image "symbol:delete"
                           box testId=`half-${e.params.id}` width="50%" height=40 background-color="#f9ab00"
                           input value=query input=search testId=`field-${e.params.id}`
+                          text `Shelved ${e.params.id}` testId=`shelf-${e.params.id}`
                       if e.name == "notes"
                         column navigationKey=`${e.id}` position="absolute" inset=0 testId="route-notes"
                           text "Notes on the book"
@@ -106,7 +108,7 @@ final class SplitMacTests: XCTestCase {
         """
     }
 
-    private func boot(tabs: Bool, size: CGSize, source: String? = nil) throws -> ExactSession {
+    func boot(tabs: Bool, size: CGSize, source: String? = nil, location: String? = nil) throws -> ExactSession {
         _ = NSApplication.shared
         let dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("../../target/split-test-" + UUID().uuidString).standardizedFileURL
@@ -122,18 +124,19 @@ final class SplitMacTests: XCTestCase {
         XCTAssertEqual(compiler.terminationStatus, 0, String(decoding: said.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
         let session = ExactApp.shared.makeSession(label: "split-" + UUID().uuidString)
         self.session = session
+        if let location { XCTAssertTrue(session.openIncoming(location)) }
         XCTAssertNil(session.boot(plan: try Data(contentsOf: plan), size: size).error)
         return session
     }
 
-    private func node(_ testId: String) throws -> NodeView {
+    func node(_ testId: String) throws -> NodeView {
         try XCTUnwrap(session?.presenter.views.values.first { $0.props["testId"] == testId }, testId)
     }
     /// The node `testId` names, nil while there is none (`node`'s XCTUnwrap would record a failure)
     private func view(_ testId: String) -> NodeView? { session?.presenter.views.values.first { $0.props["testId"] == testId } }
-    private func has(_ testId: String) -> Bool { view(testId) != nil }
+    func has(_ testId: String) -> Bool { view(testId) != nil }
     /// Pumps the presenter's settle and the session's fill, a turn at a time, until `done`
-    private func settle(_ what: String, until done: () -> Bool) {
+    func settle(_ what: String, until done: () -> Bool) {
         guard let session else { return XCTFail("\(what): no session") }
         waitFor(what) { session.presenter.settlePump(); session.drainFill(); return done() }
     }
@@ -144,7 +147,7 @@ final class SplitMacTests: XCTestCase {
 
     /// The window's owner, as ExactMac composes it: a full-size-content
     /// window whose content is the split view, and the window's toolbar.
-    private func compose(_ view: ExactView, width: CGFloat, sidebar: Bool, minimum: CGFloat = 320, autosave: String? = nil,
+    func compose(_ view: ExactView, width: CGFloat, sidebar: Bool, minimum: CGFloat = 320, autosave: String? = nil,
                          window kind: NSWindow.Type = NSWindow.self) -> ExactSidebarController {
         let window = kind.init(contentRect: NSRect(x: 0, y: 0, width: width, height: 500),
                                styleMask: [.titled, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -196,7 +199,7 @@ final class SplitMacTests: XCTestCase {
             let card = try node("half-a"), clip = session.presenter.viewport.contentView
             XCTAssertTrue(card.isDescendant(of: columns.detailPane))
             let shown = clip.convert(card.bounds, from: card).offsetBy(dx: -clip.bounds.minX, dy: -clip.bounds.minY)
-            let words = try node("geometry-result").accessibleText.split(separator: " ")
+            let words = try node("geometry-result").drawnContent.split(separator: " ")
             let frame = try XCTUnwrap(words.first).split(separator: ",").compactMap { Double($0) }
             XCTAssertEqual(frame.count, 3)
             guard frame.count == 3 else { return }
@@ -256,13 +259,15 @@ final class SplitMacTests: XCTestCase {
             let reply = agent.tap(["id": Int(try node(name).id), "hover": true])
             XCTAssertNil(reply["error"], "\(name): \(reply)")
         }
-        let split = session.presenter.navigation.split
-        split.listOwnsWindow = false
+        let split = session.presenter.navigationHost.split
         XCTAssertEqual(window?.title, "About a")
         XCTAssertTrue(try node("title-a").isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(try node("title-library").isHiddenOrHasHiddenAncestor)
         split.listOwnsWindow = true
         XCTAssertEqual(window?.title, "Library")
         XCTAssertFalse(try node("title-a").isHiddenOrHasHiddenAncestor)
+        split.listOwnsWindow = false
+        XCTAssertEqual(window?.title, "About a")
     }
 
     func testAnUnsaidWindowGroundLetsTheSplitSurfaceShowThrough() throws {
@@ -332,7 +337,7 @@ final class SplitMacTests: XCTestCase {
         let scale = CGFloat(image.pixelsWide) / CGFloat(try XCTUnwrap(capture["w"] as? Double))
         var right = 0, top = image.pixelsHigh
         for py in 0..<image.pixelsHigh { for px in 0..<image.pixelsWide {
-            guard let c = image.colorAt(x: px, y: py)?.usingColorSpace(.sRGB),
+            guard let c = image.sRGBColorAt(x: px, y: py),
                   c.redComponent > 0.9, c.greenComponent > 0.5, c.greenComponent < 0.8, c.blueComponent < 0.05 else { continue }
             right = max(right, px); top = min(top, py)
         } }
@@ -351,12 +356,12 @@ final class SplitMacTests: XCTestCase {
         let view = ExactView(session: session)
         let columns = compose(view, width: 1100, sidebar: true)
         let window = try XCTUnwrap(self.window), detail = try XCTUnwrap(columns.splitViewItems.last)
-        XCTAssertFalse(session.presenter.navigation.split.active)
+        XCTAssertFalse(session.presenter.navigationHost.split.active)
         XCTAssertFalse(columns.splits)
         // AppKit can restore a divider after the controller's initial collapse.
         detail.isCollapsed = false
         window.layoutIfNeeded()
-        session.presenter.navigation.split.sync()
+        session.presenter.navigationHost.split.sync()
         window.layoutIfNeeded()
         XCTAssertTrue(detail.isCollapsed)
         XCTAssertFalse(columns.splits)
@@ -408,12 +413,12 @@ final class SplitMacTests: XCTestCase {
         XCTAssertFalse(route.isHiddenOrHasHiddenAncestor)
         XCTAssertTrue(route.routeInert)
         XCTAssertTrue(route.isAccessibilityHidden())
-        XCTAssertTrue(p.navigation.split.holds(route))
+        XCTAssertTrue(p.navigationHost.split.holds(route))
         p.apply(wireBatch([]))
         XCTAssertTrue(route.superview === pane, "a later batch must not release it either")
         p.apply(wireBatch([["op": "destroy", "id": Int(panel.id)]]))
         XCTAssertNil(route.superview)
-        XCTAssertFalse(p.navigation.split.holds(route))
+        XCTAssertFalse(p.navigationHost.split.holds(route))
     }
 
     func testDetailFocusBubblesThroughItsAuthoredAncestorsAndStops() throws {
@@ -480,7 +485,7 @@ final class SplitMacTests: XCTestCase {
 
     func testAListAndItsDetailAreTwoPanesBesideTheSidebar() throws {
         let session = try boot(tabs: true, size: CGSize(width: 1100, height: 500))
-        let p = session.presenter, split = p.navigation.split
+        let p = session.presenter, split = p.navigationHost.split
         let view = ExactView(session: session)
         // Wanted by the runner's rule; nothing is claimed by mounting, and the stack pushes.
         XCTAssertTrue(view.wantsWindowSplit)
@@ -501,7 +506,7 @@ final class SplitMacTests: XCTestCase {
         XCTAssertEqual(columns.detail.saysNothing, SplitDetail.noSelection)
         XCTAssertEqual(SplitDetail.noSelection, "No Selection")
         XCTAssertEqual(window.title, "Library")
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoBack)
 
         // A row is pressed: its route is in the detail's pane, laid out at the pane's size, beside a list that stays live.
         let feed = try XCTUnwrap(p.tables.feeds[books.id])
@@ -519,7 +524,8 @@ final class SplitMacTests: XCTestCase {
         XCTAssertNil(columns.detail.saysNothing)
         XCTAssertEqual(feed.table.selectedRow, 1, "the row whose detail shows stays selected")
         XCTAssertEqual(split.shown?.row, try node("row-b").id)
-        // The list owns the window (§5 Q10): its heading is the title, and the detail's stays the first line of its pane.
+        // Beside a sidebar the list owns the window (§5 Q10), as Mail's three columns: its heading is the title,
+        // and the detail's stays the first line of its pane.
         XCTAssertEqual(window.title, "Library")
         let title = try node("title-b")
         XCTAssertFalse(title.isHiddenOrHasHiddenAncestor)
@@ -543,7 +549,7 @@ final class SplitMacTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": Int(count.id), "set": ["accessibilityDisabled": "false"]]]))
         XCTAssertTrue(try element("Count").isAccessibilityEnabled())
         // The detail has no Back: nothing was pushed from it.
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoBack)
 
         // Another row, which this app pushes over the first: it is that row's detail, and still nothing leads Back.
         feed.table.selectRowIndexes([2], byExtendingSelection: false)
@@ -552,7 +558,7 @@ final class SplitMacTests: XCTestCase {
         XCTAssertTrue(other.superview === pane)
         XCTAssertTrue(book.isHidden)
         XCTAssertEqual(split.shown?.base, 2)
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoBack)
         XCTAssertEqual(feed.table.selectedRow, 2)
 
         // A push inside the detail: the window's Back leads from it, and the row stays selected.
@@ -560,16 +566,26 @@ final class SplitMacTests: XCTestCase {
         let pushed = try node("route-notes")
         XCTAssertTrue(pushed.superview === pane)
         XCTAssertEqual(pushed.frame.size, pane.bounds.size)
-        XCTAssertTrue(p.navigation.canGoBack)
+        XCTAssertTrue(p.navigationHost.canGoBack)
         XCTAssertEqual(feed.table.selectedRow, 2)
         XCTAssertEqual(window.title, "Library")
         // Back is at the bar's leading end, after the sidebar's own items, and came with the push.
-        XCTAssertEqual(Array(items(window).prefix(3)), ["NSToolbarToggleSidebarItem", "NSToolbarSidebarTrackingSeparatorItemIdentifier", "exact.navigation.back"])
-        XCTAssertTrue(p.navigation.goBack())
+        XCTAssertEqual(Array(items(window).prefix(3)), ["NSToolbarToggleSidebarItem", "NSToolbarSidebarTrackingSeparatorItemIdentifier", "exact.navigation.history"])
+        XCTAssertTrue(p.navigationHost.goBack())
         XCTAssertFalse(has("route-notes"))
         XCTAssertFalse(other.isHidden)
-        XCTAssertFalse(p.navigation.canGoBack)
-        XCTAssertFalse(items(window).contains("exact.navigation.back"), "and goes with it")
+        XCTAssertFalse(p.navigationHost.canGoBack)
+        // Back to the detail's base leaves the notes ahead: the group stays for its Forward, which pushes them again.
+        XCTAssertEqual(Array(items(window).prefix(3)), ["NSToolbarToggleSidebarItem", "NSToolbarSidebarTrackingSeparatorItemIdentifier", "exact.navigation.history"])
+        XCTAssertFalse(p.toolbar.backEnabled)
+        XCTAssertTrue(p.toolbar.forwardEnabled)
+        XCTAssertTrue(p.navigationHost.goForward())
+        XCTAssertTrue(try node("route-notes").superview === pane)
+        XCTAssertTrue(p.toolbar.backEnabled)
+        XCTAssertFalse(p.toolbar.forwardEnabled)
+        XCTAssertTrue(p.navigationHost.goBack())
+        XCTAssertFalse(has("route-notes"))
+        XCTAssertFalse(other.isHidden)
 
         // The divider moves: the detail is laid out at its pane's new size.
         columns.splitView.setPosition(columns.sidebarWidth + 400, ofDividerAt: columns.listDivider)
@@ -599,6 +615,155 @@ final class SplitMacTests: XCTestCase {
         XCTAssertFalse(has("route-book-b"))
         XCTAssertEqual(columns.detail.saysNothing, "No Selection")
         XCTAssertEqual(feed.table.selectedRow, -1)
+    }
+
+    func testAProgrammaticDetailSelectsTheCurrentRowUntilAPressOwnsIt() throws {
+        for painted in [false, true] {
+            var source = app(tabs: false)
+                .replacingOccurrences(of: "  state query = \"\"", with: """
+                  state current = "b"
+                  state books = ["a", "b", "c"]
+                  state hidden = false
+                  state query = ""
+                """)
+                .replacingOccurrences(of: "  action count\n", with: """
+                  action mark(id: string)
+                    current = id
+                  action replaceRows
+                    books = ["c", "d"]
+                  action removeSelected
+                    books = ["c", "e"]
+                  action toggleHidden
+                    hidden = not hidden
+                  action replaceDetail
+                    nav = replace(nav, "/book/c")
+                    current = "c"
+                  action count
+
+                """)
+                .replacingOccurrences(of: "for id in [\"a\", \"b\", \"c\"] key=id", with: "for id in books key=id")
+                .replacingOccurrences(of: "link href=path(\"book\", id)", with: "button press=follow(path(\"book\", id)) aria-current=(id == current ? \"page\" : \"false\")")
+            source = replacing("input type=\"search\"", with: [
+                "button press=follow(\"/book/b\") testId=\"open-detail\"",
+                "  text \"Open\"",
+                "button press=mark(\"c\") testId=\"current-c\"",
+                "  text \"Current C\"",
+                "button press=mark(\"b\") testId=\"current-b\"",
+                "  text \"Current B\"",
+                "button press=mark(\"\") testId=\"current-none\"",
+                "  text \"No Current\"",
+                "button press=replaceRows testId=\"replace-rows\"",
+                "  text \"Replace Rows\"",
+                "button press=removeSelected testId=\"remove-selected\"",
+                "  text \"Remove Selected\"",
+                "button press=toggleHidden testId=\"toggle-hidden\"",
+                "  text \"Toggle Hidden\"",
+                "button press=replaceDetail testId=\"replace-detail\"",
+                "  text \"Replace Detail\"",
+            ], in: source)
+            if painted {
+                source = source.replacingOccurrences(of: "list testId=\"books\"", with: "list testId=\"books\" appearance=\"auto\" listStyle=\"plain\"")
+                source = replacing("for id in books", with: ["section", "  for id in books key=id"], in: source)
+                source = replacing("button press=follow(path(\"book\", id))", with: [
+                    "  button press=follow(path(\"book\", id)) aria-current=(id == current ? \"page\" : \"false\") testId=`row-${id}`",
+                ], in: source)
+                source = replacing("text `Book ${id}`", with: ["  text `Book ${id}`"], in: source)
+            } else {
+                source = replacing("text `Book ${id}`", with: [], in: source)
+                source = replacing("button press=follow(path(\"book\", id))", with: [
+                    "if id == \"c\"",
+                    "  box",
+                    "    button press=follow(path(\"book\", id)) aria-current=(id == current ? \"page\" : \"false\") testId=`row-${id}`",
+                    "      text `Book ${id}`",
+                    "else",
+                    "  button press=follow(path(\"book\", id)) aria-current=(id == current ? \"page\" : \"false\") testId=`row-${id}`",
+                    "    text `Book ${id}`",
+                ], in: source)
+            }
+            source = source.replacingOccurrences(of: "text `Book ${id}`", with: "text `Book ${id}` testId=`name-${id}`")
+                .replacingOccurrences(of: "testId=`row-${id}`", with: "testId=`row-${id}` display=(id == \"d\" and hidden ? \"none\" : \"flex\")")
+            let session = try boot(tabs: false, size: CGSize(width: 1000, height: 500), source: source, location: "/book/b")
+            session.presenter.tables.painted = painted
+            let columns = compose(ExactView(session: session), width: 1000, sidebar: false, window: KeyedWindow.self)
+            let p = session.presenter, split = p.navigationHost.split
+            let feed = p.tables.feeds[try node("books").id]
+            XCTAssertEqual(feed == nil, painted)
+            func selected(_ id: String?, index: Int = -1) throws {
+                let row = try id.map { try node("row-" + $0) }
+                XCTAssertEqual(split.shown?.row, row?.id)
+                if let feed {
+                    XCTAssertEqual(feed.table.selectedRow, index)
+                    if index >= 0 { XCTAssertEqual(feed.table.rowView(atRow: index, makeIfNecessary: true)?.isSelected, true) }
+                } else {
+                    XCTAssertEqual(split.summary["marked"] as? Int, row.map { Int($0.id) })
+                }
+            }
+            XCTAssertTrue(try node("route-book-b").superview === columns.detailPane)
+            try selected("b", index: 1)
+            if painted {
+                let window = try XCTUnwrap(self.window as? KeyedWindow)
+                window.appearance = NSAppearance(named: .aqua)
+                window.key = true
+                NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+                XCTAssertTrue(window.makeFirstResponder(nil))
+                let spec = try node("name-b").paragraphSpec()
+                XCTAssertEqual(spec.runs.first?.color ?? spec.color, [255, 255, 255, 255])
+            }
+            try press("current-c")
+            try selected("c", index: 2)
+            try press("current-none")
+            try selected(nil)
+            try press("current-b")
+            try selected("b", index: 1)
+            try press("replace-rows")
+            XCTAssertFalse(has("row-b"))
+            try selected(nil)
+            try press("current-c")
+            try selected("c", index: 0)
+            XCTAssertTrue(split.closeDetail())
+            try selected(nil)
+            try press("open-detail")
+            try selected("c", index: 0)
+            if let feed { XCTAssertTrue(feed.pressRow(1)) } else { try press("row-d") }
+            try selected("d", index: 1)
+            try press("current-b")
+            try selected("d", index: 1)
+            if let feed {
+                let row = try node("row-d")
+                try press("toggle-hidden")
+                XCTAssertTrue(try node("row-d") === row)
+                XCTAssertEqual(feed.table.selectedRow, -1)
+                XCTAssertNotNil(split.shown?.detail)
+                try press("toggle-hidden")
+                try selected("d", index: 1)
+            }
+            let detail = try XCTUnwrap(split.shown?.detail), base = split.shown?.base
+            try press("replace-detail")
+            XCTAssertTrue(split.shown?.detail === detail, "replace keeps the route's identity")
+            XCTAssertEqual(split.shown?.base, base)
+            XCTAssertFalse(p.navigationHost.canGoBack)
+            try selected("c", index: 0)
+            if let feed { XCTAssertTrue(feed.pressRow(1)) } else { try press("row-d") }
+            try selected("d", index: 1)
+            if let feed {
+                try press("toggle-hidden")
+                XCTAssertEqual(feed.table.selectedRow, -1)
+                XCTAssertTrue(split.closeDetail())
+                try press("toggle-hidden")
+                try selected(nil)
+                XCTAssertTrue(feed.pressRow(1))
+                try selected("d", index: 1)
+            }
+            try press("remove-selected")
+            try press("current-c")
+            XCTAssertFalse(has("row-d"))
+            XCTAssertEqual(feed?.table.selectedRow ?? -1, -1)
+            XCTAssertNil(split.summary["marked"] as? Int, "a lost press owner does not adopt the current row")
+            XCTAssertTrue(split.closeDetail())
+            try selected(nil)
+            window?.close(); window = nil
+            session.destroy(); self.session = nil
+        }
     }
 
     func testTheColumnsNarrowAsAppKitsDoAndTheWindowStopsAtTheirMinimums() throws {
@@ -645,11 +810,31 @@ final class SplitMacTests: XCTestCase {
         // No sidebar's button; the list's items, the separator on the one divider, the detail's.
         XCTAssertEqual(items(window), ["exact.command.\(add.id)", "exact.split.separator",
                                        "exact.command.\(notes.id)", "exact.command.\(count.id)", "NSToolbarFlexibleSpaceItem", "exact.search.\(search.id)"])
-        XCTAssertEqual(window.title, "Library")
+        XCTAssertEqual(window.title, "About a")
         // The window stops at the list's 200, the divider and the detail's minimum.
         width(window, 200)
         XCTAssertEqual(window.contentView?.frame.width ?? 0, 200 + 320 + columns.splitView.dividerThickness, accuracy: 1)
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoBack)
+    }
+
+    /// The list is never pushed: its header's Back control (the root's
+    /// `navigationBack`) stays its own item over the list's column when the
+    /// detail takes the window, since no platform Back stands for it there.
+    func testTheListsBackControlStaysAnItemWhenTheDetailOwnsTheWindow() throws {
+        let source = replacing("button press=openAdd", with: [
+            "button id=\"back\" press=back aria-label=\"Close\" testId=\"list-back\"",
+            "  image \"symbol:delete\"",
+            "button press=openAdd aria-label=\"Add Book\" aria-keyshortcuts=\"Meta+N\" testId=\"add-book\"",
+        ], in: app(tabs: false))
+        let session = try boot(tabs: false, size: CGSize(width: 900, height: 500), source: source)
+        _ = compose(ExactView(session: session), width: 900, sidebar: false)
+        let window = try XCTUnwrap(self.window)
+        let close = try node("list-back")
+        XCTAssertTrue(items(window).contains("exact.command.\(close.id)"), "the list owns the window: \(items(window))")
+        try press("row-a")
+        XCTAssertEqual(window.title, "About a")
+        XCTAssertTrue(items(window).contains("exact.command.\(close.id)"), "the list beside the detail keeps it: \(items(window))")
+        XCTAssertFalse(items(window).contains(WindowToolbarHost.historyIdentifier.rawValue))
     }
 
     /// The text pump paints the detail's pane as it paints the page: a route
@@ -660,12 +845,12 @@ final class SplitMacTests: XCTestCase {
         let session = try boot(tabs: false, size: CGSize(width: 900, height: 500))
         let columns = compose(ExactView(session: session), width: 900, sidebar: false)
         try press("row-a")
-        let title = try node("title-a")
+        let title = try node("shelf-a")
         XCTAssertTrue(title.isDescendant(of: columns.detailPane))
         XCTAssertNil(title.enclosingScrollView)
         let shown = session.presenter.selection.shownParagraphs
         XCTAssertTrue(shown.contains { $0 === title })
-        XCTAssertTrue(TextViewportIndex(shown).candidates().contains { $0 === title })
+        XCTAssertTrue(TextViewportIndex(shown).candidates().contains { $0.node === title })
         XCTAssertEqual(shown.count, Set(shown.map(ObjectIdentifier.init)).count, "each paragraph once")
     }
 
@@ -730,7 +915,7 @@ final class SplitMacTests: XCTestCase {
                     text "Detail"
         """
         let session = try boot(tabs: false, size: CGSize(width: 900, height: 500), source: source)
-        let split = session.presenter.navigation.split
+        let split = session.presenter.navigationHost.split
         let columns = compose(ExactView(session: session), width: 900, sidebar: false)
         let list = try node("changing-list")
         XCTAssertTrue(split.active)
@@ -843,7 +1028,7 @@ final class SplitMacTests: XCTestCase {
 
     func testUnderTheDriversOwnChromeTheStackPushesAndTheDriverSeesTheSplit() throws {
         let session = try boot(tabs: true, size: CGSize(width: 1100, height: 500))
-        let p = session.presenter, split = p.navigation.split
+        let p = session.presenter, split = p.navigationHost.split
         let view = ExactView(session: session)
         let columns = compose(view, width: 1100, sidebar: true)
         try press("row-a")
@@ -854,11 +1039,11 @@ final class SplitMacTests: XCTestCase {
         XCTAssertEqual(summary["row"] as? Int, Int(try node("row-a").id))
         XCTAssertEqual(summary["listWidth"] as? Double, 320)
         // The driver's `back` from a split's detail: as a person leaves it, the selection off its row.
-        let went = try XCTUnwrap(p.navigation.agentBack())
+        let went = try XCTUnwrap(p.navigationHost.agentBack())
         XCTAssertEqual(went.way, "route")
         XCTAssertEqual(went.refused, "")
         XCTAssertFalse(has("route-book-a"))
-        XCTAssertNil(p.navigation.agentBack(), "and from the list there is nowhere to go back to")
+        XCTAssertNil(p.navigationHost.agentBack(), "and from the list there is nowhere to go back to")
 
         // The driver's own chrome: the stack pushes in the page, as authored.
         try press("row-a")
@@ -869,7 +1054,7 @@ final class SplitMacTests: XCTestCase {
         XCTAssertFalse(columns.splits)
         XCTAssertFalse(again.superview === columns.detailPane)
         XCTAssertTrue(library.isHidden, "a pushed route covers its list")
-        XCTAssertTrue(p.navigation.canGoBack)
+        XCTAssertTrue(p.navigationHost.canGoBack)
         summary = split.summary
         XCTAssertEqual(summary["installed"] as? Bool, false)
         split.painted = false
@@ -899,7 +1084,7 @@ final class SplitMacTests: XCTestCase {
             let p = session.presenter
             p.menus.painted = painted
             try press("row-a")
-            settle("the book is in the detail pane") { view("route-book-a").map { p.navigation.split.holds($0) } == true }
+            settle("the book is in the detail pane") { view("route-book-a").map { p.navigationHost.split.holds($0) } == true }
             window.layoutIfNeeded()
             let pop = try node("bookpop"), opener = try node("pop-open")
             XCTAssertFalse(opener.isDescendant(of: p.root), "its invoker is under no page root")
@@ -908,7 +1093,7 @@ final class SplitMacTests: XCTestCase {
             if !painted { XCTAssertEqual(p.menus.windowed.count, 1) }
             if painted {
                 // In the pane's own layer, beside its invoker: not clamped into the list.
-                let pane = try XCTUnwrap(p.navigation.split.pane(holding: opener))
+                let pane = try XCTUnwrap(p.navigationHost.split.pane(holding: opener))
                 XCTAssertTrue(pop.isDescendant(of: pane))
                 let shown = pop.convert(pop.bounds, to: nil), invoker = opener.convert(opener.bounds, to: nil)
                 XCTAssertEqual(shown.minX, invoker.minX, accuracy: 1, "\(shown) under \(invoker)")
@@ -941,9 +1126,9 @@ final class SplitMacTests: XCTestCase {
                 pane.addSubview(retained, positioned: .below, relativeTo: nil)
                 retained.setRank(2)
                 XCTAssertGreaterThan(paneLayer.layer?.zPosition ?? 0, 0.0015, "deeper by the pane's own ranking")
-                p.navigation.split.painted = true
+                p.navigationHost.split.painted = true
                 settle("the split ends, the popover's layer follows the route into the page, and the regions are told") {
-                    !p.navigation.split.active && pop.isDescendant(of: p.viewport) && p.regionsUntold.isEmpty
+                    !p.navigationHost.split.active && pop.isDescendant(of: p.viewport) && p.regionsUntold.isEmpty
                 }
                 XCTAssertTrue(p.menus.isOpen(pop) && p.menus.isOpen(later))
                 let layers = p.viewport.subviews
@@ -975,11 +1160,11 @@ final class SplitMacTests: XCTestCase {
         let p = session.presenter
         p.menus.painted = true
         try press("row-a")
-        settle("the book is in the detail pane") { view("pane-pop-open").map { p.navigation.split.pane(holding: $0) != nil } == true }
+        settle("the book is in the detail pane") { view("pane-pop-open").map { p.navigationHost.split.pane(holding: $0) != nil } == true }
         let pop = try node("panepop")
         try press("pane-pop-open")
         settle("the popover opens") { p.menus.isOpen(pop) }
-        let pane = try XCTUnwrap(p.navigation.split.pane(holding: try node("pane-pop-open")))
+        let pane = try XCTUnwrap(p.navigationHost.split.pane(holding: try node("pane-pop-open")))
         let layer = try XCTUnwrap(pop.superview)
         XCTAssertTrue(layer.superview === pane)
         try press("notes-a")
@@ -993,7 +1178,7 @@ final class SplitMacTests: XCTestCase {
 
     /// `source` with each line that contains `marker` replaced by `lines`,
     /// written at that line's indent.
-    private func replacing(_ marker: String, with lines: [String], in source: String) -> String {
+    func replacing(_ marker: String, with lines: [String], in source: String) -> String {
         source.components(separatedBy: "\n").flatMap { line -> [String] in
             guard line.contains(marker) else { return [line] }
             let indent = String(line.prefix { $0 == " " })
@@ -1016,7 +1201,7 @@ final class SplitMacTests: XCTestCase {
         ], in: app(tabs: false))
         let session = try boot(tabs: false, size: CGSize(width: 1000, height: 500), source: source)
         let columns = compose(ExactView(session: session), width: 1000, sidebar: false)
-        let split = session.presenter.navigation.split, pane = columns.detailPane
+        let split = session.presenter.navigationHost.split, pane = columns.detailPane
         let own = try node("own"), library = try node("route-library")
         func shown() throws {
             XCTAssertTrue(own.superview === pane)
@@ -1048,9 +1233,7 @@ final class SplitMacTests: XCTestCase {
         XCTAssertEqual(own.style["display"]?.string, "none")
     }
 
-    /// The library with its books in the painted grouped form (D6), as
-    /// Excord's channels are: a section of rows whose press is an action
-    /// that pushes the book. A book's Next replaces it with the next.
+    /// Excord uses the grouped form (D6) with a button in each row. Next replaces the current book.
     private func paintedList() -> String {
         let swapping = app(tabs: false).replacingOccurrences(of: "  action count\n", with: "  action swap(url: string)\n    nav = replace(nav, url)\n  action count\n")
         let next = replacing("box testId=`half-${e.params.id}`", with: [
@@ -1074,14 +1257,57 @@ final class SplitMacTests: XCTestCase {
         ], in: bare)
     }
 
+    func testSectionHeadersAndRowsBelongToTheSplitsInsetTable() throws {
+        let grouped = replacing("section", with: [
+            "section", "  header", "    text \"Staff picks\"", "  row", "    text \"Paperbacks\"",
+            "  footer", "    text \"Updated weekly\"", "section",
+        ], in: paintedList())
+        let source = replacing("for id in (counted", with: [
+            "header testId=\"books-header\"",
+            "  text \"Books\"",
+            "for id in (counted > 0 ? [\"a\", \"b\"] : [\"a\", \"b\", \"c\"]) key=id",
+        ], in: grouped)
+        let session = try boot(tabs: false, size: CGSize(width: 1100, height: 700), source: source)
+        _ = compose(ExactView(session: session), width: 1100, sidebar: false, window: ExactAgentWindow.self)
+        window?.level = .agentBehind
+        window?.orderFront(nil)
+        XCTAssertTrue(session.presenter.navigationHost.split.active)
+        let list = try node("books")
+        let feed = try XCTUnwrap(session.presenter.tables.feeds[list.id])
+        XCTAssertEqual(feed.table.style, .inset)
+        XCTAssertEqual(feed.table.numberOfRows, 8)
+        XCTAssertTrue(try XCTUnwrap(feed.table.rowView(atRow: 0, makeIfNecessary: true)).isGroupRowStyle)
+        XCTAssertFalse(feed.tableView(feed.table, shouldSelectRow: 0))
+        XCTAssertFalse(try XCTUnwrap(feed.table.rowView(atRow: 1, makeIfNecessary: true)).isGroupRowStyle)
+        XCTAssertTrue(try XCTUnwrap(feed.table.rowView(atRow: 2, makeIfNecessary: true)).isGroupRowStyle)
+        XCTAssertTrue(feed.tableView(feed.table, shouldSelectRow: 3))
+        let row = try node("row-a"), parent = try XCTUnwrap(session.presenter.eventParent(of: row))
+        let cell = try XCTUnwrap(feed.table.view(atColumn: 0, row: 3, makeIfNecessary: true))
+        let title = try node("name-a"), ink = cell.convert(title.bounds, from: title)
+        XCTAssertGreaterThanOrEqual(ink.minY, cell.bounds.minY)
+        XCTAssertLessThanOrEqual(ink.maxY, cell.bounds.maxY)
+        XCTAssertEqual(Agent(session: session).tap(["id": Int(row.id)])["delivery"] as? String, "platform")
+        XCTAssertEqual(feed.table.selectedRow, 3)
+        XCTAssertNotNil(try node("route-book-a"))
+        try press("row-count")
+        XCTAssertEqual(feed.table.numberOfRows, 7)
+        XCTAssertEqual(feed.table.selectedRow, 3)
+        XCTAssertTrue(session.presenter.navigationHost.split.closeDetail())
+        session.presenter.navigationHost.split.painted = true
+        XCTAssertNil(session.presenter.tables.feeds[list.id])
+        XCTAssertTrue(row.superview === parent)
+        XCTAssertFalse(row.isHiddenOrHasHiddenAncestor)
+    }
+
     /// LLP 1115.002 D5: the list's column draws no disclosure chevron, as
     /// a hand-built Mac list beside its detail has none, also where the list
     /// is no table but the painted grouped form (D6), as Excord's channels
     /// are. Pushed, the rows draw them again.
     func testAPaintedListBesideItsDetailDrawsNoChevrons() throws {
         let session = try boot(tabs: false, size: CGSize(width: 1000, height: 500), source: paintedList())
+        session.presenter.tables.painted = true
         _ = compose(ExactView(session: session), width: 1000, sidebar: false)
-        let p = session.presenter, split = p.navigation.split
+        let p = session.presenter, split = p.navigationHost.split
         XCTAssertTrue(split.active)
         XCTAssertNil(p.tables.feeds[try node("books").id], "the grouped form is painted")
         func drawn(_ id: String) throws -> CGFloat? { try node(id).symbolView?.alphaValue }
@@ -1102,9 +1328,10 @@ final class SplitMacTests: XCTestCase {
     /// ink. The selection moves with the detail and goes with it.
     func testAPaintedListMarksTheRowWhoseDetailShows() throws {
         let session = try boot(tabs: false, size: CGSize(width: 1000, height: 500), source: paintedList())
+        session.presenter.tables.painted = true
         let columns = compose(ExactView(session: session), width: 1000, sidebar: false, window: KeyedWindow.self)
         let window = try XCTUnwrap(self.window)
-        let p = session.presenter, split = p.navigation.split
+        let p = session.presenter, split = p.navigationHost.split
         func mark(_ id: String) throws -> RowSelectionLayer? {
             let row = try node(id)
             return row.superview?.layer?.sublayers?.lazy.compactMap { $0 as? RowSelectionLayer }.first { $0.row === row }
@@ -1146,7 +1373,7 @@ final class SplitMacTests: XCTestCase {
         // Another row, whose press pushes over the first: it is that row's detail, with no Back, and the
         // selection moves, and so do the separators it hides.
         try press("row-c")
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoBack)
         XCTAssertNil(try mark("row-b"))
         XCTAssertNotNil(try mark("row-c"))
         XCTAssertEqual(try separated("row-a"), true)
@@ -1192,7 +1419,7 @@ final class SplitMacTests: XCTestCase {
         let swapped = try node("route-book-a")
         XCTAssertTrue(swapped.superview === columns.detailPane)
         XCTAssertEqual(split.shown?.detail, swapped)
-        XCTAssertFalse(p.navigation.canGoBack)
+        XCTAssertFalse(p.navigationHost.canGoBack)
         XCTAssertNil(try mark("row-c"))
         XCTAssertNil(try mark("row-a"))
         XCTAssertTrue(split.summary["marked"] is NSNull)
@@ -1231,7 +1458,7 @@ final class SplitMacTests: XCTestCase {
         let source = app(tabs: false).replacingOccurrences(of: "list testId=\"books\"", with: "list testId=\"books\" appearance=\"none\"")
         let session = try boot(tabs: false, size: CGSize(width: 1000, height: 500), source: source)
         let columns = compose(ExactView(session: session), width: 1000, sidebar: false)
-        let split = session.presenter.navigation.split
+        let split = session.presenter.navigationHost.split
         XCTAssertNil(session.presenter.tables.feeds[try node("books").id])
         try press("row-a")
         XCTAssertTrue(try node("route-book-a").superview === columns.detailPane)
@@ -1257,11 +1484,11 @@ final class SplitMacTests: XCTestCase {
         let reply = agent.tap(["id": Int(box.id), "hover": true])
         XCTAssertNil(reply["error"], "\(reply)")
         XCTAssertTrue(session.presenter.hoveredNodes.contains { $0 === box })
-        XCTAssertEqual(try node("hot").accessibleText, "hot")
+        XCTAssertEqual(try node("hot").drawnContent, "hot")
         // Over the list: the box is left.
         XCTAssertNil(agent.tap(["id": Int(try node("row-b").id), "hover": true])["error"])
         XCTAssertFalse(session.presenter.hoveredNodes.contains { $0 === box })
-        XCTAssertEqual(try node("hot").accessibleText, "cold")
+        XCTAssertEqual(try node("hot").drawnContent, "cold")
     }
 }
 

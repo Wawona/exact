@@ -27,6 +27,420 @@ fn scene(batch: &str) -> serde_json::Value {
 }
 
 #[test]
+fn a_circle_grows_from_a_zero_underlying_radius() {
+    for (radius, lowered) in [
+        ("", false),
+        ("r=0", false),
+        (r#"r="0%""#, false),
+        (r#"r="calc(0% + 0px)""#, false),
+        (r#"r="calc(-10% - 2px)""#, false),
+        (r#"r="0vw""#, false),
+        ("r=3", true),
+        (r#"r="50%""#, true),
+        (r#"r="calc(10% - 1px)""#, true),
+        (r#"r="calc(-10% + 10px)""#, true),
+        (r#"r="1vw""#, true),
+    ] {
+        let app = format!(
+            r#"keyframes grow
+  from r=0
+  to r=12
+component App
+  view
+    svg width=34 height=34
+      circle testId="disc" cx=17 cy=17 {radius} animation="grow 720ms linear both"
+"#
+        );
+        let (mut host, initial) = Host::boot(
+            &contract::compile(&app).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            100.,
+            100.,
+        )
+        .unwrap();
+        if lowered {
+            assert!(scene(&initial).to_string().contains("\"k\":\"r\""));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&initial).unwrap()["motion"],
+                false
+            );
+            continue;
+        }
+        let key = host.runner.kernel().find_by_test_id("disc")[0];
+        let node = exact_kernel::motion::motion_node(key);
+        for (at, expected) in [(360., 6.), (1000., 12.)] {
+            let batch = host.tick(at);
+            let els = scene(&batch)["els"].as_array().unwrap().clone();
+            assert_eq!(els.len(), 1, "{radius} at {at}: the disc is drawn");
+            let path = els[0]["p"].as_array().unwrap();
+            assert_eq!(path[1].as_f64().unwrap(), expected);
+            assert_eq!(
+                host.engine
+                    .sampled_value(node, exact_motion::Property::R)
+                    .unwrap()
+                    .x,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn a_blended_svg_samples_its_animated_backdrop() {
+    for mode in ["normal", "multiply"] {
+        let app = format!(
+            r##"keyframes fade
+  from opacity=1
+  to opacity=0
+component App
+  view
+    svg width=100 height=100
+      rect testId="backdrop" width=100 height=100 fill="#34f1ec" animation="fade 1s linear infinite"
+      rect width=50 height=50 fill="#fd2f7c" mix-blend-mode="{mode}"
+"##
+        );
+        let (host, _) = Host::boot(
+            &contract::compile(&app).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            100.,
+            100.,
+        )
+        .unwrap();
+        let key = host.runner.kernel().find_by_test_id("backdrop")[0];
+        let node = ((key.generation as u64) << 32) | key.index as u64;
+        assert_eq!(host.engine.node_sampled(node), mode == "multiply", "{mode}");
+    }
+}
+
+#[test]
+fn a_referenced_blend_reclaims_the_local_backdrops_animation() {
+    let app = r##"keyframes fade
+  from opacity=1
+  to opacity=0.2
+component App
+  state blend = "normal"
+  action overprint
+    blend = "multiply"
+  view
+    column
+      svg width=0 height=0
+        defs
+          rect id="ink" width=50 height=50 mix-blend-mode=blend
+      svg width=100 height=100
+        rect testId="backdrop" width=100 height=100 animation="fade 1s linear infinite"
+        use href="#ink"
+      button testId="blend" press=overprint
+        text "Blend"
+"##;
+    let (mut host, _) = Host::boot(
+        &contract::compile(app).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        200.,
+    )
+    .unwrap();
+    let key = host.runner.kernel().find_by_test_id("backdrop")[0];
+    let node = ((key.generation as u64) << 32) | key.index as u64;
+    assert!(!host.engine.node_sampled(node));
+    host.tick(250.);
+    let k = host.runner.kernel();
+    let button = k.node_by_key(k.find_by_test_id("blend")[0]).unwrap().id;
+    host.dispatch_at(button, Event::Press, 250.);
+    assert!(host.engine.node_sampled(node));
+    let opacity = |host: &Host<NoData>| {
+        host.engine
+            .sampled_value(node, exact_motion::Property::Opacity)
+            .unwrap()
+            .x
+    };
+    assert!((opacity(&host) - 0.8).abs() < 0.01);
+    host.tick(500.);
+    assert!((opacity(&host) - 0.6).abs() < 0.01);
+}
+
+#[test]
+fn a_cross_svg_mask_blend_reclaims_a_filtered_siblings_animation() {
+    let app = r##"keyframes fade
+  from opacity=1
+  to opacity=0.2
+component App
+  state blend = "normal"
+  state moving = false
+  action start
+    moving = true
+  action overprint
+    blend = "multiply"
+  view
+    column
+      svg width=0 height=0
+        defs
+          mask id="ink" maskUnits="userSpaceOnUse" x=0 y=0 width=100 height=100
+            rect width=100 height=100 fill="#ffffff" mix-blend-mode=blend
+      svg width=100 height=100
+        g filter="blur(2px)"
+          rect testId="backdrop" width=100 height=100 animation=(moving ? "fade 1s linear infinite" : "none")
+        rect width=100 height=100 mask="url(#ink)"
+      button testId="start" press=start
+        text "Start"
+      button testId="blend" press=overprint
+        text "Blend"
+"##;
+    let (mut host, _) = Host::boot(
+        &contract::compile(app).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        200.,
+    )
+    .unwrap();
+    host.svg.box_motion = true;
+    host.svg.live_filters = true;
+    host.engine.set_lowered_properties(&svg::lowered(true));
+    let k = host.runner.kernel();
+    let start = k.node_by_key(k.find_by_test_id("start")[0]).unwrap().id;
+    host.dispatch_at(start, Event::Press, 0.);
+    let key = host.runner.kernel().find_by_test_id("backdrop")[0];
+    let node = ((key.generation as u64) << 32) | key.index as u64;
+    assert!(!host.engine.node_sampled(node));
+    host.tick(250.);
+    let k = host.runner.kernel();
+    let button = k.node_by_key(k.find_by_test_id("blend")[0]).unwrap().id;
+    host.dispatch_at(button, Event::Press, 250.);
+    assert!(host.engine.node_sampled(node));
+    let opacity = |host: &Host<NoData>| {
+        host.engine
+            .sampled_value(node, exact_motion::Property::Opacity)
+            .unwrap()
+            .x
+    };
+    assert!((opacity(&host) - 0.8).abs() < 0.01);
+    host.tick(500.);
+    assert!((opacity(&host) - 0.6).abs() < 0.01);
+}
+
+#[test]
+fn a_blended_use_reclaims_its_external_animation_and_resends_the_consumer() {
+    let app = r##"keyframes fade
+  from opacity=1
+  to opacity=0.2
+component App
+  state blend = "normal"
+  action overprint
+    blend = "multiply"
+  view
+    column
+      svg width=100 height=100
+        rect id="ink" testId="ink" width=100 height=100 fill="#fd2f7c" animation="fade 1s linear infinite"
+      svg testId="consumer" width=100 height=100
+        rect width=100 height=100 fill="#34f1ec"
+        use href="#ink" mix-blend-mode=blend
+      button testId="blend" press=overprint
+        text "Blend"
+"##;
+    let (mut host, _) = Host::boot(
+        &contract::compile(app).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        300.,
+    )
+    .unwrap();
+    let k = host.runner.kernel();
+    let key = k.find_by_test_id("ink")[0];
+    let node = exact_kernel::motion::motion_node(key);
+    let consumer = k.node_by_key(k.find_by_test_id("consumer")[0]).unwrap().id;
+    let button = k.node_by_key(k.find_by_test_id("blend")[0]).unwrap().id;
+    assert!(!host.engine.node_sampled(node));
+    host.tick(250.);
+    host.dispatch_at(button, Event::Press, 250.);
+    assert!(host.engine.node_sampled(node));
+    for (at, opacity) in [(500., 0.6), (750., 0.4)] {
+        let batch: serde_json::Value = serde_json::from_str(&host.tick(at)).unwrap();
+        let scene = &batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == "svg" && op["id"] == consumer)
+            .expect("consumer rebuilt on the source's sample")["scene"];
+        fn has_opacity(v: &serde_json::Value, expected: f64) -> bool {
+            match v {
+                serde_json::Value::Object(o) => {
+                    o.get("o")
+                        .and_then(|o| o.as_f64())
+                        .is_some_and(|o| (o - expected).abs() < 0.01)
+                        || o.values().any(|v| has_opacity(v, expected))
+                }
+                serde_json::Value::Array(a) => a.iter().any(|v| has_opacity(v, expected)),
+                _ => false,
+            }
+        }
+        assert!(has_opacity(scene, opacity), "{scene}");
+    }
+}
+
+#[test]
+fn an_inline_svg_reports_its_cost_limit_once_per_node_lifetime() {
+    let app = r##"component App
+  state shown = true
+  state limited = false
+  action toggle
+    limited = !limited
+  action replace
+    shown = !shown
+  view
+    column
+      if shown
+        svg testId="chart" width=100 height=40
+          path d=(limited ? "M0 10H100000" : "M0 10H100") stroke="#ff0000" stroke-width=4 stroke-dasharray="0.25"
+      button testId="toggle" press=toggle
+        text "Toggle limit"
+      button testId="replace" press=replace
+        text "Replace node"
+"##;
+    let (mut host, batch) = Host::boot(
+        &contract::compile(app).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        200.,
+    )
+    .unwrap();
+    let id = |host: &Host<NoData>, name: &str| {
+        let k = host.runner.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    };
+    let warnings = |host: &Host<NoData>| {
+        host.runner
+            .journal()
+            .filter_map(|line| line.split_once(' ').map(|(_, message)| message))
+            .filter(|line| line.starts_with("svg #"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert!(!scene(&batch)["els"].as_array().unwrap().is_empty());
+    assert!(warnings(&host).is_empty());
+    host.runner.measure(true, false);
+    let chart = id(&host, "chart");
+    let toggle = id(&host, "toggle");
+    let replace = id(&host, "replace");
+    let batch = host.dispatch_at(toggle, Event::Press, 0.);
+    assert!(scene(&batch)["els"].as_array().unwrap().is_empty());
+    let expected = format!(
+        "svg #{chart}: {}; drawing nothing",
+        exact_kernel::svg::scene::Limit::Dashes
+    );
+    assert_eq!(warnings(&host).as_slice(), std::slice::from_ref(&expected));
+    let batch: serde_json::Value = serde_json::from_str(&batch).unwrap();
+    assert!(batch["journal"].to_string().contains(&expected));
+    host.svg.all_dirty();
+    host.resize(210., 210.);
+    host.svg.resend();
+    host.resize(220., 220.);
+    host.dispatch_at(toggle, Event::Press, 0.);
+    host.dispatch_at(toggle, Event::Press, 0.);
+    assert_eq!(warnings(&host), [expected]);
+    let old_key = host.runner.kernel().find_by_test_id("chart")[0];
+    host.dispatch_at(replace, Event::Press, 0.);
+    host.dispatch_at(replace, Event::Press, 0.);
+    assert_ne!(host.runner.kernel().find_by_test_id("chart")[0], old_key);
+    let chart = id(&host, "chart");
+    assert_eq!(warnings(&host).len(), 2);
+    assert!(warnings(&host)[1].starts_with(&format!("svg #{chart}: ")));
+}
+
+#[test]
+fn svg_filter_colors_follow_session_and_view_appearance() {
+    use exact_kernel::svg::filter::{Filter, Op};
+    let app = r##"component App
+  view
+    svg testId="chart" width=100 height=100 color="#000000"
+      filter id="f"
+        feFlood flood-color="light-dark(#00aa00, #ff00ff)"
+      rect width=20 height=10 filter="drop-shadow(8px 8px 0px light-dark(#00aa00, #ff00ff))"
+      rect x=40 width=20 height=10 filter="url(#f)"
+"##;
+    let (mut host, batch) = Host::boot(
+        &contract::compile(app).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        100.0,
+        100.0,
+    )
+    .unwrap();
+    let check = |batch: &str, expected: [f32; 4]| {
+        let s = scene(batch);
+        assert_eq!(s["els"].as_array().unwrap().len(), 2);
+        for item in s["els"].as_array().unwrap() {
+            let encoded: Vec<f32> = item["fl"]["p"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_f64().unwrap() as f32)
+                .collect();
+            let filter = Filter::decode(&encoded).unwrap();
+            let color = match filter.primitives[0].op {
+                Op::DropShadow(.., c) | Op::Flood(c) => c,
+                ref op => panic!("unexpected filter: {op:?}"),
+            };
+            for (actual, expected) in color.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-5, "{color:?}");
+            }
+        }
+    };
+    let light = [0.0, 170.0 / 255.0, 0.0, 1.0];
+    let dark = [1.0, 0.0, 1.0, 1.0];
+    check(&batch, light);
+    check(&host.set_scheme(true), dark);
+    check(&host.set_scheme(false), light);
+    let kernel = host.runner.kernel();
+    let chart = kernel
+        .node_by_key(kernel.find_by_test_id("chart")[0])
+        .unwrap()
+        .id;
+    check(&host.set_view_scheme(chart, true), dark);
+    check(&host.set_view_scheme(chart, false), light);
+}
+
+#[test]
+fn set_view_scheme_rebuilds_only_svgs_in_that_views_subtree() {
+    let source = r#"component App
+  view
+    column width=390 height=844
+      box testId="sibling" width=40 height=40 background-color="light-dark(#111, #eee)"
+      box testId="holder" width=100 height=100
+        svg viewBox="0 0 20 20" width=20 height=20 testId="chart"
+          rect x=0 y=0 width=20 height=20 fill="light-dark(#111, #eee)"
+"#;
+    let plan = contract::compile(source).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        844.0,
+    )
+    .unwrap();
+    let id = |test_id: &str| {
+        let k = host.runner.kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    };
+    let (sibling, holder, chart) = (id("sibling"), id("holder"), id("chart"));
+    let builds = host.svg.scene_builds;
+    let _ = host.set_view_scheme(sibling, true);
+    assert_eq!(
+        host.svg.scene_builds, builds,
+        "unrelated sibling view scheme must not rebuild SVG scenes"
+    );
+    let _ = host.set_view_scheme(holder, true);
+    assert_eq!(host.svg.scene_builds, builds + 1);
+    let _ = host.set_view_scheme(chart, false);
+    assert_eq!(host.svg.scene_builds, builds + 2);
+}
+
+#[test]
 fn an_svg_is_one_scene_with_lowered_animations() {
     let plan = contract::compile(APP).unwrap().encode();
     let (host, batch) = Host::boot(
@@ -123,6 +537,28 @@ fn gradients_cross_resolved() {
     // The circle is drawn about the origin, so its gradient is too.
     assert_eq!(fill["t"], serde_json::json!([64, 0, 0, 64, -32, -32]));
     assert_eq!(fill["st"][1][1], serde_json::json!([244, 63, 94, 255]));
+}
+
+/// LLP 1055.000 D17: an empty gradient draws nothing, but the fill is set,
+/// so it takes hits under `visiblePainted`; `pointer-events` decides the rest.
+#[test]
+fn a_shape_says_which_of_its_paints_take_hits() {
+    let app = "component A\n  view\n    column\n      svg width=100 height=100\n        defs\n          linearGradient id=\"empty\"\n        rect width=100 height=100 fill=\"url(#empty)\"\n        rect width=10 height=10 stroke=\"red\" pointer-events=\"visibleStroke\"\n        rect width=10 height=10 visibility=\"hidden\"\n";
+    let plan = contract::compile(app).unwrap().encode();
+    let (_, batch) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        844.0,
+    )
+    .unwrap();
+    let s = scene(&batch);
+    let els = &s["els"];
+    assert_eq!(els[0]["f"], serde_json::Value::Null, "{s}");
+    assert_eq!(els[0]["hp"], serde_json::json!([1, 0]), "{s}");
+    assert_eq!(els[1]["hp"], serde_json::json!([0, 1]), "{s}");
+    assert_eq!(els[2]["hp"], serde_json::json!([0, 0]), "{s}");
 }
 
 #[test]
@@ -248,7 +684,9 @@ fn a_morph_between_paths_of_one_shape_plays_in_core_animation() {
     assert_eq!(spec["t"], serde_json::json!([0, 1]));
     assert_eq!(spec["c"], serde_json::json!([[0.77, 0, 0.175, 1]]));
     assert_eq!(spec["d"], 0.5);
-    assert_eq!(spec["fill"], 3);
+    // Backwards fill holds the start through a delay; once it ends the
+    // model's path, the run's end, shows
+    assert_eq!(spec["fill"], 2);
     assert_eq!(spec["v"][1], flat["p"]);
     close(
         &spec["v"][0],
@@ -531,4 +969,205 @@ fn an_unrelated_commit_does_not_rebuild_a_played_morphs_scene() {
         played,
         "the original morph continues"
     );
+}
+
+#[test]
+fn computed_svg_clip_changes_cross_as_paths_and_refuse_basic_shapes_with_a_note() {
+    let app = r#"component App
+  state clip = "url(#cut)"
+  action change
+    clip = "path('M50 50H100V100H50Z')"
+  action basic
+    clip = "inset(25%)"
+  view
+    column
+      svg width=100 height=100
+        defs
+          clipPath id="cut"
+            rect width=50 height=50
+        rect width=100 height=100 clip-path=clip
+      button "Change" testId="change" press=change
+      button "Basic" testId="basic" press=basic
+"#;
+    let (mut host, batch) = Host::boot(
+        &contract::compile(app).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        300.,
+    )
+    .unwrap();
+    let before = scene(&batch)["els"][0]["cl"].clone();
+    assert!(before.is_object());
+    let id = |host: &Host<NoData>, name: &str| {
+        let k = host.runner.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    };
+    let change = id(&host, "change");
+    let batch = host.dispatch_at(change, Event::Press, 0.);
+    let after = scene(&batch)["els"][0]["cl"].clone();
+    assert!(after.is_object());
+    assert_ne!(before, after);
+    let basic = id(&host, "basic");
+    let batch = host.dispatch_at(basic, Event::Press, 0.);
+    assert!(scene(&batch)["els"][0]["cl"].is_null());
+    assert!(host
+        .runner
+        .journal()
+        .any(|line| line.contains("basic-shape clip-path")));
+    let batch = host.dispatch_at(change, Event::Press, 0.);
+    assert_eq!(scene(&batch)["els"][0]["cl"], after);
+}
+
+#[test]
+fn a_pixel_clip_keeps_circle_geometry_on_the_sampled_clock() {
+    for (clip, played) in [("none", true), ("path('M0 0H50V100H0Z')", false)] {
+        let app = format!(
+            r#"keyframes move
+  from cx=20
+  to cx=80
+component App
+  view
+    svg width=100 height=100
+      circle testId="circle" cx=20 cy=50 r=20 animation="move 1s linear infinite" clip-path="{clip}"
+"#
+        );
+        let (_, batch) = Host::boot(
+            &contract::compile(&app).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            100.,
+            100.,
+        )
+        .unwrap();
+        let batch: serde_json::Value = serde_json::from_str(&batch).unwrap();
+        assert_eq!(batch["motion"], !played, "{clip}");
+    }
+}
+
+#[test]
+fn resized_svg_reemits_while_sibling_layout_skips_unchanged_svgs() {
+    let app = r##"component App
+  state wide = false
+  state label = "a"
+  action grow
+    wide = true
+  action rename
+    label = "longer label"
+  view
+    column
+      button testId="rename" press=rename
+        text label
+      button testId="grow" press=grow
+        text "grow"
+      svg testId="icon" width=(wide ? 80 : 40) height=40 viewBox="0 0 20 20"
+        path d="M0 0L20 20" fill="#000"
+"##;
+    let plan = contract::compile(app).unwrap().encode();
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        200.,
+    )
+    .unwrap();
+    let rename = host.runner.kernel().find_by_test_id("rename")[0];
+    let rename_id = host.runner.kernel().node_by_key(rename).unwrap().id;
+    let grow = host.runner.kernel().find_by_test_id("grow")[0];
+    let grow_id = host.runner.kernel().node_by_key(grow).unwrap().id;
+    let builds_after_boot = host.svg.scene_builds;
+    let b1 = host.dispatch_at(rename_id, Event::Press, 0.);
+    assert_eq!(host.svg.scene_builds, builds_after_boot);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&b1).unwrap()["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|op| op["op"] != "svg")
+    );
+    let b2 = host.dispatch_at(grow_id, Event::Press, 16.);
+    assert_eq!(host.svg.scene_builds, builds_after_boot + 1);
+    assert_eq!(scene(&b2)["box"][2], 80.0);
+}
+
+#[test]
+fn simple_svg_uses_binary_op_and_complex_falls_back_to_json() {
+    let simple_app = r##"component App
+  view
+    column
+      svg width=24 height=24 viewBox="0 0 24 24"
+        path d="M2 12L9 19L22 4" fill="none" stroke="#34b7f1" stroke-width=2 stroke-linecap="round" stroke-linejoin="round"
+        circle cx=12 cy=12 r=4 fill="light-dark(#111111, #eeeeee)"
+"##;
+    let plan = contract::compile(simple_app).unwrap().encode();
+    let bytes = {
+        let _wire = crate::batch::bind_binary_wire(true);
+        let (_, reply) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            200.,
+            200.,
+        )
+        .unwrap();
+        assert_eq!(reply, "\x1bB");
+        crate::batch::take_binary_wire().expect("binary wire payload")
+    };
+    let ops_offset = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+    let ops_slice = &bytes[ops_offset + 4..];
+    assert!(
+        ops_slice.contains(&0x16u8),
+        "simple shape-only SVG should emit OP_SVG_SIMPLE (0x16)"
+    );
+    assert!(
+        !ops_slice.windows(10).any(|w| w == b"{\"op\":\"svg"),
+        "simple SVG should not emit JSON svg op"
+    );
+
+    let complex_app = r##"component App
+  view
+    column
+      svg width=24 height=24 viewBox="0 0 24 24"
+        defs
+          linearGradient id="g"
+            stop offset=0 stop-color="#000"
+            stop offset=1 stop-color="#fff"
+        rect width=24 height=24 fill="url(#g)"
+"##;
+    let complex_plan = contract::compile(complex_app).unwrap().encode();
+    let complex_bytes = {
+        let _wire = crate::batch::bind_binary_wire(true);
+        let (_, reply) = Host::boot(
+            &complex_plan,
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            200.,
+            200.,
+        )
+        .unwrap();
+        assert_eq!(reply, "\x1bB");
+        crate::batch::take_binary_wire().expect("binary wire payload")
+    };
+    let cops_offset = u32::from_le_bytes([
+        complex_bytes[2],
+        complex_bytes[3],
+        complex_bytes[4],
+        complex_bytes[5],
+    ]) as usize;
+    assert!(
+        complex_bytes[cops_offset + 4..]
+            .windows(10)
+            .any(|w| w == b"{\"op\":\"svg"),
+        "gradient SVG must fall back to JSON svg op"
+    );
+
+    // Withholding layout geometry strips OP_SVG_SIMPLE just like JSON svg ops.
+    let mut b = {
+        let _wire = crate::batch::bind_binary_wire(true);
+        crate::batch::Batch::new()
+    };
+    b.svg_simple(7, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    b.withhold(false);
+    assert!(b.is_empty(), "withhold must drop OP_SVG_SIMPLE");
 }

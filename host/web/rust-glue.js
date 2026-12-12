@@ -1,6 +1,9 @@
 // Rust business-logic modules run in the browser's Wasm engine, after first
-// pixel. Each Rust adapter owns one private instance. LLP 1029.000 §3.
-export function rustRuntime(memory) {
+// pixel. Each Rust adapter owns one private instance. LLP 1029.000 §3, LLP 1069.005 D5.
+const ALLOWED_IMPORTS = { exact_data: ['random', 'agent_seed'], exact_clock: ['now', 'epoch'] };
+const MAX_RANDOM = 65536;
+
+export function rustRuntime(memory, hooks = {}) {
   const instances = new Map();
   let next = 1;
   const limit = 32 * 1024 * 1024;
@@ -12,8 +15,30 @@ export function rustRuntime(memory) {
     load(ptr, len, abi) {
       try {
         const compiled = new WebAssembly.Module(bytes(ptr, len));
-        if (WebAssembly.Module.imports(compiled).length) throw new Error('Rust module must be importless');
-        const exports = new WebAssembly.Instance(compiled, {}).exports;
+        const bad = WebAssembly.Module.imports(compiled)
+          .filter(i => i.kind !== 'function' || !Object.hasOwn(ALLOWED_IMPORTS, i.module) || !ALLOWED_IMPORTS[i.module].includes(i.name))
+          .map(i => `${i.module}.${i.name}`);
+        if (bad.length) throw new Error(`Rust module has unsupported imports: ${bad.join(', ')}`);
+        let exports = null, inOverlay = false;
+        const refuseOverlay = what => { if (inOverlay) throw new Error(`overlay must be deterministic: cannot read ${what} during overlay`); };
+        const imports = {
+          exact_data: {
+            random: (p, n) => {
+              refuseOverlay('randomness');
+              const offset = p >>> 0, count = n >>> 0;
+              if (count > MAX_RANDOM) throw new Error(`exact_data.random: at most ${MAX_RANDOM} bytes a draw, not ${count}`);
+              const mem = exports?.memory;
+              if (!mem || offset + count > mem.buffer.byteLength) throw new Error('exact_data.random: buffer out of bounds');
+              if (count > 0) crypto.getRandomValues(new Uint8Array(mem.buffer, offset, count));
+            },
+            agent_seed: () => { refuseOverlay('agent seed'); return hooks.agentSeed?.() ?? -1; },
+          },
+          exact_clock: {
+            now: () => { refuseOverlay('ambient clock'); return hooks.clockNow?.() ?? 0; },
+            epoch: () => { refuseOverlay('ambient clock'); return hooks.clockEpoch?.() ?? 0; },
+          },
+        };
+        exports = new WebAssembly.Instance(compiled, imports).exports;
         if (!(exports.memory instanceof WebAssembly.Memory) || exports.exact_logic_abi?.() !== abi) throw new Error(`Rust module ABI ${exports.exact_logic_abi?.()} is not the host's ${abi}`);
         for (const name of ['create', 'destroy', 'alloc', 'dealloc', 'call', 'output', 'output_len']) {
           if (typeof exports['exact_logic_' + name] !== 'function') throw new Error('Rust module export missing: ' + name);
@@ -21,7 +46,7 @@ export function rustRuntime(memory) {
         const session = exports.exact_logic_create();
         if (!session) throw new Error('Rust module could not create a session');
         const id = next++;
-        instances.set(id, { exports, session, output: new Uint8Array() });
+        instances.set(id, { exports, session, output: new Uint8Array(), setOverlay(v) { inOverlay = v; } });
         return id;
       } catch (error) { console.error('Rust module:', error); return 0; }
     },
@@ -35,6 +60,7 @@ export function rustRuntime(memory) {
         input = e.exact_logic_alloc(len);
         if (!input && len) throw new Error('Rust module allocation failed');
         new Uint8Array(e.memory.buffer, input >>> 0, len).set(copied);
+        state.setOverlay(copied.length >= 5 && copied[4] === 5);
         if (e.exact_logic_call(state.session, input, len) !== 0) throw new Error('Rust module rejected the call');
         const count = e.exact_logic_output_len(state.session) >>> 0;
         if (count > limit) throw new Error('Rust module reply exceeds 32 MiB');
@@ -42,6 +68,7 @@ export function rustRuntime(memory) {
         return count;
       } catch (error) { state.output = new Uint8Array(); console.error('Rust module:', error); return 0xffffffff; }
       finally {
+        state.setOverlay(false);
         if (input) {
           try { e.exact_logic_dealloc(input, len); }
           catch(error) { state.output=new Uint8Array();console.error('Rust module deallocation:',error);return 0xffffffff; }
@@ -101,14 +128,19 @@ export async function followRustUpdates(exact, sourceURL) {
       const pair=next.rust?.wasm;
       if(pair && identity(next)!==accepted) {
         const javascript = next.module;
-        const cards=[next.plan,pair.receipt,pair.module,...(javascript?[javascript.receipt,javascript.web]:[]),...(next.assets??[])];
+        // The asset cards are in the index the envelope names, at most 4 MiB (update/src/envelope.rs).
+        if(next.assets!==undefined&&(!Number.isSafeInteger(next.assets?.count)||!(next.assets.bytes<=4*1024*1024)))throw new Error('Rust update asset index card is invalid or exceeds its bound');
+        const index=next.assets!==undefined?await load(next.assets,canonical):null;
+        const listed=index?JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(index.bytes)).assets:[];
+        if(!Array.isArray(listed)||listed.length!==(next.assets?.count??0))throw new Error('Rust update asset index does not hold the cards its envelope counts');
+        const cards=[next.plan,pair.receipt,pair.module,...(javascript?[javascript.receipt,javascript.web]:[]),...listed];
         if(cards.reduce((n,c)=>n+c.bytes,0)>256*1024*1024)throw new Error('Rust update exceeds generation bound');
         const [plan,receipt,module]=await Promise.all(cards.slice(0,3).map(c=>load(c,canonical)));
         const js=javascript?await Promise.all([javascript.receipt,javascript.web].map(c=>load(c,canonical))):null;
         const assets=new Map();
-        for(const card of next.assets??[]) {
+        for(const card of listed) {
           if(!/^(assets|deck|shaders)\//.test(card.name)||/[\\\x00-\x1f]/.test(card.name)||card.name.split('/').some(p=>!p||p==='.'||p==='..')||assets.has(card.name))throw new Error('Invalid Rust update asset name');
-          assets.set(card.name,await load(card,canonical));
+          assets.set(card.name,await load(card,index.url));
         }
         if(await exact.reloadGeneration(plan.bytes,assets,()=>true,js?{receipt:js[0].bytes,script:js[1].bytes}:null,{receipt:receipt.bytes,module:module.bytes}))accepted=identity(next);
       }

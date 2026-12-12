@@ -1,76 +1,87 @@
+#if os(macOS)
 import Foundation
 import CoreText
 import CryptoKit
+
+package enum RegionFlowFallback: Error { case incomplete }
+
 // Only live layouts own this preparation. It never crosses the worker queue or
 // attaches to Sendable source/metadata. Attributed and opaque typesetter storage
 // now live as long as their last layout; pixel/index budgets do not cover them.
-final class RegionPreparedSource {
-    let source: RegionTextSource
-    let sourceSHA256: String
-    let attributed: NSAttributedString
-    let typesetter: CTTypesetter
+package final class RegionPreparedSource {
+    package let source: RegionTextSource
+    package let sourceSHA256: String
+    package let attributed: NSAttributedString
+    package let typesetter: CTTypesetter
+    package let sourceMap: SourceMap
+    package let emergencyBreaks: [Int]
+    package let emergencyHyphens: Bool
+    package lazy var flow = TextFlowSource(attributed: attributed, typesetter: typesetter,
+                                  overflowWrap: source.overflowWrap, whiteSpace: source.whiteSpace)
     // Unicode opportunities depend on this exact source, never its width.
-    // Lazy so intrinsic and emergency-wrap layouts keep no boundary array.
-    // Like the typesetter, this storage is confined to the serial worker and
-    // released with its last live preparation owner; there is no width history.
-    lazy var lineBreakBoundaries: [Int] = TextEngine.lineBreaks(attributed.string as NSString, length: source.utf16Count)
-    /// CoreText's word-break iterator can rescan the whole prefix on every
-    /// line of a giant paragraph. Cluster fitting plus the already indexed
-    /// Unicode opportunities avoids that quadratic search; the choice is
-    /// Text.swift's (TextEngine.cssBreak), forced breaks and hanging spaces
-    /// included.
-    lazy var breakEnds: (content: [Int], hard: [Int]) = {
-        let ends = TextEngine.breakEnds(attributed.string as NSString, boundaries: lineBreakBoundaries, length: source.utf16Count)
-        return (ends.0, ends.1)
+    package lazy var lineBreakBoundaries: [Int] = TextEngine.lineBreaks(attributed.string as NSString, length: attributed.length)
+    package lazy var breakPlan: LineBreakPlan = {
+        var plan = LineBreakPlan()
+        plan.boundaries = lineBreakBoundaries
+        plan.prepare(attributed.string as NSString, length: attributed.length, emergency: emergencyBreaks)
+        return plan
     }()
-    func suggestBreak(at start: Int, width: Double, cursor: inout Int) -> Int {
-        let ends = lineBreakBoundaries, plan = breakEnds
-        while cursor < ends.count && ends[cursor] <= start { cursor += 1 }
-        var lo = 0, hi = plan.hard.count
-        while lo < hi { let mid = (lo + hi) / 2; if plan.hard[mid] <= start { lo = mid + 1 } else { hi = mid } }
-        let hard = (lo < plan.hard.count ? plan.hard[lo] : source.utf16Count) - start
-        let fitted = min(CTTypesetterSuggestClusterBreak(typesetter, start, width), hard)
-        return TextEngine.cssBreak(start: start, fitted: fitted, hard: hard, boundaries: ends, contentEnds: plan.content,
-                                   from: cursor, breakWord: source.overflowWrap != 0, text: attributed.string as NSString)
-    }
 
-    init(_ source: RegionTextSource) {
+    package init(_ source: RegionTextSource, allowEmergency: Bool = true) {
         precondition(!Thread.isMainThread, "region preparation must be worker-owned")
         self.source = source
+        emergencyHyphens = allowEmergency && source.emergencyHyphens
         // Diagnostic identity belongs to this live preparation, not UI capture
         // or a width/history cache. Metadata retains only the immutable string.
         sourceSHA256 = SHA256.hash(data: Data(source.text.utf8)).map { String(format: "%02x", $0) }.joined()
-        attributed = source.attributed()
+        var spec = Spec(runs: source.runs.map {
+            Run(text: $0.text, size: 0, weight: 400, family: 0, italic: false, lineHeight: nil, letterSpacing: 0)
+        }, align: source.align, lineClamp: source.lineClamp, color: [],
+            overflowWrap: source.overflowWrap, hyphens: source.hyphens, language: source.language)
+        // An ordinary reader can capture an already expanded Spec. Its shaped
+        // offsets are the captured source's offsets, including emergency points.
+        if !source.hyphenated { spec.hyphenateAuto(allowEmergency: allowEmergency) }
+        sourceMap = spec.source
+        emergencyBreaks = source.hyphenated ? source.emergencyBreaks : spec.emergencyBreaks
+        let value = NSMutableAttributedString(attributedString: source.attributed())
+        // Insert backwards into the original styled source; dictionary points
+        // lie inside their run, so each inserted hyphen keeps that run's font.
+        for point in sourceMap.inserted.reversed() {
+            let original = sourceMap.source(point)
+            value.insert(NSAttributedString(string: "\u{ad}", attributes: value.attributes(at: original, effectiveRange: nil)), at: original)
+        }
+        attributed = value
         typesetter = CTTypesetterCreateWithAttributedString(attributed)
     }
 }
 // This record is deliberately NOT Sendable. CTLines and index survive all
 // viewport queries on one queue, then die there before metadata publication.
-final class RegionWorkerLayout {
-    let source: RegionTextSource
-    let lines: [CTLine]
-    let baselines: [CGFloat]
-    let metadata: RegionParagraph
-    let preparation: RegionPreparedSource
+package final class RegionWorkerLayout {
+    package let source: RegionTextSource
+    package let lines: [CTLine]
+    package let baselines: [CGFloat]
+    package let metadata: RegionParagraph
+    package let preparation: RegionPreparedSource
     private var viewportLines: [Int: CTLine] = [:]
-    var lineCount: Int { metadata.lines.count }
-    func beginViewport() { viewportLines.removeAll(keepingCapacity: true) }
-    func line(at index: Int) -> CTLine {
+    package var lineCount: Int { metadata.lines.count }
+    package func beginViewport() { viewportLines.removeAll(keepingCapacity: true) }
+    package func line(at index: Int) -> CTLine {
         if !lines.isEmpty { return lines[index] }
         if let cached = viewportLines[index] { return cached }
         let r = metadata.lines[index].range
         let range = CFRange(location: r.location, length: r.length)
         let value = TextEngine.finishedLine(CTTypesetterCreateLine(preparation.typesetter, range), source: preparation.attributed,
-                                            range: range, justify: source.align == 3 ? Double(metadata.offeredWidth) : nil)
+                                            range: range, justify: source.align == 3 ? Double(metadata.offeredWidth - source.insets.at(r.location).width) : nil)
         if viewportLines.count < 512 { viewportLines[index] = value }
         return value
     }
     /// Immutable event geometry; CoreText stays on this worker.
-    func selectionRects(_ selection: NSRange, in box: CGRect) -> [CGRect] {
+    package func selectionRects(_ selection: NSRange, in box: CGRect) -> [CGRect] {
         precondition(!Thread.isMainThread)
         guard selection.location >= 0, selection.length > 0,
               selection.location <= source.utf16Count,
               selection.length <= source.utf16Count - selection.location else { return [] }
+        let selection = metadata.shapedRange(selection)
         var rects: [CGRect] = []
         var low = 0, high = lineCount
         while low < high {
@@ -83,14 +94,13 @@ final class RegionWorkerLayout {
             let lo = max(selection.location, range.location), hi = min(NSMaxRange(selection), NSMaxRange(range))
             guard hi > lo else { continue }
             let line = line(at: i)
-            let flush: CGFloat = source.align == 1 ? 0.5 : source.align == 2 ? 1 : 0
-            let x = box.minX + TextEngine.penOffset(line, flush: flush, room: Double(box.width), rtl: source.direction == 1,
-                                                    whiteSpace: source.whiteSpace, source: preparation.attributed)
-            let x0 = CTLineGetOffsetForStringIndex(line, lo, nil), x1 = CTLineGetOffsetForStringIndex(line, hi, nil)
+            let x = box.minX + metadata.lines[i].flushOffset
             var above: CGFloat = 0, below: CGFloat = 0
             _ = CTLineGetTypographicBounds(line, &above, &below, nil)
-            rects.append(CGRect(x: x + min(x0, x1), y: box.minY + source.painted(baselines[i]) - above,
-                                width: max(1, abs(x1 - x0)), height: above + below))
+            for span in TextEngine.selectionSpans(line, range: NSRange(location: lo, length: hi - lo)) {
+                rects.append(CGRect(x: x + span.lowerBound, y: box.minY + source.painted(baselines[i]) - above,
+                                    width: max(1, span.upperBound - span.lowerBound), height: above + below))
+            }
         }
         return rects
     }
@@ -100,11 +110,11 @@ final class RegionWorkerLayout {
         self.source = source; self.lines = lines; self.baselines = baselines; self.metadata = metadata
         self.preparation = preparation
     }
-    static func shape(_ source: RegionTextSource, width: CGFloat, retainHits: Bool = true,
+    package static func shape(_ source: RegionTextSource, width: CGFloat, retainHits: Bool = true,
                       preparation: RegionPreparedSource? = nil, compact: Bool = false) -> RegionWorkerLayout {
         shape(source, width: width, retainHits: retainHits, preparation: preparation, compact: compact, beforeMetadata: {})
     }
-    static func shape(_ source: RegionTextSource, width: CGFloat, retainHits: Bool = true,
+    package static func shape(_ source: RegionTextSource, width: CGFloat, retainHits: Bool = true,
                       preparation: RegionPreparedSource? = nil, compact: Bool = false,
                       beforeMetadata: () throws -> Void) rethrows -> RegionWorkerLayout {
         precondition(!Thread.isMainThread, "region shape must be worker-owned")
@@ -113,7 +123,7 @@ final class RegionWorkerLayout {
         precondition(preparation.source === source, "preparation belongs to this exact captured source")
         let attributed = preparation.attributed
         let typesetter = preparation.typesetter
-        let length = source.utf16Count
+        let length = attributed.length
         let minimum = source.strut?.box ?? TextLineBox()
         var explicit = false
         var lineBottoms: [CGFloat] = []
@@ -127,84 +137,54 @@ final class RegionWorkerLayout {
         var start = 0
         var lineCount = 0
         let limit = width.isFinite ? Double(width) : Double.greatestFiniteMagnitude
-        // CoreText breaks a word when it cannot fit; CSS normal instead lets
-        // that word overflow. Public Unicode line boundaries distinguish those
-        // emergency breaks from ordinary opportunities (including CJK).
-        let boundaries = spec.overflowWrap == 0 && width.isFinite ? preparation.lineBreakBoundaries : []
-        var boundaryIndex = 0
-        func next(_ start: Int, _ room: Double, _ cursor: inout Int) -> Int {
-            let from = cursor
-            let count = preparation.suggestBreak(at: start, width: room, cursor: &cursor)
-            // A soft hyphen's break shows one, which must fit, as in the
-            // paragraph (TextEngine.fitSoftHyphen).
-            return TextEngine.fitSoftHyphen(start: start, count: count, room: room, boundaries: preparation.lineBreakBoundaries,
-                                            source: attributed, typesetter: typesetter, length: length) { room in
-                cursor = from
-                return preparation.suggestBreak(at: start, width: room, cursor: &cursor)
-            }
+        var plan = width.isFinite ? preparation.breakPlan : LineBreakPlan()
+        let text = attributed.string as NSString
+        func next(_ plan: inout LineBreakPlan, _ start: Int, _ room: Double) -> Int {
+            plan.next(typesetter, source: attributed, text: text, start: start, room: room, offerWidth: width,
+                      breakWord: source.overflowWrap != 0, length: length, insets: source.insets)
         }
-        // A line's collapsible trailing spaces take none of its width, as a paragraph's (TextEngine.layout).
-        func removed(_ line: CTLine) -> CGFloat {
-            TextEngine.uncountedTrailingWidth(line, whiteSpace: source.whiteSpace, source: attributed, room: CGFloat(limit))
+        func removed(_ line: CTLine, _ room: CGFloat) -> CGFloat {
+            TextEngine.uncountedTrailingWidth(line, whiteSpace: source.whiteSpace, source: attributed, room: room)
         }
-        // CSS `text-wrap-style: balance`, as a paragraph's (LineBreakPlan.balance).
-        var balanced: (until: Int, room: Double)?
-        var greedyWidest: CGFloat = 0
-        if source.balance, spec.lineClamp == 0, width.isFinite, width > 0 {
-            let until = preparation.breakEnds.hard.first ?? length
-            func lines(_ room: Double, widest: Bool = false) -> Int {
-                var start = 0, n = 0, cursor = 0
-                while start < until && n <= TextEngine.balanceMaxLines {
-                    var count = next(start, room, &cursor)
-                    if count <= 0 { count = length - start }
-                    if widest {
-                        let range = CFRangeMake(start, count)
-                        let line = TextEngine.inkedSoftHyphen(CTTypesetterCreateLine(typesetter, range), source: attributed, range: range)
-                        greedyWidest = max(greedyWidest, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) - removed(line))
-                    }
-                    start += count; n += 1
-                }
-                return n
-            }
-            if let room = TextEngine.balancedLimit(limit, lines: { lines($0) }) {
-                balanced = (until, room)
-                _ = lines(limit, widest: true)
-            }
+        // The line `TextEngine.layout` measures and `line(at:)` draws, its rooms placed.
+        func made(_ range: CFRange) -> CTLine {
+            TextEngine.finishedLine(CTTypesetterCreateLine(typesetter, range), source: attributed, range: range, justify: nil)
         }
+        let balanced = source.balance && spec.lineClamp == 0 && width.isFinite && width > 0
+            ? plan.balance(limit, length: length, fontSize: source.strut.map { CTFontGetSize($0.value) } ?? 0, justified: spec.align == 3,
+                           insets: source.insets, line: made, removed: removed,
+                           next: next, typesetter: typesetter, source: attributed) : nil
         while start < length {
             if lineCount % 128 == 0 { try beforeMetadata() }
             if spec.lineClamp > 0 && lineCount == spec.lineClamp { break }
             var count: Int
-            // Line breaking depends on source/wrap, not compact glyph retention.
-            // Zero-width offers retain CoreText's degenerate newline handling.
-            // `break-word` and `anywhere` take the same opportunities, breaking
-            // inside a word only when none fits (suggestBreak's emergency).
-            if width.isFinite && width > 0 {
-                count = next(start, balanced.map { start < $0.until ? $0.room : limit } ?? limit, &boundaryIndex)
+            let inset = source.insets.at(start)
+            if source.whiteSpace == 2 {
+                count = length - start
+            } else if source.whiteSpace == 4 {
+                count = CTTypesetterSuggestLineBreak(typesetter, start, Double.greatestFiniteMagnitude)
+            } else if let balanced, lineCount < balanced.counts.count {
+                count = balanced.counts[lineCount]
             } else {
-                count = CTTypesetterSuggestLineBreak(typesetter, start, limit)
-                while boundaryIndex < boundaries.count && boundaries[boundaryIndex] < start + count {
-                    boundaryIndex += 1
-                }
-                if boundaryIndex < boundaries.count { count = boundaries[boundaryIndex] - start }
+                count = next(&plan, start, limit - Double(inset.width))
             }
             if count <= 0 { count = length - start }
-            var line = TextEngine.inkedSoftHyphen(CTTypesetterCreateLine(typesetter, CFRangeMake(start, count)),
-                                                  source: attributed, range: CFRangeMake(start, count))
+            var line = made(CFRangeMake(start, count))
             var clamps = false
+            let room = limit - Double(inset.width)
             var natural: CGFloat? // as TextEngine.layout: a too-long word keeps its width
             if spec.lineClamp > 0 && lineCount + 1 == spec.lineClamp
-                && TextEngine.clampsLast(line, start: start, count: count, length: length, width: limit) {
+                && TextEngine.clampsLast(line, start: start, count: count, length: length, width: room) {
                 if start + count == length { natural = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) }
-                line = TextEngine.clampedLine(attributed, range: NSRange(location: start, length: count), width: limit) ?? line
+                line = TextEngine.clampedLine(attributed, range: NSRange(location: start, length: count), width: room) ?? line
                 clamps = true
             }
             var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
             // The natural width: justification fills the box, never sizes it.
             let drawn = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-            let w = natural ?? (drawn - removed(line))
+            let w = max(0, (natural ?? (drawn - removed(line, CGFloat(limit) - inset.width))) + inset.width)
             if spec.align == 3, !clamps, width.isFinite {
-                line = TextEngine.justified(line, source: attributed, range: CFRangeMake(start, count), width: limit)
+                line = TextEngine.justified(line, source: attributed, range: CFRangeMake(start, count), width: limit - Double(inset.width))
             }
             // CSS inline boxes share a baseline. Include the paragraph strut
             // and only the runs on this line, preserving each font's half-leading.
@@ -218,7 +198,9 @@ final class RegionWorkerLayout {
                 var matched = false, includesNormal = false
                 // CoreText can coalesce adjacent spans with the same glyph
                 // attributes even when their authored line heights differ.
-                for authored in spec.runs(overlapping: NSRange(location: range.location, length: range.length)) {
+                let lo = preparation.sourceMap.source(range.location)
+                let hi = preparation.sourceMap.source(range.location + range.length)
+                for authored in spec.runs(overlapping: NSRange(location: lo, length: hi - lo)) {
                     matched = true
                     if authored.lineHeight != nil {
                         // Explicit boxes use authored metrics; fallback ink
@@ -245,8 +227,8 @@ final class RegionWorkerLayout {
             maxWidth = max(maxWidth, w)
             if retainHits {
                 if compact {
-                    summaries.append(RegionLine(line, flush: flush, width: width, rtl: source.direction == 1, whiteSpace: source.whiteSpace,
-                                                text: attributed, captureHits: false,
+                    summaries.append(RegionLine(line, flush: flush, width: width, rtl: source.base(at: CTLineGetStringRange(line).location), whiteSpace: source.whiteSpace,
+                                                text: attributed, inset: inset, captureHits: false,
                                                 conservativeInk: lineInk.isNull ? .zero : lineInk))
                 } else { lines.append(line) }
             }
@@ -258,7 +240,7 @@ final class RegionWorkerLayout {
         // Check before metadata and at its coarse line boundaries. No partial
         // metrics or layout binding escape if the authoritative owner changed.
         try beforeMetadata()
-        maxWidth = max(maxWidth, greedyWidest)
+        maxWidth = max(maxWidth, balanced?.widest ?? 0)
         var height = explicit ? y : CSSLineBox.normalHeight(y, scale: source.lineScale)
         // CSS `text-box`, cut as `TextEngine.trimTextBox` cuts a paragraph with lines.
         if source.textBox.trim != 0, lineCount > 0, let root = source.strut?.value, let first = baselines.first {
@@ -268,58 +250,112 @@ final class RegionWorkerLayout {
         let metadata: RegionParagraph
         if compact {
             metadata = RegionParagraph(source: source, sourceSHA256: preparation.sourceSHA256,
-                lines: summaries, baselines: baselines, lineBottoms: lineBottoms,
+                lines: summaries, inserted: preparation.sourceMap.inserted, baselines: baselines, lineBottoms: lineBottoms,
                 width: CSSLineBox.layoutWidth(maxWidth), height: height, offeredWidth: width)
         } else {
             metadata = try RegionParagraph(source: source, sourceSHA256: preparation.sourceSHA256,
                 lines: lines, baselines: baselines, width: CSSLineBox.layoutWidth(maxWidth), height: height,
                 lineBottoms: lineBottoms, offeredWidth: width, retainHits: retainHits, captureHits: false,
-                attributed: attributed, metadataCheckpoint: beforeMetadata)
+                attributed: attributed, inserted: preparation.sourceMap.inserted, metadataCheckpoint: beforeMetadata)
         }
         return RegionWorkerLayout(source: source, lines: retainHits ? lines : [], baselines: retainHits ? baselines : [],
                                   metadata: metadata, preparation: preparation)
     }
 
-    func exactIndex(at point: CGPoint, in bounds: CGRect) -> Int {
+    package static func shapeFlow(_ source: RegionTextSource, width: CGFloat, exclusions: [TextFlowShape],
+                          preparation: RegionPreparedSource? = nil,
+                          beforeMetadata: () throws -> Void = {}) throws -> RegionWorkerLayout {
+        precondition(!Thread.isMainThread)
+        try beforeMetadata()
+        let preparation = preparation ?? RegionPreparedSource(source, allowEmergency: false)
+        precondition(preparation.source === source && !preparation.emergencyHyphens)
+        let flow = preparation.flow
+        let box = flow.box ?? TextLineBox.paragraph(flow.line, strut: source.strut?.box ?? TextLineBox(), scale: source.lineScale) { range in
+            let lo = preparation.sourceMap.source(range.location)
+            let hi = preparation.sourceMap.source(range.location + range.length)
+            return source.runs(overlapping: NSRange(location: lo, length: hi - lo)).map { $0.font.box }
+        }
+        flow.box = box
+        guard let laid = try flow.layout(width: width, flow: exclusions, box: box, fontSize: source.flowFontSize,
+            clamp: source.lineClamp, direction: source.direction, align: source.align, whiteSpace: source.whiteSpace,
+            checkpoint: beforeMetadata) else { throw RegionFlowFallback.incomplete }
+        var baselines = laid.baselines, bottoms = laid.lineBottoms, height = laid.height
+        var fragments = laid.fragments
+        if source.textBox.trim != 0, let first = baselines.first, let last = baselines.last, let root = source.strut?.value {
+            let top = fragments.first.map { CGFloat($0.y) } ?? 0
+            let cut = TextEngine.textBoxTrim(source.textBox, root: root, first: first - top, last: last - top, height: height - top)
+            TextEngine.trimLines(cut, baselines: &baselines, lineBottoms: &bottoms, height: &height)
+            for i in fragments.indices { fragments[i].y -= Float(cut.0) }
+        }
+        let metadata = try RegionParagraph(source: source, sourceSHA256: preparation.sourceSHA256,
+            lines: laid.lines, baselines: baselines, width: laid.width, height: height,
+            lineBottoms: bottoms, offeredWidth: width, captureHits: false, attributed: flow.attributed,
+            inserted: preparation.sourceMap.inserted, origins: laid.origins, exclusions: exclusions,
+            fragments: fragments, flowLineHeight: laid.flowLineHeight, metadataCheckpoint: beforeMetadata)
+        return RegionWorkerLayout(source: source, lines: laid.lines, baselines: baselines,
+                                  metadata: metadata, preparation: preparation)
+    }
+
+    package func exactIndex(at point: CGPoint, in bounds: CGRect) -> Int {
         precondition(!Thread.isMainThread)
         if point.y < bounds.minY { return 0 }
         if point.y > bounds.maxY { return source.utf16Count }
-        guard let i = metadata.lineIndex(at: point.y - bounds.minY) else { return 0 }
+        guard let i = metadata.lineIndex(at: CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY)) else { return 0 }
+        if metadata.lines[i].range.length == 0 { return metadata.sourceIndex(metadata.lines[i].range.location) }
         let value = CTLineGetStringIndexForPosition(line(at: i),CGPoint(
             x: point.x - bounds.minX - metadata.lines[i].flushOffset,y: 0))
-        return value == kCFNotFound ? source.utf16Count : min(max(0,value),source.utf16Count)
+        return metadata.sourceIndex(value)
     }
 
-    static func minimumWidth(_ source: RegionTextSource) -> CGFloat {
+    package static func minimumWidth(_ source: RegionTextSource) -> CGFloat {
         precondition(!Thread.isMainThread)
+        if source.whiteSpace == 2 || source.whiteSpace == 4 {
+            return shape(source, width: .infinity, retainHits: false).metadata.width
+        }
         var widest: CGFloat = 0
+        let cloneInsets = source.insets
         if source.overflowWrap == 2 {
             let attributed = source.attributed(), text = attributed.string as NSString
             var start = 0
             while start < text.length {
                 let range = text.rangeOfComposedCharacterSequence(at: start)
                 let line = CTLineCreateWithAttributedString(attributed.attributedSubstring(from: range))
-                widest = max(widest, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
+                let extra = cloneInsets.cloneStart(at: range.location) + cloneInsets.cloneEnd(endingAt: NSMaxRange(range), text: text, length: text.length)
+                widest = max(widest, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) + extra)
                 start = NSMaxRange(range)
             }
             return CSSLineBox.layoutWidth(widest)
         }
-        for run in source.runs {
-            var words: [String: CGFloat] = [:]
-            var bytes = 0
-            // UAX #14's pieces, as layout breaks (TextEngine.unbreakablePieces).
-            for word in TextEngine.unbreakablePieces(run.text) {
-                if let value = words[word] { widest = max(widest, value); continue }
-                var attrs: [NSAttributedString.Key: Any] = [NSAttributedString.Key(kCTFontAttributeName as String): run.font.value]
-                if run.letterSpacing != 0 { attrs[.kern] = run.letterSpacing }
-                let line = CTLineCreateWithAttributedString(NSAttributedString(string: word, attributes: attrs))
-                let value = CSSLineBox.layoutWidth(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
-                widest = max(widest, value)
-                let cost = word.utf8.count + 64
-                if cost <= 1024 * 1024 - bytes { words[word] = value; bytes += cost }
+        let preparation = RegionPreparedSource(source)
+        let attributed = preparation.attributed
+        let text = attributed.string as NSString
+        let emergency = Set(preparation.emergencyBreaks.map { $0 + 1 })
+        let boundaries = preparation.lineBreakBoundaries.filter { !emergency.contains($0) }
+        struct Piece: Hashable {
+            package let text: NSAttributedString
+            package let hyphenated: Bool
+        }
+        var words: [Piece: CGFloat] = [:]
+        var bytes = 0
+        var indent = source.textIndent
+        for piece in TextEngine.pieceRanges(text, boundaries: boundaries) {
+            let key = Piece(text: attributed.attributedSubstring(from: piece.range), hyphenated: piece.hyphenated)
+            let value: CGFloat
+            if let cached = words[key] { value = cached }
+            else {
+                let range = CFRange(location: piece.range.location, length: piece.range.length)
+                var line = CTTypesetterCreateLine(preparation.typesetter, range)
+                if piece.hyphenated { line = TextEngine.inkedSoftHyphen(line, source: attributed, range: range) }
+                value = CSSLineBox.layoutWidth(CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)))
+                let cost = key.text.string.utf8.count + 64
+                if cost <= 1024 * 1024 - bytes { words[key] = value; bytes += cost }
             }
+            let extra = cloneInsets.cloneStart(at: piece.range.location) + cloneInsets.cloneEnd(endingAt: NSMaxRange(piece.range), text: text, length: text.length)
+            widest = max(widest, value + indent + extra)
+            indent = 0
         }
         return widest
     }
 
 }
+#endif

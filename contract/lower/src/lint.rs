@@ -1,11 +1,206 @@
 //! Refusals that need no types: an element's tag, its attributes' names,
 //! and its literal style values against their rows.
 
-use crate::{dataset, native, shorthands, svg, tags, values, LowerError, MAX_REFUSALS};
-use contract_syntax::{Attr, Expr, File, Node, Span};
-use contract_types::Ty;
+use crate::{dataset, error, native, shorthands, svg, tags, values, LowerError, MAX_REFUSALS};
+use contract_syntax::{Attr, Component, Expr, File, Node, Span};
+use contract_types::{Scope, Ty};
 use exact_kernel::StyleId;
 use exact_motion::animation::LONGHANDS;
+
+#[derive(Default)]
+struct ArmTargets {
+    total: usize,
+    pressable: Vec<usize>,
+    first_non_pressable: Option<usize>,
+}
+
+/// Targets sharing one literal `id`, indexed by choice arm so each `(id, arms)`
+/// query runs without rescanning every matching target.
+struct ActionTargets<S> {
+    total: usize,
+    pressable: Vec<usize>,
+    root_non_pressable: Option<usize>,
+    in_arm: std::collections::BTreeMap<(S, bool), ArmTargets>,
+}
+
+impl<S> Default for ActionTargets<S> {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            pressable: Vec::new(),
+            root_non_pressable: None,
+            in_arm: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl<S: Ord + Copy> ActionTargets<S> {
+    fn push(&mut self, arms: &[(S, bool)], presses: bool) {
+        let index = self.total;
+        self.total += 1;
+        for &arm in arms {
+            let sub = self.in_arm.entry(arm).or_default();
+            sub.total += 1;
+            if presses {
+                sub.pressable.push(index);
+            }
+        }
+        if presses {
+            self.pressable.push(index);
+        } else if let Some(&last) = arms.last() {
+            self.in_arm
+                .entry(last)
+                .or_default()
+                .first_non_pressable
+                .get_or_insert(index);
+        } else {
+            self.root_non_pressable.get_or_insert(index);
+        }
+    }
+
+    /// Resolve a target reference at choice path `arms`.
+    /// Because every choice site in a tree has one ancestor path, opposite arms
+    /// along `arms` are pairwise disjoint subtrees and any prefix path is
+    /// identified by its last choice arm (or `None` at the root).
+    fn resolve(&self, arms: &[(S, bool)]) -> Option<&'static str> {
+        let excluded: usize = arms
+            .iter()
+            .filter_map(|&(site, arm)| self.in_arm.get(&(site, !arm)))
+            .map(|sub| sub.total)
+            .sum();
+        debug_assert!(excluded <= self.total);
+        if excluded == self.total {
+            return Some("names no element in this view with that literal id");
+        }
+        if self.pressable.is_empty() {
+            return Some("names an element with no press");
+        }
+        // A conditional target may disappear. An unconditional earlier id wins.
+        let mut block = self.root_non_pressable.unwrap_or(self.total);
+        for &arm in arms {
+            if let Some(index) = self
+                .in_arm
+                .get(&arm)
+                .and_then(|sub| sub.first_non_pressable)
+            {
+                block = block.min(index);
+            }
+        }
+        let total_pressable = self.pressable.partition_point(|&index| index < block);
+        if total_pressable == 0 {
+            return Some("names an element with no press");
+        }
+        let excluded_pressable: usize = arms
+            .iter()
+            .filter_map(|&(site, arm)| self.in_arm.get(&(site, !arm)))
+            .map(|sub| sub.pressable.partition_point(|&index| index < block))
+            .sum();
+        debug_assert!(excluded_pressable <= total_pressable);
+        if total_pressable > excluded_pressable {
+            None
+        } else {
+            Some("names an element with no press")
+        }
+    }
+}
+
+/// Check literal references in the expanded view, where component arguments
+/// have their values. Computed names resolve against the mounted elements.
+pub(crate) fn action_targets(
+    checked: &contract_types::Checked<'_>,
+    refusals: &mut error::Refusals,
+) {
+    if refusals.at_limit() {
+        return;
+    }
+    let checking = contract_checking::Checking::new(checked);
+    let view = checking.expanded();
+    let mut wanted = std::collections::HashSet::new();
+    for node in view.walk() {
+        let Some((_, _, attrs)) = node.element() else {
+            continue;
+        };
+        if let Some(actions) = attrs.iter().find(|a| a.name == "aria-actions") {
+            if let Expr::Str(names, _) = &actions.value {
+                wanted.extend(names.split_ascii_whitespace());
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let mut refs = Vec::new();
+    let mut targets: std::collections::BTreeMap<&str, ActionTargets<contract_checking::Site>> =
+        std::collections::BTreeMap::new();
+    let branches =
+        view.structure()
+            .walk_regions_with((Vec::new(), false), |node, (arms, inline)| {
+                [false, true].map(|other| {
+                    let mut path = arms.clone();
+                    if node.is_choice() {
+                        path.push((node.site(), other));
+                    }
+                    Some((
+                        path,
+                        node.element()
+                            .map_or(*inline, |(tag, _, _)| crate::prose::text_container(tag)),
+                    ))
+                })
+            });
+    for (node, (arms, inline)) in branches {
+        let Some((tag, _, attrs)) = node.element() else {
+            continue;
+        };
+        let attr = |name: &str| attrs.iter().find(|a| a.name == name);
+        let id = attr("id").map(|a| &a.value);
+        if let Some(Expr::Str(id, _)) = id {
+            if wanted.contains(id.as_str()) {
+                let presses = attr("press").is_some()
+                    || (matches!(tag, "link" | "button") || inline && crate::prose::phrasing(tag))
+                        && attr("href")
+                            .is_some_and(|a| !matches!(&a.value, Expr::Str(s, _) if s.is_empty()));
+                targets.entry(id.as_str()).or_default().push(&arms, presses);
+            }
+        }
+        if let Some(actions) = attr("aria-actions") {
+            if let Expr::Str(names, _) = &actions.value {
+                refs.push((names, id, actions.span, arms));
+            }
+        }
+    }
+    let mut seen_in_attr = std::collections::HashSet::new();
+    let mut resolved = std::collections::BTreeMap::new();
+    for (names, own, span, arms) in refs {
+        seen_in_attr.clear();
+        let branch = arms.last().copied();
+        for name in names.split_ascii_whitespace() {
+            if !seen_in_attr.insert(name) {
+                continue;
+            }
+            let reason = if matches!(own, Some(Expr::Str(id, _)) if id == name) {
+                "names the element itself"
+            } else {
+                let outcome = *resolved.entry((name, branch)).or_insert_with(|| {
+                    targets.get(name).map_or(
+                        Some("names no element in this view with that literal id"),
+                        |entry| entry.resolve(&arms),
+                    )
+                });
+                let Some(reason) = outcome else {
+                    continue;
+                };
+                reason
+            };
+            if refusals.record(LowerError {
+                id: "lower-aria-action-target",
+                message: format!("`aria-actions` id `{name}` {reason}"),
+                span,
+            }) {
+                return;
+            }
+        }
+    }
+}
 
 pub(crate) fn unknown_tag(tag: &str, span: Span) -> LowerError {
     let hint = tags::html_tag(tag)
@@ -32,9 +227,10 @@ pub(crate) fn fragmentation(name: &str) -> Option<&'static str> {
     })
 }
 
-/// WAI-ARIA 1.2's states and properties: an unknown `aria-*` name is told
+/// WAI-ARIA 1.2 and the proposed aria-actions (w3c/aria#1805): an unknown `aria-*` name is told
 /// whether ARIA has it, and which of these Contract carries (`tags::attr`).
 const ARIA: &[&str] = &[
+    "aria-actions",
     "aria-activedescendant",
     "aria-atomic",
     "aria-autocomplete",
@@ -316,10 +512,41 @@ pub(crate) fn active_migration_hint(name: &str, target: &str) -> String {
     format!("; write `{property}` in a `:active` block{migration}")
 }
 
+/// `lower-host-name-declared` (LLP 1123 D10): an `--exact-*` name is the host's, read with
+/// `var()` where the host defines it, and declared nowhere, a class style included.
+pub(crate) fn host_name_declared(a: &Attr) -> Option<LowerError> {
+    use exact_kernel::style::{calc::host_name, safe_area_properties::HOST_PREFIX};
+    if !a.name.starts_with(HOST_PREFIX) {
+        return None;
+    }
+    let read = if host_name(&a.name) {
+        format!("what the host reports, read with `var({})`", a.name)
+    } else {
+        "no name a host defines".to_string()
+    };
+    Some(LowerError {
+        id: "lower-host-name-declared",
+        message: format!(
+            "`{}` is {read}: `--exact-*` names are the host's, and an app declares none. Declare a custom property under a name of your own, as `--gap=\"12px\"`, and read it with `var(--gap)`",
+            a.name
+        ),
+        span: a.span,
+    })
+}
+
 pub(crate) fn unknown_attr(tag: &str, a: &Attr) -> LowerError {
+    if let Some(declared) = host_name_declared(a) {
+        return declared;
+    }
+    if a.name == "drag" {
+        return crate::transfer::handler_later(a);
+    }
     let hint = match tags::renamed(&a.name) {
-        None if crate::fields::placeholder_hint(&a.name).is_some() => {
-            crate::fields::placeholder_hint(&a.name).unwrap_or_default()
+        None if crate::fields::part_hint(&a.name).is_some() => {
+            crate::fields::part_hint(&a.name).unwrap_or_default()
+        }
+        None if crate::route_parts::hint(&a.name).is_some() => {
+            crate::route_parts::hint(&a.name).unwrap_or_default()
         }
         Some(new @ ("press" | "change" | "input")) => format!(
             "; `{}` is `{new}` here: a handler is named for its event (LLP 1005 §3)",
@@ -363,10 +590,17 @@ pub(crate) fn unknown_attr(tag: &str, a: &Attr) -> LowerError {
              `-exact-press-haptic` names the platform feedback"
                 .into()
         }
-        // Every host ends a hold the system took (a scroll, an alert, the
-        // window losing focus) with the hold's `pointerup`.
-        None if matches!(a.name.as_str(), "pointercancel" | "touchcancel" | "lostpointercapture") => {
-            "; a cancelled pointer ends with `pointerup` (its `buttons` 0), so the `pointerup` handler that ends a hold covers it".into()
+        None if matches!(a.name.as_str(), "touchcancel" | "lostpointercapture") => {
+            "; handle a cancelled contact with `pointercancel`".into()
+        }
+        // LLP 1055.000 §8 ruling 7: the end of a motion is not an event.
+        None if matches!(
+            a.name.as_str(),
+            "animationstart" | "animationiteration" | "animationend" | "animationcancel" | "transitionend"
+        ) =>
+        {
+            "; a motion tells no handler when it starts or ends: change state after one with a gated task's `after(ms, action)`, its length the one the motion declares (docs/recipes/timers.md)"
+                .into()
         }
         None if css_hint(&a.name).is_some() => css_hint(&a.name).unwrap_or_default(),
         // LLP 1048.007 D5: the build chooses.
@@ -451,7 +685,7 @@ fn shorthand(a: &Attr, names: &Substituted) -> Result<(), LowerError> {
     if a.name == "font"
         && crate::type_tokens::tokens_named(
             &a,
-            exact_tamber::Kind::Type,
+            exact_forma::Kind::Type,
             &[],
             &Default::default(),
             false,
@@ -461,6 +695,20 @@ fn shorthand(a: &Attr, names: &Substituted) -> Result<(), LowerError> {
         return Ok(());
     }
     shorthands::component(&a.value, &a.name, 0).map(|_| ())
+}
+
+/// A press offset's known derive arms, with local names retaining their scope.
+pub(crate) fn press_translation_arms(a: &Attr, root: &Component, scope: &Scope) -> Attr {
+    let names = Substituted {
+        derives: root.derives.iter().enumerate().filter_map(|(i, d)| {
+            matches!(scope.lookup(&d.name), Some((contract_types::Ref::Derive(j), _)) if j as usize == i)
+                .then_some((d.name.as_str(), &d.expr))
+        }).collect(),
+        ..Substituted::default()
+    };
+    let mut budget = DERIVE_READS;
+    let value = known_arms(&a.value, &names, &mut budget).unwrap_or_else(|| a.value.clone());
+    Attr { value, ..a.clone() }
 }
 
 /// At most this many derive bodies read into one value: a derive read twice
@@ -532,11 +780,186 @@ fn known_arms(v: &Expr, names: &Substituted, budget: &mut usize) -> Option<Expr>
 /// rows. The driver runs this when an earlier pass refused, so a misspelled
 /// tag or a bad colour is reported in the same run as a type error.
 pub fn lint(file: &File) -> Vec<LowerError> {
+    let mut out = lint_components(file, |_| true, &Default::default());
+    for s in &file.styles {
+        for a in &s.attrs {
+            out.extend(crate::anchor_inset::style(a).err());
+        }
+    }
+    // The written views' swipe rules, which lowering checks beside the anatomy (LLP 1057.001 §8)
+    out.extend(crate::handlers::swipe::judge_written(file));
+    out
+}
+
+/// A bad literal value (`color="notacolor"`) in a component of the root's
+/// file that nothing the root renders uses (LLP 1156.005 D3). Lowering walks
+/// from the root, so without this it built clean and was refused only at the
+/// component's first use, far from the edit.
+pub fn lint_unused(file: &File, shapes: &contract_types::Shapes) -> Vec<LowerError> {
+    let Some(root) = file.components.first() else {
+        return Vec::new();
+    };
+    let mut reached = vec![false; file.components.len()];
+    reached[0] = true;
+    let mut todo = vec![0];
+    while let Some(i) = todo.pop() {
+        fn uses<'n>(nodes: &'n [Node], out: &mut Vec<&'n str>) {
+            for n in nodes {
+                match n {
+                    Node::Use { name, children, .. } => {
+                        out.push(name);
+                        uses(children, out);
+                    }
+                    node => {
+                        for list in node.child_lists() {
+                            uses(list, out);
+                        }
+                    }
+                }
+            }
+        }
+        let mut names = Vec::new();
+        uses(&file.components[i].view, &mut names);
+        for name in names {
+            for (j, c) in file.components.iter().enumerate() {
+                if c.name == name && !reached[j] {
+                    reached[j] = true;
+                    todo.push(j);
+                }
+            }
+        }
+    }
+    let own = root.span.source_id;
+    let unused = |i: usize| !reached[i] && file.components[i].span.source_id == own;
+    // The lint stands beside a type error; as the only verdict it may judge
+    // only what needs no context: a literal value outside SVG (whose
+    // attributes lowering renames). An attribute's name, a value read from a
+    // prop, and a row whose meaning depends on its element are the caller's.
+    fn literal(nodes: &[Node], out: &mut Vec<Span>) {
+        for n in nodes {
+            match n {
+                Node::Element {
+                    tag,
+                    attrs,
+                    children,
+                    ..
+                } if tag != "svg" => {
+                    out.extend(attrs.iter().filter_map(|a| {
+                        matches!(
+                            a.value,
+                            Expr::Str(..) | Expr::Number(..) | Expr::Template(..)
+                        )
+                        .then_some(a.span)
+                    }));
+                    literal(children, out);
+                }
+                Node::Element { .. } => {}
+                node => {
+                    for list in node.child_lists() {
+                        literal(list, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    let mut any_unused = false;
+    for (i, c) in file.components.iter().enumerate() {
+        if unused(i) {
+            any_unused = true;
+            literal(&c.view, &mut spans);
+        }
+    }
+    if !any_unused {
+        return Vec::new();
+    }
+    let mut errors = lint_components(file, unused, shapes);
+    errors.retain(|e| {
+        (e.id == "lower-attr-value" && spans.contains(&e.span)) || e.id == "lower-anchor-inset"
+    });
+    errors
+}
+
+fn is_substituted(e: &Expr, names: &Substituted) -> bool {
+    match e {
+        Expr::Ident(n, _) => {
+            !names.hidden.contains(&n.as_str()) && names.values.contains(&n.as_str())
+        }
+        Expr::Unary(contract_syntax::UnOp::Neg, inner, _) => is_substituted(inner, names),
+        Expr::Template(parts, _) => parts.iter().any(|p| match p {
+            contract_syntax::TemplatePart::Expr(inner) => is_substituted(inner, names),
+            contract_syntax::TemplatePart::Text(_) => false,
+        }),
+        _ => false,
+    }
+}
+
+fn expr_mentions_substituted(e: &Expr, names: &Substituted) -> bool {
+    match e {
+        Expr::Ident(n, _) => {
+            !names.hidden.contains(&n.as_str()) && names.values.contains(&n.as_str())
+        }
+        Expr::Unary(_, inner, _)
+        | Expr::Some(inner, _)
+        | Expr::NamedArg(_, inner, _)
+        | Expr::Typed(inner, _, _) => expr_mentions_substituted(inner, names),
+        Expr::Member(inner, _, _) => expr_mentions_substituted(inner, names),
+        Expr::Binary(_, a, b, _) => {
+            expr_mentions_substituted(a, names) || expr_mentions_substituted(b, names)
+        }
+        Expr::Ternary(c, a, b, _) => {
+            expr_mentions_substituted(c, names)
+                || expr_mentions_substituted(a, names)
+                || expr_mentions_substituted(b, names)
+        }
+        Expr::Match {
+            subject,
+            var,
+            some,
+            none,
+            ..
+        } => {
+            expr_mentions_substituted(subject, names)
+                || expr_mentions_substituted(some, &names.hiding([var.as_str()]))
+                || expr_mentions_substituted(none, names)
+        }
+        Expr::Let {
+            name, value, body, ..
+        } => {
+            expr_mentions_substituted(value, names)
+                || expr_mentions_substituted(body, &names.hiding([name.as_str()]))
+        }
+        Expr::Call(_, args, _) | Expr::List(args, _) => {
+            args.iter().any(|a| expr_mentions_substituted(a, names))
+        }
+        Expr::Template(parts, _) => parts.iter().any(|p| match p {
+            contract_syntax::TemplatePart::Expr(inner) => expr_mentions_substituted(inner, names),
+            contract_syntax::TemplatePart::Text(_) => false,
+        }),
+        Expr::Arrow { params, body, .. } => {
+            expr_mentions_substituted(body, &names.hiding(params.iter().map(String::as_str)))
+        }
+        Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) => false,
+    }
+}
+
+fn lint_components(
+    file: &File,
+    checked: impl Fn(usize) -> bool,
+    shapes: &contract_types::Shapes,
+) -> Vec<LowerError> {
     // A theme's names are colours (LLP 1095 D4); the lint asks only whether a
     // row's value is one, so each stands for any.
     crate::theme::bind_axes(file);
     let _theme = crate::theme::lint_scope(file);
-    fn walk(nodes: &[Node], names: &Substituted, errors: &mut Vec<LowerError>) {
+    fn walk(
+        nodes: &[Node],
+        parent: crate::anchor_inset::Parent<'_>,
+        styles: &[contract_syntax::StyleDecl],
+        names: &Substituted,
+        errors: &mut Vec<LowerError>,
+        constants: &crate::keyframes::Context,
+    ) {
         for n in nodes {
             match n {
                 Node::Element {
@@ -546,19 +969,50 @@ pub fn lint(file: &File) -> Vec<LowerError> {
                     span,
                     ..
                 } => {
+                    let mut folded = std::borrow::Cow::Borrowed(attrs.as_slice());
+                    values::fold_attr_templates(&mut folded, &|e, string_only| {
+                        constants.template_constant(e, string_only)
+                    });
+                    errors.extend(crate::anchor_inset::filter_folded(
+                        attrs,
+                        &mut folded,
+                        &Default::default(),
+                    ));
+                    let attrs = folded.as_ref();
                     if tags::tag(tag).is_none() && !native::is_module_tag(tag) {
                         errors.push(unknown_tag(tag, *span));
                     } else {
-                        let coerced = svg::coerce_lengths(tag, false, attrs);
+                        let coerced = svg::coerce_lengths(tag, false, attrs, None);
                         let attrs = coerced.as_deref().unwrap_or(attrs);
-                        // `delete=` is lowering's, a list row's swipe (`swipe_rows.rs`).
-                        for a in attrs.iter().filter(|a| {
-                            a.name != "class"
-                                && a.name != "delete"
-                                && a.name != crate::row_look::ROW_LOOK
-                                && !native::leftover(tag, a)
-                                && !names.imported.contains(&a.name.as_str())
-                        }) {
+                        let anchor = crate::anchor_inset::check_lint(
+                            attrs,
+                            styles,
+                            parent,
+                            |e| is_substituted(e, names),
+                            |e| expr_mentions_substituted(e, names),
+                        );
+                        errors.extend(anchor.errors);
+                        // Activity compilation consumes `slot` before lowering (LLP 1126.001 WP8).
+                        // `delete=` is lowering's, a list row's swipe (`swipe_rows.rs`), and `disclosure=` a
+                        // row's chevron (`disclosure.rs`).
+                        for a in attrs
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, a)| {
+                                !anchor.skip.contains(idx)
+                                    && a.name != "class"
+                                    && a.name != "delete"
+                                    && a.name != "disclosure"
+                                    && a.name != "slot"
+                                    // A swipe's selectors, which the written-view walk judges (LLP 1057.001 §8)
+                                    && !(matches!(a.name.as_str(), "swipe-flick" | "swipe-follow") && !native::is_module_tag(tag))
+                                    && a.name != crate::row_look::ROW_LOOK
+                                    && !native::leftover(tag, a)
+                                    && !native::declared(tag, a)
+                                    && !names.imported.contains(&a.name.as_str())
+                            })
+                            .map(|(_, a)| a)
+                        {
                             if let Some(e) = native::refused(tag, a) {
                                 errors.push(e);
                                 continue;
@@ -567,27 +1021,48 @@ pub fn lint(file: &File) -> Vec<LowerError> {
                                 errors.extend(dataset::refused(a));
                                 continue;
                             }
-                            // A state part's row (`:hover opacity`, LLP 1121 D8): one
-                            // its state takes, checked as the row the fold lowers it to.
+                            if crate::anchor_inset::row(a).is_some() {
+                                continue;
+                            }
+                            // A state part's row (`:hover opacity`, LLP 1121 D8) or `@media` row.
                             let row;
-                            let a = match contract_syntax::state::state_of(&a.name) {
-                                Some((state, name)) => {
-                                    let written = contract_syntax::Attr {
-                                        name: name.to_string(),
-                                        ..a.clone()
-                                    };
-                                    if let Some(e) = crate::states::refusal(state, &written, false)
-                                    {
-                                        errors.push(e);
-                                        continue;
-                                    }
-                                    row = contract_syntax::Attr {
-                                        name: crate::states::checked_as(state, name),
-                                        ..written
-                                    };
-                                    &row
+                            let a = if let Some((state, name)) =
+                                contract_syntax::state::state_of(&a.name)
+                            {
+                                let written = contract_syntax::Attr {
+                                    name: name.to_string(),
+                                    ..a.clone()
+                                };
+                                if let Some(e) = crate::states::refusal(state, &written, false) {
+                                    errors.push(e);
+                                    continue;
                                 }
-                                None => a,
+                                row = contract_syntax::Attr {
+                                    name: crate::states::checked_as(state, name),
+                                    ..written
+                                };
+                                &row
+                            } else if let Some((query, name)) =
+                                contract_syntax::media::media_of(&a.name)
+                            {
+                                if !crate::media_rules::is_admitted_style(name, &a.value) {
+                                    errors.push(LowerError {
+                                        id: "lower-media-attr",
+                                        message: format!(
+                                            "`{name}` cannot be used inside `@media {query}`: `@media` sets CSS style properties only{}",
+                                            css_hint(name).unwrap_or_default()
+                                        ),
+                                        span: a.span,
+                                    });
+                                    continue;
+                                }
+                                row = contract_syntax::Attr {
+                                    name: name.to_string(),
+                                    ..a.clone()
+                                };
+                                &row
+                            } else {
+                                a
                             };
                             let check = |a: &contract_syntax::Attr| match tags::attr_valued(
                                 &a.name, &a.value,
@@ -650,26 +1125,36 @@ pub fn lint(file: &File) -> Vec<LowerError> {
                             }
                         }
                     }
-                    walk(children, names, errors);
+                    walk(
+                        children,
+                        crate::anchor_inset::Parent::Tag(tag),
+                        styles,
+                        names,
+                        errors,
+                        constants,
+                    );
                 }
-                Node::Use { children, .. } => walk(children, names, errors),
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    walk(then, names, errors);
-                    walk(otherwise, names, errors);
+                node => {
+                    let child_parent = if matches!(node, Node::Use { .. }) {
+                        crate::anchor_inset::Parent::Unknown
+                    } else {
+                        parent
+                    };
+                    for (list, binds) in node.scoped_child_lists() {
+                        if binds.is_empty() {
+                            walk(list, child_parent, styles, names, errors, constants);
+                        } else {
+                            walk(
+                                list,
+                                child_parent,
+                                styles,
+                                &names.hiding(binds.iter()),
+                                errors,
+                                constants,
+                            );
+                        }
+                    }
                 }
-                Node::Each {
-                    var, index, body, ..
-                } => {
-                    let row = std::iter::once(var.as_str()).chain(index.as_deref());
-                    walk(body, &names.hiding(row), errors);
-                }
-                Node::Match { some, none, .. } => {
-                    walk(&some.1, &names.hiding([some.0.as_str()]), errors);
-                    walk(none, names, errors);
-                }
-                Node::Children { .. } => {}
             }
         }
     }
@@ -678,7 +1163,12 @@ pub fn lint(file: &File) -> Vec<LowerError> {
         .filter(|u| u.path.starts_with('@'))
         .flat_map(|u| u.names.iter().map(|n| n.local()))
         .collect();
-    for (i, c) in file.components.iter().enumerate() {
+    for (i, c) in file
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| checked(*i))
+    {
         let names = match i {
             0 => Substituted {
                 imported: imported.clone(),
@@ -700,22 +1190,41 @@ pub fn lint(file: &File) -> Vec<LowerError> {
                 imported: imported.clone(),
             },
         };
-        walk(&c.view, &names, &mut errors);
+        let scope = Scope::default();
+        let constants = crate::keyframes::Context::new(&file.fns, &scope, shapes);
+        let root_parent = if i == 0 {
+            crate::anchor_inset::Parent::Root
+        } else {
+            crate::anchor_inset::Parent::Unknown
+        };
+        walk(
+            &c.view,
+            root_parent,
+            &file.styles,
+            &names,
+            &mut errors,
+            &constants,
+        );
     }
     // A component's anatomy, which no type is needed to check (LLP 1139 D2).
-    for c in file.components.iter().filter(|c| !c.anatomy.is_empty()) {
+    for (_, c) in
+        (file.components.iter().enumerate()).filter(|(i, c)| checked(*i) && !c.anatomy.is_empty())
+    {
         errors.extend(crate::anatomy::check(c, file));
     }
     // A library package's host reads (LLP 1139 D6), said beside the type
     // error a child's resource is.
-    errors.extend(crate::anatomy::platform(file));
-    errors.truncate(MAX_REFUSALS);
-    // A param by its full name, never its token's (LLP 1121 D15).
-    let params = crate::params::tokens(file);
-    for e in &mut errors {
-        e.message = crate::params::shown(&e.message, &params);
+    if checked(0) {
+        errors.extend(crate::anatomy::platform(file));
     }
-    errors
+    // A param by its full name, never its token's (LLP 1121 D15).
+    let shown =
+        std::cell::LazyCell::new(|| crate::params::Shown::new(&crate::params::tokens(file)));
+    error::shown_distinct(errors, MAX_REFUSALS, |message| {
+        if message.contains(crate::params::PREFIX) {
+            *message = shown.text(message);
+        }
+    })
 }
 
 /// What to write for a CSS property Exact does not take, on an element or in a `style`.
@@ -728,13 +1237,104 @@ pub(crate) fn css_hint(name: &str) -> Option<String> {
              `border-bottom` on each cell draws a rule between rows"
                 .into(),
         ),
-        // No `::marker` (CSS Lists 3 §3): every list is `list-style: none`, which is taken
-        // (`tags::attr_valued`); any other value is not.
-        _ if name.starts_with("list-style") => Some(
-            "; a list here draws no marker, as `list-style=\"none\"` has it; a bullet is a \
-             `text \"•\"` before the item's text in a row"
-                .into(),
-        ),
+        "list-style-position" => Some(format!(
+            "; leave it off: {}",
+            crate::edits::MARKER_POSITION
+        )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActionTargets;
+
+    fn reference_resolve(
+        targets: &[(Vec<(usize, bool)>, bool)],
+        arms: &[(usize, bool)],
+    ) -> Option<&'static str> {
+        let mut mounted = targets
+            .iter()
+            .filter(|(path, _)| {
+                arms.iter()
+                    .zip(path)
+                    .take_while(|(a, b)| a.0 == b.0)
+                    .all(|(a, b)| a.1 == b.1)
+            })
+            .peekable();
+        if mounted.peek().is_none() {
+            Some("names no element in this view with that literal id")
+        } else if mounted
+            .take_while(|(path, presses)| *presses || !arms.starts_with(path))
+            .any(|(_, presses)| *presses)
+        {
+            None
+        } else {
+            Some("names an element with no press")
+        }
+    }
+
+    #[test]
+    fn action_targets_index_matches_reference_scan_across_generated_choice_trees() {
+        let mut seed = 0x3272_0009_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        #[allow(clippy::too_many_arguments)]
+        fn build_tree(
+            depth: usize,
+            arms: &mut Vec<(usize, bool)>,
+            next_site: &mut usize,
+            next: &mut impl FnMut() -> u64,
+            all_paths: &mut Vec<Vec<(usize, bool)>>,
+            targets: &mut Vec<(Vec<(usize, bool)>, bool)>,
+            index: &mut ActionTargets<usize>,
+        ) {
+            all_paths.push(arms.clone());
+            let count = (next() % 3) as usize;
+            for _ in 0..count {
+                let kind = next() % 4;
+                if kind == 0 && depth < 5 {
+                    let site = *next_site;
+                    *next_site += 1;
+                    for branch in [false, true] {
+                        arms.push((site, branch));
+                        build_tree(depth + 1, arms, next_site, next, all_paths, targets, index);
+                        arms.pop();
+                    }
+                } else if kind == 1 || kind == 2 {
+                    let presses = (next() & 1) == 0;
+                    targets.push((arms.clone(), presses));
+                    index.push(arms, presses);
+                }
+            }
+        }
+
+        for case in 0..128 {
+            let mut arms = Vec::new();
+            let mut next_site = 0usize;
+            let mut all_paths = Vec::new();
+            let mut targets = Vec::new();
+            let mut index = ActionTargets::default();
+            build_tree(
+                0,
+                &mut arms,
+                &mut next_site,
+                &mut next,
+                &mut all_paths,
+                &mut targets,
+                &mut index,
+            );
+            for query in &all_paths {
+                assert_eq!(
+                    index.resolve(query),
+                    reference_resolve(&targets, query),
+                    "case {case}, query {query:?}, targets {targets:?}"
+                );
+            }
+        }
     }
 }

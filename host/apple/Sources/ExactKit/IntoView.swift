@@ -7,11 +7,11 @@
 // and a virtualized list's window, as a reader's scroll does.
 import CoreGraphics
 
-enum IntoView {
+package enum IntoView {
     /// Where a scroller's offset goes on one axis so the target `t0..<t1`
     /// (in the scroller's content) aligns in the port `p0..<p0 + size` by
     /// CSS's `start`, `center`, `end` or `nearest`, before clamping.
-    static func aligned(_ align: String, target t0: CGFloat, _ t1: CGFloat, port p0: CGFloat, size: CGFloat) -> CGFloat {
+    package static func aligned(_ align: String, target t0: CGFloat, _ t1: CGFloat, port p0: CGFloat, size: CGFloat) -> CGFloat {
         let p1 = p0 + size, length = t1 - t0
         switch align {
         case "start": return t0
@@ -30,19 +30,38 @@ enum IntoView {
         return !ExactEnv.agentFreezes && !DisplayPreferences.reducedMotion
             && behavior != "instant"
     }
-    static func inset(_ rect: CGRect, style: [String: BatchValue], family: String, outward: Bool = false) -> CGRect {
-        let top = style["\(family)_top"]?.length(basis: rect.height) ?? 0
-        let bottom = style["\(family)_bottom"]?.length(basis: rect.height) ?? 0
-        let left = style["\(family)_left"]?.length(basis: rect.width) ?? 0
-        let right = style["\(family)_right"]?.length(basis: rect.width) ?? 0
-        let sign: CGFloat = outward ? -1 : 1
-        return CGRect(x: rect.minX + sign * left, y: rect.minY + sign * top,
-                      width: max(0, rect.width - sign * (left + right)), height: max(0, rect.height - sign * (top + bottom)))
+    static func area(_ rect: CGRect, style: NodeStyle) -> CGRect {
+        let top = style["scroll_margin_top"]?.length(basis: 0) ?? 0
+        let bottom = style["scroll_margin_bottom"]?.length(basis: 0) ?? 0
+        let left = style["scroll_margin_left"]?.length(basis: 0) ?? 0
+        let right = style["scroll_margin_right"]?.length(basis: 0) ?? 0
+        return CGRect(x: rect.minX - left, y: rect.minY - top, width: max(0, rect.width + left + right),
+                      height: max(0, rect.height + top + bottom))
     }
     /// The options as the command carries them: block, inline, `none` the web's default.
     static func options(_ args: [Any]) -> (block: String, inline: String) {
         let text = { (i: Int) in args.count > i ? args[i] as? String : nil }
         return (text(1) ?? "start", text(2) ?? "nearest")
+    }
+}
+
+extension NodeView {
+    /// The insets from the border box to the snapport on one axis. CSS Scroll Snap §4.2
+    /// resolves both percentages against the padding box before platform insets.
+    func snapportInsets(_ size: CGFloat, vertical: Bool) -> (CGFloat, CGFloat) {
+        let (first, last) = vertical ? ("top", "bottom") : ("left", "right")
+        let uniform = number("border_width")
+        let before = number("border_width_\(first)", uniform), after = number("border_width_\(last)", uniform)
+        let basis = max(0, size - before - after)
+        func padding(_ side: String) -> CGFloat { max(0, style["scroll_padding_\(side)"]?.length(basis: basis) ?? 0) }
+        return (before + padding(first), after + padding(last))
+    }
+
+    func snapport(in bounds: CGRect) -> CGRect {
+        let (left, right) = snapportInsets(bounds.width, vertical: false)
+        let (top, bottom) = snapportInsets(bounds.height, vertical: true)
+        return CGRect(x: bounds.minX + left, y: bounds.minY + top, width: max(0, bounds.width - left - right),
+                      height: max(0, bounds.height - top - bottom))
     }
 }
 
@@ -58,7 +77,8 @@ extension Presenter {
     }
 
     /// `given`: the node to align, found by its caller (a fragment's, in its route: `Fragment.swift`).
-    func scrollElementIntoView(_ args: [Any], target given: NodeView? = nil) {
+    package func scrollElementIntoView(_ args: [Any], target given: NodeView? = nil) {
+        if given == nil { cancelFragment() }
         guard let name = args.first as? String,
               let target = given ?? views.values.sorted(by: { $0.id < $1.id }).first(where: { $0.props["id"] == name }),
               target.window != nil else {
@@ -68,11 +88,11 @@ extension Presenter {
         let (block, inline) = IntoView.options(args)
         var moves: [(NSClipView, NodeView?, NSPoint)] = []
         var from: NSView = target
-        var frame = IntoView.inset(target.bounds, style: target.style, family: "scroll_margin", outward: true)
+        var frame = IntoView.area(target.bounds, style: target.style)
         for case let clip as NSClipView in sequence(first: target.superview, next: { $0?.superview }).compactMap({ $0 }) {
             frame = from.convert(frame, to: clip)
             let owner = (clip.superview?.superview as? NodeView)
-            let port = IntoView.inset(clip.bounds, style: owner?.style ?? [:], family: "scroll_padding")
+            let port = owner?.snapport(in: clip.bounds) ?? clip.bounds
             let origin = NSPoint(
                 x: IntoView.aligned(inline, target: frame.minX, frame.maxX, port: port.minX, size: port.width) - (port.minX - clip.bounds.minX),
                 y: IntoView.aligned(block, target: frame.minY, frame.maxY, port: port.minY, size: port.height) - (port.minY - clip.bounds.minY))
@@ -112,7 +132,7 @@ extension Presenter {
         }
     }
 }
-#elseif os(iOS) || os(tvOS)
+#elseif os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// A target's box in a scroller: where it is now and where it will be once
@@ -130,7 +150,7 @@ private extension CGPoint {
 /// Repeat them after navigation or presentation settles, following focus so UIKit
 /// cannot scroll back to the focused field. Keep the latest request per HTML id;
 /// a request for another element leaves the others in place.
-final class ElementScrolls {
+package final class ElementScrolls {
     private struct Held {
         weak var node: NodeView?
         let incarnation: UInt64
@@ -151,7 +171,7 @@ final class ElementScrolls {
     }
     func drop(_ name: String) { held.removeAll { $0.name == name } }
     /// A closing sheet or dialog takes its requests with it.
-    func cancel(inside root: UIView) { held.removeAll { $0.node?.isDescendant(of: root) ?? true } }
+    package func cancel(inside root: UIView) { held.removeAll { $0.node?.isDescendant(of: root) ?? true } }
     /// A new document: nothing held, and no reveal goes on moving its page.
     func cancelAll() {
         held.removeAll()
@@ -161,7 +181,11 @@ final class ElementScrolls {
     /// The person took a scroller: a request it would move is dropped and
     /// stays dropped, so nothing scrolls it back once the gesture ends. A
     /// reveal running on it is over: UIKit stops the animation for the drag.
-    func userScrolled(_ scroll: UIScrollView) {
+    /// A swipe row open in it closes, as a table's does when it scrolls.
+    package func userScrolled(_ scroll: UIScrollView) {
+        #if os(iOS)
+        presenter.swipeActions.scrolling(scroll)
+        #endif
         FrameSampler.scrolled(scroll, in: presenter.session, person: true)
         presenter.personScrolls += 1 // a fragment's scroll not yet made stays unmade (Fragment.swift)
         reveals[ObjectIdentifier(scroll)] = nil
@@ -175,8 +199,10 @@ final class ElementScrolls {
     /// batch; keep it while a presentation or navigation is settling. A
     /// target replaced, recycled into another row, or on an inactive route
     /// cancels its request.
-    func flush() {
-        guard !held.isEmpty, !presenter.applying else { return }
+    package func flush() {
+        guard !presenter.applying else { return }
+        defer { presenter.flushFragment() }
+        guard !held.isEmpty else { return }
         let settling = presenter.settlesElementScroll
         for entry in held {
             guard let node = entry.node, node.incarnation == entry.incarnation, presenter.views[node.id] === node,
@@ -228,7 +254,7 @@ final class ElementScrolls {
         reveals[ObjectIdentifier(scroll)] = Reveal(scroll: scroll, to: to, until: now + Self.revealBound, target: target, realigned: realigned, arrived: arrived)
     }
     /// UIKit's scroll animation on `scroll` ended: the reveal's, if one ran.
-    func revealEnded(_ scroll: UIScrollView) {
+    package func revealEnded(_ scroll: UIScrollView) {
         guard let reveal = reveal(on: scroll) else { return }
         reveals[ObjectIdentifier(scroll)] = nil
         reveal.arrived()
@@ -241,10 +267,17 @@ final class ElementScrolls {
         guard let destination = reveal.realigned() else { cutReveal(scroll); return true }
         let to = PixelGrid.offset(destination, in: scroll)
         guard to != reveal.to else { return false }
+        // Where a person's scroll would hold the animation's frames, it lands at once, as a new reveal does
+        if (scroll as? ScrollView)?.wouldHoldAnimation(to: to) == true {
+            cutReveal(scroll)
+            ScrollView.writingOffset { scroll.setContentOffset(to, animated: false) }
+            reveal.arrived()
+            return true
+        }
         revealBegan(scroll, to: to, target: reveal.target, realigned: reveal.realigned, arrived: reveal.arrived)
         cutting = scroll
         defer { cutting = nil }
-        scroll.setContentOffset(PixelGrid.offset(to, in: scroll), animated: true)
+        ScrollView.writingOffset { scroll.setContentOffset(PixelGrid.offset(to, in: scroll), animated: true) }
         return true
     }
     /// The scroller goes to another list (`NodePool`), its motion stopped.
@@ -260,6 +293,14 @@ final class ElementScrolls {
         cutting = scroll
         defer { cutting = nil }
         scroll.setContentOffset(scroll.contentOffset, animated: false)
+        if !presenter.applying, !presenter.resetting,
+           let node = presenter.scrollers.lazy.compactMap({ self.presenter.views[$0] }).first(where: { $0.scrollView === scroll }),
+           let state = node.scrollSnap, state.typeChangeOwed {
+            // Let a replacement reveal start before deciding where the scroll rests.
+            DispatchQueue.main.async { [weak node] in
+                if node?.scrollSnap === state { node?.finishPendingSnap() }
+            }
+        }
     }
 }
 
@@ -277,12 +318,15 @@ extension Presenter {
     }
 
     /// `given`: the node to align, found by its caller (a fragment's, in its route: `Fragment.swift`).
-    func scrollElementIntoView(_ args: [Any], target given: NodeView? = nil) {
-        if given == nil, let fragment = fragmentHeld { elementScrolls.drop(fragment); fragmentHeld = nil } // the author's scroll wins over a fragment's still held
+    package func scrollElementIntoView(_ args: [Any], target given: NodeView? = nil) {
+        if given == nil { cancelFragment() }
         guard let name = args.first as? String,
               let target = given ?? views.values.sorted(by: { $0.id < $1.id }).first(where: { $0.props["id"] == name }) else {
             session?.log("scrollIntoView \"\(args.first ?? "")\" refused: no live node with that id")
             return
+        }
+        for case let node as NodeView in sequence(first: target.superview, next: { $0?.superview }) where node.scrollView != nil {
+            node.askedToScroll()
         }
         guard canScrollIntoView(target), !applying else {
             elementScrolls.hold(target, name, args)
@@ -312,10 +356,13 @@ extension Presenter {
         // The target's box where it will be once the inner scrollers'
         // reveals arrive, and where it is now, in the last of them.
         for (index, sv) in scrollers.enumerated() {
+            // A newer request owns the scroller: a position Exact carries for it gives way, instant or animated
+            if let node = (sv as? ScrollView)?.scrollingNode ?? (sv as? GroupedScroller)?.scrollingNode { node.dropCarriedScroll(); node.afterScrollAnimation = nil }
             // The inner ports, weakly, for a destination asked again later.
             let inners = scrollers[..<index].map { inner in { [weak inner] in inner } }
             let projected = projection(target, through: inners.compactMap { $0() }, grouped: grouped, block: block, inline: inline)
             let to = PixelGrid.offset(elementDestination(target, in: sv, grouped: grouped, block: block, inline: inline, projected: projected).to, in: sv)
+            let animated = animates && (sv as? ScrollView)?.wouldHoldAnimation(to: to) != true
             let topInset = sv.adjustedContentInset.top
             // Where this port aligns the target now, the inner ports headed
             // where their reveals are going.
@@ -331,13 +378,15 @@ extension Presenter {
             let settle = { [weak sv] in
                 guard let sv, sv.adjustedContentInset.top != topInset else { return }
                 sv.layoutIfNeeded()
-                if let settled = realigned(), settled != sv.contentOffset { sv.setContentOffset(PixelGrid.offset(settled, in: sv), animated: false) }
+                if let settled = realigned(), settled != sv.contentOffset {
+                    ScrollView.writingOffset { sv.setContentOffset(PixelGrid.offset(settled, in: sv), animated: false) }
+                }
             }
             let key = (target.id, target.incarnation)
             // A reveal already headed there goes on: a held request carried
             // out again, or another target the same offset aligns, which
             // it now follows.
-            if animates, elementScrolls.revealing(sv) == to {
+            if animated, elementScrolls.revealing(sv) == to {
                 if elementScrolls.revealTarget(sv).map({ $0 != key }) ?? true {
                     elementScrolls.revealBegan(sv, to: to, target: key, realigned: realigned, arrived: settle)
                 }
@@ -346,10 +395,10 @@ extension Presenter {
             // A new request replaces a running reveal, even one needing no move.
             elementScrolls.cutReveal(sv)
             guard to != sv.contentOffset else { continue }
-            guard animates else { sv.setContentOffset(PixelGrid.offset(to, in: sv), animated: false); settle(); continue }
+            ScrollView.writingOffset { sv.setContentOffset(PixelGrid.offset(to, in: sv), animated: animated) }
+            guard animated else { settle(); continue }
             // UIKit's own scroll animation; its end ends the reveal and
             // releases the scroller's `scrollend` (`ScrollEndIOS.swift`).
-            sv.setContentOffset(PixelGrid.offset(to, in: sv), animated: true)
             elementScrolls.revealBegan(sv, to: to, target: key, realigned: realigned, arrived: settle)
         }
     }
@@ -366,6 +415,26 @@ extension Presenter {
                                   then: frame.offsetBy(dx: inner.contentOffset.x - at.x, dy: inner.contentOffset.y - at.y))
         }
         return projected
+    }
+
+    /// Page clearance is kernel padding (or, under the owner layout, the content root's clearance from
+    /// the allocation edges), so its bars do not appear in `adjustedContentInset`. A reveal still aligns
+    /// inside the part of that page UIKit leaves visible.
+    private func elementPageInsets(_ scroll: UIScrollView) -> UIEdgeInsets {
+        var inset = scroll.implicitPortInsets
+        guard let route = scroll.superview?.next as? any RouteSurface,
+              route.contentViewport === scroll else { return inset }
+        if session?.ownerLayout == true {
+            guard let cleared = owners.ownerCleared[route.node.id] else { return inset }
+            return UIEdgeInsets(top: max(inset.top, cleared.top), left: max(inset.left, cleared.left),
+                                bottom: max(inset.bottom, cleared.bottom), right: max(inset.right, cleared.right))
+        }
+        let safe = scroll.safeAreaInsets, off = RouteGeometry.clearanceOff(route.node)
+        if !RouteGeometry.insetsNoTop(route.node) { inset.top = max(inset.top, safe.top) }
+        if off & 2 == 0 { inset.right = max(inset.right, safe.right) }
+        if off & 4 == 0 { inset.bottom = max(inset.bottom, safe.bottom) }
+        if off & 8 == 0 { inset.left = max(inset.left, safe.left) }
+        return inset
     }
 
     /// The target's box in `sv` and where `sv`'s offset goes to align it,
@@ -390,9 +459,11 @@ extension Presenter {
         } else {
             frame = target.convert(target.bounds, to: sv)
         }
-        let area = IntoView.inset(frame, style: target.style, family: "scroll_margin", outward: true)
-        let inset = owner?.scrollPortInsets(sv) ?? sv.adjustedContentInset
-        var port = IntoView.inset(sv.pageBounds.inset(by: inset), style: owner?.style ?? [:], family: "scroll_padding")
+        let area = IntoView.area(frame, style: target.style)
+        let inset = owner?.scrollPortInsets(sv) ?? elementPageInsets(sv)
+        let css = owner?.snapport(in: sv.pageBounds) ?? sv.pageBounds
+        var port = CGRect(x: css.minX + inset.left, y: css.minY + inset.top, width: max(0, css.width - inset.left - inset.right),
+                          height: max(0, css.height - inset.top - inset.bottom))
         if let grouped, sv === grouped, let pinned = pinnedHeader(over: frame, in: grouped) {
             port.origin.y += pinned
             port.size.height = max(0, port.height - pinned)

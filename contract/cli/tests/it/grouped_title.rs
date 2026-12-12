@@ -4,17 +4,11 @@
 //! text is the value at the far edge (round 19's grocery-list). A lone button
 //! row stays an action cell, and an authored `text-align` wins.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, Offer, StyleMask, TextAlign};
-use exact_runner::{DataError, DataSource, Runner, Value};
+use exact_runner::Runner;
 
-struct NoData;
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
-fn boot(body: &str) -> Runner<NoData> {
+fn boot(body: &str) -> Runner<Source> {
     let body = body
         .lines()
         .map(|l| format!("      {l}\n"))
@@ -24,12 +18,12 @@ fn boot(body: &str) -> Runner<NoData> {
     );
     let plan = contract::bake(
         contract::compile(&source).unwrap_or_else(|e| panic!("{e}")),
-        NoData,
+        boxed(NoData),
     )
     .unwrap();
     let mut r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -42,7 +36,7 @@ fn boot(body: &str) -> Runner<NoData> {
     r
 }
 
-fn id(r: &Runner<NoData>, test_id: &str) -> u32 {
+fn id(r: &Runner<Source>, test_id: &str) -> u32 {
     let k = r.kernel();
     k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
 }
@@ -109,6 +103,36 @@ fn a_button_holding_the_title_is_the_title_and_the_later_text_its_value() {
         qty_colour,
         node("name").text_color(),
         "the value is the secondary label"
+    );
+}
+
+/// A mark shown by `if` before the button, or a name the button chooses
+/// with `if`, leaves the button the title, as a literal one does.
+#[test]
+fn a_title_chosen_by_if_is_still_the_title() {
+    let r = boot(
+        r#"list appearance="auto" testId="list" flex=1
+  section
+    row testId="item" gap=8 align-items="center"
+      if 1 > 0
+        image "symbol:star"
+      button press=go testId="toggle" display="flex" min-height=44
+        if 1 > 0
+          text "Bananas" testId="name"
+        else
+          image "symbol:star"
+      text "× 1" testId="qty""#,
+    );
+    let k = r.kernel();
+    let frame = |t: &str| k.node(id(&r, t)).unwrap().frame;
+    let (row, button, qty) = (frame("item"), frame("toggle"), frame("qty"));
+    assert!(
+        row.x + row.width - (qty.x + qty.width) <= 17.0 && qty.width < row.width / 4.0,
+        "the value trails: {qty:?} in {row:?}"
+    );
+    assert!(
+        button.x + button.width >= qty.x - 9.0,
+        "the title grows to the value: {button:?}, {qty:?}"
     );
 }
 

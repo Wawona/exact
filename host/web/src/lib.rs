@@ -45,11 +45,14 @@ pub mod colors;
 pub mod css;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dev;
+mod document_keys;
 pub mod host;
 pub mod link;
 pub mod motion;
 mod pan_velocity;
 pub mod parity;
+#[cfg(test)]
+mod portal_tests;
 mod text_box_css;
 #[cfg(test)]
 mod textflow_tests;

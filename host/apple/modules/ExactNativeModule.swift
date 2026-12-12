@@ -41,8 +41,10 @@
 // writes from app.json `data` (`route.data[.title]`).
 //
 //     #if os(iOS)
+//     let transitions = FadeTransitions()
 //     override func navigation(_ navigation: ExactNavigation) {
 //         navigation.controller.navigationBar.prefersLargeTitles = true
+//         navigation.delegate = transitions // forwarded: the controller's own slot is Exact's
 //     }
 //     override func route(_ route: ExactRoute) {
 //         route.controller.navigationItem.rightBarButtonItem = route.data[.trailing].map { id in
@@ -52,6 +54,9 @@
 //     }
 //     #endif
 import Foundation
+#if canImport(ExactPackage)
+import ExactPackage
+#endif
 import Security
 #if os(macOS)
 import AppKit
@@ -94,7 +99,11 @@ public final class ExactModuleContext: @unchecked Sendable {
     // has the hatch table (before its hatches are called), and what each token calls.
     typealias FramesFn = @convention(c) (UnsafeMutableRawPointer?, UInt64, Int32) -> Void
     typealias AfterFn = @convention(c) (UnsafeMutableRawPointer?, UInt64, Double) -> Void
-    var framesFn: FramesFn?, afterFn: AfterFn?
+    typealias AssetFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafeMutablePointer<UInt8>?, UInt32) -> UInt32
+    var framesFn: FramesFn?, afterFn: AfterFn?, coalescingAfterFn: AfterFn?
+    private let assetLock = NSLock()
+    private var assetFn: AssetFn?
+    func setAssetFn(_ fn: AssetFn?) { assetLock.withLock { assetFn = fn } }
     var ticks: [UInt64: (ExactFrame) -> Void] = [:], afters: [UInt64: () -> Void] = [:]
     private var nextToken: UInt64 = 1
 
@@ -144,10 +153,15 @@ public final class ExactModuleContext: @unchecked Sendable {
     /// agent, where a seek fires it at its own instant. `stop()` before then
     /// and it never runs. Main thread.
     @discardableResult
-    public func after(_ ms: Double, _ body: @escaping () -> Void) -> ExactTicket {
+    public func after(_ ms: Double, _ body: @escaping () -> Void) -> ExactTicket { after(ms, coalescing: false, body) }
+
+    /// A coalescing callback runs at the next clock instant at or past its
+    /// deadline, without adding a seek stop or advancing settlement.
+    @discardableResult
+    public func after(_ ms: Double, coalescing: Bool, _ body: @escaping () -> Void) -> ExactTicket {
         let token = nextToken
         nextToken += 1
-        guard let afterFn else { return ExactTicket {} }
+        guard let afterFn = coalescing ? coalescingAfterFn : afterFn else { return ExactTicket {} }
         afters[token] = body
         afterFn(host, token, max(0, ms))
         return ExactTicket { [weak self] in
@@ -171,6 +185,27 @@ public final class ExactModuleContext: @unchecked Sendable {
     public func wrote(_ path: String = "app:/data") {
         changed(path.hasPrefix("app:/") ? path : "app:/" + path)
     }
+
+    /// Resolve an `app:/` path (`app:/data/...`, `app:/cache/...`, `app:/tmp/...`) inside session storage (LLP 1156.008.000 D6.6).
+    public func file(_ path: String) -> URL? { ExactExtensions.file(path, self) }
+
+    /// Resolve a declared asset under `assets/` from the active generation (embedded, dev, or OTA), or `nil` if absent/invalid (LLP 1067.001). Any thread once connected.
+    public func asset(_ path: String) -> URL? {
+        guard let fn = assetLock.withLock({ assetFn }) else { return nil }
+        let input = Array(path.utf8)
+        guard !input.isEmpty else { return nil }
+        var cap = 256
+        for _ in 0..<3 {
+            var buf = [UInt8](repeating: 0, count: cap)
+            let needed = input.withUnsafeBufferPointer { s in
+                buf.withUnsafeMutableBufferPointer { d in Int(fn(host, s.baseAddress, UInt32(s.count), d.baseAddress, UInt32(d.count))) }
+            }
+            guard needed > 0 else { return nil }
+            if needed <= cap { return String(bytes: buf.prefix(needed), encoding: .utf8).map(URL.init(fileURLWithPath:)) }
+            cap = needed
+        }
+        return nil
+    }
 }
 
 /// One frame of a `frames` ticket: the session clock's time in milliseconds,
@@ -186,8 +221,17 @@ public final class ExactTicket {
     public func stop() { end?(); end = nil }
 }
 
-/// The answer to one `native.later` call. Only the first `send` or `fail`
-/// answers; one dropped unanswered fails the call.
+/// `value` as JSON, a bare number or string included, or nil for a value
+/// JSON cannot hold (NaN, an infinity, a `Date`): for one of those
+/// `JSONSerialization.data` raises an Objective-C exception, which `try?`
+/// does not catch, rather than throwing.
+func exactJSON(_ value: Any) -> Data? {
+    guard JSONSerialization.isValidJSONObject([value]) else { return nil }
+    return try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)
+}
+
+/// The answer to one `native.later` call. Only the first answer counts;
+/// one dropped unanswered fails the call.
 public final class ExactReply: @unchecked Sendable {
     private let lock = NSLock()
     private var ctx: UnsafeMutableRawPointer?
@@ -209,16 +253,17 @@ public final class ExactReply: @unchecked Sendable {
     /// an absent `option`; ExactPackage.swift).
     public func send(_ value: [String: Any]) {
         let sent: Any = value.count == 1 ? value["exact:answer"] ?? value : value
-        let scalar = sent is NSNull || sent is NSNumber || sent is String
-        guard scalar || JSONSerialization.isValidJSONObject(sent),
-              let data = try? JSONSerialization.data(withJSONObject: sent, options: .fragmentsAllowed) else {
-            return fail("the reply was not JSON")
-        }
+        guard let data = exactJSON(sent) else { return fail("the reply was not JSON") }
         answer(200, String(decoding: data, as: UTF8.self))
     }
 
     /// Reject the TypeScript promise with a message.
     public func fail(_ message: String) { answer(500, message) }
+
+    /// Refuse the call with an error named `name`, as the runner refuses one no package takes: status 600 carries the error's record.
+    func refuse(_ name: String, _ message: String? = nil) {
+        answer(600, String(decoding: exactJSON(["error": name, "message": message].compactMapValues { $0 }) ?? Data(), as: UTF8.self))
+    }
 
     deinit { if ctx != nil { fail("the module dropped the reply") } }
 }
@@ -234,7 +279,9 @@ open class ExactModule {
         reply.fail("\(type(of: self)) answers no native.later")
     }
     /// A cheap query answered now (`native.call`), on the main thread and
-    /// inside the asking answer's 100 ms budget. Throw to refuse.
+    /// inside the asking answer's 100 ms budget. Throw to refuse. The page
+    /// cannot lay out until it returns, so an animated frame change of an
+    /// Exact window asked here runs after it (`ExactSessionWindow`).
     open func call(_ request: [String: Any]) throws -> [String: Any] {
         throw ExactNativeRefusal("\(type(of: self)) answers no native.call")
     }
@@ -284,6 +331,14 @@ open class ExactModule {
     /// is made after the batch, as macOS and an iOS list row usually make
     /// it), the `changed` after this call hands it. `isNew` is true at
     /// `built`.
+    /// A hatched video calls this synchronously before each item, including
+    /// source changes and `load(id)`, with an `NSMutableDictionary`: `url`
+    /// is the resolved source URL; set `asset` to an `AVURLAsset` to supply
+    /// its loading options or resource loader. Retain any loader delegate
+    /// yourself. No asset property has been loaded yet. The arm still owns
+    /// the item, playback and authored preferences; `element(_:)` receives
+    /// its `AVPlayer` at `built` or `changed`. A list row may hear `built`
+    /// before its player exists. Change only the configuration here.
     open func elementConfiguration(_ element: ExactElement, _ configuration: AnyObject) {}
     #if os(macOS)
     /// The window toolbar Exact installed for the Contract's commands (LLP
@@ -308,23 +363,30 @@ open class ExactModule {
     /// The session is leaving the window (for another, a reload, its end):
     /// take back the recognizers and views `window` added, while it is there.
     open func windowEnded(_ window: ExactWindow) {}
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A navigation controller Exact built: once, before any route in it is
     /// laid out (at a cold launch, once the module loads, for each one
     /// already built). Set `showsBar` here; the bar's look is the app's.
     open func navigation(_ navigation: ExactNavigation) {}
     /// A route: when its controller is built (`route.isNew`), and again
-    /// whenever its `data-*` words or the header Exact projects change, each
-    /// time before the frame that shows it. Its `navigationItem` is the
+    /// whenever its `data-*` words, the header Exact projects or its content
+    /// scroll view change, each time before the frame that shows it. Its `navigationItem` is the
     /// app's, over the defaults Exact projects from an authored header.
     open func route(_ route: ExactRoute) {}
     /// A route's controller is leaving for good; its handle does nothing
     /// from now on.
     open func routeEnded(_ route: ExactRoute) {}
     /// Exact's tab container (LLP 1075.003 §3.7): once, before its tabs are
-    /// laid out. Its appearance is the app's; its tabs and selection Exact's.
-    /// A tab whose stack shows no bar and has pushed nothing is a plain view
-    /// controller in it until the stack pushes or shows a bar.
+    /// laid out. Its appearance is the app's; its tabs Exact's. A person's
+    /// selection is UIKit's, which Exact's router follows through UIKit's
+    /// delegate calls. To select a tab, press its authored tab. A selection
+    /// the app sets in code is followed too (LLP 1075.003 §3.7): a tab under
+    /// More at More's `willShow`; where the tabs are `UITab`s, at
+    /// `didSelectTab`; otherwise as the tab's route appears or as a pop UIKit
+    /// runs there reaches Exact, whichever is first, so a tab not built yet,
+    /// which has no route to show, is followed only once it has one. Each
+    /// tab's controller is made with the container and kept for the tab's
+    /// life (`ExactTab.controller`).
     open func tabs(_ tabs: ExactTabs) {}
     /// Own the tabs yourself: return a container holding each tab's
     /// controller (`contents.tabs`), which Exact keeps current, or nil to
@@ -505,8 +567,7 @@ public final class ExactDiagnostics: @unchecked Sendable {
     /// A snapshot, as JSON, the latest kept. One over 4 KB is refused whole.
     public func publish(_ name: String, _ value: Any) {
         guard recordFn != nil else { return }
-        let json = JSONSerialization.isValidJSONObject([value]) ? (try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)) : nil
-        record(5, name, 0, json.map(Array.init) ?? [])
+        record(5, name, 0, exactJSON(value).map(Array.init) ?? [])
     }
     /// Ask for Save Trace (LLP 1079 D5): at most one a second.
     public func saveTrace() { record(6) }
@@ -546,9 +607,9 @@ final class ExactHatches {
     typealias OwnsFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UInt32, UInt32, UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UInt32) -> Int32
     typealias PartsFn = @convention(c) (UnsafeMutableRawPointer?, UInt32, UnsafePointer<UInt8>?, UInt32, UnsafePointer<UnsafeMutableRawPointer?>?, UInt32) -> Int32
     let ownsFn: OwnsFn?, partsFn: PartsFn?
-    /// One of 104 or more: the bindings' answer (LLP 1121 D12; ExactTamber.swift).
-    typealias TamberFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafeMutablePointer<UInt8>?, UInt32) -> UInt32
-    let tamberFn: TamberFn?
+    /// One of 104 or more: the bindings' answer (LLP 1121 D12; ExactForma.swift).
+    typealias FormaFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafeMutablePointer<UInt8>?, UInt32) -> UInt32
+    let formaFn: FormaFn?
     /// One of 120 or more: `app.onLine`.
     typealias OnLineFn = @convention(c) (UnsafeMutableRawPointer?) -> UInt32
     let onLineFn: OnLineFn?
@@ -569,10 +630,16 @@ final class ExactHatches {
     let arrangementFn: ArrangementFn?
     /// One of 184 or more: a module's service query (ExactServices.swift).
     let serviceFn: ServiceFn?
+    /// One of 192 or more: an after that coalesces across a seek.
+    let coalescingAfterFn: ExactModuleContext.AfterFn?
+    /// One of 200 or more: an intent of a tab container the app owns (LLP
+    /// 1075.003 §3.6): 0 Back, 1 open a URL, 2 select a tab.
+    let tabIntentFn: InputFn?
+    /// One of 208 or more: a route controller's content scroll view now
+    /// (`ExactRoute.contentScrollView`).
+    typealias ContentScrollFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
+    let contentScrollFn: ContentScrollFn?
     #if os(iOS) || os(tvOS)
-    /// One of 112 or more: a held tab's navigation controller, built (`ExactTab.controller`).
-    typealias StackFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer?
-    let stackFn: StackFn?
     var navigations: [ObjectIdentifier: ExactNavigation] = [:]
     var routes: [String: ExactRoute] = [:]
     var tabs: ExactTabs?
@@ -605,12 +672,8 @@ final class ExactHatches {
         let regions = table.load(as: UInt32.self) >= 96
         ownsFn = regions ? table.load(fromByteOffset: 80, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: OwnsFn.self) } : nil
         partsFn = regions ? table.load(fromByteOffset: 88, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: PartsFn.self) } : nil
-        tamberFn = table.load(as: UInt32.self) >= 104
-            ? table.load(fromByteOffset: 96, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: TamberFn.self) } : nil
-        #if os(iOS) || os(tvOS)
-        stackFn = table.load(as: UInt32.self) >= 112
-            ? table.load(fromByteOffset: 104, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: StackFn.self) } : nil
-        #endif
+        formaFn = table.load(as: UInt32.self) >= 104
+            ? table.load(fromByteOffset: 96, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: FormaFn.self) } : nil
         onLineFn = table.load(as: UInt32.self) >= 120
             ? table.load(fromByteOffset: 112, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: OnLineFn.self) } : nil
         let audio = table.load(as: UInt32.self) >= 136
@@ -627,6 +690,19 @@ final class ExactHatches {
             ? table.load(fromByteOffset: 168, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: ArrangementFn.self) } : nil
         serviceFn = table.load(as: UInt32.self) >= 184
             ? table.load(fromByteOffset: 176, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: ServiceFn.self) } : nil
+        coalescingAfterFn = table.load(as: UInt32.self) >= 192
+            ? table.load(fromByteOffset: 184, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: ExactModuleContext.AfterFn.self) } : nil
+        tabIntentFn = table.load(as: UInt32.self) >= 200
+            ? table.load(fromByteOffset: 192, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: InputFn.self) } : nil
+        contentScrollFn = table.load(as: UInt32.self) >= 208
+            ? table.load(fromByteOffset: 200, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: ContentScrollFn.self) } : nil
+    }
+
+    /// An intent of the app's tab container; false when the host refused it or has no such entry.
+    func tabIntent(_ kind: UInt32, _ text: String) -> Bool {
+        guard let tabIntentFn else { return false }
+        let bytes = Array(text.utf8)
+        return bytes.withUnsafeBufferPointer { tabIntentFn(host, kind, $0.baseAddress, UInt32($0.count)) } == 0
     }
 
     /// A package picture changed (0) or revoked (1): the host's raster loader acts on it.
@@ -675,6 +751,14 @@ final class ExactHatches {
         }
     }
 
+    #if os(iOS) || os(tvOS)
+    /// A live route controller's content scroll view, as the host decides it now; nil without one or without the
+    /// host's entry.
+    func contentScroll(of controller: UIViewController) -> UIScrollView? {
+        contentScrollFn?(host, Unmanaged.passUnretained(controller).toOpaque()).map { Unmanaged<UIScrollView>.fromOpaque($0).takeUnretainedValue() }
+    }
+    #endif
+
     func resolve(route: String, id: String) -> UInt32 {
         let key = Array(route.utf8), name = Array(id.utf8)
         return key.withUnsafeBufferPointer { k in
@@ -685,9 +769,11 @@ final class ExactHatches {
     func act(_ node: UInt32, _ action: UInt32) -> Bool { actFn(host, node, action) == 0 }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// A navigation controller Exact built (LLP 1075.003 §3.2, §3.7).
 public final class ExactNavigation {
+    /// The stack's controller. Its `delegate` is Exact's: give yours to
+    /// `delegate` here, which Exact forwards to (LLP 1075.003 §3.5).
     public let controller: UINavigationController
     /// Whether the stack's routes may show UIKit's bar. Exact's default is
     /// true, and each route then decides for itself (LLP 1115.000 D5.3: a
@@ -698,8 +784,11 @@ public final class ExactNavigation {
     public var showsBar: Bool
     /// The app's navigation delegate. Exact keeps the controller's own slot,
     /// where it reconciles pops, and forwards each call here after its own
-    /// handling; what Exact does not implement (a custom transition's
-    /// animator) comes straight here.
+    /// handling; it asks here first for a transition's animator, and what
+    /// Exact does not implement (an interaction controller) comes straight
+    /// here. Exact keeps it until you give another or nil, or the controller
+    /// goes. This property holds it weakly, as UIKit's does, so a delegate
+    /// that keeps this handle makes no cycle.
     public weak var delegate: UINavigationControllerDelegate? {
         didSet {
             guard let hatches else { return }
@@ -724,12 +813,17 @@ public final class ExactRoute {
     public internal(set) var navigation: ExactNavigation?
     /// The route node's `data-*` words.
     public internal(set) var data: ExactData
-    /// The route's content scroll view: its native top-edge selection, else the one named
-    /// by `navigationScroll` or its first vertical scroller. Select with UIKit's
-    /// `controller.setContentScrollView(_:for:)`; nil leaves discovery to UIKit and
-    /// keeps the first vertical scroller as Exact's automatic scroll-to-top target.
+    /// The route's content scroll view, read when asked on the main thread, the one a status-bar tap
+    /// scrolls while the route is active: the app's top-edge selection, made with UIKit's `controller.setContentScrollView(_:for:)`;
+    /// else, where the route has a `navigationScroll`, the scroll view of the element it names, or nil
+    /// when no element carries the name or it does not scroll; else the scroll view of the route's
+    /// first vertical scroller; else the route's own viewport, which an unpresented route has when its
+    /// navigation root scrolls or native chrome uses `interactive-widget="resizes-visual"`; else nil.
+    /// After the app's nil it is that automatic choice at once, while UIKit's
+    /// `contentScrollView(for: .top)` stays nil until the route's next layout. Nil from `routeEnded`
+    /// on, and on a host whose hatch table has no `content_scroll`.
     /// An authored scroller's offset, insets, size and delegate remain Exact's.
-    public internal(set) weak var contentScrollView: UIScrollView?
+    public var contentScrollView: UIScrollView? { isLive ? hatches?.contentScroll(of: controller) : nil }
     /// Whether this call is the controller's first.
     public internal(set) var isNew: Bool
     /// False once `routeEnded` has run: the handle then does nothing.
@@ -761,68 +855,6 @@ public final class ExactRoute {
     }
 }
 
-/// Exact's tab container (LLP 1075.003 §3.7).
-public final class ExactTabs {
-    public let controller: UITabBarController
-    /// The app's tab delegate. Exact keeps the controller's own slot: a tab
-    /// the bar would select presses its authored tab, after asking this
-    /// delegate's `shouldSelect`; the rest is forwarded.
-    public weak var delegate: UITabBarControllerDelegate? {
-        didSet {
-            guard let hatches else { return }
-            let object = delegate.map { Unmanaged.passUnretained($0 as AnyObject).toOpaque() }
-            hatches.delegateFn(hatches.host, Unmanaged.passUnretained(controller).toOpaque(), object)
-        }
-    }
-    weak var hatches: ExactHatches?
-    init(controller: UITabBarController, hatches: ExactHatches) { self.controller = controller; self.hatches = hatches }
-}
-
-/// One tab, for a container the app owns: its name, the navigation
-/// controller Exact keeps its stack in, and the item its authored tab gives.
-public struct ExactTab {
-    public let name: String
-    /// The navigation controller Exact keeps the tab's stack in. A tab whose
-    /// stack shows no bar and has pushed nothing has none until this is
-    /// read: reading it builds it, and the tab keeps it.
-    public var controller: UINavigationController {
-        if let nav = shown as? UINavigationController { return nav }
-        guard let hatches, let stack = hatches.stackFn, let built = stack(hatches.host, Unmanaged.passUnretained(shown).toOpaque()) else {
-            preconditionFailure("tab \(name): the host built no navigation controller")
-        }
-        return Unmanaged<UINavigationController>.fromOpaque(built).takeUnretainedValue()
-    }
-    /// The tab's item, which Exact updates in place as the authored tab changes.
-    public var item: UITabBarItem { shown.tabBarItem }
-    /// What Exact shows the tab in: its navigation controller, or the plain
-    /// container of a tab that has none yet.
-    let shown: UIViewController
-    weak var hatches: ExactHatches?
-}
-
-/// What a container the app owns holds (LLP 1075.003 §3.6): each tab's
-/// stack, which tab the router selects, and the way to select one.
-public final class ExactTabContents {
-    public let tabs: [ExactTab]
-    /// The tab the router selects.
-    public internal(set) var selected: Int
-    /// The router selected another tab: show it.
-    public var onSelect: ((Int) -> Void)?
-    /// False once Exact retired the container: `select` then does nothing.
-    public internal(set) var isLive = true
-    var tabNodes: [UInt32]
-    weak var hatches: ExactHatches?
-    init(tabs: [ExactTab], selected: Int, tabNodes: [UInt32], hatches: ExactHatches) {
-        self.tabs = tabs; self.selected = selected; self.tabNodes = tabNodes; self.hatches = hatches
-    }
-    /// The container selected a tab: Exact presses its authored tab, and the
-    /// router decides (its history, its pop to root on a second press).
-    public func select(_ index: Int) {
-        guard let hatches else { return }
-        guard isLive, tabNodes.indices.contains(index), hatches.act(tabNodes[index], 0) else { return hatches.log("tabs: select(\(index)) refused") }
-    }
-}
-
 #endif
 
 /// An authored element a hatch acts on, as the DOM's: `click()` presses it as
@@ -834,7 +866,7 @@ public final class ExactElement {
     /// Its HTML id ("" when it has none).
     public let id: String
     let node: UInt32, key: String
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// The route it was resolved in: once that ends (a pop, a reload), the
     /// element does nothing, so a saved one never reaches a later node.
     weak var route: ExactRoute?
@@ -853,7 +885,7 @@ public final class ExactElement {
     /// Nil once `elementEnded` has returned: the view may be another row's.
     public internal(set) weak var view: ExactNativeView?
     /// The platform object of a hatched node's kind, or nil: a text field or
-    /// text view, a control (a segmented control too), a web view, a scroll
+    /// text view, a control (a segmented control too), a web view, an `AVPlayer`, a scroll
     /// view. What an authored row or attribute writes on it is Exact's; the
     /// rest is yours. A video, frame or native view in a list row, and on
     /// macOS any frame, may be made after `built`: the hatch hears `changed`
@@ -877,12 +909,12 @@ public final class ExactElement {
     /// False once the element's route or node has ended: it then does nothing.
     public var isLive: Bool {
         guard !ended else { return false }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         if hatch == nil { return route?.isLive == true }
         #endif
         return hatch != nil
     }
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     init(id: String, node: UInt32, route: ExactRoute, hatches: ExactHatches) {
         self.id = id; self.node = node; key = route.key; self.route = route; self.hatches = hatches
     }
@@ -910,12 +942,13 @@ public final class ExactElement {
         if isLive { hatches?.owns(scope: scopeName, node: node, kind: 1, object: recognizer, what, surface: surface) }
     }
 
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// Lay out this element's two authored children with UIKit, preserving their content.
     /// The first child is primary and the second secondary. Exact manages their child controllers
     /// and containment; supply a detached controller with empty content slots. The app configures
     /// the native arrangement, including animated updates. Navigation stays in the enclosing
-    /// controller, with its native policies unchanged. Pass nil to restore authored layout.
+    /// controller, with its native policies unchanged. Pass nil to give the element back to its author's
+    /// layout, in CSS or by its `arrangement`.
     @available(iOS 27.1, *)
     @discardableResult
     public func arrange(using controller: UIArrangementViewController?) -> Bool {
@@ -963,7 +996,7 @@ public final class ExactElement {
     /// Focus it (LLP 1035.001's focus rules).
     public func focus() { act(1, "focus") }
     public func blur() { act(2, "blur") }
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     public var scrollView: UIScrollView? { platform as? UIScrollView }
     public var textField: UITextField? { platform as? UITextField }
     public var textView: UITextView? { platform as? UITextView }
@@ -983,7 +1016,14 @@ public final class ExactToolbar {
     public let toolbar: NSToolbar
     public private(set) weak var window: NSWindow?
     /// The app's toolbar delegate. Exact keeps the toolbar's own slot, where
-    /// it supplies its command items, and forwards what it does not answer.
+    /// it supplies its command items, and forwards what it does not
+    /// implement. Exact keeps it until you give another or nil, or the
+    /// toolbar goes, as it does when the session ends (closing one of
+    /// Exact's windows ends its session) or the session's view leaves the
+    /// window. A delegate that holds the window or the session's view keeps
+    /// them until then: in a window of your own whose closing ends no
+    /// session, give nil as it closes. This property holds it weakly, as
+    /// AppKit's does, so a delegate that keeps this handle makes no cycle.
     public weak var delegate: NSToolbarDelegate? {
         didSet {
             guard let hatches else { return }
@@ -1020,20 +1060,23 @@ private let moduleDestroy: @convention(c) (UnsafeMutableRawPointer?) -> Void = {
     m.release()
 }
 
-private let moduleLater: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, ExactModuleReplyFn?) -> Void = { raw, body, length, ctx, fn in
-    guard let fn else { return }
-    let reply = ExactReply(ctx: ctx, fn: fn)
-    guard let m = module(raw) else { return reply.fail("no module instance") }
-    let data = body.map { Data(bytes: $0, count: length) } ?? Data()
-    guard let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        return reply.fail("the request was not a JSON object")
-    }
-    if !ExactExtensions.later(m, request, reply: reply) { m.later(request, reply: reply) }
+private let moduleLater: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, ExactModuleReplyFn?) -> Void = {
+    ExactExtensions.moduleLater(module($0), body: $1, length: $2, generation: nil, ctx: $3, fn: $4)
+}
+
+private let moduleLaterGen: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, UInt64, UnsafeMutableRawPointer?, ExactModuleReplyFn?) -> Void = {
+    ExactExtensions.moduleLater(module($0), body: $1, length: $2, generation: $3, ctx: $4, fn: $5)
 }
 
 private let moduleCall: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, ExactModuleReplyFn?) -> Void = { raw, body, length, slot, fn in
     guard let fn else { return }
+    let loaded = ExactExtensions.loadSeconds
     let answer = { (status: UInt32, text: String) in
+        let loading = ExactExtensions.loadSeconds - loaded
+        if loading > 0 {
+            let report = Array(String(loading).utf8)
+            report.withUnsafeBufferPointer { fn(slot, 102, $0.baseAddress, $0.count) }
+        }
         let bytes = Array(text.utf8)
         bytes.withUnsafeBufferPointer { fn(slot, status, $0.baseAddress, $0.count) }
     }
@@ -1044,8 +1087,8 @@ private let moduleCall: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<
             return answer(500, "the request was not a JSON object")
         }
         let value = try ExactExtensions.call(m, request) ?? m.call(request)
-        guard JSONSerialization.isValidJSONObject(value) else { return answer(500, "the reply was not JSON") }
-        answer(200, String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self))
+        guard let json = exactJSON(value) else { return answer(500, "the reply was not JSON") }
+        answer(200, String(decoding: json, as: UTF8.self))
     } catch {
         answer(500, String(describing: error))
     }
@@ -1085,17 +1128,21 @@ private let moduleWillQuit: @convention(c) (UnsafeMutableRawPointer?, UnsafeMuta
 // after the session's module is made; then each moment is one call.
 private let moduleConnect: @convention(c) (UnsafeMutableRawPointer?, UnsafeRawPointer?) -> Void = { raw, table in
     guard let m = module(raw), let table else { return }
+    let asset = table.load(as: UInt32.self) >= 216
+        ? table.load(fromByteOffset: 208, as: UnsafeRawPointer?.self).map { unsafeBitCast($0, to: ExactModuleContext.AssetFn.self) } : nil
+    m.context.setAssetFn(asset)
     m.hatches = ExactHatches(host: m.context.host, table: table)
     m.context.diagnostics.recordFn = m.hatches?.recordFn
     m.context.framesFn = m.hatches?.framesFn
     m.context.afterFn = m.hatches?.afterFn
+    m.context.coalescingAfterFn = m.hatches?.coalescingAfterFn
 }
 
-/// `tamber(module)`: a batch moved what a binding reads (LLP 1121 D12); each
-/// place is asked again, and each that moved redrawn (ExactTamber.swift).
-private let moduleTamber: @convention(c) (UnsafeMutableRawPointer?) -> Void = { raw in
+/// `forma(module)`: a batch moved what a binding reads (LLP 1121 D12); each
+/// place is asked again, and each that moved redrawn (ExactForma.swift).
+private let moduleForma: @convention(c) (UnsafeMutableRawPointer?) -> Void = { raw in
     guard module(raw) != nil else { return }
-    Tambers.moved()
+    Formas.moved()
 }
 
 /// `tick(module, kind, token, now, seq)`: a frame ticket's tick (0) or an
@@ -1111,7 +1158,7 @@ private let moduleTick: @convention(c) (UnsafeMutableRawPointer?, UInt32, UInt64
 /// hatch runs), 1 retired (the handle goes). Bit 0 of the flags is
 /// `showsBar`, Exact's default in and the stack's choice out.
 private let moduleNavigation: @convention(c) (UnsafeMutableRawPointer?, UInt32, UnsafeMutableRawPointer?, UInt32) -> UInt32 = { raw, event, controller, flags in
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     guard let m = module(raw), let hatches = m.hatches, let controller else { return flags }
     let nav = Unmanaged<UINavigationController>.fromOpaque(controller).takeUnretainedValue()
     let id = ObjectIdentifier(nav)
@@ -1130,8 +1177,10 @@ private let moduleNavigation: @convention(c) (UnsafeMutableRawPointer?, UInt32, 
 }
 
 /// `route(module, event, controller, navigation, scroll, json, len)`: event
-/// 0 built, 1 changed, 2 ended; json `{"key": …, "data": {…}}`.
-private let moduleRoute: @convention(c) (UnsafeMutableRawPointer?, UInt32, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32) -> Void = { raw, event, controller, navigation, scroll, json, length in
+/// 0 built, 1 changed, 2 ended; json `{"key": …, "data": {…}}`. `scroll` is the
+/// content scroll view as the hook runs; `ExactRoute` asks the host's
+/// `content_scroll` each time it is read.
+private let moduleRoute: @convention(c) (UnsafeMutableRawPointer?, UInt32, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32) -> Void = { raw, event, controller, navigation, _, json, length in
     #if os(iOS) || os(tvOS)
     guard let m = module(raw), let hatches = m.hatches, let controller, let json, length > 0,
           let object = try? JSONSerialization.jsonObject(with: Data(bytes: json, count: Int(length))) as? [String: Any],
@@ -1160,7 +1209,6 @@ private let moduleRoute: @convention(c) (UnsafeMutableRawPointer?, UInt32, Unsaf
         hatches.routes[key] = route
     }
     route.navigation = navigation.flatMap { hatches.navigations[ObjectIdentifier(Unmanaged<UINavigationController>.fromOpaque($0).takeUnretainedValue())] }
-    route.contentScrollView = scroll.map { Unmanaged<UIScrollView>.fromOpaque($0).takeUnretainedValue() }
     m.route(route)
     #endif
 }
@@ -1169,7 +1217,7 @@ private let moduleRoute: @convention(c) (UnsafeMutableRawPointer?, UInt32, Unsaf
 /// container (the hatch runs), 1 it retired, 2 the router selected `index` in
 /// a container the app owns, 3 that container retired.
 private let moduleTabs: @convention(c) (UnsafeMutableRawPointer?, UInt32, UnsafeMutableRawPointer?, UInt32) -> Void = { raw, event, controller, index in
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     guard let m = module(raw), let hatches = m.hatches else { return }
     switch event {
     case 0:
@@ -1192,10 +1240,10 @@ private let moduleTabs: @convention(c) (UnsafeMutableRawPointer?, UInt32, Unsafe
 
 /// `tab_container(module, json, len, controllers, count) → controller`: the
 /// tabs (`{"names": […], "nodes": […], "selected": i}`) and their controllers
-/// (a navigation controller, or a held tab's container, `heldStacks`); a
-/// container the app owns, retained once for the host, or nil.
+/// (`ExactTab.controller`); a container the app owns, retained once for the
+/// host, or nil.
 private let moduleTabContainer: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32, UnsafePointer<UnsafeMutableRawPointer?>?, UInt32) -> UnsafeMutableRawPointer? = { raw, json, length, controllers, count in
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     guard let m = module(raw), let hatches = m.hatches, let json,
           let object = try? JSONSerialization.jsonObject(with: Data(bytes: json, count: Int(length))) as? [String: Any],
           let nodes = object["nodes"] as? [NSNumber] else { return nil }
@@ -1206,9 +1254,10 @@ private let moduleTabContainer: @convention(c) (UnsafeMutableRawPointer?, Unsafe
     guard let controllers, let names = object["names"] as? [String], names.count == Int(count), nodes.count == names.count else { return nil }
     let shown = (0..<Int(count)).compactMap { controllers[$0].map { Unmanaged<UIViewController>.fromOpaque($0).takeUnretainedValue() } }
     guard shown.count == names.count else { return nil }
-    let tabs = zip(names, shown).map { ExactTab(name: $0, shown: $1, hatches: hatches) }
+    let tabs = zip(names, shown).map { ExactTab(name: $0, controller: $1) }
     let contents = ExactTabContents(tabs: tabs, selected: object["selected"] as? Int ?? 0, tabNodes: nodes.map(\.uint32Value), hatches: hatches)
-    guard let container = m.tabContainer(contents) else { return nil }
+    // Contents the app declined to show are retired at once, so a saved one never acts on a later container
+    guard let container = m.tabContainer(contents) else { contents.isLive = false; return nil }
     hatches.contents = contents
     return Unmanaged.passRetained(container).toOpaque()
     #else
@@ -1217,10 +1266,9 @@ private let moduleTabContainer: @convention(c) (UnsafeMutableRawPointer?, Unsafe
 }
 
 /// `element(module, event, view, platform, json, len) → flags`
-/// (LLP 1075.003.000): event 0 built, 1 changed, 2 ended, 3 a frame's
-/// configuration before its web view (the platform object, LLP 1020.002
-/// §9); json {"hatch", "node", "id", "kind", "data"}; bit 0 of the flags:
-/// `reusable`.
+/// (LLP 1075.003.000): event 0 built, 1 changed, 2 ended, 3 configuring
+/// before a frame's web view or a video's item (LLP 1133 D3).
+/// json {"hatch", "node", "id", "kind", "data"}; bit 0 of the flags: `reusable`.
 private let moduleElement: @convention(c) (UnsafeMutableRawPointer?, UInt32, UnsafeMutableRawPointer?, UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, UInt32) -> UInt32 = { raw, event, view, platform, json, length in
     guard let m = module(raw), let hatches = m.hatches, let json, length > 0,
           let object = try? JSONSerialization.jsonObject(with: Data(bytes: json, count: Int(length))) as? [String: Any],
@@ -1247,7 +1295,7 @@ private let moduleElement: @convention(c) (UnsafeMutableRawPointer?, UInt32, Uns
     element.data = ExactData(object["data"] as? [String: String] ?? [:])
     element.view = view.map { Unmanaged<ExactNativeView>.fromOpaque($0).takeUnretainedValue() }
     // A hatched node's view is a place a binding finds, as a module view is (LLP 1121 D12).
-    if let view = element.view { Tambers.made(view, by: m) }
+    if let view = element.view { Formas.made(view, by: m) }
     if event == 3 {
         if let platform { m.elementConfiguration(element, Unmanaged<AnyObject>.fromOpaque(platform).takeUnretainedValue()) }
         return 0
@@ -1377,24 +1425,32 @@ private let moduleSessionView: @convention(c) (UnsafeMutableRawPointer?, UnsafeM
     module(raw)?.context.sessionView = view.map { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() }
 }
 
-/// The ABI major this artifact was built against; the host refuses others.
-private let major: UInt32 = 3
+private let moduleBindings: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int) -> Void = { raw, bytes, length in
+    #if canImport(ExactPackage)
+    guard let m = module(raw) else { return }
+    guard let bytes else { return ExactExtensions.tracks(m).endViewBindings() }
+    let snapshot = try? JSONDecoder().decode(ExactTracks.ViewBindings.self, from: Data(bytes: bytes, count: length))
+    if let apply = ExactExtensions.tracks(m).commitViewBindings(snapshot ?? [:]) { DispatchQueue.main.async(execute: apply) }
+    #endif
+}
 
 private let table: UnsafeMutableRawPointer = {
     // Beside the tags, under a key no tag can take (a tag has a hyphen): the
     // hatch words this module was built to handle (LLP 1075.003.000.001
     // §4.3), so the host calls it with no word its code never compiled.
-    // `heldStacks`: `tabContainer` takes a tab Exact holds without a
-    // navigation controller, whose `ExactTab.controller` builds it.
-    let words = "\"hatches\":{\"heldStacks\":true,\"words\":[" + ExactHatchKey._words.map { "\"\($0)\"" }.joined(separator: ",") + "]}"
+    let words = "\"hatches\":{\"words\":[" + ExactHatchKey._words.map { "\"\($0)\"" }.joined(separator: ",") + "]}"
         + ",\"extensions\":{\"names\":[" + ExactExtensions.names.map { "\"\($0)\"" }.joined(separator: ",") + "]}"
         // `app.onLine` is asked of the host (`on_line`), not read from the facts.
         + ",\"facts\":{\"onLine\":\"asks\"}"
     let roster = ExactNativeViewABI.roster
+    // Track views require committed binding delivery. An older host refuses this major at load.
+    let major: UInt32 = roster.values.contains { !$0.trackProps.isEmpty } ? 5 : 4
     let text = "{" + (roster.keys.sorted().map { tag in
-        "\"\(tag)\":{\"snapshot\":\(roster[tag]!.snapshot),\"reuse\":\(roster[tag]!.reuse),\"firstFrame\":\(roster[tag]!.firstFrame)}"
+        let factory = roster[tag]!
+        let trackProps = factory.trackProps.map { "\"\($0)\"" }.joined(separator: ",")
+        return "\"\(tag)\":{\"snapshot\":\(factory.snapshot),\"reuse\":\(factory.reuse),\"firstFrame\":\(factory.firstFrame),\"trackProps\":[\(trackProps)]}"
     } + [words]).joined(separator: ",") + "}"
-    let size = 256
+    let size = 280
     let t = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 8)
     t.initializeMemory(as: UInt8.self, repeating: 0, count: size)
     t.storeBytes(of: major, as: UInt32.self)
@@ -1424,11 +1480,14 @@ private let table: UnsafeMutableRawPointer = {
     t.storeBytes(of: unsafeBitCast(moduleWindow, to: UnsafeRawPointer.self), toByteOffset: 192, as: UnsafeRawPointer.self)
     t.storeBytes(of: unsafeBitCast(moduleTick, to: UnsafeRawPointer.self), toByteOffset: 200, as: UnsafeRawPointer.self)
     t.storeBytes(of: unsafeBitCast(moduleWillQuit, to: UnsafeRawPointer.self), toByteOffset: 208, as: UnsafeRawPointer.self)
-    t.storeBytes(of: unsafeBitCast(moduleTamber, to: UnsafeRawPointer.self), toByteOffset: 216, as: UnsafeRawPointer.self)
+    t.storeBytes(of: unsafeBitCast(moduleForma, to: UnsafeRawPointer.self), toByteOffset: 216, as: UnsafeRawPointer.self)
     t.storeBytes(of: unsafeBitCast(ExactNativeViewABI.createView, to: UnsafeRawPointer.self), toByteOffset: 224, as: UnsafeRawPointer.self)
     t.storeBytes(of: unsafeBitCast(moduleAuthenticate, to: UnsafeRawPointer.self), toByteOffset: 232, as: UnsafeRawPointer.self)
     t.storeBytes(of: unsafeBitCast(moduleImage, to: UnsafeRawPointer.self), toByteOffset: 240, as: UnsafeRawPointer.self)
     t.storeBytes(of: unsafeBitCast(moduleSessionView, to: UnsafeRawPointer.self), toByteOffset: 248, as: UnsafeRawPointer.self)
+    t.storeBytes(of: unsafeBitCast(moduleBindings, to: UnsafeRawPointer.self), toByteOffset: 256, as: UnsafeRawPointer.self)
+    t.storeBytes(of: unsafeBitCast(ExactNativeViewABI.safeArea, to: UnsafeRawPointer.self), toByteOffset: 264, as: UnsafeRawPointer.self)
+    t.storeBytes(of: unsafeBitCast(moduleLaterGen, to: UnsafeRawPointer.self), toByteOffset: 272, as: UnsafeRawPointer.self)
     return t
 }()
 

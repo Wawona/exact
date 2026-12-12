@@ -26,7 +26,10 @@ fn compress_image_writes_an_upright_jpeg_or_refuses_by_name() {
         include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg"),
     )
     .unwrap();
+    assert!(m.take_storage_changed());
     let text = call(&mut m, &mut s, "compress", "4000");
+    assert_eq!(m.take_storage_changed(), cfg!(target_vendor = "apple"));
+    assert!(!m.take_storage_changed());
     let lines: Vec<&str> = text.lines().collect();
     let code = |l: &str| l.split(' ').take(2).collect::<Vec<_>>().join(" ");
     let refusals: Vec<String> = lines[1..].iter().map(|l| code(l)).collect();
@@ -53,7 +56,8 @@ fn compress_image_writes_an_upright_jpeg_or_refuses_by_name() {
         );
         assert!(lines[4].contains("compressImage: unfit: "), "{text}");
         assert!(
-            lines[5].contains("compressImage: requires bounded app:/ paths"),
+            lines[5]
+                .contains("compressImage: needs an app:/ destination and an app:/ or doc: source"),
             "{text}"
         );
     } else {
@@ -88,8 +92,65 @@ fn compress_image_writes_an_upright_jpeg_or_refuses_by_name() {
         lines[6].contains("maxDimension must be an integer from 1 to 8192"),
         "{text}"
     );
-    assert!(
-        lines[7].contains("options must be {maxDimension, maxBytes}"),
+    assert!(lines[7].contains("options must be an object"), "{text}");
+}
+
+/// An explicit `quality` (LLP 1069.002 A1.12) through the prelude, ibex2's
+/// opcode 121 (`maxBytes` undefined when unsaid) and the codec: on Apple
+/// lower is smaller, a ceiling that fits is that encode, and a PNG ignores
+/// it; elsewhere `unsupported`. A bad option is a `TypeError` everywhere.
+#[test]
+fn compress_image_takes_an_explicit_quality() {
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut s = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    std::fs::write(
+        root.0.join("data/in.jpg"),
+        include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg"),
+    )
+    .unwrap();
+    let text = call(&mut m, &mut s, "compress-quality", "");
+    let lines: Vec<&str> = text.lines().collect();
+    if cfg!(target_vendor = "apple") {
+        let record = |l: &str| -> (String, u64, String) {
+            let f: Vec<&str> = l.split(' ').collect();
+            (
+                f[0].into(),
+                f[1].parse().expect(l),
+                format!("{}x{}", f[2], f[3]),
+            )
+        };
+        let (low, high, capped) = (record(lines[0]), record(lines[1]), record(lines[2]));
+        assert_eq!(
+            (low.0.as_str(), low.2.as_str()),
+            ("image/jpeg", "24x32"),
+            "{text}"
+        );
+        assert!(low.1 < high.1, "{text}");
+        assert_eq!(capped, high, "{text}");
+        let (plain, quality) = (record(lines[3]), record(lines[4]));
+        assert_eq!(plain.0, "image/png", "{text}");
+        assert_eq!(plain, quality, "{text}");
+    } else {
+        assert!(
+            lines[..5]
+                .iter()
+                .all(|l| l.starts_with("Error compressImage: unsupported: ")),
+            "{text}"
+        );
+    }
+    let api = "TypeError storage.fs.compressImage(): ";
+    assert_eq!(
+        lines[5..],
+        [
+            format!("{api}quality must be a number from 0 to 1"),
+            format!("{api}quality must be a number from 0 to 1"),
+            format!("{api}quality must be a number from 0 to 1"),
+            format!("{api}needs maxBytes, quality or both"),
+            format!("{api}maxBytes must be an integer from 1 to 67108864"),
+            format!("{api}type must be \"image/jpeg\" or \"image/png\""),
+        ],
         "{text}"
     );
 }
@@ -110,7 +171,10 @@ fn transform_image_writes_the_edit_or_refuses_by_name() {
         include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg"),
     )
     .unwrap();
+    assert!(!m.take_storage_changed());
     let text = call(&mut m, &mut s, "transform", "");
+    assert_eq!(m.take_storage_changed(), cfg!(target_vendor = "apple"));
+    assert!(!m.take_storage_changed());
     let lines: Vec<&str> = text.lines().collect();
     let size = |name: &str| {
         std::fs::metadata(root.0.join("data").join(name))
@@ -477,4 +541,37 @@ fn a_let_go_chain_keeps_its_other_storage_after_a_discarded_waiter_gave_up() {
         std::fs::read(root.0.join("data/slow.jpg")).unwrap(),
         b"next"
     );
+}
+
+/// `storage.fs.compressImage` from a chosen document (LLP 1069.002 A1.13):
+/// the photo is read through the session's lease into an app file; a write no
+/// `fs.write` covers and a document as the destination are refused, and the
+/// document is left as it was.
+#[test]
+fn a_chosen_photo_is_compressed_from_typescript() {
+    let root = Root::new();
+    let folder = root.0.join("chosen");
+    std::fs::create_dir_all(&folder).unwrap();
+    let photo = include_bytes!("../../../scripts/fixtures/picker/oriented-gps.jpg");
+    std::fs::write(folder.join("photo.jpg"), photo).unwrap();
+    let doc = exact_data::documents::mint(&folder.join("photo.jpg"), 9141).unwrap();
+    let mut module = root.module();
+    module.set_document_owner(9141);
+    module.activate().unwrap();
+    let mut store = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let text = call(&mut module, &mut store, "doc-compress", &doc);
+    let lines: Vec<&str> = text.lines().collect();
+    if cfg!(target_vendor = "apple") {
+        assert_eq!(
+            lines[0], "app:/data/from-doc.jpg image/jpeg 24 32",
+            "{text}"
+        );
+        assert_eq!(lines[1..], ["Error denied", "Error failed"], "{text}");
+        assert!(root.0.join("data/from-doc.jpg").exists());
+    } else {
+        assert!(lines[0].starts_with("Error unsupported"), "{text}");
+    }
+    assert!(!folder.join("copy.jpg").exists());
+    assert_eq!(std::fs::read(folder.join("photo.jpg")).unwrap(), photo);
+    exact_data::documents::forget(9141);
 }

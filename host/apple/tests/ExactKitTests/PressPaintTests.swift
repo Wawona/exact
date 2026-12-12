@@ -60,6 +60,88 @@ final class PressPaintTests: XCTestCase {
     private func layer(_ v: NodeView) -> CALayer? { v.layer }
     private func fade(_ v: NodeView) -> CABasicAnimation? { layer(v)?.animation(forKey: "pressOpacity") as? CABasicAnimation }
 
+    private func translation(_ animation: CABasicAnimation) -> CGPoint? {
+        #if os(macOS)
+        (animation.toValue as? NSValue)?.pointValue
+        #else
+        (animation.toValue as? NSValue)?.cgPointValue
+        #endif
+    }
+
+    func testTranslationComposesWithTheModelAndReleases() throws {
+        let (p, v) = try fixture(["press_translate": [4, 6], "press_translate_percent": [10, 20]])
+        v.translatePx = CGPoint(x: 30, y: 40)
+        v.rotate = 30
+        v.scale = CGPoint(x: 1.2, y: 1.2)
+        v.applyTransform()
+        let transform = try XCTUnwrap(layer(v)).transform
+        let before = try XCTUnwrap(layer(v)).position
+        v.pressed = true
+        let animation = try XCTUnwrap(layer(v)?.animation(forKey: "pressTranslation") as? CABasicAnimation)
+        XCTAssertTrue(animation.isAdditive)
+        XCTAssertEqual(translation(animation), CGPoint(x: 24, y: 26))
+        XCTAssertEqual(animation.duration, PressFeedback.duration)
+        XCTAssertEqual(layer(v)?.position, before, "the model and tracking box do not move")
+        XCTAssertTrue(CATransform3DEqualToTransform(try XCTUnwrap(layer(v)).transform, transform))
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["press_translate": [8, 9]]]]))
+        let changed = try XCTUnwrap(layer(v)?.animation(forKey: "pressTranslation") as? CABasicAnimation)
+        XCTAssertEqual(translation(changed), CGPoint(x: 8, y: 9))
+        v.pressPaint.at -= 1
+        v.pressed = false
+        let released = try XCTUnwrap(layer(v)?.animation(forKey: "pressTranslation") as? CABasicAnimation)
+        XCTAssertEqual(translation(released), .zero)
+        XCTAssertTrue(released.isRemovedOnCompletion)
+        v.dropPressPaint()
+        XCTAssertNil(layer(v)?.animation(forKey: "pressTranslation"))
+    }
+
+    #if os(iOS)
+    func testTranslationFollowsLayoutWithoutRestartingItsEase() throws {
+        let (_, v) = try fixture(["press_translate_percent": [50, 25]])
+        v.bounds.size = .zero
+        v.layoutSubviews()
+        v.pressed = true
+        let start = v.pressPaint.ease.start
+        XCTAssertNil(v.layer.animation(forKey: "pressTranslation"))
+        for size in [CGSize(width: 100, height: 80), CGSize(width: 200, height: 160)] {
+            v.bounds.size = size
+            v.layoutSubviews()
+            let animation = try XCTUnwrap(v.layer.animation(forKey: "pressTranslation") as? CABasicAnimation)
+            XCTAssertEqual(translation(animation), CGPoint(x: size.width / 2, y: size.height / 4))
+            XCTAssertEqual(v.pressPaint.ease.start, start)
+        }
+        v.pressed = false
+    }
+    #endif
+
+    func testTranslationKeepsTheStationaryTrackingPointInside() throws {
+        let (_, v) = try fixture(["press_translate": [40, 40]])
+        let point = v.convert(CGPoint(x: 2, y: 2), to: nil)
+        #if os(macOS)
+        window.orderFront(nil)
+        #endif
+        let model = try XCTUnwrap(layer(v))
+        CATransaction.flush()
+        waitFor("the unpressed presentation layer") { model.presentation() != nil }
+        let before = try XCTUnwrap(model.presentation()).position
+        v.pressed = true
+        CATransaction.flush()
+        waitFor("the pressed presentation offset") {
+            guard let position = model.presentation()?.position else { return false }
+            return abs(position.x - before.x - 40) < 0.1 && abs(position.y - before.y - 40) < 0.1
+        }
+        let shifted = try XCTUnwrap(model.presentation()).position
+        XCTAssertEqual(shifted.x - before.x, 40, accuracy: 0.1)
+        XCTAssertEqual(shifted.y - before.y, 40, accuracy: 0.1)
+        #if os(iOS)
+        XCTAssertTrue(v.pressInside(at: point))
+        #else
+        XCTAssertTrue(v.pressInside(point))
+        #endif
+        v.pressed = false
+
+    }
+
     func testAFirstPaintTargetAppearingDuringAPressIsShown() throws {
         let (p, v) = try fixture([:])
         v.pressed = true
@@ -106,6 +188,88 @@ final class PressPaintTests: XCTestCase {
         XCTAssertEqual(inherits.style["text_color"], ink(white))
         XCTAssertEqual(keeps.style["text_color"], ink(green))
     }
+
+    func testABatchUnderTheReleasedNodeEndsItsCrossFade() throws {
+        try XCTSkipIf(ExactEnv.agentFreezes, "the agent's frozen clock shows the paint at once")
+        let (p, v) = try fixture(["press_background_color": navy])
+        p.apply(wireBatch([
+            ["op": "create", "id": 4, "kind": "view", "style": ["background_color": green]],
+            ["op": "roots", "ids": [1, 4]],
+            ["op": "frame", "id": 4, "x": 50.0, "y": 200.0, "w": 200.0, "h": 40.0],
+        ]))
+        v.pressed = true
+        v.press.start -= 1; v.pressPaint.at -= 1 // released a moment later
+        v.pressed = false
+        XCTAssertNotNil(layer(v)?.animation(forKey: kCATransition), "the colours fade back")
+        p.apply(wireBatch([["op": "frame", "id": 4, "x": 50.0, "y": 210.0, "w": 200.0, "h": 40.0]]))
+        XCTAssertNotNil(layer(v)?.animation(forKey: kCATransition), "a batch elsewhere leaves it")
+        p.apply(wireBatch([
+            ["op": "props", "id": 2, "props": ["text": "Following"]],
+        ]))
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "the new content shows at once")
+    }
+
+    private func releaseWithFade(_ node: NodeView) throws {
+        try XCTSkipIf(ExactEnv.agentFreezes, "the frozen clock shows paint at once")
+        node.pressed = true
+        node.press.start -= 1; node.pressPaint.at -= 1
+        node.pressed = false
+        XCTAssertNotNil(layer(node)?.animation(forKey: kCATransition))
+    }
+
+    func testAnOriginOnlyMoveKeepsTheFadeButAResizeEndsIt() throws {
+        let (p, v) = try fixture(["press_background_color": navy])
+        try releaseWithFade(v)
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 30.0, "y": 80.0, "w": 200.0, "h": 100.0]]))
+        XCTAssertNotNil(layer(v)?.animation(forKey: kCATransition), "the snapshot moves with the unchanged button")
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 30.0, "y": 80.0, "w": 220.0, "h": 100.0]]))
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "the old size must not ghost")
+    }
+
+    func testAnOriginOnlyChildMoveEndsOnlyTheAncestorFade() throws {
+        let (p, v) = try fixture(["press_background_color": navy])
+        p.apply(wireBatch([
+            ["op": "create", "id": 4, "kind": "view", "handlers": ["press"],
+             "style": ["background_color": blue, "press_background_color": navy]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4]],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 40.0, "w": 20.0, "h": 20.0],
+        ]))
+        let child = try XCTUnwrap(p.views[4])
+        try releaseWithFade(v)
+        try releaseWithFade(child)
+        p.apply(wireBatch([["op": "frame", "id": 4, "x": 40.0, "y": 40.0, "w": 20.0, "h": 20.0]]))
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "the ancestor snapshot holds the child's old position")
+        XCTAssertNotNil(layer(child)?.animation(forKey: kCATransition), "the child's snapshot moves with it")
+    }
+
+    func testAnSVGOnlyChangeEndsTheAncestorFade() throws {
+        let (p, v) = try fixture(["press_background_color": navy])
+        func scene(_ color: [Double]) -> [String: Any] {
+            ["op": "svg", "id": 4, "scene": ["box": [0, 0, 20, 20], "t": [1, 0, 0, 1, 0, 0],
+                "els": [["id": 5, "n": 5, "h": true, "o": 1, "p": [0, 0, 0, 1, 20, 0, 1, 20, 20, 1, 0, 20, 3], "f": color]]]]
+        }
+        p.apply(wireBatch([["op": "create", "id": 4, "kind": "svg"],
+            ["op": "children", "id": 1, "ids": [2, 3, 4]], scene(blue)]))
+        try releaseWithFade(v)
+        p.apply(wireBatch([scene(green)]))
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "an icon-only update must not ghost")
+    }
+
+    #if os(iOS)
+    func testAFlatChildOnlyChangeEndsTheAncestorFade() throws {
+        let (p, v) = try fixture(["press_background_color": navy])
+        p.apply(wireBatch([["op": "create", "id": 4, "kind": "view", "style": ["background_color": blue]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4]],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 40.0, "w": 20.0, "h": 20.0]]))
+        XCTAssertNil(p.views[4]); XCTAssertTrue(p.flats.isFlat(4))
+        try releaseWithFade(v)
+        p.apply(wireBatch([["op": "style", "id": 4, "style": ["background_color": green]]]))
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "the old indicator must not ghost")
+        try releaseWithFade(v)
+        p.apply(wireBatch([["op": "frame", "id": 4, "x": 40.0, "y": 40.0, "w": 20.0, "h": 20.0]]))
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "moving a flat indicator invalidates its host's snapshot")
+    }
+    #endif
 
     func testADroppedPressColourTakesTheHeldAncestorsColour() throws {
         let (p, outer) = try fixture(["press_color": yellow])
@@ -530,7 +694,10 @@ final class PressPaintTests: XCTestCase {
         XCTAssertTrue(own.showsOwnTextColor, "its own press's colour is its own")
         XCTAssertEqual(rgba(own.fieldInk.cgColor), green)
     }
-    func testAPresslessLinkTracksActivationWithoutShowingActivePaintOrPlatformFeedback() throws {
+    /// A link with no `press` is pressed as CSS's `:active` holds on it
+    /// (LLP 1121 D8): the platform's press where it declares none, its own
+    /// active paint where it does.
+    func testAPresslessLinkShowsItsPressAsALinksActiveDoes() throws {
         let (p, _) = try fixture([:])
         p.apply(wireBatch([
             ["op": "create", "id": 4, "kind": "button", "props": ["href": "/destination"]],
@@ -538,27 +705,25 @@ final class PressPaintTests: XCTestCase {
             ["op": "roots", "ids": [1, 4]]
         ]))
         let link = try XCTUnwrap(p.views[4])
-        for authored in [false, true] {
-            link.applyStyle(authored ? ["press_scale": .number(0.9), "press_background_color": ink(navy)] : [:])
-            link.pressed = true
-            XCTAssertEqual(link.defaultLink, "/destination")
-            XCTAssertEqual(link.press.to, 1)
-            XCTAssertFalse(link.pressPaint.down)
-            #if os(iOS)
-            XCTAssertFalse(link.platformPressDims)
-            XCTAssertNil(link.press.dimmedAt)
-            #else
-            XCTAssertFalse(link.pressTinted)
-            #endif
-            link.pressFollows(inside: true)
-            XCTAssertEqual(link.press.to, 1)
-            XCTAssertFalse(link.pressPaint.down)
-            link.pressed = false
-        }
-        link.handlers = ["press"]
+        XCTAssertEqual(link.defaultLink, "/destination")
         link.pressed = true
-        XCTAssertEqual(link.press.to, 0.9, "a declared handler gets its active feedback")
-        XCTAssertTrue(link.pressPaint.down)
+        XCTAssertFalse(link.pressPaint.down)
+        #if os(iOS)
+        XCTAssertTrue(link.platformPressDims)
+        XCTAssertNotNil(link.press.dimmedAt, "the platform's dim, as a pressable with none of its own")
+        #else
+        XCTAssertTrue(link.pressTinted, "the platform's pressed look")
+        #endif
+        link.pressed = false
+        link.applyStyle(["press_scale": .number(0.9), "press_background_color": ink(navy)])
+        link.pressed = true
+        XCTAssertEqual(link.press.to, 0.9, "its `:active` scale")
+        XCTAssertTrue(link.pressPaint.down, "its `:active` paint")
+        link.pressFollows(inside: false)
+        XCTAssertEqual(link.press.to, 1, "let go while the pointer is outside, as any press")
+        link.pressFollows(inside: true)
+        XCTAssertEqual(link.press.to, 0.9, "and pressed again back inside")
+        link.pressed = false
     }
 
 }

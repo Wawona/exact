@@ -3,7 +3,7 @@
 // `type` and `tap` forms. Split from agent.mjs, which re-exports each.
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
-import { dragArguments } from './agent-drag.mjs';
+import { dragArguments, dragWords } from './agent-drag.mjs';
 
 export function refusalMessage(reply) {
   const r = reply?.refused;
@@ -213,6 +213,15 @@ export function heldForClick(call, kind, opts, act) {
   return clicks ? withChordModifiers(call, String(opts.modifiers).split('+').filter(Boolean), act) : act();
 }
 
+/** An explicit hover and its wheel share one viewport point even if hover changes the layout. */
+export async function cdpWheel(call, frame, { x, y, modifiers, wheel, hover }) {
+  if (hover) {
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers });
+    await frame();
+  }
+  await call('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: wheel[0], deltaY: wheel[1], modifiers });
+}
+
 /** The chord a real paste sends: ⌘V on macOS, Ctrl+V elsewhere. */
 export function pasteChord() {
   return process.platform === 'darwin' ? 'Meta+v' : 'Control+v';
@@ -269,7 +278,7 @@ export async function browserKey({id, opts, evaluate, ask, call, frame}) {
   if (f.error || !f.ok) throw new Error(f.error ?? `view ${id} could not take focus`);
   const reply = phase => ({ typed: id, key: opts.key, ...(phase != null ? { phase } : {}), delivery: 'platform' });
   // A key's text goes with its down, as a keyboard's does: a held printable key types, and each
-  // auto-repeat types again (#140); a Control or Meta chord has none (`cdpKey`).
+  // auto-repeat types again; a Control or Meta chord has none (`cdpKey`).
   // The chord's modifiers go down before the key and up after it (`modifierEdges`); a held
   // key's auto-repeat (`opts.repeat`, #140) finds them down already. A key that fails to go
   // down lets its modifiers go again, held or not.
@@ -313,7 +322,7 @@ export async function nativeKey({id, opts, ask}) {
   } catch (error) { if (releaseKey) error.release = release; throw error; }
 }
 
-/** The auto-repeat a held key makes (#140), at macOS's default rate (`NSEvent.keyRepeatDelay` and
+/** The auto-repeat a held key makes, at macOS's default rate (`NSEvent.keyRepeatDelay` and
  * `keyRepeatInterval` with nothing set): the first repeat 500 ms after the down, then one every 83 ms. A
  * modifier alone does not repeat, as AppKit's flags change does not. */
 export const KEY_REPEAT = { delay: 500, interval: 83 };
@@ -367,7 +376,7 @@ export function heldTicket(pending, target) {
   const named = holds.filter((p) => p.name === name || p.device.args?.id === name);
   const found = named.length ? named : holds.filter((p) => p.device.capability === name);
   const listed = holds.map((p) => `@${p.ticket} ${p.device.capability} at "${p.name}"`).join(', ') || 'none';
-  if (found.length !== 1) throw new Error(`${target}: ${found.length ? `${found.length} holds match; name one by its ticket` : 'no held device request answers at that node or has that capability'} (held: ${listed})`);
+  if (found.length !== 1) throw new Error(`${target}: ${found.length ? `${found.length} holds match; name one by its ticket` : 'no held device request answers at that node or has that capability'} (held: ${listed})${holds.length ? '' : '; nothing is asking yet: tap the control that asks first (a picker, browser, composer, share, export or permission), then answer it (`state` lists held requests)'}`);
   return found[0].ticket;
 }
 
@@ -376,7 +385,7 @@ export function heldTicket(pending, target) {
 export const pickedPaths = (value) => { const text = String(value); return text.split(text.includes('\n') ? '\n' : /\s+/).map((p) => p.trim()).filter(Boolean); };
 
 /** A native carrier's held contact: one that went down with `mouse` (a drag's, review A1) says `mouse` on each phase
- * until it lifts, is cancelled, or its down fails, an error reply or a thrown request alike. `send(button)` asks. */
+ * until it lifts, is cancelled, the carrier retires it, or its down fails, an error reply or a thrown request alike. `send(button)` asks. */
 export function mouseContact() {
   let held = false;
   return {
@@ -386,7 +395,7 @@ export function mouseContact() {
       let r;
       try { r = await send(held ? { mouse: true } : {}); }
       catch (error) { if (kind === 'down') held = false; throw error; }
-      if (kind === 'up' || kind === 'cancel' || (kind === 'down' && r?.error)) held = false;
+      if (kind === 'up' || kind === 'cancel' || r?.contact === false || (kind === 'down' && r?.error)) held = false;
       return r;
     },
   };
@@ -394,8 +403,8 @@ export function mouseContact() {
 
 /** The CLI `tap` line's words after `tap` (LLP 1012 §1): `[target, opts]` for `s.tap`, or `[null, opts]` for a
  * held contact's phase when `held` says one is down (`move [by] <x> <y> [over <ms>]`, `hold [<ms>]`, `up`, `cancel`).
- * Strict: a word no form uses, a word twice, or a number that is none is refused by name, never dropped (#107:
- * `tap probe auxclick` was sent as a left click). `drag` and a held request's `tap @N` are the caller's. */
+ * Strict: a word no form uses, a word twice, or a number that is none is refused by name, never dropped (so
+ * `tap probe auxclick` is not sent as a left click). `drag` and a held request's `tap @N` are the caller's. */
 export function tapWords(args, held = false) {
   const [first, form, ...rest] = args;
   const refuse = (why) => { throw new MalformedOperation(`tap${args.length ? ' ' + args.join(' ') : ''}: ${why}`); };
@@ -415,6 +424,12 @@ export function tapWords(args, held = false) {
       seen.add(w);
       if (w === 'at') { opts.at = [number(words[i + 1], 'at'), number(words[i + 2], 'at')]; i += 3; }
       else if (w === 'over') { opts.ms = number(words[i + 1], 'over'); i += 2; }
+      // `wheel 0 0 paced plan <dx>,<dy>,<ms>;…`: flings, each with the time until the next touches down.
+      else if (w === 'plan') {
+        const plan = String(words[i + 1] ?? '').split(';').filter(Boolean).map((f) => f.split(',').map(Number));
+        if (!plan.length || plan.some((f) => f.length !== 3 || !f.every(Number.isFinite))) refuse('plan takes <dx>,<dy>,<ms> flings joined by ;');
+        opts.plan = plan; i += 2;
+      }
       else if (w === 'modifiers') {
         if (!words[i + 1] || allowed.includes(words[i + 1])) refuse('modifiers takes Shift, Control, Alt or Meta, joined by +');
         opts.modifiers = words[i + 1]; i += 2;
@@ -445,6 +460,25 @@ export function tapWords(args, held = false) {
   if (form === undefined) return [first, {}];
   // A held contact's phases name no target: the contact is the one `tap <target> down` began.
   if (['up', 'cancel', 'hold', 'move'].includes(form)) refuse(held ? `a held contact's phases take no target: \`tap ${[form, ...rest].join(' ')}\`` : `${form} is a phase of a held contact, which none is: \`tap <target> down\`, then \`tap ${form}${form === 'move' ? ' <x> <y>' : form === 'hold' ? ' <ms>' : ''}\``);
+  // A press point before `drag` (#1332): the drag's start point is its own `from`, and a held contact moves by phases.
+  if ((form === 'at' || form === 'down') && rest.includes('drag')) {
+    const words = args.slice(1), split = words.indexOf('drag'), press = words.slice(0, split);
+    // The drag's words as parseDrag reads them. Its head is `to <target>` or a distance `<dx> <dy>`; the first leg's
+    // own options follow it, up to `then`.
+    const after = dragWords(words.slice(split + 1).join(' '));
+    const head = after[0] === 'to' ? ['to', after[1] ?? '<target>'] : [after[0] ?? '<dx>', after[1] ?? '<dy>'], tail = after.slice(2);
+    const own = tail.includes('then') ? tail.slice(0, tail.indexOf('then')) : tail;
+    const point = (list, name) => list.includes(name) ? list.slice(list.indexOf(name) + 1, list.indexOf(name) + 3) : null;
+    const [x = '<x>', y = '<y>'] = point(press, 'at') ?? point(own, 'from') ?? [];
+    const held = press.indexOf('modifiers'), modifiers = held < 0 || press[held + 1] === undefined ? [] : press.slice(held, held + 2);
+    // The drag's own modifiers win; a bare one ending its leg takes the press's.
+    const mine = own.indexOf('modifiers'), fill = mine >= 0 && mine === own.length - 1 && modifiers.length;
+    const rest = fill ? [...tail.slice(0, mine + 1), modifiers[1], ...tail.slice(mine + 1)] : tail;
+    const drag = [...head, ...(own.includes('from') ? [] : ['from', x, y]), ...(mine < 0 ? modifiers : []), ...rest];
+    // A target of several words, or none, goes back in quotes, as the op reads it.
+    const target = first === '' || /[\s"\\]/.test(first) ? JSON.stringify(first) : first;
+    refuse(`a drag starts at a point with from: \`tap ${[target, 'drag', ...drag].join(' ')}\`; a held contact is \`tap ${[target, 'down', 'at', x, y, ...modifiers].join(' ')}\`, then \`tap hold <ms>\`, \`tap move [by] <x> <y> [over <ms>]\`, \`tap up\``);
+  }
   if (form.startsWith('{')) { try { return [first, JSON.parse(args.slice(1).join(' '))]; } catch (e) { refuse(e.message); } }
   switch (form) {
     // A click with modifiers held (gallery F20): `tap <target> modifiers Shift+Meta`.
@@ -466,11 +500,43 @@ export function tapWords(args, held = false) {
       if (rest.length !== 1) refuse('pictureinpicture <control>: minimize, back, close or hover');
       return [first, { pictureInPicture: rest[0] }];
     case 'pinch': return [first, { pinch: number(rest[0], 'pinch'), ...options(rest.slice(1), ['at']) }];
-    // Files dragged in from outside, each a path (studio diary R19).
-    case 'drop': if (!rest.length) refuse('drop takes one or more paths'); return [first, { drop: rest.map((path) => resolve(path)) }];
-    // A drag of those files from outside comes over the target and stays there (`dragenter`), until a `drop` there
-    // or a `dragleave`, which takes it away undropped.
-    case 'dragenter': if (!rest.length) refuse('dragenter takes the dragged paths'); return [first, { dragenter: rest.map((path) => resolve(path)) }];
+    // The platform's discrete swipe, as the real flick it is (`swipeDrag`, LLP 1057.001 §8.3).
+    case 'swipe':
+      if (!['left', 'right', 'up', 'down'].includes(rest[0])) refuse('swipe takes a direction, left, right, up or down, as swipe down');
+      return [first, { swipe: rest[0], ...options(rest.slice(1), ['at']) }];
+    // Several fingers tapped together, as a window's recognizers read them (the iOS dev menu's four).
+    case 'fingers': return [first, { fingers: number(rest[0], 'fingers'), ...options(rest.slice(1), ['at']) }];
+    // A drag from outside dropped on the target (LLP 1094.001 D6, LLP 1094.002 D6): files, each a path (or
+    // `--file <path>`), plain text (`--text "…"`), a link (`--url "…"`) and custom items (`--item <type>=<value>`,
+    // each an item of its own after the files and words), alone or together. `dragenter` brings the same drag over
+    // the target and holds it there, until a `drop` there or a `dragleave`, which takes it away undropped.
+    // `at <x> <y>` is the point in the target's box, its middle when left out (LLP 1094.000 D18).
+    case 'drop': case 'dragenter': {
+      const drag = { [form]: [] };
+      for (let i = 0; i < rest.length; i++) {
+        if (rest[i] === 'at') {
+          if ('at' in drag) refuse('at twice');
+          drag.at = [number(rest[i + 1], 'at'), number(rest[i + 2], 'at')];
+          i += 2;
+          continue;
+        }
+        // An empty path would name the working folder; `.` does that on purpose
+        if (rest[i] === '' || (rest[i] === '--file' && rest[i + 1] === '')) refuse(`${form} takes a path, not an empty word: write . for the working folder`);
+        if (!String(rest[i]).startsWith('--')) { drag[form].push(resolve(rest[i])); continue; }
+        if (!['--text', '--url', '--file', '--item'].includes(rest[i])) refuse(`${form}: no flag ${rest[i]}: --file, --item, --text and --url`);
+        if (rest[i + 1] === undefined) refuse(`${form} ${rest[i]} takes a value`);
+        if (rest[i] === '--file' && String(rest[i + 1]).startsWith('--')) refuse(`${form} --file takes a path, not ${rest[i + 1]}; write a path that starts with -- as ./${rest[i + 1]}`);
+        const value = String(rest[++i]);
+        if (rest[i - 1] === '--file') drag[form].push(resolve(value));
+        else if (rest[i - 1] === '--item') {
+          const at = value.indexOf('=');
+          if (at < 1) refuse(`${form} --item takes <type>=<value>, as --item x-exact/landmark=7`);
+          (drag.items ??= []).push({ type: value.slice(0, at), data: value.slice(at + 1) });
+        } else drag[rest[i - 1].slice(2)] = value;
+      }
+      if (!drag[form].length && drag.text === undefined && drag.url === undefined && !drag.items) refuse(`${form} takes one or more paths, --item <type>=<value>, --text "…" or --url "…"`);
+      return [first, drag];
+    }
     case 'dragleave': if (rest.length) refuse('dragleave takes no more words'); return [first, { dragleave: true }];
     case 'into': {
       // tap <list> into <key> [block <v>] [inline <v>]
@@ -486,22 +552,25 @@ export function tapWords(args, held = false) {
     // A wheel at the target's middle or `at` in it, the modifiers held (a pinch is a Control-held wheel; studio diary R3).
     // `fling`, `hold` and `release` are a trackpad's, through the window server (macOS, LLP 1142 D3).
     case 'wheel': {
-      const opts = { wheel: [number(rest[0], 'wheel'), number(rest[1], 'wheel')], ...options(rest.slice(2), ['gesture', 'fling', 'hold', 'release', 'at', 'modifiers']) };
-      const forms = ['gesture', 'fling', 'hold', 'release'].filter((f) => opts[f]);
+      const opts = { wheel: [number(rest[0], 'wheel'), number(rest[1], 'wheel')], ...options(rest.slice(2), ['gesture', 'fling', 'paced', 'plan', 'hold', 'release', 'at', 'modifiers']) };
+      const forms = ['gesture', 'fling', 'paced', 'hold', 'release'].filter((f) => opts[f]);
       if (forms.length > 1) refuse(`wheel takes one of gesture, fling, hold and release, not ${forms.join(' and ')}`);
-      if ((opts.fling || opts.hold || opts.release) && opts.modifiers) refuse(`wheel ${forms[0]} holds no modifiers`);
+      if ((opts.fling || opts.paced || opts.hold || opts.release) && opts.modifiers) refuse(`wheel ${forms[0]} holds no modifiers`);
+      if (opts.plan && !opts.paced) refuse('plan is a paced wheel\'s: `wheel 0 0 paced plan …`');
       if (opts.release && (opts.wheel[0] !== 0 || opts.wheel[1] !== 0 || opts.at)) refuse('wheel release is `wheel 0 0 release`: it lifts the held gesture where it is');
       return [first, opts];
     }
-    // The mouse's buttons (#107): the left, a double click, the right (`contextmenu`), the middle (`auxclick`), n clicks.
-    case 'mouse': case 'dblclick': case 'contextmenu': case 'auxclick': return [first, { [form]: true, ...options(rest, ['at', 'modifiers']) }];
+    // The mouse's buttons: the left, a double click, the right (`contextmenu`), the middle (`auxclick`), n clicks.
+    case 'mouse': case 'contextmenu': case 'auxclick': return [first, { [form]: true, ...options(rest, ['at', 'modifiers']) }];
+    // `dblclick touch`: a finger's double tap, which zooms a zoomable scroller (LLP 1057.001.000 §6), not a mouse's.
+    case 'dblclick': return [first, { dblclick: true, ...options(rest, ['at', 'modifiers', 'touch']) }];
     case 'clicks': return [first, { clicks: number(rest[0], 'clicks'), ...options(rest.slice(1), ['at', 'modifiers']) }];
     // A pad's stick on a world canvas (LLP 1127.003 D3): `tap world stick left 0.7 -0.2 [for <ms>]`.
     case 'stick':
       if (!['left', 'right'].includes(rest[0]) || !(rest.length === 3 || (rest.length === 5 && rest[3] === 'for'))) refuse('stick takes left or right, x and y in [-1, 1], and optionally for <ms>');
       return [first, { stick: rest[0], value: [number(rest[1], 'stick'), number(rest[2], 'stick')], ...(rest[3] === 'for' ? { for: number(rest[4], 'for') } : {}) }];
     // Most often a target of several words left unquoted (sb4 farm wave 4, 053: `tap Why are my…`).
-    default: refuse(`unknown word ${JSON.stringify(form)}; a target of several words is quoted inside the op (\`tap "${args.join(' ').replace(/["\\]/g, '\\$&')}"\`), and after a target come only: tap <target> [at <x> <y> [modifiers <M>] | modifiers <M> | down [at <x> <y>] [modifiers <M>] | wheel <dx> <dy> [gesture | fling | hold] [at <x> <y>] [modifiers <M>] | wheel 0 0 release | mouse | dblclick | contextmenu | auxclick | clicks <1-3> (each [at <x> <y>] [modifiers <M>]) | hover | drop <path…> | dragenter <path…> | dragleave | into <key> … | pinch <scale> [at <x> <y>] | history <n> | mediasession <action> [seconds] | pictureinpicture <control> | drag …]`);
+    default: refuse(`unknown word ${JSON.stringify(form)}; a target of several words is quoted inside the op (\`tap "${args.join(' ').replace(/["\\]/g, '\\$&')}"\`), and after a target come only: tap <target> [at <x> <y> [modifiers <M>] | modifiers <M> | down [at <x> <y>] [modifiers <M>] | wheel <dx> <dy> [gesture | fling | paced [plan <dx>,<dy>,<ms>;…] | hold] [at <x> <y>] [modifiers <M>] | wheel 0 0 release | mouse | dblclick [touch] | contextmenu | auxclick | clicks <1-3> (each [at <x> <y>] [modifiers <M>]) | hover | drop [<path…>] [--file <path>] [--item <type>=<value>] [--text "…"] [--url "…"] | dragenter [<path…>] [--file <path>] [--item <type>=<value>] [--text "…"] [--url "…"] | dragleave | into <key> … | pinch <scale> [at <x> <y>] | swipe <left|right|up|down> [at <x> <y>] | fingers <2-5> [at <x> <y>] | history <n> | mediasession <action> [seconds] | pictureinpicture <control> | drag …]`);
   }
 }
 
@@ -520,38 +589,64 @@ export function clockSlices({ bpm, ms }) {
   return out;
 }
 
+/** A swipe as the real flick it is (LLP 1057.001 §8.3): a straight drag of 120 points in its direction over 100 ms,
+ * from `at` in the target or its middle, which UIKit's swipe recognizer reads as one. */
+export function swipeDrag({ swipe, at }) {
+  const [dx, dy] = { left: [-120, 0], right: [120, 0], up: [0, -120], down: [0, 120] }[swipe];
+  return { dx, dy, over: 100, ...(at ? { from: at } : {}) };
+}
+
 /** A `tap`'s options checked before any host is asked: malformed ones are refused by name. Returns the mouse's button forms given. */
 export function tapArguments(opts) {
   if (opts.wheel !== undefined && ![opts.wheel?.[0], opts.wheel?.[1]].every(Number.isFinite)) throw new MalformedOperation('wheel: expected two finite deltas');
   if (opts.drag) dragArguments(opts.drag);
-  if (opts.mouse && ['contextmenu','dblclick','auxclick','clicks','down','drag','wheel','hover','pinch','history','into','gesture'].some(key => opts[key] !== undefined)) throw new MalformedOperation('mouse cannot be combined with another input mode');
+  if (opts.mouse && ['contextmenu','dblclick','auxclick','clicks','down','drag','wheel','hover','pinch','swipe','fingers','history','into','gesture'].some(key => opts[key] !== undefined)) throw new MalformedOperation('mouse cannot be combined with another input mode');
   if (opts.pinch !== undefined) pinchArguments(opts.pinch);
+  if (opts.swipe !== undefined && !['left', 'right', 'up', 'down'].includes(opts.swipe)) throw new MalformedOperation('swipe takes a direction: left, right, up or down');
+  // A swipe is one recognized gesture, a direction and an optional point: anything else with it would act, or be
+  // dropped, before the swipe is accepted or refused
+  const besides = opts.swipe === undefined ? undefined : Object.keys(opts).find(key => opts[key] !== undefined && key !== 'swipe' && key !== 'at');
+  if (besides) throw new MalformedOperation(`swipe cannot be combined with ${besides}`);
+  if (opts.fingers !== undefined && ![2, 3, 4, 5].includes(opts.fingers)) throw new MalformedOperation('tap … fingers: 2 to 5 fingers');
   if (opts.into) intoArguments(opts.into);
+  // A drag in carries something, and a `file:` URL is a file, as each host reads a drop (LLP 1094.001 D1)
+  for (const kind of ['drop', 'dragenter']) {
+    if (opts[kind] === undefined) continue;
+    if (!opts[kind].length && !opts.text && !opts.url && !opts.items?.length) throw new MalformedOperation(`${kind}: a drag carries a path, text, a link or a custom item`);
+    if (opts.items !== undefined && !(Array.isArray(opts.items) && opts.items.every((item) => typeof item?.type === 'string' && typeof item?.data === 'string'))) throw new MalformedOperation(`${kind}: items is a list of {type, data} strings`);
+    // An item's type is a custom one (LLP 1094.002 D1), so that it reaches no host's text or link channel
+    const plain = opts.items?.find((item) => !/^x-exact\/[a-z0-9][a-z0-9.-]*$/.test(item.type) || item.type.length > 100);
+    if (plain) throw new MalformedOperation(`${kind}: the item type ${plain.type} is no custom type: write x-exact/<name> (lowercase letters, digits, . and -, at most 100 characters), as x-exact/landmark`);
+    if (/^file:/i.test(opts.url ?? '')) throw new MalformedOperation(`${kind}: the link ${opts.url} names a file: drop it by its path instead`);
+  }
   if (opts.seconds != null && !Number.isFinite(opts.seconds)) throw new MalformedOperation('mediasession: expected finite seconds');
   if (opts.mediaSession === 'seekto' && !(Number.isFinite(opts.seconds) && opts.seconds >= 0)) throw new MalformedOperation('mediasession: seekto needs finite nonnegative seconds');
-  // The mouse's forms (#107): one button form at a time, each at its middle or `at`, the modifiers held through it.
+  // The mouse's forms: one button form at a time, each at its middle or `at`, the modifiers held through it.
   const button = ['mouse', 'contextmenu', 'auxclick', 'dblclick', 'clicks'].filter((k) => opts[k] !== undefined && opts[k] !== false);
   if (button.length > 1) throw new MalformedOperation(`tap: one of mouse, dblclick, contextmenu, auxclick and clicks at a time, not ${button.join(' and ')}`);
   if (opts.clicks !== undefined && ![1, 2, 3].includes(opts.clicks)) throw new MalformedOperation('tap … clicks: 1, 2 or 3');
-  if (opts.at !== undefined && (opts.hover || opts.history !== undefined || opts.drop || opts.dragenter || opts.dragleave || opts.into)) throw new MalformedOperation('at is a point on a press, a click (mouse, dblclick, contextmenu, auxclick, clicks), a wheel, a contact, a pinch or a drag');
+  // A drag in's `dragenter` and `drop` take the point in the target's box where the drag is (LLP 1094.000 D18)
+  if (opts.at !== undefined && ((opts.hover && !opts.wheel) || opts.history !== undefined || opts.dragleave || opts.into)) throw new MalformedOperation('at is a point on a press, a click (mouse, dblclick, contextmenu, auxclick, clicks), a wheel, a contact, a pinch, a swipe, a tap of several fingers, a drag, or a drag in\'s dragenter or drop');
   if (opts.at !== undefined && (!Array.isArray(opts.at) || opts.at.length !== 2 || !opts.at.every(Number.isFinite))) throw new MalformedOperation('tap at needs two finite numbers');
   const modifiers = opts.modifiers ?? opts.drag?.modifiers;
   if (modifiers !== undefined && !String(modifiers).split('+').filter(Boolean).every(k => ['Shift', 'Control', 'Alt', 'Meta'].includes(k))) throw new MalformedOperation(`tap … modifiers: ${modifiers} is not Shift, Control, Alt and Meta joined by +`);
-  if (modifiers !== undefined && (opts.hover || opts.history !== undefined || opts.into || opts.drop || opts.pinch !== undefined)) throw new MalformedOperation('modifiers are held through a press, a click, a wheel, a contact or a drag');
+  if (modifiers !== undefined && ((opts.hover && !opts.wheel) || opts.history !== undefined || opts.into || opts.drop || opts.pinch !== undefined || opts.swipe !== undefined || opts.fingers !== undefined)) throw new MalformedOperation('modifiers are held through a press, a click, a wheel, a contact or a drag');
   return button;
 }
 
-/** What of a `tap` this carrier cannot deliver as a hand's (#107), or null. AppKit and Chrome carry every form;
- * elsewhere a middle click, a run of clicks, a wheel or a double click at a point, and modifiers held through a
- * button other than a plain press's or through a contact answer `unsupported`, never another input. */
+/** A `tap` form this carrier cannot deliver as a hand's, or null.
+ * Unsupported forms are refused before any input reaches the platform. */
 export function pointerGap(host, browser, opts) {
+  if (opts.touch && !['ios', 'host-ios', 'android', 'windows'].includes(host) && !(host === 'web' && (browser ?? 'chrome') === 'chrome')) return `${host === 'web' ? browser ?? 'chrome' : host} does not carry a touch double tap (dblclick touch, LLP 1057.001.000 §6)`;
+  // Only the iOS touch runner puts several fingers down at once (touches.mjs `realFingers`).
+  if (opts.fingers !== undefined && !['ios', 'host-ios'].includes(host)) return `${host === 'web' ? browser ?? 'chrome' : host} does not carry a tap of ${opts.fingers} fingers (iOS --touch platform does)`;
   if (['macos', 'mac', 'host'].includes(host) || (host === 'web' && (browser ?? 'chrome') === 'chrome')) return null;
   const held = opts.modifiers ?? opts.drag?.modifiers;
   const gaps = [
     opts.auxclick && 'a middle-button click (auxclick)',
     opts.clicks !== undefined && host !== 'web' && `clicks ${opts.clicks}`, // the Playwright carrier clicks at a point (agent-playwright.mjs)
-    opts.wheel && opts.at !== undefined && 'a wheel at a point',
-    opts.dblclick && opts.at !== undefined && !['ios', 'host-ios'].includes(host) && 'a double click at a point', // iOS: the double tap that selects a word there
+    opts.wheel && opts.at !== undefined && host !== 'web' && 'a wheel at a point',
+    opts.dblclick && opts.at !== undefined && !opts.touch && !['ios', 'host-ios'].includes(host) && 'a double click at a point', // iOS: the double tap that selects a word there
     host === 'web' && opts.mouse && 'a mouse click', // the Playwright carrier has none
     held && (opts.contextmenu || opts.dblclick || opts.mouse || opts.down || opts.drag || opts.phase) && 'modifiers held through a context menu, a double click, a mouse click, a contact or a drag',
   ].filter(Boolean);

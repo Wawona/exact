@@ -1,20 +1,20 @@
 // Copyright 2025 the Parley Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use crate::InlineBox;
-use alloc::vec::Vec;
 use crate::layout::alignment::align;
 use crate::layout::alignment::unjustify;
 use crate::layout::data::LayoutData;
 use crate::style::Brush;
+use crate::InlineBox;
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
-use crate::IndentOptions;
 use crate::layout::{
-    ContentWidths, Style, alignment::Alignment, alignment::AlignmentOptions, line::Line,
-    line_break::BreakLines,
+    alignment::Alignment, alignment::AlignmentOptions, line::Line, line_break::BreakLines,
+    ContentWidths, Style,
 };
+use crate::IndentOptions;
 
 /// Text layout.
 ///
@@ -172,6 +172,30 @@ impl<B: Brush> Layout<B> {
     pub fn set_text_indent(&mut self, amount: f32, options: IndentOptions) {
         self.data.indent_amount = amount;
         self.data.indent_options = options;
+    }
+
+    /// Exact patch 18: `amount` more advance after the cluster holding text
+    /// byte `index` (an inline box's end padding after its text). Call before
+    /// breaking lines; a new layout starts without it.
+    pub fn add_advance_after(&mut self, index: usize, amount: f32) {
+        self.data.add_advance_after(index, amount);
+    }
+
+    /// Exact patch 18: `amount` more advance before the glyphs of the cluster
+    /// holding text byte `index` (an inline box's start padding before its text), kept
+    /// with that cluster where a line breaks, as Chrome keeps a `<span>`'s
+    /// padding with its text. It is the cluster's, not its glyphs': a host
+    /// placing glyphs itself draws them that much on. Call before breaking
+    /// lines.
+    pub fn add_lead(&mut self, index: usize, amount: f32) {
+        self.data.add_lead(index, amount);
+    }
+
+    /// Exact patch 25: inline-box cloned break insets (`box-decoration-break:
+    /// clone`, CSS Fragmentation 3 §5.1) for spans in this layout. Call before
+    /// breaking lines or computing content widths.
+    pub fn set_clone_spans(&mut self, spans: Vec<crate::layout::CloneSpan>) {
+        self.data.clone_spans = spans;
     }
 
     /// Returns line breaker to compute lines for the layout.

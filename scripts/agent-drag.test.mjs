@@ -1,8 +1,51 @@
 // `drag`'s reply carries what the host journaled about a reorder during it (LLP 1102 §3.17), and
 // keeps every field of the carrier's reply. `bun test ./scripts/agent-drag.test.mjs`.
 import { test, expect } from 'bun:test';
-import { dragTap, heldDown, heldPhase, heldRead, heldTick, HELD_LEAD, HELD_READ, HELD_STEP, STROKES, TICK_STEP } from './agent-drag.mjs';
-import { DRAG_BOUNDS, realTap, REACH_MS, TICK_MARGIN } from '../host/apple/touches.mjs';
+import { dragTap, dragArguments, duringOp, fileDrag, parseDrag, heldDown, heldPhase, heldRead, heldTick, HELD_LEAD, HELD_READ, HELD_STEP, STROKES, TICK_STEP } from './agent-drag.mjs';
+import { DRAG_BOUNDS, realFingers, realTap, reaches, REACH_MS, TICK_MARGIN } from '../host/apple/touches.mjs';
+
+import assert from 'node:assert/strict';
+import { open } from './agent.mjs';
+import { chromium } from './agent-launch.mjs';
+import { need } from './coverage.mjs';
+
+need('chrome', chromium().unavailable)('a web contact reports browser cancellation and scrolling only for the affected finger', async () => {
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html>
+    <style>body{margin:0}#target{height:2000px;background:#ddd}</style>
+    <main id="exact-root" data-boot-ms="0"><div id="target"><div id="inner" style="height:2000px"></div></div></main>
+    <script>globalThis.exact = {ready: Promise.resolve(), views: new Map([[1, document.querySelector('#target')]]),
+      agentSettled: async req => ({clock:0, nodes: req.op === 'layout' ? [{id:1, x:0, y:0, w:400, h:2000}] : []})};</script>`,
+    { headers: { 'content-type': 'text/html' } },
+  ) });
+  let session;
+  try {
+    for (const mode of ['pan-y', 'auto', 'ancestor', 'scroller', 'changed', 'none', 'mouse']) {
+      session = await open({ host: 'web', url: server.url.href, size: [400, 400] });
+      const c = session.carrier;
+      await c.evaluate(`
+        const target = document.querySelector('#target'), root = document.querySelector('#exact-root');
+        target.style.touchAction = '${mode === 'ancestor' ? 'pan-y pinch-zoom' : mode === 'none' ? 'none' : ['pan-y', 'ancestor', 'scroller'].includes(mode) ? 'pan-y' : 'auto'}';
+        root.style.touchAction = '${mode === 'ancestor' ? 'pan-y' : mode === 'scroller' ? 'none' : 'auto'}';
+        ${mode === 'scroller' ? "target.style.cssText += ';height:400px;overflow:auto'" : ''};
+        ${mode === 'changed' ? "window.addEventListener('pointerdown', () => { target.style.touchAction = 'none'; root.style.touchAction = 'none'; }, {once:true, capture:true})" : ''};
+        globalThis.cancelTarget = null;
+        window.addEventListener('pointercancel', e => globalThis.cancelTarget = e.target.id, {once:true});
+        scrollTo(0, 0)`);
+      await c.input(1, 'down', { x: 100, y: 300, mouse: mode === 'mouse' });
+      if (mode === 'changed') assert.equal(await c.evaluate("getComputedStyle(document.querySelector('#target')).touchAction"), 'none');
+      await c.input(null, 'move', { x: 100, y: 100, ms: 200 });
+      const up = await c.input(null, 'up', {});
+      if (['auto', 'pan-y', 'ancestor', 'scroller', 'changed'].includes(mode)) {
+        assert.equal(await c.evaluate('globalThis.cancelTarget'), 'inner', mode);
+        const own = ['auto', 'changed'].includes(mode) ? 'auto' : mode === 'ancestor' ? 'pan-y pinch-zoom' : 'pan-y';
+        const effective = mode === 'ancestor' ? 'pan-y' : own;
+        assert.match(up.note ?? '', new RegExp(`pointercancel.*node #1.*touch-action ${own}; effective ${effective}`));
+        assert.match(up.note, /scroll/);
+      } else assert.equal(up.note, undefined, mode);
+      await session.close(); session = null;
+    }
+  } finally { try { await session?.close(); } finally { server.stop(true); } }
+}, 30_000);
 
 /** A session and carrier whose journal says `lines` during the drag; replies settle a tick later. */
 function drive(lines, { touches = false, notes = {} } = {}) {
@@ -77,12 +120,44 @@ function iosDrive(host, opts = { dx: 0, dy: -300 }) {
   return { asked, run: () => dragTap({ s, carrier, node: { id: 9 }, target: 'content', host: 'ios', timing: 'agent', tapRefusal: async (_, __, e) => e }, opts) };
 }
 
+// LLP 1057.001 §8.3: a swipe's flick is one real stroke, refused from outside its target or past the viewport, never the
+// scroll view's own drag.
+test('a swipe flick from outside its target or past the viewport is refused, never a scroll drag', async () => {
+  const out = iosDrive(() => ({}), { dx: 0, dy: 120, over: 100, from: [500, 10], flick: true });
+  await expect(out.run()).rejects.toThrow('outside the target');
+  const past = iosDrive(() => ({ delivery: 'recognized' }), { dx: 0, dy: 120, over: 100, from: [10, 639], flick: true });
+  await expect(past.run()).rejects.toThrow('leaves the viewport');
+  expect(past.asked.some(r => r.scrollDrag)).toBe(false);
+});
+
+// LLP 1057.001 §8.3: the session's swipe is a flick drag under real touches, a test file's `--touch drag` among them,
+// and refused, having sent nothing, without them, at a held request and from a negative `at`.
+test('a swipe is a flick drag under real touches and refused before any input otherwise', async () => {
+  const { sessionInput } = await import('./agent-input.mjs');
+  const run = async (host, touch, target = 'bar', opts = { swipe: 'down' }) => {
+    const sent = [], s = { held: null, now: 0 };
+    Object.assign(s, sessionInput(s, { carrier: {}, host, timing: 'agent', touch }));
+    const swipe = s.tap;
+    s.tap = (t, o) => (o.swipe !== undefined ? swipe(t, o) : (sent.push([t, o]), Promise.resolve({})));
+    await s.tap(target, opts);
+    return sent;
+  };
+  for (const touch of ['platform', 'drag']) {
+    expect(await run('ios', touch)).toEqual([['bar', { drag: { dx: 0, dy: 120, over: 100, flick: true } }]]);
+  }
+  for (const [host, touch] of [['ios', 'agent'], ['host-ios', undefined], ['web', 'platform'], ['android', 'drag']]) {
+    await expect(run(host, touch)).rejects.toThrow('only a real touch');
+  }
+  await expect(run('ios', 'platform', '@7')).rejects.toThrow('held request');
+  await expect(run('ios', 'platform', 'bar', { swipe: 'down', at: [-1, 4] })).rejects.toThrow('never negative');
+});
+
 // LLP 1116.003: a drag without --touch platform answered `delivery: unsupported` and exited 0 (r5 weather, mood journal).
 test('an iOS drag without real touches scrolls the scroller it starts on', async () => {
-  const d = iosDrive(() => ({ tapped: 9, at: [200, 370], scrolledBy: [0, 300], delivery: 'recognized', native: 'scroll' }));
+  const d = iosDrive(() => ({ tapped: 9, at: [200, 370], scrolledBy: [0, 300], delivery: 'recognized', native: 'scroll' }), { dx: 0, dy: -300, over: 500 });
   const r = await d.run();
   // Its contact is asked for a pan's alone (`pan`): a finger held elsewhere would drag nothing.
-  expect(d.asked).toEqual([['down', { x: 200, y: 370, pan: true }], { op: 'tap', id: 9, scrollDrag: [0, -300] }]);
+  expect(d.asked).toEqual([['down', { x: 200, y: 370, pan: true }], { op: 'tap', id: 9, scrollDrag: [0, -300], ms: 500 }]);
   expect(r.delivery).toBe('recognized');
   expect(r.scrolledBy).toEqual([0, 300]);
   expect(r.drag).toEqual(expect.objectContaining({ dx: 0, dy: -300 }));
@@ -106,6 +181,103 @@ test('an iOS drag with ops during it needs a held finger', async () => {
   const d = iosDrive(() => ({}), { dx: 0, dy: -300, hold: 100, during: [async () => ({})] });
   await expect(d.run()).rejects.toThrow('--touch platform');
   expect(d.asked.filter((a) => !Array.isArray(a))).toEqual([]);
+});
+
+test.each(['ScrollView', 'Text', 'Column'])('an Android reader drag on %s probes the owner at the start point', async type => {
+  const asked = [], s = {
+    contact: null, held: null,
+    async layout() { return { nodes: [{ id: 9, type, x: 0, y: 50, w: 400, h: 640 }], viewport: { w: 400, h: 800 } }; },
+    async op() { return { lines: [], next: 0 }; },
+    async landed(r) { return r; },
+    async pointer() { throw new Error('the presenter cannot recognize a reader scroll'); },
+  };
+  const carrier = { reader: true, async ask(req) {
+    asked.push(req);
+    if (req.probe) return { scrollDrag: 'reader' };
+    return { tapped: 9, scrolledBy: [0, 400], delivery: 'presenter', timing: 'deterministic scroll samples; native touch and fling unobserved' };
+  } };
+  const run = opts => dragTap({ s, carrier, node: { id: 9 }, target: 'content', host: 'android', timing: 'agent' }, opts);
+  const r = await run({ dx: 0, dy: -400, over: 250 });
+  expect(asked).toEqual([
+    { op: 'tap', id: 9, scrollDrag: [0, -400], ms: 250, from: [200, 370], probe: true },
+    { op: 'tap', id: 9, scrollDrag: [0, -400], ms: 250, from: [200, 370] },
+  ]);
+  expect(r.scrolledBy).toEqual([0, 400]);
+  expect(r.timing).toContain('native touch and fling unobserved');
+  expect(s.contact).toBeNull();
+  await run({ dx: 0, dy: -170, over: 400, hold: 200 });
+  expect(asked.at(-1)).toMatchObject({ scrollDrag: [0, -170], ms: 400, hold: 200 });
+  await expect(run({ dx: 0, dy: -200, press: 10 })).rejects.toThrow('need native input');
+  if (type === 'ScrollView') {
+    await run({ dx: 0, dy: 0 });
+    expect(asked.at(-1)).toMatchObject({ scrollDrag: [0, 0], ms: 0 });
+  }
+  carrier.ask = async () => ({ error: 'target is covered' });
+  await expect(run({ dx: 0, dy: -200 })).rejects.toThrow('target is covered');
+});
+
+test('an Android scroller keeps its presenter-owned pan contact and holds', async () => {
+  const phases = [], asks = [], s = {
+    contact: null, held: null,
+    async layout() { return { nodes: [{ id: 9, type: 'ScrollView', x: 0, y: 50, w: 400, h: 640 }], viewport: { w: 400, h: 800 } }; },
+    async op() { return { lines: [], next: 0 }; },
+    async tagged(r) { return r; },
+    async pointer(phase) { phases.push(phase); if (phase === 'up') s.contact = null; return { at: [240, 370], delivery: 'platform' }; },
+  };
+  const carrier = {
+    reader: true,
+    async ask(req) { asks.push(req); return { scrollDrag: 'presenter' }; },
+    async input(id, phase) { phases.push(phase); return { at: [200, 370], contact: true, delivery: 'platform' }; },
+  };
+  const r = await dragTap({ s, carrier, node: { id: 9 }, target: 'content', host: 'android', timing: 'agent' }, { dx: 40, dy: 0, hold: 100 });
+  expect(phases).toEqual(['down', 'move', 'hold', 'up']);
+  expect(asks).toHaveLength(1);
+  expect(asks[0].probe).toBe(true);
+  expect(r.delivery).toBe('platform');
+  expect(s.contact).toBeNull();
+});
+
+// #1333: a carrier's own phases play each `then` leg from where the one before ended, its ops after its move.
+test('a carrier\'s contact plays a drag\'s legs in order', async () => {
+  const phases = [], s = {
+    contact: null, held: null,
+    async layout() { return { nodes: [{ id: 1, x: 0, y: 0, w: 400, h: 400 }], viewport: { w: 400, h: 800 } }; },
+    async op() { return { lines: [], next: 0 }; },
+    async tagged(r) { return r; },
+    async pointer(phase, opts = {}) { phases.push([phase, opts.dx, opts.dy, opts.ms]); if (phase === 'up') s.contact = null; return { at: [0, 0], delivery: 'platform' }; },
+  };
+  const carrier = { async input(id, phase) { phases.push([phase]); return { at: [50, 50], delivery: 'platform' }; } };
+  const r = await dragTap({ s, carrier, node: { id: 1 }, target: 'stage', host: 'web', timing: 'agent' },
+    { dx: 100, dy: 0, from: [50, 50], press: 500, over: 200, path: [{ dx: 0, dy: 80, over: 150, hold: 100, during: [async () => { phases.push(['read']); return 'read'; }] }, { dx: -10, dy: 0 }] });
+  expect(phases).toEqual([['down'], ['hold', undefined, undefined, 500], ['move', 100, 0, 200], ['move', 0, 80, 150], ['read'], ['hold', undefined, undefined, 100], ['move', -10, 0, 250], ['up', undefined, undefined, undefined]]);
+  expect(r.during).toEqual(['read']);
+  expect(r.drag.path).toEqual([{ dx: 0, dy: 80, over: 150, hold: 100 }, { dx: -10, dy: 0, over: 250, hold: 0 }]);
+});
+
+// #1333: under the agent's clock a timed move is a sample a frame, the clock moved to each one's time before it, so
+// the app reads the move as lasting its `over`; under platform timing the carrier spaces it on real time.
+test('a timed move under the agent\'s clock moves the clock with its samples', async () => {
+  const { sessionInput } = await import('./agent-input.mjs');
+  for (const timing of ['agent', 'platform']) {
+    const seen = [], s = { held: null, now: 0,
+      async clock(spec) { s.now += Number(spec.slice(1)); seen.push(`clock ${spec}`); return {}; },
+      async landed(r) { return r; } };
+    const carrier = { async input(id, phase, opts) { seen.push(`${phase} ${opts.x ?? `by ${opts.dx}`} ${opts.ms}`); return { at: [opts.x ?? opts.dx, 0], delivery: 'platform' }; } };
+    Object.assign(s, sessionInput(s, { carrier, host: 'web', timing }), { contact: { x: 0, y: 0 } });
+    const r = await s.pointer('move', { dx: 90, dy: 0, ms: 50 });
+    expect(seen).toEqual(timing === 'agent'
+      ? ['clock +12', 'move 22.5 12', 'clock +13', 'move 45 13', 'clock +12', 'move 67.5 12', 'clock +13', 'move 90 13']
+      : ['move by 90 50']);
+    expect(r.at).toEqual([90, 0]);
+    expect(s.contact).toEqual({ x: 90, y: 0 });
+  }
+  // A contact the carrier ended stops the samples there (Astra: a pan whose target unmounted).
+  const seen = [], s = { held: null, now: 0, async clock() { seen.push('clock'); return {}; }, async landed(r) { return r; } };
+  const carrier = { async input() { seen.push('move'); return { at: [10, 0], contact: false, delivery: 'platform' }; } };
+  Object.assign(s, sessionInput(s, { carrier, host: 'linux', timing: 'agent' }), { contact: { x: 0, y: 0 } });
+  await s.pointer('move', { dx: 90, dy: 0, ms: 50 });
+  expect(seen).toEqual(['clock', 'move']);
+  expect(s.contact).toBeNull();
 });
 
 // euxy FRICTION 14: `drag 0 -1500` on a scroller was refused for leaving the viewport; it scrolls the whole way.
@@ -141,12 +313,12 @@ test('a stroke that fails or lands with an error stops the drag, and too many st
   await expect(far.run({ dx: 0, dy: -1500 })).rejects.toThrow('leaves the viewport');
 });
 
-test('on iOS a scroller takes the whole drag at once, and under real touches says it was no real touch', async () => {
+test('on iOS a scroller takes the whole drag with its duration, and under real touches says it was no real touch', async () => {
   for (const touches of [null, {}]) {
     const d = strokeDrive(), asked = [];
     const carrier = { touches, async ask(req) { asked.push(req); return { tapped: 9, scrolledBy: [0, 1500], delivery: 'recognized' }; } };
-    const r = await d.run({ dx: 0, dy: -1500 }, { host: 'ios', carrier });
-    expect(asked).toEqual([{ op: 'tap', id: 9, scrollDrag: [0, -1500] }]);
+    const r = await d.run({ dx: 0, dy: -1500, over: 500 }, { host: 'ios', carrier });
+    expect(asked).toEqual([{ op: 'tap', id: 9, scrollDrag: [0, -1500], ms: 500 }]);
     expect(d.strokes).toEqual([]);
     expect(r.scrolledBy).toEqual([0, 1500]);
     expect(Boolean(r.note?.includes('not a real touch'))).toBe(!!touches);
@@ -350,7 +522,7 @@ test('held timeouts name the unfinished work and advise a longer hold only for a
       await realTap({ id: 7,
         drag: { dx: 0, dy: 0, press: 0, over: 0, hold: 400,
           during: ticking ? [] : [async () => { heldOps++; return stall(); }, async () => { heldOps++; }],
-          ...(ticking ? { tick: async () => { clockSteps++; return stall(); } } : {}),
+          ...(ticking ? { tick: () => async () => { clockSteps++; return stall(); } } : {}),
         },
         ask: async req => req.aim ? { aim } : work === 'the dispatch-log read' ? stall() : { log: [began], truncated: false },
         touches: { async ask(req) {
@@ -457,15 +629,20 @@ function tickTouch({ pages, runner = { injected: {} }, liftAfter = 2000 }) {
 const began = { seq: 5, touch: 1, phase: 'began', t: 1, at: [30, 20], view: 'NodeView', node: 7, session: 'main', generation: 1 };
 const ended = { ...began, seq: 6, phase: 'ended', t: 2 };
 
-// Round 2 (Astra, Grok): with no ops the clock waited for nothing; it now waits out the press and the move, as ops do.
-test('a hold\'s clock starts after the press and the move', async () => {
+// The clock follows the gesture (#1333): a step to the press's or the move's end, due a margin before it, then the
+// hold's, after the press and the move (Round 2, Astra, Grok: as ops do).
+test('a gesture\'s clock steps to the end of its press or move, then of its hold', async () => {
   for (const drag of [{ press: 300 }, { dx: 0, dy: 40, over: 300 }]) {
     const a = tickTouch({ pages: [{ log: [began] }], liftAfter: 900 }), at = Date.now(), seen = [];
-    await a.run({ ...drag, tick: async (until, down) => { seen.push([Date.now() - at, until - at, await down()]); a.t.lift(); } }).catch(() => {});
-    expect(seen.length).toBe(1);
-    expect(seen[0][0]).toBeGreaterThanOrEqual(290);
-    expect(seen[0][1]).toBeGreaterThanOrEqual(300 + 400 - TICK_MARGIN);
-    expect(seen[0][2]).toBe(true);
+    await a.run({ ...drag, tick: (ms) => async (until, down) => {
+      seen.push([ms, until - at, await down()]);
+      if (ms === 700) { seen.at(-1).push(Date.now() - at); a.t.lift(); } else await new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())));
+    } }).catch(() => {});
+    expect(seen.map(([ms]) => ms)).toEqual([300, 700]);
+    expect(seen[0][1]).toBeGreaterThanOrEqual(300 - TICK_MARGIN);
+    expect(seen[1][1]).toBeGreaterThanOrEqual(300 + 400 - TICK_MARGIN);
+    expect(seen[1][3]).toBeGreaterThanOrEqual(290);
+    expect(seen.every(([, , down]) => down)).toBe(true);
   }
 });
 
@@ -473,7 +650,7 @@ test('a hold\'s clock starts after the press and the move', async () => {
 // seen, whose error is the drag's; a log error is the drag's, said once the runner is done.
 test('a hold\'s clock moves only while the touch is known to be down, and a failure is said once the runner is done', async () => {
   const ticked = [];
-  const tick = async () => { ticked.push(1); };
+  const tick = () => async () => { ticked.push(1); };
   const lifted = tickTouch({ pages: [{ log: [began, ended] }], liftAfter: 10 });
   expect((await lifted.run({ tick })).touch).toEqual(expect.objectContaining({ began: 1, ended: 2 }));
   const failed = tickTouch({ pages: [{ log: [] }], runner: { error: 'XCTest crashed' }, liftAfter: 10 });
@@ -485,17 +662,17 @@ test('a hold\'s clock moves only while the touch is known to be down, and a fail
   // `down` reads the log: false once it shows the lift.
   const late = tickTouch({ pages: [{ log: [began] }, { log: [began] }, { log: [began, ended] }], liftAfter: 300 });
   const downs = [];
-  await late.run({ tick: async (_, down) => { downs.push(await down()); } }).catch(() => {});
+  await late.run({ tick: () => async (_, down) => { downs.push(await down()); } }).catch(() => {});
   expect(downs).toEqual([false]);
 });
 
 // Round 2: a log read that rejects (the carrier gone mid-hold) is said only once the runner has let go, its error first.
 test('a hold whose log read rejects waits for the runner, whose error wins', async () => {
   const gone = tickTouch({ pages: [new Error('carrier closed')], liftAfter: 50 });
-  await expect(gone.run({ tick: async () => {} })).rejects.toThrow('carrier closed');
+  await expect(gone.run({ tick: () => async () => {} })).rejects.toThrow('carrier closed');
   expect(gone.t.settled).toBe(true);
   const both = tickTouch({ pages: [new Error('carrier closed')], runner: { error: 'XCTest crashed' }, liftAfter: 50 });
-  await expect(both.run({ tick: async () => {} })).rejects.toThrow('the touch runner: XCTest crashed');
+  await expect(both.run({ tick: () => async () => {} })).rejects.toThrow('the touch runner: XCTest crashed');
 });
 
 // heldTick: real-time steps of at most TICK_STEP while `down` says the finger is down, the rest at once before
@@ -512,9 +689,9 @@ test('a hold\'s clock steps while the finger is down and stops when it lifts', a
 });
 
 // A still drag's ops wait for the touch to reach its view inside the finger's time: the runner holds that much longer,
-// and the reply says the hold asked. A hold moves the agent's clock by its length beside the finger (`tick`, after the
-// author's ops), never by holding it longer (Astra round 1: a 100 ms hold held 650 ms is a long press); under platform
-// timing the clock is the wall's and is not stepped.
+// and the reply says the hold asked. The gesture moves the agent's clock by its press, travel and hold beside the
+// finger (`tick`, the hold's after the author's ops), never by holding it longer (Astra round 1: a 100 ms hold held
+// 650 ms is a long press); under platform timing the clock is the wall's and is not stepped.
 function tickDrive() {
   const asked = [], ran = [];
   const s = { contact: null, held: null, now: 1000,
@@ -522,12 +699,17 @@ function tickDrive() {
     async op() { return { lines: [], next: 0 }; },
     async clock(spec) { ran.push(`clock ${spec} ${s.held}`); s.now += Number(/^\+(\d+)/.exec(spec)[1]); return { clock: s.now }; },
     async landed(r) { return r; } };
-  // As realTap: the ops in order, then the tick, given when the finger lifts less the margin.
+  // As realTap: a step to the press's and the move's ends, the ops in order, then the hold's step, each given when the
+  // finger reaches its end less the margin.
   const carrier = { touches: true, async input(id, phase, opts) {
-    asked.push(opts.drag.hold);
+    const { press, over, hold, dx, dy, during: ops, tick } = opts.drag, moved = press + (dx || dy ? over : 0), at = Date.now();
+    asked.push(hold);
+    const step = (ms) => tick?.(ms)(at + ms - TICK_MARGIN, async () => true);
+    await step(press);
+    await step(moved);
     const during = [];
-    for (const op of opts.drag.during) during.push(await op());
-    if (opts.drag.tick) await opts.drag.tick(Date.now() + opts.drag.hold - TICK_MARGIN, async () => true);
+    for (const op of ops) during.push(await op());
+    await step(moved + hold);
     return { tapped: id, delivery: 'platform', drag: { dx: 0, dy: 0, press: 0, over: 0, hold: opts.drag.hold }, ...(during.length ? { during } : {}) };
   } };
   const run = (opts, timing = 'agent') => dragTap({ s, carrier, node: { id: 7 }, target: 'row', host: 'ios', timing, tapRefusal: async (_, __, e) => e }, opts);
@@ -542,13 +724,16 @@ test('a real drag holds the finger as asked and moves the clock by the hold besi
   expect(d.ran[0]).toBe('read');
   expect(d.ran.slice(1).every((line) => line.startsWith('clock +') && line.endsWith(' row'))).toBe(true);
   expect(d.s.now).toBe(1200);
+  // The travel's 250 ms (over's default) and the hold's 200 (#1333).
   await d.run({ dx: 0, dy: 40, hold: 200, during: [async () => 'read'] });
-  expect(d.s.now).toBe(1400);
+  expect(d.s.now).toBe(1650);
   d.ran.length = 0;
   await d.run({ dx: 0, dy: 0, hold: 200 }, 'platform');
-  await d.run({ dx: 0, dy: 40 });
+  await d.run({ dx: 0, dy: 40 }, 'platform');
   expect(d.ran).toEqual([]);
-  expect(d.asked).toEqual([200 + REACH_MS, 200, 200, 0]);
+  await d.run({ dx: 0, dy: 40, press: 100 });
+  expect(d.s.now).toBe(2000);
+  expect(d.asked).toEqual([200 + REACH_MS, 200, 200, 0, 0]);
 });
 
 // Astra round 1: `hold 100` was held 650 ms, past UIKit's 500 ms long press.
@@ -571,6 +756,37 @@ test('a hold whose ops moved the clock moves it only by the rest', async () => {
   expect(e.ran).toEqual(['clock +1200 real row']);
 });
 
+// Astra (#1333 review): the reach the runner adds to the first hold is not the app's time, so a later leg's hold
+// ends at the time asked.
+test('a still path\'s later holds end at the time asked, not shifted by the reach', async () => {
+  const d = tickDrive(), ends = [];
+  const carrier = { touches: true, async input(id, phase, opts) {
+    for (const ms of [100 + REACH_MS, 200 + REACH_MS]) { await opts.drag.tick(ms)(Date.now() - 1, async () => true); ends.push(d.s.now); }
+    return { tapped: id, delivery: 'platform', drag: { dx: 0, dy: 0, press: 0, over: 0, hold: opts.drag.hold } };
+  } };
+  await dragTap({ s: d.s, carrier, node: { id: 7 }, target: 'row', host: 'ios', timing: 'agent', tapRefusal: async (_, __, e) => e },
+    { dx: 0, dy: 0, hold: 100, during: [async () => 'read'], path: [{ dx: 0, dy: 0, hold: 100 }] });
+  expect(ends).toEqual([1100, 1200]);
+});
+
+// Grok (#1333 review): a `during` clock counts toward its leg's hold on every carrier, and what passes the hold moves
+// the rest of the gesture later, as the touch runner's steps do.
+test('a leg\'s during clock counts toward its hold on a carrier\'s phases', async () => {
+  const holds = [], s = { contact: null, held: null, now: 0,
+    async layout() { return { nodes: [{ id: 1, x: 0, y: 0, w: 400, h: 400 }], viewport: { w: 400, h: 800 } }; },
+    async op() { return { lines: [], next: 0 }; },
+    async tagged(r) { return r; },
+    async clock(spec) { s.now += Number(spec.slice(1)); return {}; },
+    async pointer(phase, opts = {}) { if (phase === 'hold') { holds.push(opts.ms); s.now += opts.ms; } if (phase === 'move') s.now += opts.ms; if (phase === 'up') s.contact = null; return { at: [0, 0], delivery: 'platform' }; } };
+  const carrier = { async input() { return { at: [50, 50], delivery: 'platform' }; } };
+  const run = (opts) => dragTap({ s, carrier, node: { id: 1 }, target: 'stage', host: 'web', timing: 'agent' }, opts);
+  await run({ dx: 10, dy: 0, over: 100, hold: 300, during: [() => s.clock('+50')] });
+  expect([holds, s.now]).toEqual([[250], 400]);
+  holds.length = 0; s.now = 0;
+  await run({ dx: 10, dy: 0, over: 100, hold: 300, during: [() => s.clock('+1000')], path: [{ dx: 0, dy: 10, over: 100, hold: 100 }] });
+  expect([holds, s.now]).toEqual([[100], 1300]);
+});
+
 test('a scripted drag validates every leg and its complete duration', async () => {
   const { dragArguments } = await import('./agent-drag.mjs');
   expect(() => dragArguments({ dx: 0, dy: 40, hold: 300, path: [{ dx: 0, dy: -40, over: 0 }] })).toThrow('over > 0');
@@ -588,6 +804,9 @@ test('CLI path reads belong to each held leg and malformed paths refuse before i
   expect(await drag.path[0].during[0]()).toBe('held');
   expect(() => parseDrag(s, '0 120 hold 500 during "tap other" then 0 -120')).toThrow('not a read');
   expect(() => parseDrag(s, '0 120 then 0')).toThrow('finite');
+  // A read quoted with single quotes is one too (LLP 1156.002 D4).
+  expect(parseDrag(s, "0 120 over 300 during 'state liked' \"tree\"").during).toHaveLength(2);
+  expect(() => parseDrag(s, '0 120 during state')).toThrow(`during 'state liked'`);
 });
 
 
@@ -622,7 +841,7 @@ test('a runner that finishes during the hold log read advances no remaining cloc
   const a = tickTouch({ pages: [{ log: [began] }, { log: [began] }, t => { t.lift(); return { log: [began] }; }],
     runner: { error: 'XCTest stopped during the read' }, liftAfter: null });
   const steps = [], s = { now: 0, held: null, async clock(spec) { steps.push(spec); } };
-  await expect(a.run({ hold: 100, tick: heldTick(s, 100, 'row') })).rejects.toThrow('XCTest stopped during the read');
+  await expect(a.run({ hold: 100, tick: (ms) => heldTick(s, ms, 'row') })).rejects.toThrow('XCTest stopped during the read');
   expect(steps).toEqual([]);
   expect(s.held).toBe(null);
 });
@@ -638,4 +857,250 @@ test('a real clock step stops advancing as soon as its held touch ends', async (
   expect(requests).toHaveLength(1);
   expect(s.now).toBe(requests[0].to);
   expect(s.held).toBe(null);
+});
+
+// Under `interactive-widget="resizes-content"` the viewport stops at the keyboard's top. Only `into keyboard` lets
+// a real drag end below it, down to the screen minus its bottom safe area, to dismiss the keyboard (LLP 1080.000 §11).
+test('into keyboard is explicit and bounds the end above the screen bottom safe area', () => {
+  expect(parseDrag({}, '0 300 hold 1000 into keyboard during "state"').into).toBe('keyboard');
+  expect(() => parseDrag({}, '0 300 into screen')).toThrow('keyboard');
+  expect(() => parseDrag({}, '0 300 into keyboard into keyboard')).toThrow('twice');
+  expect(() => dragArguments({ dx: 0, dy: 300, into: true })).toThrow('keyboard');
+  const aim = { viewport: [400, 438], screen: { w: 400, h: 800, x: 0, y: 62 }, safeArea: { bottom: 34 }, keyboard: [0, 438, 400, 300] };
+  expect(reaches(aim, [30, 600])).toBe(false);
+  expect(reaches(aim, [30, 704], 'keyboard')).toBe(true);
+  for (const point of [[30, 704.1], [30, -1], [-1, 600], [401, 600]]) expect(reaches(aim, point, 'keyboard')).toBe(false);
+});
+
+test('the touch runner requires a visible keyboard and checks both ends before injecting', async () => {
+  const aim = (keyboard) => ({ orientation: 'portrait', session: 'main', generation: 1, screen: { x: 0, y: 0, w: 400, h: 800 }, safeArea: { bottom: 34 }, point: [30, 400], fixed: [30, 400], fixedAxes: [[1, 0], [0, 1]], display: [400, 800], viewport: [400, 500], at: [30, 400], window: [30, 400], seq: 4, hit: 7, keyboard });
+  const began = { seq: 5, touch: 1, phase: 'began', t: 1, at: [30, 400], view: 'Control', node: 7, session: 'main', generation: 1 };
+  const injected = [];
+  const drag = (keyboard, dy, opts = {}, change = {}) => realTap({ id: 7, drag: { dx: 0, dy, press: 0, over: 100, hold: 0, into: 'keyboard', ...opts },
+    ask: async (req) => req.aim ? { aim: { ...aim(keyboard), ...change } } : { log: [began,
+      { ...began, seq: 6, phase: 'moved', t: 1.1, at: [30, 400 + dy / 2] },
+      { ...began, seq: 7, phase: 'ended', t: 1.2, at: [30, 400 + dy] }], truncated: false },
+    touches: { async ask(req) { if (req.op !== 'foreground') injected.push(req.to); return req.op === 'foreground' ? { state: 'runningForeground' } : { injected: {} }; } } });
+  expect((await drag([0, 500, 400, 300], 300)).delivery).toBe('platform');
+  expect(injected).toEqual([[30, 700]]);
+  await expect(drag([0, 500, 400, 300], 300, { into: undefined })).rejects.toThrow('outside the viewport');
+  await expect(drag([0, 500, 400, 300], 367)).rejects.toThrow('bottom safe area');
+  await expect(drag([0, 500, 400, 300], 450)).rejects.toThrow('bottom safe area');
+  await expect(drag(null, 10)).rejects.toThrow('keyboard up at the press');
+  await expect(drag([0, 500, 400, 300], 100, {}, { at: [30, 501] })).rejects.toThrow('start');
+  await expect(drag([0, 500, 400, 300], 300, { path: [{ dx: 0, dy: 100, over: 100, hold: 0 }] })).rejects.toThrow('path waypoint');
+  expect(injected).toHaveLength(1);
+});
+
+// The driver sends that drag to the touch runner, never to the scroller's own drag it takes past the viewport.
+test('into keyboard requires iOS platform touches and never falls back to scrolling', async () => {
+  const later = (v) => new Promise((done) => setTimeout(() => done(v), 1));
+  const run = async ({ keyboard = { visible: true }, host = 'ios', touch = 'platform', opts = {} } = {}) => {
+    const sent = [];
+    const s = {
+      contact: null, held: null, now: 0,
+      async layout() { return later({ nodes: [{ id: 7, x: 0, y: 0, w: 400, h: 500, type: 'ScrollView' }], viewport: { w: 400, h: 500 }, screen: { x: 0, y: 62, w: 400, h: 800 }, safeArea: { bottom: 34 } }); },
+      async op(req) { return later(req.op === 'state' ? { keyboard } : { lines: [], next: 5 }); },
+      async landed(r) { return later(r); },
+    };
+    const carrier = {
+      touches: touch !== 'agent', touch,
+      async input(id, phase, opts) { sent.push({ phase, into: opts.drag.into }); return later({ tapped: id, delivery: 'platform' }); },
+      async ask() { throw Error('must not substitute a recognized scroll'); },
+    };
+    await dragTap({ s, carrier, node: { id: 7 }, target: 'transcript', host, timing: 'agent', tapRefusal: async (_, __, e) => e }, { dx: 0, dy: 400, from: [200, 300], into: 'keyboard', ...opts });
+    return sent;
+  };
+  expect(await run()).toEqual([{ phase: 'drag', into: 'keyboard' }]);
+  expect(await run({ host: 'host-ios' })).toEqual([{ phase: 'drag', into: 'keyboard' }]);
+  for (const host of ['web', 'macos', 'linux', 'android']) await expect(run({ host })).rejects.toThrow('iOS --touch platform');
+  for (const touch of ['agent', 'drag']) await expect(run({ touch })).rejects.toThrow('iOS --touch platform');
+  await expect(run({ keyboard: { visible: false }, opts: { dy: 10 } })).rejects.toThrow('keyboard up at the press');
+  await expect(run({ opts: { from: [200, 501], dy: 0 } })).rejects.toThrow('start');
+  await expect(run({ opts: { dy: 405 } })).rejects.toThrow('bottom safe area');
+  await expect(run({ opts: { dx: 201 } })).rejects.toThrow('bottom safe area');
+  await expect(run({ opts: { path: [{ dx: 0, dy: 5, hold: 0 }] } })).rejects.toThrow('path waypoint');
+});
+
+test('a layout-only box supports drag-to and a held contact without a native view', async () => {
+  const d = heldDrive(), boxes = { 7: { x: 10, y: 10, w: 40, h: 20 }, 8: { x: 10, y: 90, w: 40, h: 20 } };
+  d.s.host = 'ios';
+  d.s.layout = async id => id === undefined
+    ? { nodes: [], viewport: { w: 400, h: 800 } }
+    : { node: { space: { viewport: boxes[id] }, native: { layoutOnly: true } } };
+  d.s.find = async () => ({ id: 8 });
+  d.s.op = async () => ({ lines: [], next: 0 });
+  d.s.landed = async r => r;
+  const result = await dragTap({ s: d.s, carrier: { touches: true, input: async (_id, _phase, opts) => ({ drag: opts.drag }) },
+    node: { id: 7 }, target: '7', host: 'ios', timing: 'agent' }, { to: '8', over: 250 });
+  expect(result.drag.dx).toBe(0);
+  expect(result.drag.dy).toBe(80);
+  await heldDown(d.s, { id: 7 });
+  expect([d.s.contact.x, d.s.contact.y]).toEqual([30, 20]);
+  await heldPhase(d.s, d.carrier, 'up', {});
+  expect(d.asked).toHaveLength(1);
+  await heldDown(d.s, { id: 7 });
+  boxes[7].y = 50;
+  await expect(heldPhase(d.s, d.carrier, 'up', {})).rejects.toThrow('moved off');
+  expect(d.asked).toHaveLength(1);
+});
+
+// Four fingers go to the runner as four screen points about the aim, 50 points apart along the screen's x axis, and the
+// tap holds only when the window's log shows exactly four touches begin and end in the session.
+test('fingers tapped together are one runner request and four touches in the log', async () => {
+  const aim = { orientation: 'portrait', session: 'main', generation: 1, screen: { x: 0, y: 0, w: 400, h: 800 }, point: [200, 400], fixed: [200, 400], fixedAxes: [[1, 0], [0, 1]], display: [400, 800], viewport: [400, 800], at: [200, 400], seq: 4 };
+  const touch = (n, phase, session = 'main') => ({ seq: 4 + n + (phase === 'ended' ? 4 : 0), touch: n, phase, t: phase === 'ended' ? 2 : 1, at: [200, 400], node: 1, session, generation: 1 });
+  const run = (log, at = aim) => {
+    const sent = [];
+    const result = realFingers({ id: 1, fingers: 4,
+      ask: async (req) => (req.aim ? { aim: at } : { log, truncated: false }),
+      touches: { async ask(req) { if (req.op === 'foreground') return { state: 'runningForeground' }; sent.push(req); return { injected: {} }; } } });
+    return { sent, result };
+  };
+  const four = [1, 2, 3, 4].flatMap((n) => [touch(n, 'began'), touch(n, 'ended')]);
+  const ok = run(four);
+  expect(await ok.result).toEqual(expect.objectContaining({ fingers: 4, delivery: 'platform' }));
+  expect(ok.sent).toEqual([{ op: 'tap', point: [200, 400], display: [400, 800], screen: [[125, 400], [175, 400], [225, 400], [275, 400]] }]);
+  await expect(run(four.slice(0, 6)).result).rejects.toThrow('did not show 4 touches');
+  await expect(run([...four, touch(5, 'began')]).result).rejects.toThrow('5 touches');
+  await expect(run([touch(1, 'began', 'other'), touch(1, 'ended'), ...four.slice(2)]).result).rejects.toThrow('in session other');
+  // A finger off the viewport is refused before anything is sent.
+  const edge = run(four, { ...aim, at: [10, 400], point: [10, 400], fixed: [10, 400] });
+  await expect(edge.result).rejects.toThrow('outside the viewport');
+  expect(edge.sent).toEqual([]);
+});
+
+test('duringOp routes screenshot display to the live display capture form', async () => {
+  const calls = [];
+  const s = { screenshot: async (...args) => (calls.push(args), { ok: true }) };
+  await duringOp(s, 'screenshot /tmp/mid.png display');
+  await duringOp(s, 'screenshot /tmp/mid.png window');
+  expect(calls).toEqual([
+    ['/tmp/mid.png', true, 'display', true],
+    ['/tmp/mid.png', true, undefined, true],
+  ]);
+});
+
+// The Chrome driver's drop (LLP 1094.000 D18): a release Chrome refuses, or that the page's probe refuses while a drag
+// is held, runs every step that takes the drag out of the page though the one before failed, ends the page's hover,
+// and reports its own error with no drag held; a failed cleanup keeps a refusal from counting as the page's (LLP
+// 1094.002 D6). A release Chrome takes runs none of that, and lands though its page's context went
+test('a refused release cleans up every step and reports its own error', async () => {
+  const { PassThrough } = await import('node:stream');
+  const { Cdp } = await import('./agent-launch.mjs');
+  const protocolContextGone = async () => {
+    const out = new PassThrough(), inp = new PassThrough();
+    const cdp = new Cdp(inp, out);
+    const pending = cdp.send('Runtime.evaluate', { expression: '1' }, 's1', 1000);
+    out.write(`${JSON.stringify({ id: 1, error: { message: 'Execution context was destroyed.' } })}\0`);
+    return pending.catch((e) => e);
+  };
+  const drop = async (fails, dragged = null) => {
+    const steps = [];
+    const step = async (name) => {
+      steps.push(name);
+      if (fails.includes(name)) throw (name === 'end' ? await protocolContextGone() : new Error(`${name} failed`));
+    };
+    const call = async (_, { type, x }) => step(x < 0 ? `${type} away` : type);
+    const evaluate = async (js) => {
+      const name = js.includes('?.hoverVerdict ??') ? 'live verdict' : js.includes('elementFromPoint') && !js.includes('exactProbeFiles') ? 'aim' : js.includes('endHover?.()') ? 'endHover' : js.includes('releasing?.(false)') ? 'end' : js.includes('releasing?.(true)') ? 'hold' : js.includes('holds?.(false)') ? 'let go' : js.includes('exact.dropReleaseId') ? 'armed' : js.includes('exact.dropDocId') && !js.includes('exactProbeFiles') ? 'sameDoc' : js.includes('sessionStorage?.getItem') ? 'navStatus' : 'probe';
+      await step(name);
+      if (name === 'end') return fails.includes('refusing release') ? 'refused-nodrop' : 'claimed';
+      if (name === 'navStatus') return 'claimed';
+      if (name === 'aim') return 'ok';
+      if (name === 'probe' || name === 'live verdict') return fails.includes('refusing probe') ? 'forbidden' : 'copy';
+      return true;
+    };
+    const reply = await fileDrag({ kind: 'drop', opts: { drop: [], text: 'Fuji' }, id: 1, x: 10, y: 10, dragged, call, evaluate })
+      .then((dragged) => ({ dragged }), (e) => ({ error: e.message, dragged: e.dragged, ...('refused' in e ? { refused: e.refused } : {}) }));
+    return { steps, ...reply };
+  };
+  const released = ['probe', 'hold', 'armed', 'dragEnter', 'armed', 'dragOver', 'aim', 'drop'];
+  expect(await drop([])).toEqual({ steps: [...released, 'end'], dragged: null });
+  expect(await drop(['end'])).toEqual({ steps: [...released, 'end', 'navStatus'], dragged: null }, 'a drop whose action took the page');
+  const awayToken = ['let go', 'dragOver away', 'sameDoc', 'dragCancel away', 'endHover'];
+  expect(await drop(['drop', 'dragOver away'])).toEqual({ steps: [...released, ...awayToken, 'end'], error: 'drop failed', dragged: null });
+  expect(await drop(['drop', 'end'])).toEqual({ steps: [...released, ...awayToken, 'end'], error: 'drop failed', dragged: null });
+  const held = { x: 10, y: 10, data: { items: [{ mimeType: 'text/plain', data: 'Fuji' }], files: [], dragOperationsMask: 1 } };
+  // A target the probe finds refusing still gets the release, which the page's record judges: a held drag moves there
+  // with no new entry, and is taken as any other when the page took it after all
+  const heldRelease = ['probe', 'hold', 'armed', 'dragOver', 'aim', 'drop', 'end'];
+  expect(await drop(['refusing probe'], held)).toEqual({ steps: heldRelease, dragged: null });
+  expect(await drop(['refusing probe', 'refusing release'], held)).toEqual({ steps: [...heldRelease, ...awayToken], error: 'view 1 took no drop: the page refused it at release', dragged: null, refused: true });
+  // A probe that fails after a held drag of another offer left says none is held
+  const other = { x: 10, y: 10, data: { items: [{ mimeType: 'text/plain', data: 'Other' }], files: [], dragOperationsMask: 1 } };
+  expect(await drop(['probe'], other)).toEqual({ steps: ['sameDoc', ...awayToken, 'probe'], error: 'probe failed', dragged: null });
+  // A refusal at the release with no `drop` heard takes the drag away first, and is the page's only if that worked
+  expect(await drop(['refusing release'])).toEqual({ steps: [...released, 'end', ...awayToken], error: 'view 1 took no drop: the page refused it at release', dragged: null, refused: true });
+  expect(await drop(['refusing release', 'endHover'])).toEqual({ steps: [...released, 'end', ...awayToken],
+    error: 'view 1 took no drop: the page refused it at release; taking the drag away failed: endHover failed', dragged: null, refused: false });
+});
+
+// LLP 1094.002 D6: custom items reach Chrome as their own types after the words, a refusal stays marked as one, and
+// two items of one type, which a browser's drag cannot both carry, are malformed
+test('a drag from outside the page carries custom items and marks a refusal', async () => {
+  const sent = [];
+  const call = async (_, request) => { sent.push(request); };
+  // The verdict follows the custom type, as the probe shows the page no value, and the page's record of the release
+  // follows the probe
+  let probed = null;
+  const probes = [];
+  const evaluate = async (js) => (js.includes('exactProbeFiles') ? (probes.push(js), probed = js.includes('"x-exact/refuse"') ? 'forbidden' : js.includes('"x-exact/nothing"') ? 'cancel' : 'copy') : js.includes('?.hoverVerdict ??') ? probed : js.includes('elementFromPoint') ? 'ok' : js.includes('releasing?.(false)') ? (probed === 'forbidden' ? 'refused-nodrop' : 'claimed') : js.includes('sessionStorage?.getItem') ? 'claimed' : true);
+  const items = [{ type: 'x-exact/landmark', data: '7' }, { type: 'x-exact/place', data: 'fuji' }];
+  await fileDrag({ kind: 'dragenter', opts: { dragenter: [], text: 'Fuji', items }, id: 1, x: 10, y: 10, dragged: null, call, evaluate });
+  expect(sent.at(-1).data.items).toEqual([{ mimeType: 'text/plain', data: 'Fuji' }, { mimeType: 'x-exact/landmark', data: '7' }, { mimeType: 'x-exact/place', data: 'fuji' }]);
+  const refusal = await fileDrag({ kind: 'drop', opts: { drop: [], items: [{ type: 'x-exact/refuse', data: 'held' }] }, id: 1, x: 10, y: 10, dragged: null, call, evaluate }).catch((e) => e);
+  expect(refusal.refused).toBe(true);
+  expect(probes.at(-1)).toContain('dt.setData("x-exact/refuse", "")');
+  expect(probes.at(-1)).not.toContain('held');
+  const unclaimed = await fileDrag({ kind: 'drop', opts: { drop: [], items: [{ type: 'x-exact/nothing', data: 'v' }] }, id: 1, x: 10, y: 10, dragged: null, call, evaluate }).catch((e) => e);
+  expect([unclaimed.refused, unclaimed.message]).toEqual([false, 'view 1 took no drop: nothing at its middle takes this drag']);
+  const before = sent.length;
+  const missing = await fileDrag({ kind: 'drop', opts: { drop: ['/nonexistent/exact-fixture.png'], items: [{ type: 'x-exact/refuse', data: 'v' }] }, id: 1, x: 10, y: 10, dragged: null, call, evaluate }).catch((e) => e);
+  expect([missing.message, missing.refused, sent.length]).toEqual(['view 1 took no drop: /nonexistent/exact-fixture.png names no file or folder', undefined, before]);
+  const twice = await fileDrag({ kind: 'drop', opts: { drop: [], items: [{ type: 'x-exact/a', data: '1' }, { type: 'x-exact/a', data: '2' }] }, id: 1, x: 10, y: 10, dragged: null, call, evaluate }).catch((e) => e);
+  expect(twice.malformed).toBe(true);
+  expect(twice.message).toContain('two items of type x-exact/a');
+});
+
+test('landed and clock data track a host clock advanced by an input such as an Android scroller drag', async () => {
+  const { launchFacts } = await import('./agent-launch.mjs');
+  let hostClock = 0;
+  const asked = [];
+  const carrier = {
+    host: 'web',
+    browser: 'chrome',
+    launchFacts: launchFacts({}),
+    reset() {},
+    close() {},
+    async ask(req) {
+      asked.push(req);
+      if (req.op === 'clock' && req.to !== undefined) {
+        if (req.to < hostClock) return { error: `clock: the clock cannot go backwards (${hostClock} → ${req.to})` };
+        hostClock = req.to;
+        return { clock: hostClock, generation: 1, epoch: 1, incarnation: 1 };
+      }
+      if (req.op === 'clock' && (req.land || req.data)) return { clock: hostClock, generation: 1, epoch: 1, incarnation: 1 };
+      if (req.op === 'tags') return { clock: hostClock, generation: 1, epoch: 1, incarnation: 1 };
+      if (req.op === 'logs') return { lines: [], next: 0 };
+      if (req.op === 'state') return { pending: [], tasks: [] };
+      return { clock: hostClock, generation: 1, epoch: 1, incarnation: 1 };
+    },
+  };
+  const s = await open({ reuse: carrier, storage: null });
+  // Simulate Android presenter scroll drag advancing the host clock by 250 ms before landing.
+  hostClock = 250;
+  const reply = await s.landed({ delivery: 'presenter', clock: 250, generation: 1, epoch: 1, incarnation: 1 });
+  expect(reply.clock).toBe(250);
+  expect(s.now).toBe(250);
+  const zero = await s.clock('+0');
+  expect(zero.clock).toBe(250);
+  const plus = await s.clock('+100');
+  expect(plus.clock).toBe(350);
+  // clock data also keeps s.now aligned when the host clock moved.
+  hostClock = 600;
+  await s.clock('data');
+  expect(s.now).toBe(600);
+  const afterData = await s.clock('+50');
+  expect(afterData.clock).toBe(650);
 });

@@ -7,20 +7,23 @@
 //! checkpoint, inside `fulfill`, so what the turn writes to the store stands,
 //! and the commit after it reaches the host as any reply's does, presented
 //! and persisted.
-use super::modules::{CallOrigin, Causes};
-use super::{CommitReceipt, DataSource, InFlight, PendingReq, Runner, RunnerError, Target};
-use crate::request::{Outcome, RequestOut};
+use super::provenance::Cause;
+use super::{
+    CommitReceipt, DataSource, InFlight, PendingReq, Reporter, Runner, RunnerError, Target,
+};
+use crate::request::{Outcome, RequestClass, RequestOut};
 use crate::store::StoreCheckpoint;
 use std::collections::BTreeMap;
 
 /// What the journal and `state.pending` call a kept request.
 pub(super) const NAME: &str = "module work";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Authority {
-    origin: CallOrigin,
-    invocation: u64,
-    causes: Causes,
+    completion: Option<super::CompletionReply>,
+    module: Option<super::ModuleInstance>,
+    /// The cause its continuations run under (LLP 1133.023 D7a).
+    cause: Cause,
 }
 
 #[derive(Default)]
@@ -37,14 +40,40 @@ pub(super) struct ModuleWork {
     /// a refused commit goes back to here, not to before the reply.
     pub(super) standing: Option<StoreCheckpoint>,
     /// The resource whose reply's turn read the store in the commit being
-    /// made: a refusal keeps that read, as it keeps the reply's failure.
-    pub(super) reply_reader: Option<usize>,
+    /// made, and whether it read what the store holds, not only randomness:
+    /// a refusal keeps that read, as it keeps the reply's failure.
+    pub(super) reply_reader: Option<(usize, bool)>,
     /// Kept tickets the host refused at admission, settled as failures, and
     /// whether each was ordered.
-    refused: Vec<(u64, &'static str, bool)>,
+    refused: Vec<(u64, String, bool)>,
+}
+
+impl ModuleWork {
+    pub(super) fn completion(
+        &mut self,
+        ticket: u64,
+    ) -> Option<&mut Option<super::CompletionReply>> {
+        Some(&mut self.tickets.get_mut(&ticket)?.1.completion)
+    }
 }
 
 impl<D: DataSource> Runner<D> {
+    pub(super) fn failed_module_work(&self) -> Vec<(u64, String)> {
+        self.module_work
+            .tickets
+            .iter()
+            .filter_map(|(ticket, (_, authority))| {
+                Some((*ticket, authority.module.as_ref()?.failure()?.to_owned()))
+            })
+            .collect()
+    }
+
+    pub(super) fn drop_module_work(&mut self, ticket: u64) {
+        self.module_work.tickets.remove(&ticket);
+        self.module_work.fetches.retain(|_, t| *t != ticket);
+        self.module_work.refused.retain(|(t, ..)| *t != ticket);
+    }
+
     /// Whether `ticket` is a kept request's.
     pub(super) fn is_module_work(&self, ticket: u64) -> bool {
         self.module_work.tickets.contains_key(&ticket)
@@ -65,16 +94,13 @@ impl<D: DataSource> Runner<D> {
 
     /// The host refused a kept ticket at admission: it settles as a failure,
     /// in its turn among the other refusals.
-    pub(super) fn refuse_module_work(&mut self, ticket: u64, reason: &'static str, ordered: bool) {
+    pub(super) fn refuse_module_work(&mut self, ticket: u64, reason: String, ordered: bool) {
         self.module_work.refused.push((ticket, reason, ordered));
     }
 
     /// A refusal of a kept ticket that may settle now (an ordered one only
     /// when ordered work may), if one is waiting.
-    pub(super) fn module_work_refusal(
-        &mut self,
-        allow_ordered: bool,
-    ) -> Option<(u64, &'static str)> {
+    pub(super) fn module_work_refusal(&mut self, allow_ordered: bool) -> Option<(u64, String)> {
         let refused = &mut self.module_work.refused;
         let at = refused
             .iter()
@@ -98,16 +124,98 @@ impl<D: DataSource> Runner<D> {
     /// the answer without it (`data_timers.rs`). A module's send in it is
     /// not cancelled: as a browser's `Promise.race`, the loser runs on.
     pub(super) fn keep_running(&mut self, ticket: u64, token: u64, fetch: Option<u64>) {
+        let completion = self
+            .pending
+            .iter()
+            .find(|p| p.ticket == ticket)
+            .and_then(|p| p.completion.clone());
+        if let Some(reply) = &completion {
+            reply.retain();
+        }
         let authority = Authority {
-            origin: self.ticket_origin(ticket),
-            invocation: self.ticket_id(ticket),
-            causes: self.ticket_causes(ticket),
+            completion,
+            module: self
+                .pending
+                .iter()
+                .find(|p| p.ticket == ticket)
+                .and_then(|p| p.module.clone()),
+            cause: self.ticket_cause(ticket),
         };
         self.module_work.tickets.insert(ticket, (token, authority));
         if let Some(fetch) = fetch {
             self.module_work.fetches.insert(fetch, ticket);
         }
         self.keep_send(ticket);
+    }
+
+    /// The source's reports (LLP 1175 D3), each sent now as module work: no
+    /// answer waits for it, and its reply reaches the listener's continuation
+    /// in a module turn. Taken after every call into the source and before an
+    /// origin's commit ends, so that `by`'s records are still the runner's.
+    pub(super) fn take_reports(&mut self) {
+        let reports = self.data.take_reports();
+        // A poisoned runner sends nothing more.
+        if self.poisoned {
+            return;
+        }
+        for report in reports {
+            let cause = self.report_cause(report.by);
+            let mut request = report.request;
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            request.reach = self.reach_of(cause);
+            self.log(super::lines::enqueued(ticket, NAME, &request));
+            let authority = Authority {
+                completion: None,
+                module: request.module.clone(),
+                cause,
+            };
+            self.module_work
+                .tickets
+                .insert(ticket, (report.token, authority));
+            if let Some(fetch) = request.fetch {
+                self.module_work.fetches.insert(fetch, ticket);
+            }
+            self.requests.push(RequestOut {
+                completion: None,
+                class: RequestClass::Ordered,
+                ticket,
+                target: NAME.into(),
+                request,
+                forced: false,
+            });
+        }
+        // An abort the module heard before the report was taken waited for
+        // its request; it is named now, so the report is never handed out.
+        if !self.heard_aborts.is_empty() {
+            self.match_aborts();
+        }
+    }
+
+    /// A report's cause, from the runner's records, never the module's
+    /// word. An answer's is the join of its requests in flight and the
+    /// commit asking it now; a tool's handler's, the join of its own and the
+    /// commit's (LLP 1133.023 D7a). With no
+    /// answer running, a report gets what any data-code call gets
+    /// ([`Self::data_cause`]), as a fresh invocation's.
+    fn report_cause(&mut self, by: Reporter) -> Cause {
+        match by {
+            Reporter::Answer(target) => (self.pending.iter())
+                .filter(|p| p.target == target && !p.unsent())
+                .map(|p| self.ticket_cause(p.ticket))
+                .fold(self.cause_for(target), |a, b| self.join_causes(a, b)),
+            Reporter::Tool => {
+                let now = self.cause();
+                self.tool_cause()
+                    .map_or(now, |tool| self.join_causes(now, tool))
+            }
+            Reporter::None => {
+                let id = self.next_invocation();
+                self.data_cause().fresh(id)
+            }
+        }
+        // A package's report is its own event: no lineage (LLP 1123 D6).
+        .untraced()
     }
 
     /// Request `p` is let go by the commit being made: one with effects is
@@ -126,9 +234,9 @@ impl<D: DataSource> Runner<D> {
         }
         if p.admitted_effects() && !self.poisoned {
             let authority = Authority {
-                origin: self.ticket_origin(p.ticket),
-                invocation: self.ticket_id(p.ticket),
-                causes: self.ticket_causes(p.ticket),
+                completion: p.completion.clone(),
+                module: p.module.clone(),
+                cause: self.ticket_cause(p.ticket),
             };
             self.module_work.letting.push((p, authority));
         }
@@ -170,10 +278,11 @@ impl<D: DataSource> Runner<D> {
     /// asked again (LLP 1146 §2.3). A write an action makes in a commit
     /// leaves a failure standing until its arguments change or `refresh`.
     pub(super) fn ask_failed_readers(&mut self, except: Option<Target>) {
-        for i in 0..self.failed_args.len() {
+        for i in 0..self.resources.len() {
             // (an upload's failure is never asked again at its arguments: D10)
-            let failed =
-                self.store_readers[i] && self.failed_args[i].is_some() && !self.upload_failed(i);
+            let failed = self.asks_on_store_change(i)
+                && self.resources[i].failed_args.is_some()
+                && !self.upload_failed(i);
             if failed && except != Some(Target::Resource(i)) {
                 self.force_refresh(i);
             }
@@ -188,21 +297,16 @@ impl<D: DataSource> Runner<D> {
         if self.poisoned {
             letting.clear();
         }
-        let in_flight: Vec<InFlight<'_>> = letting
-            .iter()
-            .map(|(p, _)| InFlight {
-                target: p.target,
-                source: &p.source,
-                args: &p.args,
-                continuation: p.continuation,
-            })
-            .collect();
+        let in_flight: Vec<InFlight<'_>> = letting.iter().map(|(p, _)| p.source_flight()).collect();
         let kept = self.data.keep_sent(&self.store, &in_flight, refused);
         for ((p, authority), token) in letting.iter().zip(kept) {
             if let Some(token) = token {
+                if let Some(reply) = &authority.completion {
+                    reply.retain();
+                }
                 self.module_work
                     .tickets
-                    .insert(p.ticket, (token, *authority));
+                    .insert(p.ticket, (token, authority.clone()));
                 if let Some(fetch) = p.fetch {
                     self.module_work.fetches.insert(fetch, p.ticket);
                 }
@@ -226,43 +330,42 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         };
         self.module_work.fetches.retain(|_, t| *t != ticket);
-        self.as_invocation_caused(
-            authority.origin,
-            authority.invocation,
-            authority.causes,
-            |r| {
-                let (revision, writes) = (r.store.revision(), r.store.writes().len());
-                r.log(format!("{NAME} {ticket}: {}", outcome.summary()));
-                match r.data.module_delivery(&mut r.store, token, outcome) {
-                    Ok(Some(mut request))
-                        if request.continuation.is_some()
-                            && request.storage.is_none()
-                            && request.surface.is_none()
-                            && request.url.is_empty() =>
-                    {
-                        let next = r.next_ticket;
-                        r.next_ticket += 1;
-                        request.reach = r.reach_of(authority.origin);
-                        r.module_work.tickets.insert(next, (token, authority));
-                        r.requests.push(RequestOut {
-                            ticket: next,
-                            target: NAME.into(),
-                            request,
-                            forced: false,
-                        });
-                    }
-                    Ok(Some(_)) => r.log(format!(
-                        "{NAME} failed: delivery must yield a local continuation"
-                    )),
-                    Ok(None) => {}
-                    Err(e) => r.log(format!("{NAME} failed: {e}")),
+        self.as_cause(authority.cause, |r| {
+            let (revision, writes) = (r.store.revision(), r.store.writes().len());
+            r.log(format!("{NAME} {ticket}: {}", outcome.summary()));
+            match r.data.module_delivery(&mut r.store, token, outcome) {
+                Ok(Some(mut request))
+                    if request.continuation.is_some()
+                        && request.storage.is_none()
+                        && request.surface.is_none()
+                        && request.url.is_empty() =>
+                {
+                    let next = r.next_ticket;
+                    r.next_ticket += 1;
+                    request.reach = r.reach_of(authority.cause);
+                    let mut next_authority = authority.clone();
+                    next_authority.completion = None;
+                    r.module_work.tickets.insert(next, (token, next_authority));
+                    r.requests.push(RequestOut {
+                        completion: None,
+                        class: crate::RequestClass::Ordered,
+                        ticket: next,
+                        target: NAME.into(),
+                        request,
+                        forced: false,
+                    });
                 }
-                r.take_data_logs();
-                // Its writes are in the store before the commit's checkpoint, which journals only those after
-                r.log_store_writes(writes);
-                r.module_commit(r.store.revision() != revision).map(Some)
-            },
-        )
+                Ok(Some(_)) => r.log(format!(
+                    "{NAME} failed: delivery must yield a local continuation"
+                )),
+                Ok(None) => {}
+                Err(e) => r.log(format!("{NAME} failed: {e}")),
+            }
+            r.take_data_logs();
+            // Its writes are in the store before the commit's checkpoint, which journals only those after
+            r.log_store_writes(writes);
+            r.module_commit(r.store.revision() != revision).map(Some)
+        })
     }
 
     /// Whether resource `i` is a store reader in flight that module work
@@ -286,6 +389,8 @@ impl<D: DataSource> Runner<D> {
     /// turn's writes standing: they were in the store before its checkpoint.
     fn module_commit(&mut self, wrote: bool) -> Result<CommitReceipt, RunnerError> {
         let mut now = Vec::new();
+        // A turn with no lineage asks its readers again with none (LLP 1123 D6).
+        let untraced = !self.cause().independent();
         if wrote {
             let revision = self.store.revision();
             // An upload is asked once for its arguments (LLP 1016.000 D10).
@@ -293,23 +398,32 @@ impl<D: DataSource> Runner<D> {
                 .filter(|i| !self.upload_stands(*i))
                 .collect();
             for i in readers {
-                let mut in_flight = false;
+                let mut again = Vec::new();
                 for p in self.pending.iter_mut() {
                     if p.target == Target::Resource(i)
                         && p.stream.is_none()
                         && !p.long_poll
                         && !p.held
                     {
-                        p.ask_again = true;
+                        p.ask_again.refresh = true;
+                        p.ask_again.untraced |= untraced;
                         p.module_again = Some(revision);
-                        in_flight = true;
+                        again.push(p.ticket);
                     }
                 }
-                if !in_flight {
+                if again.is_empty() {
                     now.push(i);
+                }
+                // Its next ask reads what this work wrote (LLP 1133.023 D7a).
+                for ticket in again {
+                    self.note_kept(Target::Resource(i), ticket);
                 }
             }
         }
         self.commit_again(now, NAME)
     }
 }
+
+#[cfg(test)]
+#[path = "report_tests.rs"]
+mod report_tests;

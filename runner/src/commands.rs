@@ -5,8 +5,54 @@
 //! three pickers (D2) and `requestPermission` (LLP 1069.010.000 D7); and
 //! `openURL`'s answer, the element that hears whether the URL opened.
 
-use crate::agent::{error, field_str};
-use crate::{DataSource, Runner};
+use crate::json::{error, field_str};
+use crate::local_network::Reach;
+use crate::{DataSource, Runner, Value};
+use exact_kernel::ViewId;
+
+/// A host-facing effect an action asked for; executed after commit, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Command {
+    /// A bare `focus()` carries the issuing work's reach to the window host.
+    pub window_reach: Option<Reach>,
+    /// The capability name.
+    pub name: String,
+    /// Its arguments.
+    pub args: Vec<Value>,
+    /// The node whose input ran the action, when a host event did: where a command that shows system UI anchors it (LLP 1069.003 D3). `None` for a timer, an answer, or anything else no input dispatched.
+    pub source: Option<ViewId>,
+    /// The commit that issued it carries an identified independent input's lineage (LLP 1123 D6):
+    /// a person's act's own dispatch, or work traced to one or to the boot. What the host
+    /// dispatches in running it carries a person's act's mark, so the work it starts keeps that
+    /// lineage; nothing else does.
+    pub lineage: bool,
+}
+
+impl Command {
+    /// A command the runner issues of its own accord, for no input's node, with the lineage of the
+    /// work running.
+    pub(crate) fn own(name: &str, args: Vec<Value>, lineage: bool) -> Command {
+        let (name, window_reach, source) = (name.into(), None, None);
+        Command {
+            window_reach,
+            name,
+            args,
+            source,
+            lineage,
+        }
+    }
+
+    /// Requests that can show the session's page, open another app window,
+    /// or start the app again. Show and restore of the session's window
+    /// are both bare `focus()`. An element's focus stays inside the page.
+    pub(crate) fn shows_window(&self) -> bool {
+        match self.name.as_str() {
+            "focus" | "reload" => self.args.is_empty(),
+            "panel" | "relaunch" | "openDevTools" => true,
+            _ => false,
+        }
+    }
+}
 
 /// `{"command":"share"|"saveFile",…}`: the named command's ruling, as its
 /// module's `request` writes it.
@@ -16,8 +62,12 @@ pub fn request<D: DataSource>(runner: &mut Runner<D>, json: &str) -> String {
     let links = runner.device_links();
     match field_str(json, "command").as_deref() {
         Some("share") => match links.share {
-            Some((request, _)) => request(runner, json),
+            Some(s) => (s.share)(runner, json),
             None => error("share is not linked into this artifact"),
+        },
+        Some("showFile") => match links.share {
+            Some(s) => (s.show_file)(runner, json),
+            None => error("showFile is not linked into this artifact"),
         },
         Some("saveFile") => match links.documents {
             Some((save, _)) => save(runner, json),
@@ -33,6 +83,7 @@ pub fn request<D: DataSource>(runner: &mut Runner<D>, json: &str) -> String {
             None => error("the file pickers are not linked into this artifact"),
         },
         Some("openURL") => open_url(runner, json),
+        Some("dragTypes") => drag_types(runner),
         Some(other) => error(&format!("no ruling for command {other}")),
         None => error("no command"),
     }
@@ -56,6 +107,64 @@ fn open_url<D: DataSource>(runner: &mut Runner<D>, json: &str) -> String {
             error(&why)
         }
     }
+}
+
+/// `{"command":"dragTypes"}`: the `x-exact/*` custom drag types that the
+/// running plan's `DataTransferType` and `DropAccept` bindings name in string
+/// literals, each once and sorted (LLP 1094.002 D5). AppKit registers a
+/// destination's pasteboard types up front, and this command gives them to it
+/// without a new C ABI export.
+fn drag_types<D: DataSource>(runner: &Runner<D>) -> String {
+    use exact_kernel::PropId;
+    use exact_plan::drag_accept::{
+        is_valid_custom_type, parse_drop_accept_bound, AcceptToken, DropAcceptRule,
+    };
+    use exact_plan::{BindingKind, Opcode};
+    let plan = runner.plan();
+    let mut found = std::collections::BTreeSet::new();
+    let mut inspect = |prop: PropId, raw: &str| match prop {
+        PropId::DataTransferType => {
+            if is_valid_custom_type(raw) {
+                found.insert(raw.to_owned());
+            }
+        }
+        PropId::DropAccept => {
+            let (rule, _) = parse_drop_accept_bound(Some(raw));
+            if let DropAcceptRule::Tokens(tokens) = rule {
+                for tok in tokens {
+                    if let AcceptToken::Custom(ty) = tok {
+                        found.insert(ty);
+                    }
+                }
+            }
+        }
+        _ => {}
+    };
+    for binding in plan.bindings.iter() {
+        if binding.kind != BindingKind::Prop {
+            continue;
+        }
+        let Some(prop) = PropId::from_wire(binding.id) else {
+            continue;
+        };
+        if !matches!(prop, PropId::DataTransferType | PropId::DropAccept) {
+            continue;
+        }
+        let code = plan.code(binding.expr);
+        if let Some(s) = crate::uses::constant_str(plan, code) {
+            inspect(prop, s);
+            continue;
+        }
+        for inst in crate::vm::instructions(plan.read_code(code).0).flatten() {
+            if inst.op == Opcode::Str {
+                if let Some(s) = plan.strings.get(inst.args[0] as usize) {
+                    inspect(prop, s);
+                }
+            }
+        }
+    }
+    let list: Vec<String> = found.into_iter().collect();
+    serde_json::json!({ "types": list }).to_string()
 }
 
 #[cfg(test)]
@@ -84,6 +193,21 @@ mod tests {
         assert!(
             absent.starts_with(r#"{"error":"no element with id"#),
             "{absent}"
+        );
+    }
+
+    #[test]
+    fn drag_types_collects_literal_custom_types_from_plan() {
+        let plan = contract::compile(
+            "component App\n  state flag = true\n  action onDrop(e)\n  view\n    column\n      box draggable=true dataTransfer=DataTransfer(type=\"x-exact/place\", data=\"1\")\n      box drop=onDrop dropAccept=\"files, x-exact/landmark\"\n      box drop=onDrop dropAccept=(flag ? \"x-exact/cond\" : \"none\")\n",
+        )
+        .unwrap();
+        let kernel = exact_kernel::Kernel::with_monospace();
+        let mut runner = Runner::boot(plan, NoData, kernel, Default::default(), "/").unwrap();
+        let reply = request(&mut runner, r#"{"command":"dragTypes"}"#);
+        assert_eq!(
+            reply,
+            r#"{"types":["x-exact/cond","x-exact/landmark","x-exact/place"]}"#
         );
     }
 }

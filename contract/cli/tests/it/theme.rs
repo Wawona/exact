@@ -3,23 +3,16 @@
 //! table, and a colour string naming an entry reads its colour, in the
 //! compiler and when the runner sets the row.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Color, ColorValue, Kernel, RowValue, StyleId};
 use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Runner};
+use exact_runner::Runner;
 
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
-fn boot(src: &str) -> Runner<NoData> {
-    let plan = contract::bake(contract::compile(src).unwrap(), NoData).unwrap();
+fn boot(src: &str) -> Runner<Source> {
+    let plan = contract::bake(contract::compile(src).unwrap(), boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -27,11 +20,10 @@ fn boot(src: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn colour(r: &Runner<NoData>, id: &str, row: StyleId) -> ColorValue {
+fn colour(r: &Runner<Source>, id: &str, row: StyleId) -> ColorValue {
     let key = r.kernel().find_by_test_id(id)[0];
     match r.kernel().node_by_key(key).unwrap().computed(row) {
         RowValue::ColorValue(c) => c,
-        RowValue::Color(c) => ColorValue::Fixed(c),
         other => panic!("{id}: {other:?}"),
     }
 }
@@ -160,17 +152,17 @@ fn a_theme_name_is_a_colour_in_every_colour_row_and_embedded_colour() {
 #[test]
 fn a_theme_is_checked_where_it_is_declared() {
     for (body, id) in [
-        ("  a = \"b\"\n  b = \"a\"\n", "tamber-cycle"),
+        ("  a = \"b\"\n  b = \"a\"\n", "forma-cycle"),
         (
             "  secondary-label = \"-exact-secondary-label\"\n",
-            "tamber-cycle",
+            "forma-cycle",
         ),
         (
             "  label = \"-exact-platform-color(ios labelColor, label)\"\n",
-            "tamber-cycle",
+            "forma-cycle",
         ),
-        ("  brand = \"blurple\"\n", "tamber-unknown-token"),
-        ("  red = \"#c8102e\"\n", "tamber-name-reserved"),
+        ("  brand = \"blurple\"\n", "forma-unknown-token"),
+        ("  red = \"#c8102e\"\n", "forma-name-reserved"),
         (
             "  brand = \"#000\"\n  brand = \"#111\"\n",
             "syntax-duplicate-declaration",
@@ -178,12 +170,12 @@ fn a_theme_is_checked_where_it_is_declared() {
         ("  brand = 3\n", "syntax-theme-entry"),
         (
             "  secondary-label = \"#000\"\n  -exact-secondary-label = \"#111\"\n",
-            "tamber-duplicate",
+            "forma-duplicate",
         ),
         ("  LinkText = \"#000\"\n", "lower-theme-tint"),
         ("  link = \"#000\"\n", "lower-theme-tint"),
-        ("  none = \"#000\"\n", "tamber-name-reserved"),
-        ("  inherit = \"#000\"\n", "tamber-name-reserved"),
+        ("  none = \"#000\"\n", "forma-name-reserved"),
+        ("  inherit = \"#000\"\n", "forma-name-reserved"),
         ("  top = \"#000\"\n", "lower-theme-name"),
         ("  srgb = \"#000\"\n", "lower-theme-name"),
         ("  AccentColor = \"LinkText\"\n", "lower-theme-tint"),
@@ -194,7 +186,50 @@ fn a_theme_is_checked_where_it_is_declared() {
     }
     // A row naming no token, role or colour (LLP 1121 D3).
     let src = format!("{THEME}component App\n  view\n    text \"a\" color=\"brnad\"\n");
-    assert!(format!("{:?}", contract::compile(&src).unwrap_err()).contains("tamber-unknown-token"));
+    assert!(format!("{:?}", contract::compile(&src).unwrap_err()).contains("forma-unknown-token"));
+}
+
+/// The lint, which reports beside a type error, binds a token named like a
+/// role (`background`, `separator`) by the name a row writes, as the build
+/// does, from a design file and from an inline `theme`.
+#[test]
+fn the_lint_binds_a_token_named_like_a_role_as_written() {
+    let view = "component App\n  view\n    column background-color=\"background\" border-color=\"separator\"\n      text \"a\" color=\"brand\"\n      text \"b\" color=\"brnad\"\n";
+    let lint = |source: &str, design: Option<&str>| {
+        let mut file = contract_syntax::parse(source).unwrap();
+        file.design = design.map(|text| contract_syntax::DesignSource {
+            path: "app.forma".into(),
+            home: "app.forma".into(),
+            text: text.into(),
+            source_id: 1,
+            bindable: false,
+            package: None,
+            root: None,
+        });
+        contract_lower::lint(&file)
+            .into_iter()
+            .map(|e| (e.id, e.span.line))
+            .collect::<Vec<_>>()
+    };
+    let design = "forma app\n\ntheme\n  background = light-dark(#f5f5f5, #000000)\n  separator = light-dark(#dddddd, #333333)\n  brand = light-dark(#0057b8, #7fb2ff)\n";
+    assert_eq!(lint(view, Some(design)), [("forma-unknown-token", 5)]);
+    let inline = "theme\n  background = \"light-dark(#f5f5f5, #000000)\"\n  separator = \"light-dark(#dddddd, #333333)\"\n  brand = \"light-dark(#0057b8, #7fb2ff)\"\n\n";
+    assert_eq!(
+        lint(&format!("{inline}{view}"), None),
+        [("forma-unknown-token", 10)]
+    );
+    // A mix the build folds over the token, named as written and by the
+    // role's row spelling.
+    for name in ["background", "-exact-background"] {
+        let mixed = format!(
+            "component App\n  view\n    text \"a\" color=\"color-mix(in srgb, {name} 50%, black)\"\n"
+        );
+        let found = [
+            lint(&mixed, Some(design)),
+            lint(&format!("{inline}{mixed}"), None),
+        ];
+        assert!(found.iter().all(Vec::is_empty), "{name}: {found:?}");
+    }
 }
 
 /// A role the theme replaces is replaced where the kernel resolves it: its
@@ -242,7 +277,7 @@ fn two_plans_each_read_their_own_names() {
     let run = |src: &str| {
         Runner::boot(
             contract::compile(src).unwrap(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -260,7 +295,7 @@ fn two_plans_each_read_their_own_names() {
         blue.journal().collect::<Vec<_>>()
     );
     // Unsaid text is `CanvasText`, each session's own.
-    let unsaid = |r: &Runner<NoData>| {
+    let unsaid = |r: &Runner<Source>| {
         let _roles = r.bind_roles();
         exact_kernel::ColorValue::Role(exact_kernel::style::roles::role("CanvasText").unwrap())
             .resolve(false)
@@ -342,6 +377,35 @@ fn white_on_an_accent_fill_is_not_one_scheme() {
             > 0,
         "only white"
     );
+    // The fill a `style` gives, with the white in the style or on the text.
+    let styled = |style: &str, body: &str| {
+        let src = format!("style Primary\n{style}component App\n  view\n    column\n      box class=Primary\n{body}");
+        let (result, warnings) = contract::compile_warned(&src);
+        result.unwrap();
+        warnings
+            .iter()
+            .filter(|w| w.id == "lower-colour-one-scheme")
+            .count()
+    };
+    let fill = "  background-color=\"AccentColor\"\n";
+    let text = "        text \"Go\"\n";
+    assert_eq!(
+        styled(&format!("{fill}  color=\"#fff\"\n"), text),
+        0,
+        "both in the style"
+    );
+    assert_eq!(
+        styled(fill, "        text \"Go\" color=\"white\"\n"),
+        0,
+        "the class's fill over it"
+    );
+    assert!(
+        styled(
+            "  background-color=\"-exact-fill\"\n  color=\"#fff\"\n",
+            text
+        ) > 0,
+        "a style's other fill"
+    );
 }
 
 /// A plan with no overrides booted after one with them leaves the first
@@ -352,7 +416,7 @@ fn a_plan_without_overrides_leaves_another_sessions_its_own() {
     let run = |src: &str| {
         Runner::boot(
             contract::compile(src).unwrap(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -384,7 +448,7 @@ fn a_refused_boot_keeps_the_threads_overrides() {
     let run = |src: &str| {
         Runner::boot(
             contract::compile(src).unwrap(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -425,7 +489,7 @@ fn a_reload_with_other_overrides_re_presents() {
                 "theme\n  CanvasText = \"{canvas}\"\n\ncomponent App\n  view\n    text \"a\"\n"
             ))
             .unwrap(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -458,7 +522,7 @@ fn a_refused_candidate_and_a_nested_boot_leave_the_live_sessions_roles() {
                 "theme\n  CanvasText = \"{canvas}\"\n\ncomponent App\n  view\n    text \"a\"\n"
             ))
             .unwrap(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -511,7 +575,7 @@ fn an_unbound_resolve_beside_another_session_asserts() {
                 "theme\n  CanvasText = \"{canvas}\"\n\ncomponent App\n  view\n    text \"a\"\n"
             ))
             .unwrap(),
-            NoData,
+            boxed(NoData),
             Kernel::with_monospace(),
             Default::default(),
             "/",

@@ -2,6 +2,9 @@
 //! `requestMIDIAccess` checked, `midimessage` and `midiinputs`, `clockOut=`
 //! compiled and `clock=` refused, and the test steps for the driver.
 
+use crate::scratch::Scratch;
+use crate::source::boxed;
+
 fn app(body: &str, view: &str) -> String {
     format!("component A\n  state out = \"synth\"\n  state ins = [\"keys\"]\n  action go\n    {body}\n  action heard(e: MIDIMessageEvent)\n    out = e.input\n  view\n    {view}\n")
 }
@@ -44,6 +47,32 @@ fn midi_commands_events_and_inputs_compile() {
         let e = contract::compile(&app(bad, "button \"go\" press=go")).unwrap_err();
         assert_eq!(e.id, id, "{bad}: {e}");
     }
+}
+
+/// An enum list is joined for `midiinputs=` as a string list is: an enum is
+/// a string at run time.
+#[test]
+fn an_enum_list_of_midi_inputs_joins_as_a_string_list() {
+    let inputs = |ins: &str| {
+        let src = format!("component A\n  state out = \"\"\n  state ins{ins} = [\"in-1\", \"in-2\"]\n  action heard(e: MIDIMessageEvent)\n    out = e.input\n  view\n    column midimessage=heard midiinputs=ins testId=\"m\"\n");
+        let plan = contract::compile(&src).unwrap_or_else(|e| panic!("{ins}: {e}"));
+        let runner = exact_runner::Runner::boot(
+            plan,
+            boxed(NoData),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let kernel = runner.kernel();
+        let node = kernel.node_by_key(kernel.find_by_test_id("m")[0]).unwrap();
+        node.props
+            .str(exact_kernel::PropId::MidiInputs)
+            .map(str::to_owned)
+    };
+    let strings = inputs("");
+    assert_eq!(strings.as_deref(), Some("in-1\nin-2"));
+    assert_eq!(inputs(": enum<\"in-1\", \"in-2\">[]"), strings);
 }
 
 #[test]
@@ -94,9 +123,7 @@ fn midi_steps_parse_and_reach_the_driver() {
 /// Rust grant and strings pass; a file outside an app is checked for none.
 #[test]
 fn reaching_midi_without_its_grant_warns_at_the_call() {
-    let dir = std::env::temp_dir().join(format!("exact2-midi-grant-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact2-midi-grant-{}", std::process::id()));
     let src = "shape M\n  state: string\n\ncomponent A\n  resource midi = exactMIDI() as shape M\n  view\n    text midi.state\n";
     std::fs::write(dir.join("app.contract"), src).unwrap();
     let grant = |grants: &str| {
@@ -214,10 +241,10 @@ fn sent_messages_answer_their_own_fields_only() {
     let src = |extra: &str| {
         format!("shape Message\n  output: string\n  data: number[]\n  timeStamp: number\n{extra}shape M\n  state: string\n  sent: Message[]\ncomponent A\n  resource m = exactMIDI() as shape M\n  view\n    text `${{m.sent.length}}`\n")
     };
-    contract::bake(contract::compile(&src("")).unwrap(), NoData).unwrap();
+    contract::bake(contract::compile(&src("")).unwrap(), boxed(NoData)).unwrap();
     match contract::bake(
         contract::compile(&src("  velocity: number\n")).unwrap(),
-        NoData,
+        boxed(NoData),
     ) {
         Err(contract::BakeError::Lint { id, message, .. }) => {
             assert_eq!(id, "bake-midi-field");

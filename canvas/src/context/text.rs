@@ -4,28 +4,37 @@
 //! `maxWidth` are resolved here, so the list carries a run's left end on its
 //! alphabetic baseline and its squeeze.
 
-use super::{Context2d, DomException, Inner};
+use super::{Context2d, DomException, Inner, Spacing};
 use crate::font::{self, Estimate, Font, RawMetrics, TextMetrics, TextRun};
 use crate::list::{text_operands, Op};
 use std::sync::Arc;
 
-/// `letterSpacing`/`wordSpacing` in px: a CSS length with a unit (Chrome
-/// refuses a bare `0` and percentages); `em` is the current font's size.
-fn spacing(v: &str, font_size: f64) -> Option<(String, f64)> {
+/// `letterSpacing`/`wordSpacing`: a CSS length with a unit (Chrome refuses a
+/// bare `0` and percentages). `em`, `ex` and `ch` follow the font in force;
+/// `ex` and `ch` are half an em, CSS's value where the font's own x-height
+/// and `0` advance are not measured (CSS Values 4 §6.1.1).
+fn spacing(v: &str) -> Option<Spacing> {
     let t = v.trim().to_ascii_lowercase();
     let (n, unit) = t
         .find(|c: char| c.is_ascii_alphabetic())
         .map(|i| t.split_at(i))?;
-    let px = if unit == "em" {
-        exact_num::parse_f64(n).ok().map(|v| v * font_size)
-    } else {
-        font::length_px(&t, false)
-    }?;
-    if !px.is_finite() || n.is_empty() {
+    if n.is_empty() {
         return None;
     }
     let value = exact_num::parse_f64(n).ok()?;
-    Some((format!("{}{unit}", font::js_number(value)), px))
+    let (px, em) = match unit {
+        "em" => (0.0, value),
+        "ex" | "ch" => (0.0, value / 2.0),
+        _ => (font::length_px(&t, false)?, 0.0),
+    };
+    if !px.is_finite() || !em.is_finite() {
+        return None;
+    }
+    Some(Spacing {
+        text: format!("{}{unit}", exact_num::js(value)),
+        px,
+        em,
+    })
 }
 
 impl Inner {
@@ -43,8 +52,8 @@ impl Inner {
             font: &t.font,
             text,
             rtl: self.rtl(),
-            letter_spacing: t.letter_spacing.1,
-            word_spacing: t.word_spacing.1,
+            letter_spacing: t.letter_spacing.used(t.font.size),
+            word_spacing: t.word_spacing.used(t.font.size),
             kerning: t.kerning,
         };
         match &self.env.text {
@@ -66,8 +75,8 @@ impl Inner {
             f.caps as f64,
             t.kerning as f64,
             t.rendering as f64,
-            t.letter_spacing.1,
-            t.word_spacing.1,
+            t.letter_spacing.used(f.size),
+            t.word_spacing.used(f.size),
         ];
         text_operands(&f.family_list(), &mut rec);
         if self.state.font_sent.as_deref() != Some(&rec[..]) {
@@ -81,21 +90,30 @@ impl Inner {
             return;
         }
         if let Some(m) = max_width {
-            if m.is_nan() || m <= 0.0 {
+            if !m.is_finite() || m <= 0.0 {
                 return;
             }
         }
         let text = font::prepare(text);
-        let raw = self.measure_raw(&text);
-        let squeeze = max_width.filter(|m| *m < raw.width);
-        let (width, scale) = match squeeze {
-            Some(m) => (m, if raw.width > 0.0 { m / raw.width } else { 0.0 }),
-            None => (raw.width, 1.0),
-        };
         let rtl = self.rtl();
         let t = &self.state.text;
-        let ox = x - width * font::align_fraction(t.align, rtl);
-        let oy = y + font::baseline_shift(&raw, t.baseline);
+        let align = font::align_fraction(t.align, rtl);
+        let (ox, oy, scale) =
+            if max_width.is_some() || align != 0.0 || t.baseline != font::ALPHABETIC {
+                let raw = self.measure_raw(&text);
+                let (width, scale) = match max_width.filter(|m| *m < raw.width) {
+                    Some(m) => (m, if raw.width > 0.0 { m / raw.width } else { 0.0 }),
+                    None => (raw.width, 1.0),
+                };
+                (
+                    x - width * align,
+                    y + font::baseline_shift(&raw, t.baseline),
+                    scale,
+                )
+            } else {
+                // Match the measured path's alphabetic baseline, including signed zero.
+                (x, y + 0.0, 1.0)
+            };
         self.send_font();
         let mut rec = vec![ox, oy, scale, rtl as u8 as f64];
         text_operands(&text, &mut rec);
@@ -153,10 +171,10 @@ impl Context2d {
         self.set_enum(v, &font::DIRECTION, |g| &mut g.state.text.direction)
     }
 
-    /// `direction`: `inherit` reads as the canvas node's.
+    /// `direction`, as set: `inherit` resolves to the canvas node's only
+    /// where text is laid out (HTML, "text preparation algorithm").
     pub fn direction(&self) -> String {
-        let g = self.g();
-        font::DIRECTION[if g.rtl() { 1 } else { 0 }].into()
+        font::DIRECTION[self.g().state.text.direction as usize].into()
     }
 
     /// `fontKerning = v`.
@@ -209,27 +227,27 @@ impl Context2d {
     /// `letterSpacing = v`: a CSS length; anything else ignored.
     pub fn set_letter_spacing(&self, v: &str) {
         let mut g = self.g();
-        if let Some(s) = spacing(v, g.state.text.font.size) {
+        if let Some(s) = spacing(v) {
             g.state.text.letter_spacing = s;
         }
     }
 
     /// `letterSpacing`.
     pub fn letter_spacing(&self) -> String {
-        self.g().state.text.letter_spacing.0.clone()
+        self.g().state.text.letter_spacing.text.clone()
     }
 
     /// `wordSpacing = v`: a CSS length; anything else ignored.
     pub fn set_word_spacing(&self, v: &str) {
         let mut g = self.g();
-        if let Some(s) = spacing(v, g.state.text.font.size) {
+        if let Some(s) = spacing(v) {
             g.state.text.word_spacing = s;
         }
     }
 
     /// `wordSpacing`.
     pub fn word_spacing(&self) -> String {
-        self.g().state.text.word_spacing.0.clone()
+        self.g().state.text.word_spacing.text.clone()
     }
 
     /// `fillText(text, x, y)`.
@@ -279,5 +297,142 @@ impl Context2d {
         let raw = g.measure_raw(&text);
         let t = &g.state.text;
         Ok(font::metrics(&raw, t.align, t.baseline, g.rtl()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{list, Env, TextEngine};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountingText(AtomicUsize);
+
+    impl TextEngine for CountingText {
+        fn measure(&self, _: &TextRun<'_>) -> RawMetrics {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            RawMetrics {
+                width: 40.0,
+                em_ascent: 8.0,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn drawing_text_measures_only_when_placement_uses_the_metrics() {
+        let ctx = Context2d::new();
+        let engine = Arc::new(CountingText::default());
+        ctx.set_env(Env {
+            text: Some(engine.clone()),
+            ..Default::default()
+        });
+        let draws = || {
+            ctx.take_lists()
+                .iter()
+                .flat_map(|bytes| list::records(bytes).unwrap())
+                .filter(|r| matches!(r.op, Op::FillText | Op::StrokeText))
+                .map(|r| (r.op, r.operands().collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        ctx.fill_text("A", 50.0, 10.0).unwrap();
+        ctx.stroke_text("A", 50.0, 10.0).unwrap();
+        ctx.fill_text("A", 1.0, -0.0).unwrap();
+        assert_eq!(engine.0.load(Ordering::Relaxed), 0);
+        let fast = draws();
+        assert_eq!(
+            fast,
+            [
+                (Op::FillText, vec![50.0, 10.0, 1.0, 0.0, 65.0]),
+                (Op::StrokeText, vec![50.0, 10.0, 1.0, 0.0, 65.0]),
+                (Op::FillText, vec![1.0, 0.0, 1.0, 0.0, 65.0]),
+            ]
+        );
+        assert_eq!(fast[2].1[1].to_bits(), 0.0_f64.to_bits());
+
+        for (align, direction, baseline, max_width, measurements, operands) in [
+            (
+                "left",
+                "rtl",
+                "alphabetic",
+                None,
+                0,
+                [50.0, 10.0, 1.0, 1.0, 65.0],
+            ),
+            (
+                "end",
+                "rtl",
+                "alphabetic",
+                None,
+                0,
+                [50.0, 10.0, 1.0, 1.0, 65.0],
+            ),
+            (
+                "center",
+                "ltr",
+                "alphabetic",
+                None,
+                1,
+                [30.0, 10.0, 1.0, 0.0, 65.0],
+            ),
+            (
+                "right",
+                "ltr",
+                "alphabetic",
+                None,
+                1,
+                [10.0, 10.0, 1.0, 0.0, 65.0],
+            ),
+            (
+                "end",
+                "ltr",
+                "alphabetic",
+                None,
+                1,
+                [10.0, 10.0, 1.0, 0.0, 65.0],
+            ),
+            (
+                "start",
+                "rtl",
+                "alphabetic",
+                None,
+                1,
+                [10.0, 10.0, 1.0, 1.0, 65.0],
+            ),
+            ("start", "ltr", "top", None, 1, [50.0, 18.0, 1.0, 0.0, 65.0]),
+            (
+                "start",
+                "ltr",
+                "alphabetic",
+                Some(20.0),
+                1,
+                [50.0, 10.0, 0.5, 0.0, 65.0],
+            ),
+            (
+                "start",
+                "ltr",
+                "alphabetic",
+                Some(60.0),
+                1,
+                [50.0, 10.0, 1.0, 0.0, 65.0],
+            ),
+        ] {
+            ctx.set_text_align(align);
+            ctx.set_direction(direction);
+            ctx.set_text_baseline(baseline);
+            if let Some(width) = max_width {
+                ctx.fill_text_with_max_width("A", 50.0, 10.0, width)
+                    .unwrap();
+            } else {
+                ctx.fill_text("A", 50.0, 10.0).unwrap();
+            }
+            assert_eq!(
+                engine.0.swap(0, Ordering::Relaxed),
+                measurements,
+                "{align} {direction} {baseline}"
+            );
+            assert_eq!(draws(), [(Op::FillText, operands.to_vec())]);
+        }
     }
 }

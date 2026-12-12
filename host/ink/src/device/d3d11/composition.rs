@@ -1,5 +1,6 @@
 //! A premultiplied composition surface over the system backdrop.
 //! @ref LLP 1149 D7; LLP 1115.004 D4.3.
+use super::pace::Pace;
 use super::*;
 use std::any::Any;
 use std::cell::RefCell;
@@ -18,6 +19,7 @@ pub struct Window {
     pub(super) hwnd: HWND,
     visual: Rc<RefCell<std::rc::Weak<Visual>>>,
     background: Rc<Cell<[u8; 4]>>,
+    unpainted: Option<Rc<dyn Fn() -> Option<[i32; 4]>>>,
     _owner: Rc<dyn Any>,
 }
 impl Window {
@@ -36,6 +38,7 @@ impl Window {
             hwnd: HWND(handle.hwnd.get() as *mut _),
             visual: Default::default(),
             background: Rc::new(Cell::new([255; 4])),
+            unpainted: None,
             _owner: owner,
         })
     }
@@ -75,6 +78,7 @@ impl Window {
                     hwnd,
                     visual: Default::default(),
                     background: Rc::new(Cell::new([255; 4])),
+                    unpainted: None,
                     _owner: Rc::new(Owner(hwnd)),
                 }),
                 Err(e) => {
@@ -104,6 +108,22 @@ impl Window {
 
     pub fn background(&self) -> [u8; 4] {
         self.background.get()
+    }
+
+    /// A client-pixel rectangle where the compositor must show system chrome.
+    pub fn with_unpainted(mut self, rect: Rc<dyn Fn() -> Option<[i32; 4]>>) -> Self {
+        self.unpainted = Some(rect);
+        self
+    }
+
+    /// The window reserves system chrome, even while the cutout is empty.
+    pub fn has_unpainted(&self) -> bool {
+        self.unpainted.is_some()
+    }
+
+    /// The physical client region the OS paints itself, when it owns one.
+    pub fn unpainted_rect(&self) -> Option<[i32; 4]> {
+        self.unpainted.as_ref().and_then(|read| read())
     }
 
     pub fn hwnd(&self) -> usize {
@@ -173,6 +193,12 @@ pub(super) struct Composition {
     scene: Rc<Visual>,
     latency: HANDLE,
     acquired: bool,
+    pace: Pace,
+    /// Grants taken from `latency` and not yet spent on a present. DXGI's
+    /// limit stays at two: lowering it takes back no grant already given, and
+    /// each later raise gives one more (Windows 11 build 26200). For one
+    /// frame in flight, a frame waits until it holds both grants.
+    held: u8,
     size: [u32; 2],
     _window: Window,
     pub creation_ms: f64,
@@ -217,7 +243,7 @@ impl Composition {
             let swap: IDXGISwapChain2 = factory
                 .CreateSwapChainForComposition(device, &desc, None)?
                 .cast()?;
-            swap.SetMaximumFrameLatency(1)?;
+            swap.SetMaximumFrameLatency(2)?;
             let swap_ms = start.elapsed().as_secs_f64() * 1000.;
             let visual_started = Instant::now();
             let existing = window.visual.borrow().upgrade();
@@ -270,6 +296,8 @@ impl Composition {
                 scene,
                 latency,
                 acquired: false,
+                pace: Pace::default(),
+                held: 0,
                 size,
                 _window: window,
                 creation_ms: start.elapsed().as_secs_f64() * 1000.,
@@ -291,6 +319,12 @@ impl Composition {
             .unwrap_or(Duration::from_secs_f64(1. / 60.))
     }
 
+    fn wait_for_grants(&mut self, needed: u8, deadline: Instant) -> Result<bool> {
+        wait_for_grants_with(&mut self.held, needed, deadline, |remaining_ms| {
+            latency_ready(unsafe { WaitForSingleObject(self.latency, remaining_ms) })
+        })
+    }
+
     fn acquire(&mut self, timeout_ms: u32) -> Result<bool> {
         self.capacity_wait = None;
         unsafe {
@@ -308,9 +342,16 @@ impl Composition {
             }
             if !self.acquired {
                 let started = Instant::now();
-                self.acquired = latency_ready(WaitForSingleObject(self.latency, timeout_ms))?;
+                let asked = *self.pace.asked.get_or_insert(started);
+                let deadline = started + Duration::from_millis(u64::from(timeout_ms));
+                let needed = if self.pace.limit == 1 { 2 } else { 1 };
+                self.acquired = self.wait_for_grants(needed, deadline)?;
                 if !self.acquired {
                     self.capacity_wait = Some(started.elapsed());
+                } else {
+                    self.pace.asked = None;
+                    let period = self.refresh_period();
+                    self.pace.granted(asked, Instant::now(), period);
                 }
             }
             record_capacity(&mut self.refused_checks, self.acquired);
@@ -344,7 +385,6 @@ impl Composition {
         if self.size == size {
             return Ok(());
         }
-        self.acquired = false;
         unsafe {
             self.swap.ResizeBuffers(
                 2,
@@ -353,16 +393,10 @@ impl Composition {
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
             )?;
-            let old = std::mem::replace(&mut self.latency, HANDLE::default());
-            let _ = CloseHandle(old);
-            self.swap.SetMaximumFrameLatency(1)?;
-            self.latency = self.swap.GetFrameLatencyWaitableObject();
-            if self.latency.is_invalid() {
-                return Err(Error::Device(
-                    "DXGI frame latency handle after resize".into(),
-                ));
-            }
         }
+        // ResizeBuffers keeps the waitable object and the grants taken from it.
+        self.acquired = false;
+        self.pace = Pace::default();
         self.size = size;
         Ok(())
     }
@@ -570,6 +604,11 @@ impl D3d11 {
         let activating = !composition.active
             || composition.scene.content.get() != composition.swap.as_raw() as usize;
         let swap = composition.swap.clone();
+        let unpainted = composition
+            ._window
+            .unpainted
+            .as_ref()
+            .and_then(|rect| rect());
         let opaque = !composition.scene.backdrop.get().available;
         let background = composition
             ._window
@@ -581,7 +620,6 @@ impl D3d11 {
             if !composition.acquire(0)? {
                 return Ok(0.);
             }
-            composition.acquired = false;
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
             let mut view = None;
             self.device
@@ -602,17 +640,42 @@ impl D3d11 {
                     },
                 )
                 .map_err(|_| Error::Invalid("composition quad".into()))?;
+            if let Some([left, top, right, bottom]) = unpainted {
+                let rect = [
+                    left as f32,
+                    top as f32,
+                    (right - left) as f32,
+                    (bottom - top) as f32,
+                ];
+                let mut clear = Instance::rounded(rect, [0.; 4], [0.; 4]);
+                clear.flags |= flags::REPLACE;
+                encoder
+                    .push_unclipped_in(
+                        clear,
+                        Bindings::default(),
+                        crate::instance::Scissor::from_rect(rect),
+                    )
+                    .map_err(|_| Error::Invalid("composition cutout".into()))?;
+            }
             let mut frame = encoder.finish();
             frame.batches[0].replace = !opaque;
+            let view = view.unwrap();
             self.draw(
                 &frame,
-                &view.unwrap(),
+                &view,
                 size,
                 Some(if opaque { background } else { [0.; 4] }),
                 None,
             )?;
             let status = swap.Present(1, DXGI_PRESENT(0));
-            did_present = accepted_present(status)?;
+            let composition = self.composition.as_mut().unwrap();
+            did_present = complete_present(
+                &mut composition.acquired,
+                &mut composition.held,
+                &mut composition.pace,
+                status,
+                Instant::now(),
+            )?;
         }
         let s = self.submit()?;
         self.textures.get_mut(&id).unwrap().last = s;
@@ -622,7 +685,15 @@ impl D3d11 {
         if activating && !did_present {
             // A not-yet-attached composition swap chain can return OCCLUDED
             // from the real present too. Retry its populated buffer after Commit.
-            did_present = accepted_present(unsafe { swap.Present(1, DXGI_PRESENT(0)) })?;
+            let status = unsafe { swap.Present(1, DXGI_PRESENT(0)) };
+            let composition = self.composition.as_mut().unwrap();
+            did_present = complete_present(
+                &mut composition.acquired,
+                &mut composition.held,
+                &mut composition.pace,
+                status,
+                Instant::now(),
+            )?;
         }
         if !did_present {
             let c = self.composition.as_mut().unwrap();
@@ -697,6 +768,57 @@ impl D3d11 {
     }
 }
 
+/// The swap chain's presents as DXGI reports them (LLP 1003.001 D9): the
+/// count after the latest `Present`, the latest displayed count, and how
+/// long ago, in ms, that one reached the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentStatistics {
+    pub last: u32,
+    pub displayed: u32,
+    pub ago_ms: f64,
+}
+
+impl D3d11 {
+    /// [`PresentStatistics`] read now, without waiting; `None` where DXGI
+    /// has none (no composition window, statistics disjoint or not yet
+    /// timed).
+    pub fn present_statistics(&self) -> Option<PresentStatistics> {
+        use windows::Win32::System::Performance::{
+            QueryPerformanceCounter, QueryPerformanceFrequency,
+        };
+        let c = self.composition.as_ref()?;
+        unsafe {
+            let media: IDXGISwapChainMedia = c.swap.cast().ok()?;
+            let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
+            media.GetFrameStatisticsMedia(&mut stats).ok()?;
+            let last = c.swap.GetLastPresentCount().ok()?;
+            let rate = c
+                .scene
+                .device
+                .GetFrameStatistics()
+                .ok()?
+                .currentCompositionRate;
+            let (mut now_qpc, mut frequency) = (0, 0);
+            QueryPerformanceCounter(&mut now_qpc).ok()?;
+            QueryPerformanceFrequency(&mut frequency).ok()?;
+            if stats.SyncQPCTime == 0 || frequency <= 0 || rate.Numerator == 0 {
+                return None;
+            }
+            // The vblank DXGI timed is the sync's; the frame showed at its own refresh.
+            let displayed_qpc = stats.SyncQPCTime as f64
+                + (f64::from(stats.PresentRefreshCount) - f64::from(stats.SyncRefreshCount))
+                    * frequency as f64
+                    * f64::from(rate.Denominator)
+                    / f64::from(rate.Numerator);
+            Some(PresentStatistics {
+                last,
+                displayed: stats.PresentCount,
+                ago_ms: (now_qpc as f64 - displayed_qpc) * 1000. / frequency as f64,
+            })
+        }
+    }
+}
+
 fn refresh_period(numerator: u32, denominator: u32) -> Option<Duration> {
     (numerator > 0 && denominator > 0)
         .then(|| Duration::from_secs_f64(f64::from(denominator) / f64::from(numerator)))
@@ -733,6 +855,41 @@ fn accepted_present(status: windows::core::HRESULT) -> Result<bool> {
         crate::counters::submitted();
     }
     Ok(accepted)
+}
+
+/// Only an accepted present enqueues a frame in DXGI and consumes a waitable
+/// latency grant; occluded or failed presents leave `held` and `pace` intact.
+fn complete_present(
+    acquired: &mut bool,
+    held: &mut u8,
+    pace: &mut Pace,
+    status: windows::core::HRESULT,
+    now: Instant,
+) -> Result<bool> {
+    let accepted = accepted_present(status)?;
+    if accepted {
+        *acquired = false;
+        *held -= 1;
+        pace.presented(now);
+    }
+    Ok(accepted)
+}
+
+fn wait_for_grants_with(
+    held: &mut u8,
+    needed: u8,
+    deadline: Instant,
+    mut wait: impl FnMut(u32) -> Result<bool>,
+) -> Result<bool> {
+    while *held < needed {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining_ms = remaining.as_nanos().div_ceil(1_000_000) as u32;
+        if !wait(remaining_ms)? {
+            return Ok(false);
+        }
+        *held += 1;
+    }
+    Ok(true)
 }
 
 fn presented(status: windows::core::HRESULT) -> Result<bool> {
@@ -1209,8 +1366,63 @@ mod tests {
     }
 
     #[test]
+    fn occluded_or_failed_present_keeps_latency_grants_and_pace() {
+        use windows::Win32::Foundation::S_OK;
+        let start = Instant::now();
+        let period = Duration::from_micros(16_667);
+        let mut acquired = true;
+        let mut held = 2u8;
+        let mut pace = Pace::default();
+        pace.granted(start, start, period);
+
+        assert!(!complete_present(
+            &mut acquired,
+            &mut held,
+            &mut pace,
+            DXGI_STATUS_OCCLUDED,
+            start + Duration::from_millis(2),
+        )
+        .unwrap());
+        assert!(acquired);
+        assert_eq!(held, 2);
+        assert_eq!(pace.took(), None);
+
+        assert!(matches!(
+            complete_present(
+                &mut acquired,
+                &mut held,
+                &mut pace,
+                DXGI_ERROR_DEVICE_REMOVED,
+                start + Duration::from_millis(3),
+            ),
+            Err(Error::DeviceLost(_))
+        ));
+        assert!(acquired);
+        assert_eq!(held, 2);
+        assert_eq!(pace.took(), None);
+
+        // Both grants remain held, so a follow-up acquire needs no wait on the handle.
+        assert!(wait_for_grants_with(&mut held, 2, Instant::now(), |_| {
+            panic!("waitable handle must not be polled while both grants remain held")
+        })
+        .unwrap());
+
+        assert!(complete_present(
+            &mut acquired,
+            &mut held,
+            &mut pace,
+            S_OK,
+            start + Duration::from_millis(4),
+        )
+        .unwrap());
+        assert!(!acquired);
+        assert_eq!(held, 1);
+        assert_eq!(pace.took(), Some(Duration::from_millis(4)));
+    }
+
+    #[test]
     #[ignore = "native Windows composition requires fxc and a desktop session"]
-    fn resize_reacquires_latency_control_and_presents_again() {
+    fn a_resize_keeps_the_latency_grants_and_presents_again() {
         let window = Window::fixture([120, 80]).unwrap();
         let mut d = D3d11::new().unwrap();
         d.attach_window(window, [120, 80]).unwrap();
@@ -1218,11 +1430,42 @@ mod tests {
             let t = d.create_target(size[0], size[1]).unwrap();
             d.render(&Frame::default(), t, Some([0.2, 0.4, 0.6, 1.]))
                 .unwrap();
-            d.present(t).unwrap();
-            let c = d.composition.as_ref().unwrap();
-            assert!(!c.latency.is_invalid());
-            assert_eq!(unsafe { c.swap.GetMaximumFrameLatency().unwrap() }, 1);
+            assert!(d.present(t).unwrap() > 0.);
             d.retire_texture(t).unwrap();
+            let c = d.composition.as_mut().unwrap();
+            // The next frame holds both grants once this one has left the
+            // queue, and a resize has added none.
+            assert!(c.acquire(1000).unwrap());
+            assert_eq!((c.pace.limit, c.held), (1, 2));
+            assert_eq!(unsafe { WaitForSingleObject(c.latency, 0) }, WAIT_TIMEOUT);
+            // A resize starts at one again.
+            c.pace.limit = 2;
         }
+    }
+
+    #[test]
+    #[ignore = "native Windows composition requires fxc and a desktop session"]
+    fn quick_frames_at_two_return_to_one_frame_in_flight() {
+        let window = Window::fixture([120, 80]).unwrap();
+        let mut d = D3d11::new().unwrap();
+        d.attach_window(window, [120, 80]).unwrap();
+        let t = d.create_target(120, 80).unwrap();
+        d.render(&Frame::default(), t, Some([0.2, 0.4, 0.6, 1.]))
+            .unwrap();
+        d.composition.as_mut().unwrap().pace.limit = 2;
+        for _ in 0..Pace::SPARE * 4 {
+            let c = d.composition.as_mut().unwrap();
+            if c.pace.limit == 1 {
+                break;
+            }
+            assert!(c.acquire(1000).unwrap());
+            assert!(d.present(t).unwrap() > 0.);
+        }
+        let c = d.composition.as_mut().unwrap();
+        assert_eq!(c.pace.limit, 1);
+        // The next frame waits for both that are in flight to leave.
+        assert!(c.acquire(1000).unwrap());
+        assert_eq!(c.held, 2);
+        assert_eq!(unsafe { WaitForSingleObject(c.latency, 0) }, WAIT_TIMEOUT);
     }
 }

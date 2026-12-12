@@ -46,6 +46,24 @@ fn device_startup_phases() {
     }
 }
 
+/// @ref LLP 1172.023.006 M2.
+#[test]
+fn only_a_gpu_span_issues_timing_queries() {
+    let mut d = D3d11::new().unwrap();
+    let target = d.create_target(8, 8).unwrap();
+    let pass = |d: &mut D3d11| d.render(&Frame::default(), target, Some([0.; 4])).unwrap();
+    pass(&mut d);
+    assert_eq!(d.timing.issued, 0);
+    d.begin_gpu_span().unwrap();
+    pass(&mut d);
+    pass(&mut d);
+    d.end_gpu_span().unwrap();
+    // The disjoint query, and a timestamp before and after each pass.
+    assert_eq!(d.timing.issued, 5);
+    pass(&mut d);
+    assert_eq!(d.timing.issued, 5);
+}
+
 #[test]
 fn failed_and_disconnected_device_workers_are_reported() {
     let (send, receive) = std::sync::mpsc::channel();
@@ -105,8 +123,10 @@ fn prepared_device_draws_on_the_receiving_thread() {
     assert!(device
         .readback(target)
         .unwrap()
-        .chunks_exact(4)
-        .all(|p| p == [64, 0, 0, 128]));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [64, 0, 0, 128]));
 }
 
 #[test]
@@ -131,7 +151,7 @@ fn readback_scissors_uploads_mips_and_retirement() {
     d.upload_texture(image, [0, 0], [8, 8], &data).unwrap();
     d.generate_mips(image).unwrap();
     for level in 1..4 {
-        for p in d.readback_level(image, level).unwrap().chunks_exact(4) {
+        for p in d.readback_level(image, level).unwrap().as_chunks::<4>().0 {
             assert!(
                 p.iter()
                     .zip([64u8, 0, 64, 128])
@@ -227,11 +247,11 @@ fn composition_and_windowless_text() {
     let image = editor.draw(&mut device).unwrap();
     let pixels = device.readback(image).unwrap();
     assert!(
-        pixels.chunks_exact(4).any(|p| p[3] > 128),
+        pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 128),
         "RichEdit drew no ink"
     );
     assert!(
-        pixels.chunks_exact(4).any(|p| p[3] == 0),
+        pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 0),
         "RichEdit ground is not transparent"
     );
     let target = device.create_target(384, 200).unwrap();
@@ -334,7 +354,9 @@ fn windowless_field_edit_and_scale() {
         assert!(device
             .readback(texture)
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[3] > 128));
         println!(
             "S1W_FIELD scale={scale} text={:?} selection={:?} caret={:?}",
@@ -343,4 +365,54 @@ fn windowless_field_edit_and_scale() {
             editor.caret()
         );
     }
+}
+
+#[test]
+fn a_kept_hardware_device_draws_again_after_its_painter_is_dropped() {
+    let Ok(mut device) = D3d11::open(false) else {
+        eprintln!("no hardware D3D11 device");
+        return;
+    };
+    let target = device.create_target(64, 64).unwrap();
+    device
+        .render(&Frame::default(), target, Some([0., 0., 1., 1.]))
+        .unwrap();
+    let kept = device.keep_hidden().expect("hardware is kept");
+    drop(device);
+    kept.trim();
+    let raw = kept.0.device.clone();
+    let mut device = kept.reopen().unwrap();
+    assert_eq!(device.device, raw, "no new device");
+    assert_eq!(device.info().device_ms, 0.);
+    let target = device.create_target(1, 1).unwrap();
+    device
+        .render(&Frame::default(), target, Some([1., 0., 0., 1.]))
+        .unwrap();
+    assert_eq!(device.readback(target).unwrap(), [255, 0, 0, 255]);
+    assert!(
+        D3d11::open(true).unwrap().keep_hidden().is_none(),
+        "WARP reopens"
+    );
+}
+
+#[test]
+fn a_large_upload_reaches_its_region() {
+    let mut device = D3d11::open(true).unwrap();
+    let target = device.create_target(1024, 400).unwrap();
+    device
+        .render(&Frame::default(), target, Some([0., 0., 0., 1.]))
+        .unwrap();
+    let (w, h) = (1000u32, 300u32);
+    let data: Vec<u8> = (0..w * h)
+        .flat_map(|i| [(i % w) as u8, (i / w) as u8, 7, 255])
+        .collect();
+    assert!(data.len() >= STAGED_UPLOAD_BYTES);
+    device
+        .upload_texture(target, [10, 20], [w, h], &data)
+        .unwrap();
+    let pixels = device.readback(target).unwrap();
+    let at = |x: u32, y: u32| &pixels[((y * 1024 + x) * 4) as usize..][..4];
+    assert_eq!(at(9, 20), [0, 0, 0, 255]);
+    assert_eq!(at(10, 20), [0, 0, 7, 255]);
+    assert_eq!(at(10 + 300, 20 + 299), [44, 43, 7, 255]);
 }

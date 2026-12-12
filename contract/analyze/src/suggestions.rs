@@ -66,7 +66,12 @@ pub fn check_suggestions(
                 let (rule, reason) = match &line.form {
                     PropertyForm::OnlyWrites(observed) => {
                         let found = match &p.kind {
-                            PropertyKind::After(a) => writes.action(a),
+                            PropertyKind::After(_) => {
+                                p.actions.iter().try_fold(BTreeSet::new(), |mut set, name| {
+                                    set.extend(writes.action(name)?);
+                                    Ok(set)
+                                })
+                            }
                             PropertyKind::Clock => writes.clock(),
                             _ => Err("a frame needs an action or the clock".into()),
                         };
@@ -154,7 +159,7 @@ impl Writes<'_> {
         let mut out = BTreeSet::new();
         for stmt in body {
             match stmt {
-                Stmt::Assign { target, .. } => {
+                Stmt::Assign { target, .. } | Stmt::Forget { target, .. } => {
                     if self.slots.contains(target) {
                         out.insert(target.clone());
                     }
@@ -207,7 +212,7 @@ impl Writes<'_> {
         // A standalone land can run continuations armed by an earlier input;
         // a queue can send its next request during that same due-work step.
         for m in &self.root.mutations {
-            if m.queue && self.slots.contains(&m.name) {
+            if m.mode == contract_syntax::MutationMode::Queue && self.slots.contains(&m.name) {
                 out.insert(m.name.clone());
             }
             if let Some((then, _)) = &m.then {

@@ -52,8 +52,10 @@ impl Device for Delayed {
     fn generate_mips(&mut self, _: TextureId) -> Result<Submission> {
         Ok(self.submitted)
     }
-    fn resize_target(&mut self, id: TextureId, _: u32, _: u32) -> Result<TextureId> {
-        Ok(id)
+    fn resize_target(&mut self, id: TextureId, width: u32, height: u32) -> Result<TextureId> {
+        let next = self.create_target(width, height)?;
+        self.retire_texture(id)?;
+        Ok(next)
     }
     fn copy_region(
         &mut self,
@@ -121,7 +123,7 @@ fn atlas_appends_ordered_uploads_without_waiting_for_completion() {
 }
 
 #[test]
-fn a_delayed_device_keeps_pool_targets_and_atlas_uploads_separate() {
+fn a_delayed_device_orders_target_reuse_but_keeps_cpu_atlas_uploads_separate() {
     let mut d = Delayed::default();
     let mut pool = Pool::default();
     pool.begin(&mut d, [8, 8]).unwrap();
@@ -129,12 +131,18 @@ fn a_delayed_device_keeps_pool_targets_and_atlas_uploads_separate() {
     let submitted = d.render(&Frame::default(), first, Some([0.; 4])).unwrap();
     pool.begin(&mut d, [8, 8]).unwrap();
     let second = pool.take(&mut d).unwrap();
-    assert_ne!(first, second, "unfinished pool target must not be reused");
+    assert_eq!(
+        first, second,
+        "GPU writes follow the previous frame on the queue"
+    );
     d.done = submitted;
     pool.begin(&mut d, [8, 8]).unwrap();
-    let mut reused = [pool.take(&mut d).unwrap().0, pool.take(&mut d).unwrap().0];
-    reused.sort();
-    assert_eq!(reused, [first.0, second.0]);
+    assert_eq!(pool.take(&mut d).unwrap(), first);
+    assert_ne!(
+        pool.take(&mut d).unwrap(),
+        first,
+        "a frame reserves distinct targets"
+    );
     let mut atlas = Atlas::paths();
     atlas.begin(&mut d).unwrap();
     let a = atlas.insert(&mut d, vec![1], [8, 8], &[127; 64]).unwrap();
@@ -161,6 +169,83 @@ fn a_delayed_device_keeps_pool_targets_and_atlas_uploads_separate() {
     d.done = d.submitted;
     d.completed().unwrap();
     assert!(!d.textures.contains_key(&first));
+}
+
+#[test]
+fn pool_replaces_unreserved_targets_and_prefers_exact_sizes() {
+    let mut d = Delayed::default();
+    let mut pool = Pool::default();
+    pool.begin(&mut d, [32, 32]).unwrap();
+    let first = pool.take_sized(&mut d, [8, 8]).unwrap();
+    let second = pool.take_sized(&mut d, [16, 16]).unwrap();
+    assert_ne!(first, second, "this frame still reserves the first target");
+    d.render(&Frame::default(), first, None).unwrap();
+
+    pool.begin(&mut d, [32, 32]).unwrap();
+    assert_eq!(pool.take_sized(&mut d, [16, 16]).unwrap(), second);
+    let third = pool.take_sized(&mut d, [24, 24]).unwrap();
+    assert_ne!(third, first, "a size change needs new storage");
+    assert_ne!(third, second, "this frame reserves the second target");
+    assert_eq!(d.retired, [(first, d.submitted)]);
+    assert!(
+        d.textures.contains_key(&first),
+        "replacement keeps unfinished storage"
+    );
+
+    d.done = d.submitted;
+    d.completed().unwrap();
+    pool.begin(&mut d, [32, 32]).unwrap();
+    assert_eq!(pool.take_sized(&mut d, [24, 24]).unwrap(), third);
+    let resized = pool.take_sized(&mut d, [12, 12]).unwrap();
+    assert!(![first, second, third].contains(&resized));
+    assert_eq!(d.retired, [(second, Submission(0))]);
+    assert_ne!(pool.take_sized(&mut d, [8, 8]).unwrap(), first);
+    assert_eq!(pool.retained(), 3);
+    assert_eq!(pool.bytes(), (24 * 24 + 12 * 12 + 8 * 8) * 4);
+}
+
+#[test]
+fn a_large_scene_does_not_duplicate_targets_when_completion_is_delayed() {
+    let mut d = Delayed::default();
+    let mut pool = Pool::default();
+    for _ in 0..3 {
+        pool.begin(&mut d, [6000, 1440]).unwrap();
+        for _ in 0..6 {
+            let target = pool.take(&mut d).unwrap();
+            d.render(&Frame::default(), target, Some([0.; 4])).unwrap();
+        }
+        println!(
+            "six layers: {} targets, {} bytes",
+            pool.retained(),
+            pool.bytes()
+        );
+    }
+    assert_eq!(pool.bytes(), 6 * 6000 * 1440 * 4);
+    pool.begin(&mut d, [6000, 1440]).unwrap();
+    pool.end(&mut d).unwrap();
+    assert_eq!(
+        pool.bytes(),
+        0,
+        "unused full-window targets exceed the spare budget"
+    );
+    assert_eq!(
+        d.textures.len(),
+        6,
+        "retired targets survive until completion"
+    );
+    d.done = d.submitted;
+    d.completed().unwrap();
+    assert!(d.textures.is_empty());
+    for _ in 0..5 {
+        pool.take_sized(&mut d, [1024, 1024]).unwrap();
+    }
+    pool.begin(&mut d, [6000, 1440]).unwrap();
+    pool.end(&mut d).unwrap();
+    assert_eq!(
+        pool.bytes(),
+        16 * 1024 * 1024,
+        "unused small targets have one budget"
+    );
 }
 
 #[test]
@@ -225,7 +310,7 @@ fn consecutive_atlas_uploads(d: &mut impl Device) {
         .iter()
         .all(|c| c.abs_diff(73) <= 1));
     let result = d.readback(target).unwrap();
-    for (i, pixel) in result.chunks_exact(4).enumerate() {
+    for (i, pixel) in result.as_chunks::<4>().0.iter().enumerate() {
         let expected = if i % 16 < 8 { 73 } else { 211 };
         assert!(
             pixel.iter().all(|c| c.abs_diff(expected) <= 1),
@@ -295,7 +380,9 @@ fn in_flight_storage(d: &mut impl Device) {
     for (output, alpha) in outputs.into_iter().zip([73u8, 211]) {
         let pixels = d.readback(output).unwrap();
         assert!(pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| p.iter().all(|c| c.abs_diff(alpha) <= 1)));
     }
 }
@@ -314,6 +401,75 @@ fn metal_preserves_submitted_frames_during_atlas_and_pool_eviction() {
 #[test]
 fn d3d11_preserves_submitted_frames_during_atlas_and_pool_eviction() {
     in_flight_storage(&mut super::d3d11::D3d11::new().unwrap());
+}
+
+/// @ref LLP 1172.023.006 M2.
+#[test]
+fn a_span_s_gpu_time_is_its_passes_extent_and_their_sum() {
+    assert_eq!(GpuTime::of(&[]), None);
+    let time = GpuTime::of(&[(10., 12.), (15., 16.)]).unwrap();
+    assert_eq!((time.span_ms, time.passes_ms), (6., 3.));
+    // A device that does not time refuses a span and reports none.
+    let mut d = Delayed::default();
+    assert!(matches!(d.begin_gpu_span(), Err(Error::Unsupported(_))));
+    assert_eq!(d.gpu_times().unwrap(), []);
+}
+
+/// A span reports the GPU's time for its passes, and a device reports nothing for
+/// the passes outside one.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpu_spans(d: &mut impl Device) {
+    let target = d.create_target(256, 256).unwrap();
+    let mut encoder = Encoder::new(256, 256);
+    let fill = Instance::rounded([0., 0., 256., 256.], [0.; 4], [1., 0., 0., 1.]);
+    encoder.push(fill, Bindings::default()).unwrap();
+    let frame = encoder.finish();
+    let untimed = d.render(&frame, target, Some([0.; 4])).unwrap();
+    d.wait(untimed).unwrap();
+    assert_eq!(d.gpu_times().unwrap(), []);
+
+    d.begin_gpu_span().unwrap();
+    assert!(d.begin_gpu_span().is_err(), "a span inside a span");
+    d.render(&frame, target, None).unwrap();
+    d.render(&frame, target, None).unwrap();
+    d.end_gpu_span().unwrap();
+    assert!(d.end_gpu_span().is_err(), "an end with no span open");
+    // A span with no pass has no time.
+    d.begin_gpu_span().unwrap();
+    d.end_gpu_span().unwrap();
+    // The readback waits for the passes; nothing notifies of their times.
+    d.readback(target).unwrap();
+    let mut times = Vec::new();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while times.len() < 2 {
+        assert!(std::time::Instant::now() < until, "no GPU time arrived");
+        times.extend(d.gpu_times().unwrap());
+        std::thread::yield_now();
+    }
+    let [Some(time), None] = times[..] else {
+        panic!("{times:?}");
+    };
+    for ms in [time.span_ms, time.passes_ms] {
+        assert!(ms > 0. && ms.is_finite(), "{time:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wgpu_times_gpu_spans() {
+    gpu_spans(&mut super::wgpu::Wgpu::new().unwrap());
+}
+
+#[cfg(exact_ink_metal)]
+#[test]
+fn metal_times_gpu_spans() {
+    gpu_spans(&mut super::metal::Metal::new().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn d3d11_times_gpu_spans() {
+    gpu_spans(&mut super::d3d11::D3d11::new().unwrap());
 }
 
 #[test]

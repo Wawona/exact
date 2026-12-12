@@ -1,6 +1,5 @@
-//! Layout viewport facts in CSS pixels (points on Apple), and the user's
-//! display preferences — what CSS's `@media` answers an app about the
-//! screen it is on.
+//! Layout viewport facts in CSS pixels (points on Apple), and the host's
+//! display and accessibility readings.
 //! @ref LLP 1039 D1–D4; LLP 1061 D4; LLP 1069.000 D1; LLP 1078 D2
 
 use exact_plan::Value;
@@ -12,6 +11,13 @@ pub const SOURCE: &str = "exactViewport";
 pub const FIELDS: &[&str] = &[
     "width",
     "height",
+    "devicePixelRatio",
+    "safeAreaTop",
+    "safeAreaRight",
+    "safeAreaBottom",
+    "safeAreaLeft",
+    "segments",
+    "keyboardHeight",
     "prefersReducedMotion",
     "prefersReducedTransparency",
     "prefersContrast",
@@ -26,6 +32,10 @@ pub const FIELDS: &[&str] = &[
     "hover",
     "gpuTier",
     "accessibilityTextSize",
+    "screenReader",
+    "update",
+    "orientationType",
+    "orientationAngle",
 ];
 
 /// The host's layout viewport, before the first settlement.
@@ -35,8 +45,13 @@ pub struct Viewport {
     pub width: f64,
     /// Height in CSS pixels, under the host's interactive-widget policy.
     pub height: f64,
-    /// The user's display preferences; a host that cannot read them says
-    /// `no-preference`, as a browser does.
+    /// Display pixels per logical point; absent until a host reports its scale.
+    pub device_pixel_ratio: Option<f64>,
+    /// How much of the layout viewport the software keyboard covers, before
+    /// the page avoids it, in CSS pixels: `env(keyboard-inset-height)`, 0
+    /// with no keyboard (LLP 1039 D9).
+    pub keyboard_height: f64,
+    /// The host's display and accessibility readings.
     pub preferences: Preferences,
     /// The device's posture and the segments a fold makes of the viewport
     /// (LLP 1078 D2); a host without a fold says `continuous`, 1 × 1.
@@ -85,9 +100,8 @@ impl Posture {
 
 /// `device-posture` and the viewport segment counts (Media Queries 5's
 /// `horizontal-viewport-segments` and `vertical-viewport-segments`), as
-/// `exactViewport()` answers them (LLP 1078 D1, D2). The segments' rects are
-/// the kernel's (`Kernel::set_segments`), not the app's: an app reads them
-/// as `env()` lengths.
+/// `exactViewport()` answers them (LLP 1078 D1, D2). The kernel also
+/// supplies their rectangles to `segments` and CSS `env()` lengths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fold {
     /// `devicePosture`.
@@ -164,14 +178,60 @@ pub fn even_segments(
     Ok(out)
 }
 
-/// CSS's user-preference media features (Media Queries 5 §11) a host reads
-/// from the platform: `prefers-reduced-motion: reduce`,
+/// The Screen Orientation API's type and clockwise angle (LLP 1133.029 §12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenOrientation {
+    kind: u8,
+    turns: u8,
+}
+
+impl ScreenOrientation {
+    /// On a naturally landscape panel, 270 degrees is primary portrait, as on Android.
+    pub fn rotated(natural_portrait: bool, quarter_turns: u8) -> Self {
+        let turns = quarter_turns % 4;
+        Self {
+            kind: (turns + u8::from(!natural_portrait)) % 4,
+            turns,
+        }
+    }
+
+    /// Bits 0–1 are the type in clockwise order from primary portrait, 2–3
+    /// the clockwise quarter turns. Bit 4 distinguishes a reading from no screen.
+    pub fn from_code(code: u32) -> Option<Self> {
+        (code & 16 != 0).then_some(Self {
+            kind: (code & 3) as u8,
+            turns: ((code >> 2) & 3) as u8,
+        })
+    }
+
+    fn code(self) -> u32 {
+        16 | (u32::from(self.turns) << 2) | u32::from(self.kind)
+    }
+
+    fn keyword(self) -> &'static str {
+        [
+            "portrait-primary",
+            "landscape-primary",
+            "portrait-secondary",
+            "landscape-secondary",
+        ][usize::from(self.kind)]
+    }
+}
+
+/// The host's display and accessibility readings, including CSS's
+/// user-preference media features (Media Queries 5 §11): `prefers-reduced-motion: reduce`,
 /// `prefers-reduced-transparency: reduce`, `prefers-contrast` and
 /// `prefers-color-scheme`. The runner has no policy of its own
 /// (`rules/DEFERRED.md` §Motion): the app reads these and chooses.
 /// @ref LLP 1061 D5; LLP 1069.000 D1
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Preferences {
+    /// The screen containing the window, when the host has one.
+    pub orientation: Option<ScreenOrientation>,
+    /// The platform's screen-reader reading, or unknown where it cannot detect one.
+    pub screen_reader: ScreenReader,
+    /// Android's system font scale is at least 1.3 (LLP 1039 D10).
+    pub accessibility_text_size: bool,
     /// The user asked for less motion.
     pub reduced_motion: bool,
     /// The user asked for less transparency (materials, blur).
@@ -197,6 +257,65 @@ pub struct Preferences {
     /// Bold Text is on (LLP 1115.000 D12.3): no media feature, the
     /// kernel's, which weights the system font (`Kernel::set_bold_text`).
     pub bold_text: bool,
+    /// `update`: how often the output can change once shown.
+    pub update: Update,
+}
+
+/// A detected screen reader; inability to detect one never means off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScreenReader {
+    /// The host cannot detect a screen reader.
+    #[default]
+    Unknown,
+    /// The platform reports no screen reader running.
+    Off,
+    /// The platform reports a screen reader running.
+    On,
+}
+
+impl ScreenReader {
+    /// The viewport fact's keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    /// The hosts' wire form: 0 unknown, 1 off, 2 on; invalid readings are unknown.
+    pub fn from_bits(bits: u32) -> Self {
+        match bits {
+            1 => Self::Off,
+            2 => Self::On,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Media Queries 4's `update` values (§6.4): how often the output device
+/// can change what it shows. A screen is `fast`; output that cannot change
+/// once written, the terminal's print mode, is `none` (LLP 1101.003 D6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Update {
+    /// `fast`, and what a host that reports nothing says.
+    #[default]
+    Fast,
+    /// `slow`.
+    Slow,
+    /// `none`.
+    None,
+}
+
+impl Update {
+    /// CSS's keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Update::Fast => "fast",
+            Update::Slow => "slow",
+            Update::None => "none",
+        }
+    }
 }
 
 /// CSS's `display-mode`, including the Window Controls Overlay extension.
@@ -345,6 +464,9 @@ impl Preferences {
     /// No preference stated, a light system: what a host that reads nothing
     /// reports.
     pub const NONE: Preferences = Preferences {
+        orientation: None,
+        screen_reader: ScreenReader::Unknown,
+        accessibility_text_size: false,
         reduced_motion: false,
         reduced_transparency: false,
         contrast: Contrast::NoPreference,
@@ -355,6 +477,7 @@ impl Preferences {
         high_dynamic_range: false,
         display_mode: DisplayMode::Standalone,
         bold_text: false,
+        update: Update::Fast,
     };
 
     /// The hosts' wire form: bit 0 reduced motion, bit 1 reduced
@@ -362,10 +485,15 @@ impl Preferences {
     /// `custom`), bit 4 a dark system scheme, bit 5 pointer `coarse`, bit 6
     /// pointer `none` (over bit 5), bit 7 hover `none`, bits 8–9 the gamut
     /// (0 sRGB, 1 P3, 2 rec2020), bit 10 a high dynamic range, bits 11–13
-    /// the [`DisplayMode`] discriminant, bit 14 Bold Text; other bits
-    /// are ignored. Zero is a mouse's `fine` and `hover`.
+    /// the [`DisplayMode`] discriminant, bit 14 Bold Text, bits 15–16
+    /// `update` (0 `fast`, 1 `slow`, 2 `none`), bits 17–18 screen reader
+    /// (0 unknown, 1 off, 2 on), bit 19 Android's large-text range, bits 20–24 the screen orientation.
+    /// Zero is a mouse's `fine` and `hover` on a screen.
     pub fn from_bits(bits: u32) -> Self {
         Self {
+            orientation: ScreenOrientation::from_code(bits >> 20),
+            screen_reader: ScreenReader::from_bits((bits >> 17) & 3),
+            accessibility_text_size: bits & (1 << 19) != 0,
             reduced_motion: bits & 1 != 0,
             reduced_transparency: bits & 2 != 0,
             contrast: match (bits & 4 != 0, bits & 8 != 0) {
@@ -393,6 +521,11 @@ impl Preferences {
             high_dynamic_range: bits & 1024 != 0,
             display_mode: DisplayMode::from_bits(bits),
             bold_text: bits & (1 << 14) != 0,
+            update: match (bits >> 15) & 3 {
+                1 => Update::Slow,
+                2 | 3 => Update::None,
+                _ => Update::Fast,
+            },
         }
     }
 
@@ -405,6 +538,9 @@ impl Preferences {
             Contrast::Custom => 12,
         };
         u32::from(self.reduced_motion)
+            | (self.orientation.map_or(0, ScreenOrientation::code) << 20)
+            | ((self.screen_reader as u32) << 17)
+            | (u32::from(self.accessibility_text_size) << 19)
             | (u32::from(self.reduced_transparency) << 1)
             | contrast
             | (u32::from(self.dark) << 4)
@@ -422,6 +558,11 @@ impl Preferences {
             | (u32::from(self.high_dynamic_range) << 10)
             | ((self.display_mode as u32) << 11)
             | (u32::from(self.bold_text) << 14)
+            | (match self.update {
+                Update::Fast => 0,
+                Update::Slow => 1,
+                Update::None => 2,
+            } << 15)
     }
 
     /// `"light"` or `"dark"`, CSS's words for the system's scheme.
@@ -447,6 +588,8 @@ impl Viewport {
         Self {
             width,
             height,
+            device_pixel_ratio: None,
+            keyboard_height: 0.0,
             preferences: Preferences::default(),
             fold: Fold::default(),
         }
@@ -458,6 +601,11 @@ impl Viewport {
             && self.height.is_finite()
             && self.width > 0.0
             && self.height > 0.0
+            && self
+                .device_pixel_ratio
+                .is_none_or(|s| s.is_finite() && s > 0.0)
+            && self.keyboard_height.is_finite()
+            && self.keyboard_height >= 0.0
         {
             Ok(())
         } else {
@@ -465,11 +613,25 @@ impl Viewport {
         }
     }
 
+    fn orientation(self) -> ScreenOrientation {
+        self.preferences
+            .orientation
+            .unwrap_or_else(|| ScreenOrientation::rotated(self.height >= self.width, 0))
+    }
+
     /// Fill a declared field; unknown names are refused.
     pub fn field(self, name: &str) -> Option<Value> {
         match name {
             "width" => Some(Value::Number(self.width)),
             "height" => Some(Value::Number(self.height)),
+            "devicePixelRatio" => Some(
+                self.device_pixel_ratio
+                    .map_or(Value::NONE, |s| Value::some(Value::Number(s))),
+            ),
+            "orientationType" => Some(Value::str(self.orientation().keyword())),
+            "orientationAngle" => Some(Value::Number(f64::from(self.orientation().turns) * 90.0)),
+            "keyboardHeight" => Some(Value::Number(self.keyboard_height)),
+            "screenReader" => Some(Value::str(self.preferences.screen_reader.keyword())),
             "prefersReducedMotion" => Some(Value::Bool(self.preferences.reduced_motion)),
             "prefersReducedTransparency" => {
                 Some(Value::Bool(self.preferences.reduced_transparency))
@@ -488,6 +650,7 @@ impl Viewport {
             "verticalViewportSegments" => Some(Value::Number(f64::from(self.fold.rows))),
             "pointer" => Some(Value::str(self.preferences.pointer.keyword())),
             "hover" => Some(Value::str(self.preferences.hover.keyword())),
+            "update" => Some(Value::str(self.preferences.update.keyword())),
             _ => None,
         }
     }
@@ -577,6 +740,46 @@ mod tests {
     }
 
     #[test]
+    fn screen_orientation_uses_the_panel_and_falls_back_to_the_viewport() {
+        let types = [
+            "portrait-primary",
+            "landscape-primary",
+            "portrait-secondary",
+            "landscape-secondary",
+        ];
+        for portrait in [false, true] {
+            let mut viewport = if portrait {
+                Viewport::sized(80., 48.)
+            } else {
+                Viewport::sized(48., 80.)
+            };
+            assert_eq!(
+                viewport.field("orientationType"),
+                Some(Value::str(types[usize::from(portrait)]))
+            );
+            assert_eq!(viewport.field("orientationAngle"), Some(Value::Number(0.)));
+            for turns in 0..4 {
+                let screen = super::ScreenOrientation::rotated(portrait, turns);
+                viewport.preferences.orientation = Some(screen);
+                assert_eq!(
+                    Preferences::from_bits(viewport.preferences.bits()).orientation,
+                    Some(screen)
+                );
+                assert_eq!(
+                    viewport.field("orientationType"),
+                    Some(Value::str(
+                        types[(usize::from(turns) + usize::from(!portrait)) % 4]
+                    ))
+                );
+                assert_eq!(
+                    viewport.field("orientationAngle"),
+                    Some(Value::Number(f64::from(turns) * 90.))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn display_mode_is_a_viewport_fact_with_a_native_default() {
         assert_eq!(
             Viewport::default().field("displayMode"),
@@ -612,9 +815,27 @@ mod tests {
         assert_eq!(Preferences::from_bits(8).contrast.keyword(), "less");
         assert_eq!(Preferences::from_bits(12).contrast.keyword(), "custom");
         assert_eq!(Preferences::from_bits(16).color_scheme(), "dark");
+        for (code, name) in [(0, "unknown"), (1, "off"), (2, "on"), (3, "unknown")] {
+            let preferences = Preferences::from_bits((code << 17) | (1 << 19) | 31);
+            assert_eq!(preferences.screen_reader.keyword(), name);
+            assert!(preferences.accessibility_text_size);
+            assert_eq!(
+                preferences.bits(),
+                ((if code == 3 { 0 } else { code }) << 17) | (1 << 19) | 31
+            );
+        }
         // LLP 1100 D9: the display's gamut and range.
         for bits in [0, 256, 512, 1024, 256 | 1024] {
             assert_eq!(Preferences::from_bits(bits).bits(), bits);
+        }
+        // LLP 1101.003 D6: `update`, unset `fast`.
+        for (bits, name) in [(0, "fast"), (1 << 15, "slow"), (2 << 15, "none")] {
+            assert_eq!(Preferences::from_bits(bits).bits(), bits);
+            let viewport = Viewport {
+                preferences: Preferences::from_bits(bits),
+                ..Viewport::default()
+            };
+            assert_eq!(viewport.field("update"), Some(Value::str(name)));
         }
         // LLP 1115.000 D12.3: Bold Text.
         assert!(Preferences::from_bits(1 << 14).bold_text);
@@ -668,5 +889,98 @@ mod tests {
         for bits in [32, 64, 128, 32 | 128, 64 | 128 | 16] {
             assert_eq!(Preferences::from_bits(bits).bits(), bits);
         }
+    }
+}
+
+/// The kernel environment last published to viewport readers.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Geometry {
+    pub insets: [f32; 4],
+    pub segments: Vec<exact_kernel::Rect>,
+    pub cols: u8,
+    pub rows: u8,
+}
+
+impl Geometry {
+    pub fn of(kernel: &exact_kernel::Kernel) -> Self {
+        let env = kernel.env();
+        Self {
+            insets: [env.top, env.right, env.bottom, env.left],
+            segments: env.segments,
+            cols: env.cols,
+            rows: env.rows,
+        }
+    }
+
+    pub fn restore(&self, kernel: &mut exact_kernel::Kernel) {
+        let [top, right, bottom, left] = self.insets;
+        let env = kernel.env().with_insets(top, right, bottom, left);
+        let _ = kernel.set_env(env);
+        let _ = kernel.set_segments(self.cols, self.rows, self.segments.clone());
+    }
+
+    pub fn field(
+        &self,
+        plan: &exact_plan::Plan,
+        ty: exact_plan::TypesId,
+        name: &str,
+        viewport: Viewport,
+    ) -> Result<Option<Value>, crate::DataError> {
+        if let Some(i) = [
+            "safeAreaTop",
+            "safeAreaRight",
+            "safeAreaBottom",
+            "safeAreaLeft",
+        ]
+        .iter()
+        .position(|n| *n == name)
+        {
+            return Ok(Some(Value::Number(self.insets[i] as f64)));
+        }
+        if name != "segments" {
+            return Ok(None);
+        }
+        let list = plan.type_(ty);
+        let record = list
+            .elem
+            .map(|t| plan.type_(t))
+            .filter(|t| {
+                list.kind == exact_plan::TypeKind::List && t.kind == exact_plan::TypeKind::Record
+            })
+            .ok_or_else(|| {
+                crate::DataError::Unavailable(
+                    "exactViewport.segments needs a list of rectangle records".into(),
+                )
+            })?;
+        let fields = record
+            .fields
+            .iter()
+            .map(|f| {
+                let field = plan.field(f);
+                let name = plan.str(field.name);
+                ["x", "y", "width", "height"]
+                    .iter()
+                    .position(|n| *n == name)
+                    .filter(|_| plan.type_(field.ty).kind == exact_plan::TypeKind::Number)
+                    .ok_or_else(|| {
+                        crate::DataError::Unavailable(format!(
+                            "exactViewport.segments has no numeric field `{name}`"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let rect = |[x, y, w, h]: [f64; 4]| {
+            let values = [x, y, w, h];
+            Value::record(fields.iter().map(|i| Value::Number(values[*i])).collect())
+        };
+        let values = if viewport.fold.cols == 1 && viewport.fold.rows == 1 {
+            vec![rect([0.0, 0.0, viewport.width, viewport.height])]
+        } else {
+            self.segments
+                .iter()
+                .map(|r| rect([r.x as f64, r.y as f64, r.width as f64, r.height as f64]))
+                .collect()
+        };
+        Ok(Some(Value::list(values)))
     }
 }

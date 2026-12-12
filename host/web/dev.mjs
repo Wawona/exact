@@ -3,55 +3,59 @@
 // LAN clients can read plans, errors and generations (LLP 1023 D8); the agent
 // carrier and installer stay loopback-only. Games serve HTTP during the first build.
 import { buildingServer } from '../../game/dev.mjs';
-import { failedPhase, phased } from './dev-phase.mjs';
+import { bundleHostModule } from '../web-js/glue.mjs';
+import { acceptModuleReply, failedPhase, phased, phasedAsync } from './dev-phase.mjs';
+import { cacheBuildInputs, readDevBuilds as readBuilds, nativeWatchPaths, watchDirectoryInputs, watchModuleSources } from './dev-watch.mjs';
+import { directoryInputNames } from '../../scripts/cargo-dep-info.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 let tuning = null;
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { canonicalBytes, classifyArtifacts, cohortReceipt } from '../../scripts/deploy.mjs';
+import { canonicalBytes, classifyArtifacts, cohortReceipt, sealEnvelope } from '../../scripts/deploy.mjs';
 import { filesystem } from '../../scripts/filesystem.mjs';
 import { allowHostArgs, developmentGate, installBrowserOrigins, LOCAL_IOS_INSTALL_ENDPOINT } from '../../scripts/install-page.mjs';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, unwatchFile, watch, watchFile, writeSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unwatchFile, watchFile, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { slashRelative, within } from '../../scripts/paths.mjs';
 import { rustPackage, rustOutput, rustInputs, rustCards } from '../../scripts/rust.mjs';
-import { gpuModules, shaderWatchRoots, rustPolicy, rebuildPolicy } from '../../scripts/app.mjs';
-import { webDist, cargoReproducibilityFlags, compilerPaths, developmentBuildEnv, developmentCandidate, devBinRun, pendingBuildInputs, readBuilds, resolveApp } from '../../scripts/app.mjs';
+import { currentGpuModules, gpuView } from '../../scripts/app-shells.mjs';
+import { injectedProfiles, gpuModules, shaderWatchRoots, rustPolicy, rebuildPolicy } from '../../scripts/app.mjs';
+import { HOST_DEV, webDist, cargoReproducibilityFlags, compilerPaths, developmentBuildEnv, developmentCandidate, devBinRun, pendingBuildInputs, resolveApp } from '../../scripts/app.mjs';
 import { developmentLinks } from '../apple/build.mjs';
-import { acceptsHTML, webRequestURL } from '../../scripts/origin.mjs';
+import { webRequestURL } from '../../scripts/origin.mjs';
 import { guardFlags } from '../../scripts/help.mjs';
 import { webPortRange } from '../../scripts/agent-launch.mjs';
-import { localInstaller } from './local-install.mjs';
-import { startupBuilds } from './dev-startup.mjs';
-import { designPath, frameOnlyByTool, tamberServer } from '../../scripts/tamber-server.mjs';
-import { pluginOnLoopback, remoteArgs } from '../../scripts/tamber-remote.mjs'; import { openRemoteCanvas } from '../../scripts/tamber-canvas.mjs';
-import { designDigest, patchDesign } from '../../scripts/tamber-patch.mjs';
-import { relayChannel, serveCommands, serveReport, streamFrame } from '../../scripts/tamber-builds.mjs';
-import { captureAssets, assetCards, alsoOnIPv6Loopback, freeOnIPv6Loopback, listenDelay, applyShaderTreeChange, sendStaticBody, watchLauncher, applyStaticChange, applyStaticTreeChange, builtAppMatches, developmentOpenPage, readDevGenerationAsync, readStaticFileAsync, readWebRequest, readModuleFile, reflectShaderFiles, saveTrace, retainDevGeneration, shaderInterfaceDigests, syncStaticTree, watchStaticTrees, webContentType, webEnvelope, devGenerationDigest, MODULE_FILES, moduleCards } from './serve.mjs';
+import { developmentOpenPage, localInstaller } from './local-install.mjs';
+import { attachDevControls, createLaunchGate, parseDevLaunchFlags } from './dev-keys.mjs';
+import { childTreeOptions, claimDevLoop, runBuildTree, startupBuilds, stopBuildTree } from './dev-startup.mjs';
+import { loopWebDist } from '../../scripts/web-build.mjs';
+import { designPath, frameOnlyByTool, formaServer } from '../../scripts/forma-server.mjs';
+import { pluginOnLoopback, remoteArgs } from '../../scripts/forma-remote.mjs'; import { openRemoteCanvas } from '../../scripts/forma-canvas.mjs';
+import { designDigest, patchDesign } from '../../scripts/forma-patch.mjs';
+import { relayChannel, serveCommands, serveReport, streamFrame } from '../../scripts/forma-builds.mjs';
+import { captureAssets, assetCards, alsoOnIPv6Loopback, freePort, listenDelay, applyShaderTreeChange, sendStaticBody, watchLauncher, applyStaticChange, applyStaticTreeChange, builtAppMatches, readDevGenerationAsync, readStaticFileAsync, readWebRequest, readModuleFile, reflectShaderFiles, saveTrace, retainDevGeneration, shaderInterfaceDigests, syncStaticTree, watchStaticTrees, webContentType, webEnvelope, devGenerationDigest, MODULE_FILES, moduleCards } from './serve.mjs';
+import { sendDevBody } from './compression.mjs';
+import { sendNoFile } from './hosting-rule.mjs';
+import { fileURLToPath } from 'node:url';
 const argv = guardFlags('web', process.argv.slice(2)); // --help, or a flag it does not take, before anything starts
+const devFlags = parseDevLaunchFlags(argv);
 const arg = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : fallback; };
 // The dev wasm links every capability (LLP 1047 D7): a new plan that adds
 // one restarts in place, never waiting on a wasm rebuild.
 const buildEnv = {...developmentBuildEnv(),EXACT_UPDATE_TRUST:'development',EXACT_WEB_LINK:'all'};
-let app = resolveApp(arg('--app', undefined));
+let app, appDesign;
+try { app = resolveApp(arg('--app', undefined)); appDesign = designPath(app.dir); } catch (e) { console.error(e.message); process.exit(2); }
+if ((app.manifest.host?.web?.base ?? '/') !== '/') { console.error('host.web.base: the web/native development loop requires /; use web-build --out dist and serve dist, which rebuilds on edits'); process.exit(2); }
+if (app.outside) buildEnv.EXACT_APP_DIR = app.dir;
 if (app.manifest.game) buildEnv.EXACT_GAME_PROOF_PROFILE ??= 'gpu-dev';
 const lan = argv.includes('--lan');
-/** The first of 100 ports from `from` up that `host` can listen on: another app's loop holding 8765 is common.
- * A probe does not reserve it; a loop started at the same moment can still take it, and its listen error says so. */
-async function freePort(from, host) {
-  const range = webPortRange() ?? [from, Math.min(from + 99, 65535)];
-  for (let p = range[0]; p <= range[1]; p++) {
-    const free = await new Promise((ok) => { const t = createServer(); t.once('error', () => ok(false)); t.listen(p, host, () => t.close(() => ok(true))); });
-    // And on [::1], which a localhost URL (the design tool's canvas) reaches.
-    if (free && await freeOnIPv6Loopback(p)) return p;
-  }
-  console.error(`ports ${range[0]}–${range[1]} are all in use; --port <n> picks another`);
-  process.exit(1);
-}
 // An explicit --port (or EXACT_PORT: one variable for every listener the app's commands start) is kept, and fails
 // loudly if taken; the default moves to a free one.
 const named = argv.includes('--port') ? arg('--port') : process.env.EXACT_PORT || null;
 if (named != null && !(Number.isInteger(Number(named)) && Number(named) >= 1 && Number(named) <= 65535)) { console.error(`${argv.includes('--port') ? '--port' : 'EXACT_PORT'} ${named}: a port number, 1–65535`); process.exit(2); }
-const port = named != null || argv.includes('--serve-as') ? Number(named ?? 8765) : await freePort(8765, lan ? '0.0.0.0' : '127.0.0.1');
+let loopClaim; try { loopClaim = argv.includes('--serve-as') ? null : claimDevLoop(app.dir, argv.includes('--wasm') || app.manifest.game !== undefined ? 'wasm' : 'js'); } catch (error) { console.error(error.message); process.exit(1); }
+const port = named != null || argv.includes('--serve-as') ? Number(named ?? 8765) : await freePort(8765, lan ? '0.0.0.0' : '127.0.0.1', webPortRange());
+loopClaim?.url(`http://127.0.0.1:${port}`);
 if (port !== 8765 && named == null && !webPortRange() && !argv.includes('--serve-as')) console.log(`port 8765 is in use; serving on ${port} (--port <n> or EXACT_PORT picks one)`);
 // `--serve-as <port>` (internal): the resident loop's producers behind the
 // JS loop on that port (host/web-js/dev.mjs forwards a native client's
@@ -61,21 +65,24 @@ const host = lan && servedAs == null ? '0.0.0.0' : '127.0.0.1';
 // The addresses printed at startup are the only names requests may use.
 const origins = installBrowserOrigins({ host: lan ? '0.0.0.0' : '127.0.0.1', port: servedAs ?? port });
 const allowHosts = allowHostArgs(argv);
-let doors = null; const remoteAsked = remoteArgs(argv, { exit: true }); /* the wire's remote doors (stage 10 B), refused without a design */ if ((remoteAsked.remote || remoteAsked.tunnel != null || remoteAsked.plugin || remoteAsked.relay) && servedAs == null && !designPath(app.dir)) { const named = [remoteAsked.remote && '--remote', remoteAsked.tunnel != null && '--trust-tunnel', remoteAsked.plugin && '--allow-plugin-origin', remoteAsked.relay && '--relay'].filter(Boolean); console.error(`${named.join(' and ')} ${named.length > 1 ? 'serve' : 'serves'} the design wire: this app has no design (app.tamber)`); process.exit(2); }
+let doors = null; const remoteAsked = remoteArgs(argv, { exit: true });
+// The wire's remote doors (stage 10 B), refused without a design.
+if ((remoteAsked.remote || remoteAsked.tunnel != null || remoteAsked.plugin || remoteAsked.relay) && servedAs == null && !appDesign) { const named = [remoteAsked.remote && '--remote', remoteAsked.tunnel != null && '--trust-tunnel', remoteAsked.plugin && '--allow-plugin-origin', remoteAsked.relay && '--relay'].filter(Boolean); console.error(`${named.join(' and ')} ${named.length > 1 ? 'serve' : 'serves'} the design wire: this app has no design (app.forma)`); process.exit(2); }
 const gate = developmentGate(origins, servedAs ?? port, allowHosts);
-const root = resolve(new URL('../..', import.meta.url).pathname);
-// An outside app's wasm loop builds apart from the JS target's `target/web-dist`,
-// so `web` and `web --wasm` can run at once without one serving the other's files.
-if (argv.includes('--wasm') && servedAs == null && process.env.EXACT_APP_DIR && !process.env.EXACT_WEB_DIST)
-  process.env.EXACT_WEB_DIST = buildEnv.EXACT_WEB_DIST = resolve(app.target, 'web-dist-wasm');
-const dist = webDist();
+const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+if (!process.env.EXACT_WEB_DIST)
+  process.env.EXACT_WEB_DIST = loopWebDist(app, argv.includes('--wasm') || app.manifest.game ? 'wasm' : 'js');
+buildEnv.EXACT_WEB_DIST = process.env.EXACT_WEB_DIST;
+process.env.EXACT_BAKE_OUTPUT ??= `${process.env.EXACT_WEB_DIST}-bake`;
+buildEnv.EXACT_BAKE_OUTPUT = process.env.EXACT_BAKE_OUTPUT;
+const dist = webDist(app);
 const source = resolve(app.dir, 'app.contract');
 // The JS target (LLP 1071): the runtime the app ships, rebuilt and reloaded
 // on an edit (host/web-js/dev.mjs); a build it refuses shows in the page.
 // A game (LLP 1071 §8: its runtime is on wasm), and `--wasm` (the loop a
 // native client opening the dev URL reads), run the resident wasm loop below.
 if (!argv.includes('--wasm') && servedAs == null && app.manifest.game === undefined) {
-  await (await import('../web-js/dev.mjs')).devJs({ app, dist, port, host, origins, gate, lan, allowHosts, remoteAsked, pairTtlMs: (await import('../../scripts/tamber-pairing.mjs')).pairTtlOf(argv), residentPort: named != null && !webPortRange() ? port + 1 : 0 });
+  await (await import('../web-js/dev.mjs')).devJs({ app, dist, port, host, origins, gate, lan, allowHosts, remoteAsked, pairTtlMs: (await import('../../scripts/forma-pairing.mjs')).pairTtlOf(argv), residentPort: named != null && !webPortRange() ? port + 1 : 0, devFlags });
 }
 // Behind the JS loop (`--serve-as`) an app's resident loop is its producers
 // alone: nothing loads its page, so its builds are the web crate's bake
@@ -90,6 +97,7 @@ let rebuildOn = rebuildPolicy(app.manifest);
 let manualTypescript = null, rustChild = null, rustActive = false, rustRun = 0, rustHeartbeat = null, rustDirty = false, rustSaved = 0, rustSourceWatch = null, rustOutputWatch = null;
 let rustInputFiles = new Set();
 let changed = new Set(), timer=null, building=false, buildPending=false, rustPending=false, builds=0;
+let hostBuildChild = null, stopping = false, shutdown = null;
 // A failed wasm build: its files ride with the next build, and the files its
 // diagnostics named are watched (the receipt names only a built wasm's inputs).
 let lastFailed = new Set(), failedInputs = new Set();
@@ -101,7 +109,7 @@ async function currentWebBuild() {
   try {
     const build = JSON.parse(readFileSync(graphPath, 'utf8'));
     return build.version === 1 && build.trust === 'development' && build.binary?.configuration?.flags?.EXACT_WEB_LINK === 'all'
-      && (!app.manifest.game || ['gpu', ...gpuModules(app.manifest).map(({name}) => `gpu-${name}`)].every(kind => build.products?.some(p => p.path === resolve(app.target, 'wasm32-unknown-unknown', buildEnv.EXACT_GAME_PROOF_PROFILE === 'gpu-dev' ? 'gpu-dev' : 'web', app.crate(kind).replaceAll('-', '_') + '.wasm'))))
+      && (!app.manifest.game || ['gpu', ...gpuModules(app.manifest, 'web').map(({name}) => `gpu-${name}`)].every(kind => build.products?.some(p => p.path === resolve(app.target, 'wasm32-unknown-unknown', buildEnv.EXACT_GAME_PROOF_PROFILE === 'gpu-dev' ? 'gpu-dev' : 'web', app.crate(kind).replaceAll('-', '_') + '.wasm'))))
       && pendingBuildInputs(build).length === 0;
   } catch { return false; }
 }
@@ -138,7 +146,7 @@ function readGpuInputs(profile = buildEnv.EXACT_GAME_PROOF_PROFILE === 'gpu-dev'
 // Every GPU artifact the web serves (LLP 1009 D6): the primary `gpu`, then
 // each declared module `gpu/<name>`, with the inputs its last link named.
 const gpuArtifacts = () => [{ stem: 'gpu', kind: 'gpu' },
-  ...gpuModules(app.manifest).map(({ name }) => ({ stem: `gpu/${name}`, kind: `gpu-${name}`, module: name }))];
+  ...gpuModules(app.manifest, 'web').map(({ name }) => ({ stem: `gpu/${name}`, kind: `gpu-${name}`, module: name }))];
 let gpuArtifactInputs = new Map();
 function gameRuntimeInputs(inputs) {
   if (!app.manifest.game || !inputs.size) return inputs;
@@ -162,28 +170,26 @@ function gameRuntimeInputs(inputs) {
     .filter(t => t.kind.some(k => ['lib','rlib','cdylib','proc-macro'].includes(k)) || (id !== root.id && t.kind.includes('custom-build')))
     .map(t => resolve(t.src_path))));
   const included = new Set(), found = new Set();
-  // Units in Cargo's build-dir: `build/<name>-<hash>/` beside `deps/`, or, in
-  // the new layout (the web toolchain's), `build/<name>/<hash>/` with the
-  // unit's files in `out/` and a script's stdout in `run/stdout`.
-  const subdirectories = (dir) => existsSync(dir) ? readdirSync(dir,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>resolve(dir,e.name)) : [];
-  for (const profile of [resolve(app.target,'web'), resolve(app.target,'wasm32-unknown-unknown/web')]) {
-    const units = [{directory:resolve(profile,'deps'),output:null,name:''}];
-    for (const entry of subdirectories(resolve(profile,'build'))) {
-      const name = entry.slice(entry.lastIndexOf('/')+1), nested = subdirectories(entry).filter(d => /^[a-f0-9]+$/.test(d.slice(d.lastIndexOf('/')+1)));
-      if (nested.length) for (const unit of nested) units.push({directory:resolve(unit,'out'),output:resolve(unit,'run/stdout'),name});
-      else units.push({directory:entry,output:resolve(entry,'output'),name:name.replace(/-[a-f0-9]+$/,'')});
-    }
+  const subdirectories = dir => existsSync(dir) ? readdirSync(dir,{withFileTypes:true}).filter(e=>e.isDirectory()).map(e=>e.name) : [];
+  const build = metadata.build_directory;
+  for (const profile of [resolve(build,'web'), resolve(build,'wasm32-unknown-unknown/web')]) {
+    const units = subdirectories(resolve(profile,'build')).flatMap(name => {
+      const pkg = resolve(profile,'build',name);
+      return subdirectories(pkg).filter(hash => /^[a-f0-9]{16}$/.test(hash))
+        .map(hash => ({directory:resolve(pkg,hash,'out'),output:resolve(pkg,hash,'run/stdout'),name}));
+    });
     for (const {directory,output,name} of units) if (existsSync(directory)) {
-      if (output && existsSync(output)) for (const id of runtime) {
+      if (existsSync(output)) for (const id of runtime) {
         const pkg=packages.get(id);
         if (id===root.id || name!==pkg.name) continue;
         for (const line of readFileSync(output,'utf8').split('\n')) {
           const changed=/^cargo::?rerun-if-changed=(.+)$/.exec(line); if (!changed) continue;
           const watched=resolve(pkg.manifest_path,'..',changed[1]);
-          for (const path of inputs) if (path===watched || path.startsWith(watched+'/')) included.add(path);
+          for (const path of inputs) if (within(watched, path)) included.add(path);
         }
       }
-      for (const file of readdirSync(directory)) {
+      // A script's run keeps its own files in `out/`: no rustc dep-info.
+      else for (const file of readdirSync(directory)) {
         if (!file.endsWith('.d')) continue;
         const paths = compilerPaths(readFileSync(resolve(directory,file),'utf8'),app.workspace);
         const roots = paths.filter(path=>sources.has(path));
@@ -196,7 +202,7 @@ function gameRuntimeInputs(inputs) {
   if ([...sources].some(path=>inputs.has(path) && !found.has(path))) return inputs;
   const owners = metadata.packages.map(p=>({id:p.id,dir:resolve(p.manifest_path,'..')})).sort((a,b)=>b.dir.length-a.dir.length);
   return new Set([...inputs].filter(path=>{
-    const owner = owners.find(p=>path===p.dir || path.startsWith(p.dir+'/'));
+    const owner = owners.find(p=>within(p.dir, path));
     return !owner || runtime.has(owner.id) || included.has(path);
   }));
 }
@@ -205,16 +211,23 @@ const gpuOnly = files => !tuning?.paths.size && !producersOnly && files.length >
   && files.every(path => path.endsWith('.rs') && gpuInputs.has(path) && !appInputs.has(path));
 const budget = /\|\s*Dev restart[^|]*\|\s*([^|\n]+)/.exec(readFileSync(resolve(root, 'rules/RULES.md'), 'utf8'))?.[1].trim() ?? '?';
 const assetTrees = [...[['assets', 'assets'], ['deck', 'deck']].map(([from, to]) => [resolve(app.dir, from), to]), ...shaderWatchRoots(app).map(root => [root, 'shaders'])];
-const skipped = /(^|\/)(target|dist(?:\.previous)?|\.build|node_modules)(\/|$)/;
+const skipped = /(^|[\\/])(target|dist(?:\.previous)?|\.build|node_modules)([\\/]|$)/;
 const shaderDigests = new Map();
 const toolingEnv = { ...buildEnv, CARGO_TARGET_DIR: app.target };
 const reflectBin = resolve(app.target, 'debug/exact-gpu-reflect');
+const reflectBuild = ['the GPU tools (exact-gpu-reflect)', 'cargo', ['build', '-q', '-p', 'exact-gpu-reflect'], { cwd: root, env: toolingEnv }];
 function reflectShaders(tree) {
   if (!existsSync(reflectBin)) {
-    const built = phased('the GPU tools (exact-gpu-reflect)', 'cargo', ['build', '-q', '-p', 'exact-gpu-reflect'], { cwd: root, env: toolingEnv });
+    const built = phased(...reflectBuild);
     if (built.status !== 0) throw new Error(`exact-gpu-reflect did not build (exit ${built.status ?? built.signal})`);
   }
   return shaderInterfaceDigests(tree, reflectBin);
+}
+// The shader check below needs the tool. A cold build of it is long, so it
+// runs owned and asynchronously here, where a signal can stop it.
+if (!existsSync(reflectBin)) {
+  const built = await startup.owned(own => phasedAsync(...reflectBuild, own));
+  if (built.status !== 0) throw new Error(`exact-gpu-reflect did not build (exit ${built.status})`);
 }
 // A completed build may predate a source-tree deletion or restoration. Mirror
 // every declared tree before any compiler/server process starts. A truly
@@ -229,7 +242,7 @@ applyShaderTreeChange(app, resolve(dist,'shaders'), candidate => { for (const [n
 const clients = new Set();
 let seq = 0;
 const pending = new Map(); // seq -> { saved, ready }
-const push = (data) => { if (data.error) failedPhase(data.error); for (const res of clients) res.write(`data: ${JSON.stringify(data)}\n\n`); };
+const push = (data) => { if (data.error) { failedPhase(data.error); push.refused = true; } else if (data.generation) push.refused = false; for (const res of clients) res.write(`data: ${JSON.stringify(data)}\n\n`); };
 // The live table (LLP 1121 stage 4): a value-only design edit publishes no
 // plan; its batch goes to every build, and its snapshot is kept for a build
 // that connects (or missed a batch) until the next plan.
@@ -238,7 +251,7 @@ const designBytes = () => { try { return createHash('sha256').update(readFileSyn
 // A frame larger than this, in UTF-8 bytes, goes as a notice instead: a
 // native host's event frames are bounded (PlanURL.swift's 64 KiB).
 const DESIGN_FRAME = 32 * 1024;
-const designNotice = (s) => ({ kind: 'tamber-batch', structure: s.structure, base: s.design, design: s.design, tokens: [], ...(s.scrub ? { scrub: s.scrub } : {}) }); // a scrub's mark kept
+const designNotice = (s) => ({ kind: 'forma-batch', structure: s.structure, base: s.design, design: s.design, tokens: [], ...(s.scrub ? { scrub: s.scrub } : {}) }); // a scrub's mark kept
 // The TypeScript producer's last design (`{structure, digest, tokens}`).
 let moduleDesign = null;
 /** The batch and snapshot from design `from` to `to`, or null when the
@@ -248,8 +261,8 @@ function designBatch(from, to) {
     || from.tokens.some((t, i) => t.name !== to.tokens[i].name)) return null;
   const same = (a, b) => a.value === b.value && a.slices.length === b.slices.length && a.slices.every((s, i) => s === b.slices[i]);
   return {
-    batch: { kind: 'tamber-batch', structure: to.shape, base: from.digest, design: to.digest, tokens: to.tokens.filter((t, i) => !same(t, from.tokens[i])) },
-    snapshot: { kind: 'tamber-snapshot', structure: to.shape, base: null, design: to.digest, tokens: to.tokens },
+    batch: { kind: 'forma-batch', structure: to.shape, base: from.digest, design: to.digest, tokens: to.tokens.filter((t, i) => !same(t, from.tokens[i])) },
+    snapshot: { kind: 'forma-snapshot', structure: to.shape, base: null, design: to.digest, tokens: to.tokens },
   };
 }
 function pushDesign({ batch, snapshot }) {
@@ -260,7 +273,7 @@ function pushDesign({ batch, snapshot }) {
   let frame = JSON.stringify(batch);
   if (Buffer.byteLength(frame) > DESIGN_FRAME) frame = JSON.stringify(designNotice(snapshot));
   for (const res of clients) streamFrame(res, frame, () => designSnapshot && designNotice(designSnapshot)); // a build behind gets the latest
-  tamber?.channel.broadcast(JSON.parse(frame));
+  forma?.channel.broadcast(JSON.parse(frame));
 }
 /** A scrub's batch and snapshot (`live`, or a compiler's reply) shown, each marked `frame` (*1.11*). */
 function scrubShown(live, frame) {
@@ -322,7 +335,7 @@ async function scrubPreview(texts, frame) {
     return {};
   });
 }
-/** A scrub's frame patched (tamber-scrub.mjs `patch`), compiling nothing; `{fallback}`: compile it instead. */
+/** A scrub's frame patched (forma-scrub.mjs `patch`), compiling nothing; `{fallback}`: compile it instead. */
 async function scrubPatch(values, frame, files) {
   previewing = true;
   if (!typescript && portableRust) return { error: 'this app\'s own producer publishes every plan: its design edits reload' };
@@ -379,9 +392,10 @@ async function scrubRestore(frame) {
 // A revision owns its plan and complete asset namespace. Its process epoch
 // makes a restarted server's seq=1 newer than the previous server's seq=N.
 const epoch = randomBytes(16).toString('hex');
-const installer = localInstaller({ app: () => app, origins, port: servedAs ?? port, gate, listener: { host, port } });
+const launchGate = createLaunchGate();
+const installer = localInstaller({ app: () => app, origins, port: servedAs ?? port, gate, listener: { host, port }, launchGate });
 // The design tool uses the map for a build's plan digest, falling back to the current
-// generation. The parent JS loop owns Tamber under --serve-as (LLP 1122 T2).
+// generation. The parent JS loop owns Forma under --serve-as (LLP 1122 T2).
 const plannedMaps = new Map(), mapsBySha = new Map();
 function keepMap(digest, bytes) {
   plannedMaps.delete(digest); plannedMaps.set(digest, bytes);
@@ -396,12 +410,15 @@ function announcePlan(plan, bytes) {
   const sha = bytes && createHash('sha256').update(bytes).digest('hex');
   try { writeSync(mapFd, JSON.stringify({ plan, map: bytes ? { sha256: sha, bytes: bytes.length, url: `/__dev/map/${sha}` } : null }) + '\n'); } catch { /* the parent went */ }
 }
-const tamber = servedAs == null && designPath(app.dir) ? tamberServer({ appDir: app.dir, pairTtlMs: (await import('../../scripts/tamber-pairing.mjs')).pairTtlOf(argv), remote: () => doors?.list() ?? [], live: () => typescript || !portableRust, page: `http://127.0.0.1:${port}`, scrub: { patch: scrubPatch, verify: scrubVerify, preview: scrubPreview, restore: scrubRestore, released: scrubReleased }, sourceMap: (digest) => plannedMaps.get(digest ?? current?.envelope.plan.sha256) || (!digest && current?.files.get('app.plan.map.json')) || (!digest && readMap()) || null, designServed: () => designSnapshot && !previewing ? { digest: designSnapshot.design ?? null, source: designSource } : null }) : null;
+let forma;
+try {
+  forma = servedAs == null && designPath(app.dir) ? formaServer({ appDir: app.dir, pairTtlMs: (await import('../../scripts/forma-pairing.mjs')).pairTtlOf(argv), remote: () => doors?.list() ?? [], live: () => typescript || !portableRust, page: `http://127.0.0.1:${port}`, scrub: { patch: scrubPatch, verify: scrubVerify, preview: scrubPreview, restore: scrubRestore, released: scrubReleased }, sourceMap: (digest) => plannedMaps.get(digest ?? current?.envelope.plan.sha256) || (!digest && current?.files.get('app.plan.map.json')) || (!digest && readMap()) || null, designServed: () => designSnapshot && !previewing ? { digest: designSnapshot.design ?? null, source: designSource } : null }) : null;
+} catch (e) { console.error(e.message); process.exit(2); }
 // The resident compiler's map beside the plan it wrote (a generation from a
 // Rust producer carries none); the server checks its digest.
 function readMap() { try { return readFileSync(resolve(dist, 'app.plan.map.json')); } catch { return null; } }
 // A polled stream (Linux) is told the design to run when it opens.
-tamber?.channel.greet(() => designSnapshot && designNotice(designSnapshot));
+forma?.channel.greet(() => designSnapshot && designNotice(designSnapshot));
 const generationCache = resolve(root, 'target/dev-generations', createHash('sha256').update(canonicalBytes({ app: app.id, path: app.dir, dist })).digest('hex'));
 let current = null; const { promise: firstGeneration, resolve: generated } = Promise.withResolvers(); // what a test's listen delay can wait for (serve.mjs `listenDelay`)
 let currentModule = null;
@@ -409,10 +426,10 @@ let currentRust = null;
 let currentRustId = null;
 let assetsNeedRebuild = false;
 // This names the actual programs already served, including optional GPU code.
-// A changed program stays terminal even when its compatibility metadata agrees.
+// Browsers reload on changed web bytes; native admission uses its own build receipt.
 const programIdentity = () => {
   if (producersOnly) return JSON.parse(readFileSync(graphPath, 'utf8')).binary.sha256;
-  const files = ['app.wasm', 'gpu_bg.wasm', ...gpuModules(app.manifest).map(({ name }) => `gpu/${name}_bg.wasm`), 'markup-editor.wasm', 'textflow.wasm'].map((name) => {
+  const files = ['app.wasm', 'gpu_bg.wasm', ...gpuModules(app.manifest, 'web').map(({ name }) => `gpu/${name}_bg.wasm`), 'markup-editor.wasm', 'textflow.wasm'].map((name) => {
     const encoded = filesystem({ op: 'get', root: dist, path: name });
     if (encoded === null && name === 'app.wasm') throw new Error('the app wasm is missing');
     return { name, sha256: encoded === null ? null : createHash('sha256').update(Buffer.from(encoded, 'base64')).digest('hex') };
@@ -420,8 +437,9 @@ const programIdentity = () => {
   return createHash('sha256').update(canonicalBytes({ files })).digest('hex');
 };
 let program = programIdentity();
+let nativePrograms = {};
 const announcement = () => current ? {
-  epoch, program, seq: current.seq, generation: current.generation, ...(tuning?.paths.size ? {surfaceAssets:['assets/exact-tables.json']} : {}),
+  epoch, program, nativePrograms: current.envelope.dev.nativePrograms, seq: current.seq, generation: current.generation, ...(tuning?.paths.size ? {surfaceAssets:['assets/exact-tables.json']} : {}),
   digest: current.envelope.plan.sha256, envelope: current.url,
 } : { epoch, ready: false };
 const hello = (nonce) => JSON.stringify({ hello: true, ...announcement(), ...(nonce ? { nonce } : {}) });
@@ -429,6 +447,7 @@ let retentionToken = null;
 const tableGenerations = new Map();
 const isEntryFile = name => name.startsWith('plans/') || name.startsWith('activities/');
 function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
+  refreshNativePending();
   // A mixed app publishes one complete candidate. A producer may finish
   // first, but neither language may reset the other's last admitted module.
   if (!tableUpdate && typescript && portableRust && (!currentModule || !currentRust)) return;
@@ -470,7 +489,7 @@ function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
       if (fromProducer(asset.name)) continue;
       const body = tableUpdate?.get(asset.name) ?? current.files.get(asset.name);
       files.set(asset.name, body);
-      assets.push({ name: asset.name, sha256: tableUpdate?.has(asset.name) ? createHash('sha256').update(body).digest('hex') : asset.sha256, bytes: body.length });
+      assets.push({ name: asset.name, url: `./${asset.name}`, sha256: tableUpdate?.has(asset.name) ? createHash('sha256').update(body).digest('hex') : asset.sha256, bytes: body.length });
     }
   } else {
     const captured = new Map([...captureAssets(dist)].filter(([name]) => !fromProducer(name)));
@@ -483,12 +502,17 @@ function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
     assets.push(...assetCards(entries));
   }
   assets.sort((a, b) => Buffer.compare(Buffer.from(a.name), Buffer.from(b.name)));
+  // Match the retained dev cache quota in serve.mjs.
   if ([planBytes, ...files.values()].some((body) => body.length > 64 * 1024 * 1024)
-    || [...files.values()].reduce((sum, body) => sum + body.length, 0) > 256 * 1024 * 1024) throw new Error('generation exceeds the payload budget');
+    || [...files.values()].reduce((sum, body) => sum + body.length, 0) > 4 * 1024 * 1024 * 1024) throw new Error('generation exceeds the payload budget');
   const envelope = webEnvelope(app, planBytes, assets);
   const generation = devGenerationDigest({ sha256: envelope.plan.sha256, bytes: planBytes.length }, assets, module, rust);
   const prefix = `/__dev/generation/${epoch}/${seq}/`;
-  envelope.dev = { epoch, program, seq, generation, events: '/__dev' };
+  // A table edit's generation is held in memory, the last three only (below). An asset it leaves unchanged keeps
+  // the URL of the generation that wrote it, which a page reading the asset later (dev.js `later`) still finds.
+  const previous = new Map((tableUpdate ? current.envelope.assets : []).map(card => [card.name, card.url]));
+  for (const card of assets) card.url = (tableUpdate && !tableUpdate.has(card.name) && previous.get(card.name)) || prefix + card.name.split('/').map(encodeURIComponent).join('/');
+  envelope.dev = { epoch, program, nativePrograms, seq, generation, events: '/__dev' };
   if (files.has('app.plan.map.json')) {
     const body = files.get('app.plan.map.json');
     envelope.dev.sourceMap = { url: prefix + 'app.plan.map.json', sha256: createHash('sha256').update(body).digest('hex'), bytes: body.length };
@@ -496,10 +520,9 @@ function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
   envelope.plan.url = prefix + 'app.plan';
   if (rust) envelope.rust = Object.fromEntries(Object.entries(rust).map(([kind, variant]) => [kind, { ...variant, receipt:{...variant.receipt,url:prefix+variant.receipt.url},module:{...variant.module,url:prefix+variant.module.url} }]));
   if (module) envelope.module = Object.fromEntries(Object.entries(module).map(([key, card]) => [key, { ...card, url: prefix + MODULE_FILES[key] }]));
-  for (const asset of envelope.assets) asset.url = prefix + asset.name.split('/').map(encodeURIComponent).join('/');
-  const envelopeBytes = Buffer.from(JSON.stringify(envelope) + '\n');
-  if (envelopeBytes.length > 64 * 1024) throw new Error('generation envelope exceeds 64 KiB');
-  files.set('exact.json', envelopeBytes);
+  const sealed = sealEnvelope(envelope, prefix + 'assets.json');
+  if (sealed.index) files.set('assets.json', sealed.index);
+  files.set('exact.json', sealed.bytes);
   if (tableUpdate) {
     // Table edits retain immutable bytes in this session; no filesystem helper is launched.
     tableGenerations.set(prefix, files);
@@ -522,9 +545,10 @@ const contractBytes = () => { try { return createHash('sha256').update(readFileS
 const contractInputsStamp = () => createHash('sha256').update([...readinessContracts].sort().map(path => { try { return path + ':' + readFileSync(path); } catch { return path + ':missing'; } }).join('\0')).digest('hex');
 function contractReady(compiled = compiledContract) { contractStamp = compiled; contractTreeStamp = contractInputsStamp(); early?.phase('contract', compiled === contractBytes() ? 'ready' : 'build'); }
 function startCompiler() {
+  if (stopping) return;
   early?.phase('contract','build');
   if (portableRust) startRustCompiler();
-  if (typescript) { startModuleCompiler(); return; }
+  if (typescript) { void startModuleCompiler().catch(error => { console.error(error); process.exitCode = 1; void stop(); }); return; }
   if (portableRust) return;
   const metadata = spawnSync('cargo', ['metadata',...cargoReproducibilityFlags(app),'--no-deps','--format-version','1'], {cwd:app.workspace,env:buildEnv,encoding:'utf8'});
   if (metadata.status !== 0) throw new Error(`cargo metadata failed: ${metadata.stderr || metadata.error || metadata.status}`);
@@ -532,7 +556,7 @@ function startCompiler() {
   // web crate without one bakes through the generic compiler.
   const web = JSON.parse(metadata.stdout).packages.find(p=>p.name===app.crate('web'));
   const devBin = web?.targets.find(t=>t.kind.includes('bin')&&(t.name==='dev'||t.name.endsWith('-dev')))?.name;
-  const run = devBinRun(app, devBin, buildEnv); dev = spawn('cargo', [...run.args, '--', source, plan], { cwd: run.cwd, env: run.env, stdio: ['pipe', 'pipe', 'inherit'], detached: true });
+  const run = devBinRun(app, devBin, buildEnv); dev = spawn('cargo', [...run.args, '--', source, plan], childTreeOptions({ cwd: run.cwd, env: run.env, stdio: ['pipe', 'pipe', 'inherit'] }));
   dev.stdin.on('error', () => {});
   const me = dev;
   console.log(`compiler pid ${dev.pid}`);
@@ -559,7 +583,7 @@ function startCompiler() {
         if (releaseMark) { scrubShown(live, releaseMark); releaseMark = null; } else pushDesign(live);
       } else if (kind === 'plan') {
         if (assetsNeedRebuild) continue;
-        designSnapshot = null; tamber?.compete(); // a new plan ends a scrub
+        designSnapshot = null; forma?.compete(); // a new plan ends a scrub
         const [bytes, saved, compile, bake, ready] = rest.map(Number);
         seq += 1;
         if (!first) pending.set(seq, { saved, ready });
@@ -578,82 +602,23 @@ function startCompiler() {
       }
     }
   });
-  dev.on('exit', (code) => { if (dev === me) { console.error(`dev compiler exited ${code}`); killCompiler(); process.exit(code ?? 1); } });
+  dev.on('exit', (code) => { if (dev === me && !stopping) { dev = null; unasked(); compilerExited(code); } });
 }
-// Direct file watchers avoid recursive-directory event coalescing on macOS.
-// The directory watcher discovers new paths; file metadata suppresses its
-// delayed duplicate events. Bounds match the producer's byte limits, with a
-// finite traversal/descriptor budget for the development watcher itself.
-function watchModuleSources(directory, ignore, changed) {
-  const files = new Map();
-  let identity = '', refusal = null, closed = false, queued = false;
-  const metadata = stat => [stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':');
-  const rescan = () => {
-    if (closed || queued) return;
-    queued = true;
-    queueMicrotask(() => { queued = false; if (!closed) scan(true); });
-  };
-  function scan(notify) {
-    const next = new Map(), state = [];
-    let entries = 0, bytes = 0;
-    try {
-      const rootStat = lstatSync(directory);
-      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('module source root is not a regular directory');
-      function walk(at, prefix = '', depth = 0) {
-        if (depth > 64) throw new Error('module watcher source graph is too deep');
-        for (const entry of readdirSync(at, { withFileTypes: true })) {
-          const name = prefix + entry.name;
-          if (ignore(name)) continue;
-          if (++entries > 4096) throw new Error('module watcher source graph exceeds 4096 entries');
-          const path = resolve(directory, name), stat = lstatSync(path, { bigint: true });
-          // A link is what it leads to: retargeting it is an edit.
-          if (stat.isSymbolicLink()) {
-            let target = '';
-            try { const to = statSync(path, { bigint: true }); target = `${readlinkSync(path)}:${metadata(to)}:${to.dev}:${to.ino}`; } catch { target = 'dangling'; }
-            state.push([name, `symlink:${target}`]);
-            continue;
-          }
-          if (stat.isDirectory()) { walk(path,name+'/',depth+1); continue; }
-          // A design (`.tamber`) is a source: a value-only edit goes as a batch (LLP 1121 stage 4).
-          if (!/\.(ts|contract|json|tamber)$/.test(name) && !['.exact/backend-origin', '.env.local', '.env'].includes(name)) continue;
-          if (!stat.isFile()) { state.push([name,'not-regular']); continue; }
-          bytes += Number(stat.size);
-          if (stat.size > 16n*1024n*1024n || bytes > 64*1024*1024 || next.size >= 2048) throw new Error('module watcher source graph exceeds its file/byte budget');
-          const stamp = metadata(stat);
-          next.set(path,{ stamp, inode:stat.dev+':'+stat.ino });
-          state.push([name,stamp]);
-        }
-      }
-      walk(directory);
-      for (const [path, old] of files) if (!next.has(path) || next.get(path).inode !== old.inode) { old.watch.close(); files.delete(path); }
-      for (const [path, record] of next) {
-        const old = files.get(path);
-        const handle = old?.watch ?? watch(path, rescan);
-        if (!old) handle.on('error',()=>{handle.close();if(files.get(path)?.watch===handle)files.delete(path);rescan();});
-        files.set(path,{ ...record,watch:handle });
-      }
-      const value = JSON.stringify(state.sort(([a],[b])=>a<b?-1:a>b?1:0));
-      const different = value !== identity || refusal !== null;
-      identity = value; refusal = null;
-      if (notify && different) changed(null);
-    } catch (error) {
-      const different = refusal?.message !== error.message;
-      refusal = error;
-      if (notify && different) changed(error);
-    }
-  }
-  const rootStat = lstatSync(directory);
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('module source root is not a regular directory');
-  scan(false);
-  const directoryWatch = watch(directory,{recursive:true},(_event,name)=>{ if(!name || !ignore(String(name))) rescan(); });
-  directoryWatch.on('error',error=>{refusal=error;changed(error);});
-  // FSEvents delivery is not guaranteed: Bun 1.4.2's fs.watch on macOS can
-  // report a save minutes late or never (oven-sh/bun#43870). A stat poll of
-  // the same identity bounds edit → plan at the compiler-input watcher's
-  // 100 ms, whatever the watchers deliver; a no-change scan is a few lstats.
-  const poll = setInterval(() => scan(true), 100);
-  poll.unref?.();
-  return { get error(){return refusal;}, close(){closed=true;clearInterval(poll);directoryWatch.close();for(const file of files.values())file.watch.close();files.clear();} };
+// A dev compiler that exits (its build failed: a web crate's build script
+// bakes the Contract, so a Contract error fails it) is a refused generation:
+// the loop keeps serving the last good one and starts the compiler again at
+// the next edit to the Contract sources.
+let compilerDown = null;
+function compilerExited(code) {
+  early?.phase('contract', 'failed');
+  console.error(`dev compiler exited ${code}; the next Contract save starts it again`);
+  push({ error: `the dev compiler exited ${code}; the next Contract save starts it again` });
+  const stamp = contractInputsStamp();
+  compilerDown = watchModuleSources(app.dir, name => skipped.test(name) || (!name.endsWith('.contract') && /\.[^/]+$/.test(name)), () => {
+    if (contractInputsStamp() === stamp) return;
+    compilerDown?.close(); compilerDown = null;
+    startCompiler();
+  });
 }
 let moduleWatch = null, moduleTimer = null, moduleRun = 0, moduleStage = null, moduleSaved = 0;
 /** The Contract sources the app reads from packages (LLP 1091 D10), and
@@ -698,14 +663,15 @@ function contractGraph() {
     return { files, dirs, shallow: [...shallow.values()], sources };
   } catch { return { files: new Set(), dirs: new Set(), shallow: [], sources: new Set() }; }
 }
-function startModuleCompiler() {
-  const built = phased('the module producer (exact-js-bake --release; the first run takes a few minutes)', 'cargo', ['build', '-q', '--release', '-p', 'exact-js-bake'], { cwd: root, env: toolingEnv });
+async function startModuleCompiler() {
+  const built = await phasedAsync(`the module producer (exact-js-bake --profile ${HOST_DEV}; the first run takes a few minutes)`, 'cargo', ['build', '-q', '--profile', HOST_DEV, '-p', 'exact-js-bake'], { cwd: root, env: toolingEnv }, child => { dev = child; });
+  if (stopping || dev !== built.child) return;
   if (built.status !== 0) throw new Error('the module producer did not build');
   const scratch = resolve(app.target, 'module-dev');
   mkdirSync(scratch, { recursive: true });
-  const child = dev = spawn(resolve(app.target, 'release/exact-js-bake'), [app.dir, '--serve'], {
-    cwd: root, env: toolingEnv, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  const child = dev = spawn(resolve(app.target, HOST_DEV, 'exact-js-bake'), [app.dir, '--serve'], childTreeOptions({
+    cwd: root, env: toolingEnv, stdio: ['pipe', 'pipe', 'pipe'],
+  }));
   console.log(`compiler pid ${child.pid}`);
   let active = null, buffered = '', errors = '';
   const produce = () => {
@@ -724,10 +690,6 @@ function startModuleCompiler() {
   child.stdout.on('data', chunk => {
     if (dev !== child) return;
     buffered += chunk;
-    if (buffered.length > 1024 * 1024) {
-      console.error('module producer response exceeds 1 MiB');
-      killCompiler(); process.exit(1);
-    }
     const lines = buffered.split('\n'); buffered = lines.pop();
     for (const line of lines) {
       let response = null;
@@ -735,11 +697,8 @@ function startModuleCompiler() {
       if (typeof response?.id === 'string' && scrubAsks.has(response.id)) { scrubAsks.get(response.id)(response); continue; }
       const request = active, produced = Date.now();
       try {
-        const reply = JSON.parse(line);
-        if (!request || reply.id !== request.id) throw new Error('unexpected module producer response');
-        // An edit arriving during compilation supersedes its entire candidate.
-        if (request.id !== moduleRun) continue;
-        if (!reply.ok) throw new Error(reply.error || 'module producer refused the candidate');
+        const reply = acceptModuleReply(line, request, moduleRun);
+        if (!reply) continue;
         early?.phase('typescript','ready'); contractReady(request.contract);
         const candidate = new Map(['app.plan', 'app.plan.map.json', ...Object.values(MODULE_FILES)].map(name => [name, readFileSync(resolve(request.output, name))]));
         for (const [name, body] of captureAssets(request.output)) candidate.set(name, body);
@@ -775,7 +734,7 @@ function startModuleCompiler() {
           }
           continue;
         }
-        designSnapshot = null; designSource = source; tamber?.compete(); // a new plan ends a scrub
+        designSnapshot = null; designSource = source; forma?.compete(); // a new plan ends a scrub
         moduleCards(candidate, app.id);
         const previous = currentModule;
         currentModule = candidate;
@@ -813,11 +772,11 @@ function startModuleCompiler() {
   const contractInput = path => contractSources.has(path) || [...contractSources].some(s => s.startsWith(path + '/') || s.startsWith(path + '\\'));
   const dotInput = name => /^\.exact(?:[\\/]backend-origin)?$|^\.env(?:\.local)?$/.test(name); // the backend selection, and the settings' files (LLP 1153 D4)
   const watches = [watchModuleSources(app.dir, name => name === 'app.contract.d.ts' || (skipped.test(name) && !contractInput(resolve(app.dir, name)))
-    || (/(^|\/)\./.test(name) && !contractInput(resolve(app.dir, name)) && !dotInput(name))
-    || (assetTrees.some(([tree]) => resolve(app.dir,name) === tree || resolve(app.dir,name).startsWith(tree+'/')) && !contractInput(resolve(app.dir, name))), moduleChanged)];
+    || (/(^|[\\/])\./.test(name) && !contractInput(resolve(app.dir, name)) && !dotInput(name))
+    || (assetTrees.some(([tree]) => within(tree, resolve(app.dir,name))) && !contractInput(resolve(app.dir, name))), moduleChanged)];
   // Directories the manifest mounts beside app.ts (typescript.sources) are sources too.
   for (const path of Object.values(app.manifest.typescript?.sources ?? {})) {
-    watches.push(watchModuleSources(realpathSync(resolve(app.dir, path)), name => skipped.test(name) || /(^|\/)\./.test(name), moduleChanged));
+    watches.push(watchModuleSources(realpathSync(resolve(app.dir, path)), name => skipped.test(name) || /(^|[\\/])\./.test(name), moduleChanged));
   }
   // And the Contract packages it uses, wherever installed (a package's own
   // dot directories are its sources too; only its node_modules is not).
@@ -840,8 +799,7 @@ function startModuleCompiler() {
       if (packageDirs.has(key)) continue;
       packageDirs.add(key);
       try {
-        const handle = watch(dir, (_event, name) => { if (String(name) === entry) moduleChanged(); });
-        watches.push({ error: null, close: () => handle.close() });
+        watches.push(watchDirectoryInputs(dir, () => moduleChanged(), { ignore: name => name !== entry }));
       } catch (error) { console.error(`cannot watch ${dir}: ${error.message}`); }
     }
   };
@@ -852,7 +810,7 @@ function startModuleCompiler() {
   produce();
 }
 function readRustGeneration() {
-  if (building || changed.size) return;
+  if (building || changed.size) return false;
   const directory = rustOutput(app), id = readFileSync(resolve(directory, 'current'), 'utf8');
   if (!/^[0-9a-f]{64}$/.test(id)) throw new Error('invalid Rust generation pointer');
   if (id === currentRustId && current) return;
@@ -878,17 +836,18 @@ function readRustGeneration() {
 }
 function produceRust() { rustPending = true; drainBuilds(); }
 function drainBuilds() {
-  if (building || rustActive) return;
+  if (stopping || building || rustActive) return;
   if (buildPending || changed.size) {
     buildPending = false;
     // A GPU-only save after a failed app build still rebuilds the wasm.
     const files = [...new Set([...lastFailed, ...changed])]; lastFailed = new Set(); changed = new Set();
     if (app.manifest.game) {
       building = true; early?.phase('check', 'build');
-      const check = hostBuildChild = spawn(process.execPath, [resolve(root, 'game/app/shells.mjs'), app.dir, '--check'], {cwd:root, env:buildEnv, stdio:['ignore','pipe','pipe']});
+      const check = hostBuildChild = spawn(process.execPath, [resolve(root, 'game/app/shells.mjs'), app.dir, '--check'], childTreeOptions({cwd:root, env:buildEnv, stdio:['ignore','pipe','pipe']}));
       let output = '';
       for (const stream of [check.stdout, check.stderr]) stream.on('data', bytes => { output += bytes; process.stdout.write(bytes); });
       check.on('exit', code => {
+        if (stopping) return;
         building = false; hostBuildChild = null; early?.phase('check', code === 0 ? 'ready' : 'failed');
         if (code === 0) { if (gpuOnly(files)) void produceGpu(files); else rebuildNow(files); }
         else {
@@ -902,13 +861,13 @@ function drainBuilds() {
 }
 function produceRustNow() {
   if (!rustChild) {
-    const child=rustChild=spawn(process.execPath,[resolve(root,'scripts/rust.mjs'),app.name,'--serve'],{cwd:root,env:buildEnv,detached:true,stdio:['pipe','pipe','pipe']});
+    const child=rustChild=spawn(process.execPath,[resolve(root,'scripts/rust.mjs'),app.name,'--serve'],childTreeOptions({cwd:root,env:buildEnv,stdio:['pipe','pipe','pipe']}));
     let buffer='';
     const failed=error=>{
       if(rustChild!==child)return;
       rustChild=null;rustActive=false;clearInterval(rustHeartbeat);rustHeartbeat=null;
       console.error(error.message);push({error:error.message});
-      try{process.kill(-child.pid,'SIGTERM');}catch{}
+      killTree(child, 'SIGTERM');
       drainBuilds();
     };
     child.on('error',failed);
@@ -925,9 +884,9 @@ function produceRustNow() {
           if(reply.id!==rustRun||!rustActive||typeof reply.ok!=='boolean')throw new Error('invalid Rust producer reply');
           rustActive=false;clearInterval(rustHeartbeat);rustHeartbeat=null;
           if(!reply.ok){early?.phase('rust','failed');console.error(reply.error);push({error:reply.error});}
-          // The reply follows the pointer's rename; the directory watch would
-          // see it a filesystem event later and then finds it current.
-          else try{readRustGeneration();early?.phase('rust','ready');contractReady();}catch(error){console.error(error.message);push({error:error.message});}
+          // The reply follows the pointer's rename; a later watcher scan finds it current.
+          // A repair that makes the running generation again publishes nothing new: it is announced once more, so a client showing the save's error takes it down (LLP 1159.001).
+          else try{readRustGeneration();early?.phase('rust','ready');contractReady();if(push.refused&&current)push(announcement());}catch(error){console.error(error.message);push({error:error.message});}
           if(rustDirty && rebuildOn.rust==='save') rustPending = true;
           drainBuilds();
         } catch(error){failed(error);return;}
@@ -944,10 +903,9 @@ function produceRustNow() {
 function startRustCompiler() {
   rustInputFiles = new Set(rustInputs(app, buildEnv, {reloadOnly:true}));
   const directory = rustOutput(app); mkdirSync(directory, {recursive:true});
-  rustOutputWatch = watch(directory, (_event,name) => {
-    if (name !== 'current') return;
-    try { readRustGeneration(); } catch (error) { console.error(error.message); push({error:error.message}); }
-  });
+  rustOutputWatch = watchDirectoryInputs(directory, () => {
+    try { return readRustGeneration(); } catch (error) { console.error(error.message); push({error:error.message}); }
+  }, { ignore: name => name !== 'current' });
   rustSourceWatch = watchModuleSources(app.dir, rustWatchIgnores, error => {
     if (error) { push({error:error.message}); return; }
     // The TS producer owns mixed Contract edits. If a Contract changes
@@ -963,22 +921,36 @@ function startRustCompiler() {
 }
 // App-relative names the Rust source watcher leaves to other producers (a
 // design edit is the TypeScript producer's, as a batch or a generation).
-const rustWatchIgnores = name => skipped.test(name) || /(^|\/)\./.test(name)
-  || /\.(ts|json|tamber)$/.test(name) || gpuOnly([resolve(app.dir, name)])
-  || assetTrees.some(([tree]) => resolve(app.dir,name).startsWith(tree+'/'));
+const rustWatchIgnores = name => skipped.test(name) || /(^|[\\/])\./.test(name)
+  || /\.(ts|json|forma)$/.test(name) || gpuOnly([resolve(app.dir, name)])
+  || assetTrees.some(([tree]) => resolve(app.dir,name) !== tree && within(tree, resolve(app.dir,name)));
+const killTree = (c, signal = 'SIGKILL') => { if (!c) return; if (process.platform === 'win32') void stopBuildTree(c); else try { process.kill(-c.pid, signal); } catch {} };
 const killCompiler = () => {
-  const gpuChild = gpuBuildChild; gpuBuildChild = null;
-  if (gpuChild) { try { process.kill(-gpuChild.pid, 'SIGKILL'); } catch {} }
+  const gpuChild = gpuBuildChild; gpuBuildChild = null; killTree(gpuChild);
   manualTypescript = null;
   rustSourceWatch?.close(); rustSourceWatch = null; rustOutputWatch?.close(); rustOutputWatch = null;
   clearInterval(rustHeartbeat); rustHeartbeat = null; rustActive = false;
-  const rust = rustChild; rustChild = null; if (rust) { try { process.kill(-rust.pid, 'SIGKILL'); } catch {} }
+  const rust = rustChild; rustChild = null; killTree(rust);
 
   moduleWatch?.close(); moduleWatch = null; clearImmediate(moduleTimer); moduleRun++;
-  const d = dev; dev = null; if (d) { try { process.kill(-d.pid, 'SIGKILL'); } catch {} }
+  const d = dev; dev = null; killTree(d);
+  compilerDown?.close(); compilerDown = null;
   unasked();
   if (moduleStage) { rmSync(moduleStage, { recursive: true, force: true }); moduleStage = null; }
 };
+let controls = null;
+const stop = () => shutdown ??= (async () => {
+  stopping = true; clearTimeout(timer);
+  const owned = [dev, rustChild, gpuBuildChild, hostBuildChild]; dev = rustChild = gpuBuildChild = hostBuildChild = null;
+  const exits = owned.map(stopBuildTree);
+  tuning?.close(); killCompiler();
+  // The design server lets go of its lock before this exits.
+  exits.push(forma?.close(), doors?.close(), controls?.stop());
+  const install = installer.child;
+  if (install && install.exitCode === null && install.signalCode === null) { exits.push(new Promise(ok => install.once('exit', ok))); install.kill('SIGTERM'); }
+  await Promise.all(exits); process.exit(process.exitCode ?? 0);
+})();
+startup.handoff(stop);
 startCompiler();
 if (early) {
   const watcher = watchModuleSources(app.dir, name => skipped.test(name) || (!name.endsWith('.contract') && /\.[^/]+$/.test(name)), () => {
@@ -986,17 +958,6 @@ if (early) {
   });
   process.once('exit', () => watcher.close());
 }
-const stop = async () => {
-  const children = [dev, rustChild, gpuBuildChild, installer.child, hostBuildChild].filter(Boolean);
-  const exits = children.map(child => new Promise(ok => child.exitCode !== null || child.signalCode !== null ? ok() : child.once('exit', ok)));
-  tuning?.close(); killCompiler();
-  // The design server lets go of its lock before this exits.
-  exits.push(tamber?.close(), doors?.close());
-  installer.child?.kill('SIGTERM');
-  // A rebuild in flight would otherwise swap dist under the next dev server.
-  hostBuildChild?.kill('SIGTERM');
-  await Promise.all(exits); process.exit(process.exitCode ?? 0);
-};
 
 // Asset edits carry state. A shader interface change rebuilds the host and
 // wasm because Rust binds the layout (LLP 1030 D8, D10; 1030.000 stage 1).
@@ -1006,7 +967,7 @@ try {
   watchStaticTrees(app.dir, assetTrees, (change) => {
     if (tuning && change.name === 'assets/exact-tables.json') return;
     if (change.targetRoot === 'shaders') change = {...change,tree:true,relative:'',name:'shaders'};
-    if (skipped.test(change.relative) || /(^|\/)\./.test(change.relative)) return;
+    if (skipped.test(change.relative) || /(^|[\\/])\./.test(change.relative)) return;
     if (change.tree) {
       for (const name of assetChanges.keys()) if (name === change.targetRoot || name.startsWith(`${change.targetRoot}/`)) assetChanges.delete(name);
       assetChanges.set(change.targetRoot, change);
@@ -1098,6 +1059,8 @@ function pushAssets() {
     rows.push(row);
   }
   if (!rows.length) return;
+  // A checked SVG (or icon) is a compiler input as well as a shipped file.
+  if (rows.some(row => readinessContracts.has(resolve(app.dir, row.name)))) needsRebuild = true;
   if (needsRebuild) {
     assetsNeedRebuild = true;
     for (const [name] of edits) changed.add(name);
@@ -1115,12 +1078,35 @@ function pushAssets() {
 // until rebuilt; changed compiler inputs are reported as pending, never as
 // a guessed target or compatibility id. @ref LLP 1030 D3; 1030.000 D5.
 let builtReceipts=readBuilds(app,buildEnv);
+const nativeValidation = cacheBuildInputs(pendingBuildInputs);
+let nativeWatchSignature = null, compilerWatchesReady = false;
 const nativePending=new Map();
-function refreshNativePending(){nativePending.clear();for(const r of builtReceipts)if(r.compat.inputs.platform!=='web')nativePending.set(r.compat.target+'/'+r.compat.inputs.platform,pendingBuildInputs(r));}
+function refreshNativePending() {
+  builtReceipts = readBuilds(app, buildEnv);
+  nativeValidation.retain(builtReceipts);
+  nativePending.clear();
+  const programs = {};
+  for (const build of builtReceipts) if (build.compat.inputs.platform !== 'web') {
+    const pending = nativeValidation.pending(build);
+    nativePending.set(build.compat.target + '/' + build.compat.inputs.platform, pending);
+    programs[build.compat.target + '/' + build.compat.id] = pending.length ? null : build.binary.sha256;
+  }
+  nativePrograms = programs;
+  const signature = builtReceipts.map(b => b.compat.target + '/' + b.compat.id + '/' + b.binary.sha256).join(':');
+  // Native receipts change the watches without rerunning the Contract compiler.
+  if (compilerWatchesReady && signature !== nativeWatchSignature) watchCompilerInputs(compilerContracts);
+  nativeWatchSignature = signature;
+}
 refreshNativePending();
 let previousWeb=cohortReceipt(JSON.parse(readFileSync(graphPath,'utf8')));
+// A native build whose inputs changed since it was built refuses every generation, Contract-only ones too, until it is
+// rebuilt (LLP 1023 D3). The device says so; here each generation's lines say it as well (LLP 1156.006.000 D21).
+const nativeRefusals = () => builtReceipts.filter(r => r.compat.inputs.platform !== 'web').flatMap(r => {
+  const changes = nativePending.get(r.compat.target + '/' + r.compat.inputs.platform) ?? [];
+  return changes.length ? [`${r.compat.inputs.platform} ${r.compat.target}: the installed build will not take this generation until it is rebuilt and relaunched (${changes.slice(0, 3).join(', ')} changed since it was built)`] : [];
+});
 function classifyGeneration(planBytes, assets) {
-  if (currentModule || currentRust) return ['plan/module/assets: development candidate; each client verifies its admitted module identity and grants (not signed deployment classification)'];
+  if (currentModule || currentRust) return ['plan/module/assets: development candidate; each client verifies its admitted module identity and grants (not signed deployment classification)', ...nativeRefusals()];
   const web=JSON.parse(readFileSync(graphPath,'utf8'));
   const candidate=developmentCandidate(web,{sha256:createHash('sha256').update(planBytes).digest('hex'),bytes:planBytes.length},assets,shaderDigests);
   const lines=[];
@@ -1139,7 +1125,6 @@ function classifyGeneration(planBytes, assets) {
   return lines;
 }
 function classifyRebuild() {
-  builtReceipts=readBuilds(app,buildEnv);
   refreshNativePending();
   const web=JSON.parse(readFileSync(graphPath,'utf8'));
   const check=classifyArtifacts(web,previousWeb);
@@ -1148,32 +1133,41 @@ function classifyRebuild() {
   return [`web: actual binary inputs ${check.binary?'changed':'unchanged'}; cohort ${web.compat.id}`, ...builtReceipts.filter(r=>r.compat.inputs.platform!=='web').map(r=>`${r.compat.inputs.platform}: ${nativePending.get(r.compat.target+'/'+r.compat.inputs.platform)?.length?'binary inputs changed; rebuild the actual target':'loaded inputs unchanged'} (${r.compat.target})`)];
 }
 const watched=new Map();
-let compilerInputFiles = new Set(), compilerInputTrees = [], compilerMissingInputs = [], swiftSourceDirectories = new Set();
+let compilerInputChanged = () => {}, compilerContracts;
+let compilerInputFiles = new Set(), compilerInputTrees = [], compilerMissingInputs = [], swiftSourceDirectories = new Set(), resourceDirectories = new Set();
 const optionalRoots = () => ['assets', 'deck', 'gpu', 'gpu/shaders'].map(root => existsSync(resolve(app.dir, root)) ? 1 : 0).join('');
 let optionalRootsSeen = optionalRoots();
-function watchCompilerInputs() {
-  // Poll declared file metadata: saves and replacement survive directory-event
-  // coalescing. Only open-ended source discovery needs a directory watch.
-  // A Contract package's files are inputs wherever they are installed,
-  // node_modules included (LLP 1091 D10).
-  const contract=contractGraph(); for (const path of contract.sources) readinessContracts.add(path);
-  const outside=p=>skipped.test(p)&&!contract.files.has(p);
-  const files=new Set([...builtReceipts.flatMap(r=>r.binary.inputs.map(f=>f.path)),...rustInputFiles,...gpuInputs,...appInputs,...failedInputs,...contract.files].filter(p=>!outside(p)&&!p.includes('/.cargo/')));
-  for(const receipt of builtReceipts)for(const missing of receipt.binary.missing)files.add(missing);
+function watchCompilerInputs(contract = contractGraph()) {
+  // Poll file and directory-entry metadata: saves, replacements and new paths
+  // remain visible when filesystem notifications are lost or coalesced.
+  // Package Contract and GPU files are inputs wherever they are installed,
+  // node_modules included (LLP 1091 D10, LLP 1153.003 D5).
+  compilerContracts = contract; for (const path of contract.sources) readinessContracts.add(path);
+  const outside=p=>skipped.test(p)&&!contract.files.has(p)
+    &&!(gpuInputs.has(p)&&/[\\/]node_modules[\\/]/.test(p)), cargo=p=>/[\\/]\.cargo[\\/]/.test(p);
+  // Paths in skipped trees invalidate cached native admission (`nativeValidation`) and rebuild nothing.
+  const { directories: nativeTrees, files: nativeFiles, nativeOnly } = nativeWatchPaths(builtReceipts, outside, cargo);
+  resourceDirectories = nativeTrees;
+  const files = new Set([...nativeFiles, ...builtReceipts.flatMap(r => r.binary.inputs.map(f => f.path)),
+    ...rustInputFiles, ...gpuInputs, ...appInputs, ...failedInputs, ...contract.files].filter(p => !outside(p) && !cargo(p)));
+  for(const receipt of builtReceipts)for(const missing of [...receipt.binary.missing,...(receipt.optionalInputs??[])])files.add(missing);
   files.add(resolve(app.dir,'app.json'));
   compilerInputFiles = files;
-  compilerInputTrees = builtReceipts.flatMap(r=>r.binary.directories.map(d=>d.path));
+  compilerInputTrees = [...resourceDirectories, ...builtReceipts.flatMap(r=>r.binary.directories.map(d=>d.path))];
   compilerMissingInputs = builtReceipts.flatMap(r=>r.binary.missing);
   swiftSourceDirectories = new Set([...files].filter(path=>path.endsWith('.swift')).map(path=>resolve(path,'..')));
   const directories=new Set([...compilerInputTrees,...swiftSourceDirectories]);
-  const targets=new Set([...files,...directories]);
-  for(const [path,handle] of watched)if(!targets.has(path)){handle.close();watched.delete(path);}
+  const targets=new Set([...files,...directories,...nativeOnly]);
+  for(const [path,handle] of watched)if(!targets.has(path)||handle.nativeOnly!==nativeOnly.has(path)){handle.close();watched.delete(path);}
   for(const target of targets) {
-    if(outside(target)||target.includes('/.cargo/')||watched.has(target))continue;
-    const file=files.has(target),dir=file?resolve(target,'..'):target;
+    const only=nativeOnly.has(target);
+    if (watched.has(target) || (!only && (outside(target) || cargo(target)))) continue;
+    const file=files.has(target)||!directories.has(target),dir=file?resolve(target,'..'):target;
     const changedPath=name=>{
-      if(file)name=target.slice(target.lastIndexOf('/')+1);
-      if(!name||skipped.test(name)||/(^|\/)\./.test(name)||name.endsWith('dev.js')||assetTrees.some(([tree])=>resolve(dir,name)===tree||resolve(dir,name).startsWith(tree+'/'))||resolve(dir,name)===source)return;
+      if(file)name=basename(target);
+      compilerInputChanged(name == null ? target : resolve(dir, name));
+      if(only)return;
+      if(name==null||skipped.test(name)||/(^|[\\/])\./.test(name)||name.endsWith('dev.js')||assetTrees.some(([tree])=>within(tree, resolve(dir,name)))||resolve(dir,name)===source)return;
       // Parent-directory notifications include unrelated documents and output.
       // Only receipt inputs, declared trees/missing paths, and Swift's implicit
       // source discovery can invalidate the host. Rust additions are reached
@@ -1184,16 +1178,16 @@ function watchCompilerInputs() {
       // The resident Contract compiler already watches generated game arguments.
       // Rebuilding the host afterward would discard the carried world.
       if (app.manifest.game && path === resolve(app.dir, '.shells/surfaces.json')) return;
-      if (!compilerInputFiles.has(path) && !compilerInputTrees.some(tree=>path===tree||path.startsWith(tree+'/'))
-        && !compilerMissingInputs.some(missing=>path===missing||missing.startsWith(path+'/'))
+      if (!compilerInputFiles.has(path) && !compilerInputTrees.some(tree=>within(tree, path))
+        && !compilerMissingInputs.some(missing=>within(path, missing))
         && !(name.endsWith('.swift') && swiftSourceDirectories.has(dir))) return;
       // The TypeScript producer takes the app's sources and its design (a
       // value-only design edit is a batch, never a host rebuild).
-      if (typescript && resolve(dir, name).startsWith(app.dir + '/') && /\.(ts|contract|tamber)$/.test(name)) return;
+      if (typescript && within(app.dir, resolve(dir, name)) && /\.(ts|contract|forma)$/.test(name)) return;
       if (portableRust && rustInputFiles.has(path)) {
         // A Contract source the Rust source watcher sees has already started
         // its build (that watcher tracks .contract names, never .rs).
-        if (rustSourceWatch && path.endsWith('.contract') && path.startsWith(app.dir + '/') && !rustWatchIgnores(path.slice(app.dir.length + 1))) return;
+        if (rustSourceWatch && path.endsWith('.contract') && within(app.dir, path) && !rustWatchIgnores(slashRelative(app.dir, path))) return;
         rustSaved=Date.now();rustDirty=true;if(rebuildOn.rust==='save'){clearTimeout(timer);timer=setTimeout(produceRust,200);}return;
       }
       changed.add(resolve(dir,name));console.log(`edit ${resolve(dir,name)} → build pending; classification follows its receipt`);
@@ -1202,44 +1196,41 @@ function watchCompilerInputs() {
     try {
       if(file){
         const listener=(now,previous)=>{
-          if(!['dev','ino','size','mtimeNs','ctimeNs'].some(key=>now[key]!==previous[key]))return;
+          if(!['dev','ino','mode','size','mtimeNs','ctimeNs'].some(key=>now[key]!==previous[key]))return;
           // Root metadata changes matter only when an optional source root appears or disappears.
           if(target===app.dir){const roots=optionalRoots();if(roots===optionalRootsSeen)return;optionalRootsSeen=roots;}
           changedPath();
         };
         watchFile(target,{bigint:true,interval:100},listener);
-        watched.set(target,{close:()=>unwatchFile(target,listener)});
-      }else if(existsSync(target))watched.set(target,watch(target,(_event,name)=>changedPath(name)));
+        watched.set(target,{close:()=>unwatchFile(target,listener),nativeOnly:only});
+      }else watched.set(target,{nativeOnly:only,...watchDirectoryInputs(target,changedPath,{
+        readNames:directory=>resourceDirectories.has(directory)?readdirSync(directory):compilerInputTrees.includes(directory)?directoryInputNames(directory):readdirSync(directory),
+        ignore:name=>!resourceDirectories.has(target)&&(skipped.test(name)||/(^|\/)\./.test(name)),
+      })});
     }catch(error){console.error(`cannot watch ${target}: ${error.message}`);}
   }
 }
 watchCompilerInputs();
+compilerInputChanged = path => nativeValidation.invalidate(path);
+compilerWatchesReady = true;
 if (app.manifest.game) {
   const {watchTables} = await import('../../game/app/tables.mjs');
   tuning = await watchTables({app:app.dir, dist, refused:(error,text)=>{ console.error(error); push({error, ...(text ? {surfaceAttempt:{name:'assets/exact-tables.json',text}} : {})}); },
     reported:timing=>console.log(`table: validated and published in ${timing.milliseconds.toFixed(1)} ms; subprocesses ${timing.processes}`),
     publish:(name, bytes)=>{ if (!current) return false; seq++; captureGeneration(true, new Map([[name,bytes]])); push({...announcement(), surfaceAssets:[name]}); }});
 }
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', input => {
-  for (const command of input.trim().split(/\s+/)) {
-    if (command === 'f') push({fresh:true});
-    if (command === 't') manualTypescript?.();
-    if (command === 'r') { if (portableRust && !changed.size && !lastFailed.size) produceRust(); else rebuild(); }
-  }
-});
-console.log(`rebuild: Rust ${rebuildOn.rust}, TypeScript ${rebuildOn.typescript}; r + Enter builds Rust, t + Enter builds TypeScript, f + Enter starts a fresh page`);
-let hostBuildChild = null;
+console.log(`rebuild: Rust ${rebuildOn.rust}, TypeScript ${rebuildOn.typescript}`);
 function rebuild() { buildPending = true; drainBuilds(); }
 function rebuildNow(files) {
   building = true; early?.phase('host', 'build');
   const t = Date.now();
   console.log(`rust: ${files.length} file${files.length === 1 ? '' : 's'} changed (${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''}) — rebuilding the ${producersOnly ? "bake" : "wasm"}`);
-  const b = hostBuildChild = spawn(process.execPath, [resolve(root, 'host/web/build.mjs'), app.crate('web'), hostBuild], { cwd: root, env:buildEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+  const b = hostBuildChild = spawn(process.execPath, [resolve(root, 'host/web/build.mjs'), app.crate('web'), hostBuild], childTreeOptions({ cwd: root, env:buildEnv, stdio: ['ignore', 'pipe', 'pipe'] }));
   let out = '';
   b.stdout.on('data', (d) => { out += d; });
   b.stderr.on('data', (d) => { out += d; process.stderr.write(d); });
   b.on('exit', async (code) => {
+    if (stopping) return;
     building = false; hostBuildChild = null;
     const ms = Date.now() - t;
     if (code === 0) {
@@ -1258,7 +1249,7 @@ function rebuildNow(files) {
       rustPending = false;
       startCompiler();
       console.log(`rust: rebuilt in ${(ms / 1000).toFixed(1)} s · ${clients.size} page${clients.size === 1 ? '' : 's'} reloading\n  ${classifyRebuild().join('\n  ')}`);
-      push({ rebuilt: builds });
+      push({ rebuilt: builds, nativePrograms });
     } else {
       const errors = out.split('\n').filter((l) => /^(error|warning: unused|\s+-->)/.test(l)).join('\n') || out.trim().split('\n').slice(-12).join('\n');
       early?.phase('host', 'failed');
@@ -1282,7 +1273,10 @@ async function produceGpu(files) {
   building = true; early?.phase('gpu', 'build');
   try {
     const results = [];
-    for (const artifact of gpuArtifacts().filter(({ stem }) => files.some(path => gpuArtifactInputs.get(stem)?.has(path)))) results.push(await produceGpuArtifact(files, artifact));
+    for (const artifact of gpuArtifacts().filter(({ stem }) => files.some(path => gpuArtifactInputs.get(stem)?.has(path)))) {
+      if (stopping) break;
+      results.push(await produceGpuArtifact(files, artifact));
+    }
     early?.phase('gpu', results.every(Boolean) ? 'ready' : 'failed');
   } finally {
     building = false;
@@ -1291,27 +1285,24 @@ async function produceGpu(files) {
 }
 async function produceGpuArtifact(files, { stem, kind, module }) {
   const start = Date.now();
-  const profile = Bun.TOML.parse(readFileSync(resolve(app.workspace, 'Cargo.toml'), 'utf8')).profile?.['gpu-dev'] ? 'gpu-dev' : 'web';
+  const at = gpuView(app, currentGpuModules(app, 'web').find(m => m.name === module));
+  const profile = Bun.TOML.parse(readFileSync(resolve(at.workspace, 'Cargo.toml'), 'utf8')).profile?.['gpu-dev'] ? 'gpu-dev' : 'web';
   if (profile === 'web') console.log('gpu: add [profile.gpu-dev] inheriting dev, opt-level=1, no LTO, and optimized dependencies for fast module rebuilds');
   mkdirSync(gpuSideRoot, { recursive: true });
   const stage = mkdtempSync(resolve(gpuSideRoot, 'build-'));
-  const run = (command, args) => new Promise((ok, fail) => {
-    const child = gpuBuildChild = spawn(command, args, { cwd: app.workspace, env: {...buildEnv, CARGO_TARGET_DIR:app.target}, stdio:['ignore','pipe','pipe'], detached:true });
-    let output = '';
-    child.stdout.on('data', data => { output += data; });
-    child.stderr.on('data', data => { output += data; process.stderr.write(data); });
-    child.on('error', fail);
-    child.on('exit', code => { gpuBuildChild = null; code === 0 ? ok() : fail(new Error(output.trim())); });
-  });
+  const run = (command, args) => runBuildTree(command, args,
+    { cwd: at.workspace, env: { ...buildEnv, CARGO_TARGET_DIR: app.target } },
+    child => { gpuBuildChild = child; }, () => stopping);
   try {
     console.log(`gpu: ${files.length} source file(s) changed; building ${app.crate(kind)} (${profile})`);
-    await run('cargo', ['build',...cargoReproducibilityFlags(app),'-p',app.crate(kind),'--target','wasm32-unknown-unknown','--profile',profile]);
+    await run('cargo', ['build',...cargoReproducibilityFlags(at),...injectedProfiles(at),'-p',app.crate(kind),'--target','wasm32-unknown-unknown','--profile',profile]);
     const compiled = Date.now();
     // The side directory mirrors dist: `gpu.js`, or a module's `gpu/<name>.js`.
     await run('wasm-bindgen', ['--target','no-modules','--no-typescript','--out-dir',module ? resolve(stage, 'gpu') : stage,'--out-name',module ?? 'gpu',resolve(app.target,'wasm32-unknown-unknown',profile,app.crate(kind).replaceAll('-','_')+'.wasm')]);
     if (tuning && stem === 'gpu' && (await (await import('../../game/app/tables.mjs')).tableValidator(stage, true)).names.length) {
       changed.add(source); buildPending = true; early?.phase('host', 'build'); rmSync(stage, {recursive:true,force:true}); return true;
     }
+    if (stopping) throw new Error('build cancelled');
     gpuVersion++; gpuVersions.set(gpuVersion, { stem, directory: stage }); gpuSides.set(stem, gpuVersion);
     // Query versions pin JS and wasm together. A lagging fetch gets 404 rather
     // than silently pairing exports from one build with another build's wasm.
@@ -1332,23 +1323,23 @@ async function produceGpuArtifact(files, { stem, kind, module }) {
 
 const serve = async (req, res) => {
   // Every HTML answer is framed by the design tool only (LLP 1122 T2); a sandboxed page's wire request (stage 10b) is the wire's first.
-  frameOnlyByTool(res); if (remoteAsked.plugin && tamber && await pluginOnLoopback(tamber, req, res)) return;
+  frameOnlyByTool(res); if (remoteAsked.plugin && forma && await pluginOnLoopback(forma, req, res)) return;
   const access = gate.check(req);
   if (!access.allowed) { res.writeHead(421, { 'cache-control': 'no-store' }); res.end(); return; }
   const url = webRequestURL(req.url);
   if (!url) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
-  if (tamber && await tamber.handle(req, res, url, access)) return; if (url.pathname === '/__dev/gallery' || url.pathname.startsWith('/__dev/gallery/')) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end('the gallery runs on the JS dev loop (host/web-js/dev.mjs), not this one\n'); return; } // the variant gallery's
+  if (forma && await forma.handle(req, res, url, access)) return; if (url.pathname === '/__dev/gallery' || url.pathname.startsWith('/__dev/gallery/')) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end('the gallery runs on the JS dev loop (host/web-js/dev.mjs), not this one\n'); return; } // the variant gallery's
   const devBeacon = url.pathname === '/__dev/reloaded' || url.pathname === '/__dev/painted' || url.pathname === '/__dev/gpu';
   // The build channel (LLP 1122 D4): a build's reports up, with its stream's
   // nonce; a build that holds no stream (Linux) opens a polled one.
   if (url.pathname === '/__dev/report' && req.method === 'POST') {
-    if (!tamber) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
-    await serveReport(tamber.channel, req, res);
+    if (!forma) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
+    await serveReport(forma.channel, req, res);
     return;
   }
   if ((url.pathname === '/__dev/hello' || url.pathname === '/__dev/commands') && req.method === 'GET') {
-    if (!tamber) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
-    serveCommands(tamber.channel, url, res, url.pathname === '/__dev/hello' ? announcement() : {});
+    if (!forma) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
+    serveCommands(forma.channel, url, res, url.pathname === '/__dev/hello' ? announcement() : {});
     return;
   }
   const localInstall = url.pathname === LOCAL_IOS_INSTALL_ENDPOINT;
@@ -1394,8 +1385,7 @@ const serve = async (req, res) => {
     }
     if (!retained) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
     const { name, body } = retained;
-    res.writeHead(200, { 'content-type': name === 'exact.json' ? 'application/vnd.exact.envelope+json' : webContentType('/' + name), 'cache-control': 'no-store' });
-    res.end(req.method === 'HEAD' ? undefined : body);
+    sendDevBody(req, res, '/' + name, body, { 'content-type': name === 'exact.json' ? 'application/vnd.exact.envelope+json' : webContentType('/' + name) }, sendStaticBody);
     return;
   }
   // A plan's source map by its SHA-256, for a parent loop that was told the card (above).
@@ -1422,7 +1412,7 @@ const serve = async (req, res) => {
     let gone = false, opened = null;
     const end = () => { if (gone) return; gone = true; opened?.close(); clients.delete(res); };
     req.on('close', end); res.on('close', end);
-    opened = tamber?.channel.open(write) ?? (servedAs != null ? await relayChannel(`http://127.0.0.1:${servedAs}`, write, 250, () => res.end()) : null);
+    opened = forma?.channel.open(write, { sequence: () => current?.seq }) ?? (servedAs != null ? await relayChannel(`http://127.0.0.1:${servedAs}`, write, 250, () => res.end()) : null);
     if (gone) { opened?.close(); return; }
     res.write(`data: ${hello(opened?.nonce)}\n\n`);
     for (const [stem, version] of gpuSides) res.write(`data: ${JSON.stringify({gpu:version, ...(stem === 'gpu' ? {} : {module:stem.slice(4)})})}\n\n`);
@@ -1450,39 +1440,43 @@ const serve = async (req, res) => {
     res.writeHead(204); res.end();
     return;
   }
+  const file = url.pathname === '/' ? '/index.html' : url.pathname;
+  if (file === '/dev.js') { res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(await bundleHostModule(root, 'dev.js')); return; }
+  // The module artifact as it is now, not as the last build copied it: a reload picks up an edit (LLP 1067 D5).
+  if (file.startsWith('/modules/') && app.modules.web) { const body = readModuleFile(app.modules.web, file); res.writeHead(body ? 200 : 404, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(body); return; }
   // Negotiate the live envelope from current plan bytes (LLP 1023 D1–D2).
-  // Resolve files and extensionless locations first (LLP 1038 D7).
-  const { found, index } = await readWebRequest(dist, url.pathname, acceptsHTML(req.headers.accept) ? 'text/html' : '', current?.files.get('app.plan'));
-  const wantsEnvelope = url.pathname === '/exact.json'
-    || (index && (req.headers.accept ?? '').includes('application/vnd.exact.envelope+json'));
-  if (wantsEnvelope) {
+  const result = await readWebRequest(dist, url.pathname, req.headers.accept, { admittedPlan: current?.files.get('app.plan'), liveEnvelope: true });
+  const { found, index, status, envelope } = result;
+  if (url.pathname === '/exact.json' || envelope) {
     try {
+      refreshNativePending();
+      // A host may have been built after this loop's last generation. Keep
+      // published envelopes immutable and announce its admission as a new revision.
+      if (current && !canonicalBytes(nativePrograms).equals(canonicalBytes(current.envelope.dev.nativePrograms))) {
+        seq++; captureGeneration(true); push(announcement());
+      }
       if (!current) throw new Error('no current generation');
       res.writeHead(200, { 'content-type': 'application/vnd.exact.envelope+json', vary: 'Accept', 'cache-control': 'no-store' });
       res.end(req.method === 'HEAD' ? undefined : current.files.get('exact.json'));
     } catch { res.writeHead(404); res.end(); }
     return;
   }
-  const file = url.pathname === '/' ? '/index.html' : url.pathname;
-  if (file === '/dev.js') { res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(readFileSync(resolve(root, 'host/web/dev.js'))); return; }
-  // The module artifact as it is now, not as the last build copied it: a reload picks up an edit (LLP 1067 D5).
-  if (file.startsWith('/modules/') && app.modules.web) { const body = readModuleFile(app.modules.web, file); res.writeHead(body ? 200 : 404, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); res.end(body); return; }
   try {
-    if (!found) { res.writeHead(404); res.end(); return; }
+    if (!found) { await sendNoFile(req, res, url, result); return; }
     let body = found.body;
     // The page's first boot is the current generation, named here for
     // dev.js to fetch (LLP 1007 §6), never app.wasm's older baked plan.
     const first = current ? `<meta name="exact-dev-generation" content="${JSON.stringify(announcement()).replace(/[&"<>]/g, c => `&#${c.charCodeAt(0)};`)}">\n` : '';
     if (index) body = body.toString().replace('<script type="module" src="./glue.js"></script>', `${first}<script type="module" src="./glue.js"></script>\n<script type="module" src="./dev.js"></script>`);
     body = installer.page(found.route, body, access);
-    sendStaticBody(req, res, body, { 'content-type': webContentType(found.route), ...(index ? { vary: 'Accept' } : {}), 'cache-control': 'no-store' });
+    sendDevBody(req, res, found.route, body, { 'content-type': webContentType(found.route), ...(index ? { vary: 'Accept' } : {}) }, sendStaticBody, status);
   } catch { try { res.writeHead(404); res.end(); } catch { /* mid-write */ } }
 };
-const server = early?.server ?? createServer(serve);
-let six = null; server.on('error', async (e) => { console.error(`cannot listen on ${host}:${port}: ${e.code ?? e.message}${e.code === 'EADDRINUSE' ? ' (another dev loop? --port <n> picks another)' : ''}`); six?.close(); killCompiler(); await tamber?.close(); process.exit(1); });
+const server = early?.server ?? createServer({ maxHeaderSize: 128 * 1024 }, serve);
+let six = null; server.on('error', async (e) => { console.error(`cannot listen on ${host}:${port}: ${e.code ?? e.message}${e.code === 'EADDRINUSE' ? ' (another dev loop? --port <n> picks another)' : ''}`); six?.close(); killCompiler(); await forma?.close(); process.exit(1); });
 await readStaticFileAsync(dist, '/index.html'); if (!early) await listenDelay(process.env, firstGeneration); // warm the reader before advertising readiness (a test may wait too)
 // (and on [::1], for a localhost URL: the design tool's canvas)
-if (servedAs == null) six = await alsoOnIPv6Loopback(server, port).catch(async (e) => { console.error(`cannot listen on [::1]:${port}: ${e.code} (another server there would answer a localhost URL; --port <n> picks another)`); killCompiler(); await tamber?.close(); process.exit(1); });
+if (servedAs == null) six = await alsoOnIPv6Loopback(server, port).catch(async (e) => { console.error(`cannot listen on [::1]:${port}: ${e.code} (another server there would answer a localhost URL; --port <n> picks another)`); killCompiler(); await forma?.close(); process.exit(1); });
 early?.phase('host', 'ready'); early?.serve(serve);
 const banner = () => {
   // Every usable IPv4 with --lan, none silently picked (D8): a utun/VPN
@@ -1495,5 +1489,6 @@ const banner = () => {
   console.log(`  (dev loop on ${source.replace(root + '/', '')} and the wasm's crates; ${lan ? 'LAN bind — any peer on this network can read the app, its compile errors and dev generations; macOS may ask to allow bun' : 'loopback only — --lan to serve a phone on this network'}; ctrl-c to stop)`);
 };
 if (early) banner(); else await new Promise(ok => server.listen(port, host, () => { banner(); ok(); }));
-startup.handoff(stop); doors = servedAs == null && tamber ? await openRemoteCanvas(tamber, remoteAsked, `http://127.0.0.1:${port}`).catch(async (e) => { console.error(`cannot listen: ${e.message}`); server.close(); server.closeAllConnections?.(); process.exitCode = 1; await stop(); }) : null;
-watchLauncher(stop); listening = true; for (const line of readyLines.splice(0)) console.log(line); // once it answers and its doors are open
+doors = servedAs == null && forma ? await openRemoteCanvas(forma, remoteAsked, `http://127.0.0.1:${port}`).catch(async (e) => { console.error(`cannot listen: ${e.message}`); server.close(); server.closeAllConnections?.(); process.exitCode = 1; await stop(); }) : null;
+watchLauncher(stop); listening = true; for (const line of readyLines.splice(0)) console.log(line);
+if (servedAs == null) controls = attachDevControls({ app, root, url: `http://127.0.0.1:${port}/`, wasm: true, flags: devFlags, launchGate, onReload: () => { if (portableRust && !changed.size && !lastFailed.size) produceRust(); else rebuild(); }, onTypescript: () => manualTypescript?.(), onFresh: () => push({ fresh: true }), onStop: stop });

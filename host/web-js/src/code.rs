@@ -27,16 +27,109 @@ use std::collections::{BTreeMap, BTreeSet};
 /// What names a body may read, from where it is compiled.
 #[derive(Clone, Default)]
 pub struct Scope {
+    /// JavaScript label, evaluated only in the trap catch; whether it poisons a tree update.
+    pub evaluation: Option<(String, bool)>,
     /// JavaScript getters for the enclosing region frames, innermost last:
     /// (item, index, bound).
     pub frames: Vec<Frame>,
+    /// Arm-owned derives are lexical bindings. Their local names are independent of the plan row.
+    pub local_derives: std::rc::Rc<BTreeMap<usize, (String, usize)>>,
+    /// Enclosing status-owner elements: node index -> (local element name, scope depth).
+    pub status_owners: std::rc::Rc<BTreeMap<u32, (String, usize)>>,
+    /// Emit root getters, handlers and literals as operands a shared body can take as arguments.
+    pub capture: bool,
+    /// Sites after variable-length slot content have no fixed offset from the enclosing mount.
+    pub capture_sites: bool,
     /// Whether this is an action body (writes and commands are allowed).
     pub action: bool,
+    /// A shared at-read body accepts its reader's budget.
+    pub unsettled: bool,
     /// The JavaScript object holding the row slots in force (LLP 1017 P4c:
     /// a slot owned by a `for` lives on its row), by slot index.
     pub rows: Option<String>,
     /// Row slots available in this scope, excluding slots owned by descendants.
     pub row_slots: BTreeSet<usize>,
+    /// Enclosing arms whose owned state, resources and mutations live on `rows`.
+    pub owned_arms: BTreeSet<u32>,
+    /// The JavaScript expression of the instance path in force, where the
+    /// plan has a child's resource (LLP 1035.005.004 D8): each region
+    /// crossed, with its arm or its row's key.
+    pub path: Option<String>,
+}
+
+impl Scope {
+    pub fn operand(&self, js: String) -> String {
+        if self.capture {
+            format!("\0v:{js}\0")
+        } else {
+            js
+        }
+    }
+
+    pub(crate) fn row_member(&self, rows: &str, name: String) -> String {
+        if self.capture {
+            format!(
+                "{rows}[{}]",
+                self.operand(serde_json::to_string(&name).unwrap())
+            )
+        } else {
+            format!("{rows}.{name}")
+        }
+    }
+
+    pub fn derive(&self, i: usize) -> String {
+        match self.local_derives.get(&i) {
+            Some((name, depth)) if self.capture && *depth > 0 => binder_ref(*depth, "d_L", name),
+            Some((name, _)) => name.clone(),
+            None => self.operand(format!("d_{i}")),
+        }
+    }
+
+    pub(crate) fn frame_binding(&self, name: &str, depth: usize) -> String {
+        if self.capture && depth > 0 {
+            binder_ref(depth, name, "")
+        } else {
+            name.to_string()
+        }
+    }
+
+    pub(crate) fn status_owner(&self, node: u32) -> String {
+        match self.status_owners.get(&node) {
+            Some((name, depth)) if self.capture && *depth > 0 => lexical_operand(name, *depth),
+            Some((name, _)) => name.clone(),
+            None => format!("e{node}"),
+        }
+    }
+}
+
+/// A nested mount may take this binding as an argument up to its declaring scope.
+pub(crate) fn lexical_operand(name: &str, depth: usize) -> String {
+    format!("\0l{depth}:{name}\0")
+}
+
+/// A depth-indexed lexical binder declared at `depth` (`templates.rs` normalizes
+/// declarations inside a shared mount to relative depths and shifts inlined copies).
+pub(crate) fn binder_decl(depth: usize, prefix: &str, suffix: &str) -> String {
+    format!("\0D{depth}:{prefix}:{suffix}\0")
+}
+
+/// A reference to a depth-indexed lexical binder declared at `depth`.
+pub(crate) fn binder_ref(depth: usize, prefix: &str, suffix: &str) -> String {
+    format!("\0R{depth}:{prefix}:{suffix}\0")
+}
+
+/// Signals and settled derives ignore arguments. An at-read derive charges
+/// its caller's budget and reports the instruction that read it.
+pub(crate) fn getter_args(capture: bool, shared: bool, pc: Option<&str>) -> String {
+    if capture {
+        let op = if shared { 'b' } else { 'g' };
+        format!("\0{op}:{}\0", pc.unwrap_or(""))
+    } else if let Some(pc) = pc {
+        let budget = if shared { "$budget" } else { "undefined" };
+        format!("({budget},{pc})")
+    } else {
+        "()".into()
+    }
 }
 
 /// One region frame's getters.
@@ -45,13 +138,24 @@ pub struct Frame {
     pub item: Option<String>,
     pub index: Option<String>,
     pub bound: Option<String>,
+    /// Lexical scope depth declaring this frame's bindings (`templates.rs`), or 0 when local.
+    pub depth: usize,
+}
+
+/// A step from a resource's value toward a text it shows: a record's field, or every element of the list a `for` row
+/// iterates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    Field(usize),
+    Each,
 }
 
 /// Runtime names the generated code uses (for the import lists).
 #[derive(Default)]
 pub struct Uses {
-    /// Resource fields read as Markdown, also prepared before an unopened view mounts.
-    pub markdown_paths: BTreeSet<Vec<usize>>,
+    /// Resource fields read as Markdown, also prepared before an unopened view mounts: the resource, then the steps to
+    /// the text.
+    pub markdown_paths: BTreeSet<(usize, Vec<Step>)>,
     pub names: BTreeSet<String>,
     /// The host commands the plan's actions name (LLP 1047.002 D1): the ones
     /// commands.js exports are imported from it by name and handed to the
@@ -62,6 +166,8 @@ pub struct Uses {
     /// How many times generated code named one of budget.js's: a body
     /// that named none cannot trap.
     pub metered: usize,
+    /// Whether any evaluation in this plan can throw a commit-refusing trap.
+    pub commit_trap: bool,
     /// Module-scope constants, by name: JavaScript built once from the plan
     /// that many sites share (LLP 1071 §7, generated code at scale).
     pub consts: BTreeMap<String, String>,
@@ -110,6 +216,7 @@ fn checked(f: Stdlib) -> bool {
             | Stdlib::T
             | Stdlib::EncodeURIComponent
             | Stdlib::EncodeRouteSegment
+            | Stdlib::EscapeHtml
             | Stdlib::ReplaceAll
             | Stdlib::ToLowerCase
             | Stdlib::ToUpperCase
@@ -144,10 +251,35 @@ fn metered(ins: &[Instruction]) -> bool {
 
 /// Whether `code` reads or writes a row slot.
 pub fn touches_rows(plan: &Plan, code: &[u8]) -> bool {
-    instructions(code).flatten().any(|i| {
-        matches!(i.op, Opcode::LoadSlot | Opcode::StoreSlot)
-            && plan.slots[i.args[0] as usize].owner.is_some()
-    })
+    exact_runner::vm::transitive_instructions(plan, code)
+        .flatten()
+        .any(|i| {
+            matches!(i.op, Opcode::LoadSlot | Opcode::StoreSlot)
+                && plan.slots[i.args[0] as usize].owner.is_some()
+                || reads_resource(i.op) && plan.resources[i.args[0] as usize].owner.is_some()
+                || reads_mutation(i.op) && plan.mutations[i.args[0] as usize].owner.is_some()
+        })
+}
+
+/// Whether `op` sends to or reads mutation `args[0]`.
+fn reads_mutation(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::Send | Opcode::PendingMutation | Opcode::FailedMutation | Opcode::FailureMutation
+    )
+}
+
+/// Whether `op` reads or refreshes resource `args[0]`.
+fn reads_resource(op: Opcode) -> bool {
+    matches!(
+        op,
+        Opcode::LoadResource
+            | Opcode::Refresh
+            | Opcode::PendingResource
+            | Opcode::CurrentResource
+            | Opcode::FailedResource
+            | Opcode::FailureResource
+    )
 }
 
 /// A JavaScript function expression for `code` (`() => …`, or `(p0, …) =>`
@@ -162,10 +294,18 @@ pub fn function(
     let ins: Vec<Instruction> = instructions(code)
         .collect::<Result<_, _>>()
         .map_err(|t| format!("malformed code: {t:?}"))?;
+    let before = uses.metered;
+    let loads = ins
+        .iter()
+        .filter(|i| i.op == Opcode::LoadDerive && plan.unsettled_body(i.args[0] as u32).is_some())
+        .count();
+    let shared = scope.unsettled || loads > 1 || loads != 0 && metered(&ins);
     let mut t = Translator {
+        shared,
         plan,
         scope,
         uses,
+        code_len: code.len(),
         out: String::new(),
         stack: Vec::new(),
         max_depth: 0,
@@ -176,16 +316,24 @@ pub fn function(
     let body = t.range(&ins, 0, ins.len())?;
     let ps: Vec<String> = (0..params).map(|i| format!("p{i}")).collect();
     let head = format!("({})", ps.join(","));
-    if metered(&ins) {
-        // One call, one evaluation: its own steps from 0, whatever it reads.
+    if shared || metered(&ins) {
         let out = t.out.strip_suffix("return;").unwrap_or(&t.out);
         let ret = match body {
             Body::Expr(e) => format!("return {e};"),
             Body::Stmts => String::new(),
         };
-        return Ok(format!("{head}=>{{let $s=0;{}{out}{ret}}}", t.decls()));
+        let (head, init) = if scope.unsettled {
+            ("($budget)".to_string(), "")
+        } else if shared {
+            (head, "let $budget={s:0,n:0,d:0};")
+        } else {
+            (head, "let $s=0;")
+        };
+        let f = format!("{head}=>{{{init}{}{out}{ret}}}", t.decls());
+        return Ok(evaluated(f, scope, before, uses));
     }
-    Ok(wrap(&head, &t, body))
+    let f = wrap(&head, &t, body);
+    Ok(evaluated(f, scope, before, uses))
 }
 
 /// `code` as one JavaScript expression evaluated where it is written: the
@@ -198,10 +346,46 @@ pub fn expression(
     uses: &mut Uses,
 ) -> Result<String, String> {
     let f = function(plan, code, scope, 0, uses)?;
-    Ok(match f.strip_prefix("()=>") {
+    Ok(called_expression(f))
+}
+
+pub fn called_expression(f: String) -> String {
+    match f.strip_prefix("()=>") {
         Some(e) if !e.starts_with('{') => e.to_string(),
         _ => format!("({f})()"),
-    })
+    }
+}
+
+pub fn evaluated(f: String, scope: &Scope, before: usize, uses: &mut Uses) -> String {
+    let Some((label, instance)) = &scope.evaluation else {
+        return f;
+    };
+    if uses.metered == before {
+        return f;
+    }
+    let guard = uses.budget("$E");
+    uses.commit_trap = true;
+    let (head, body) = f.split_once("=>").expect("function");
+    let body = if body.starts_with('{') {
+        body[1..body.len() - 1].to_string()
+    } else {
+        format!("return {body};")
+    };
+    format!(
+        "{head}=>{{try{{{body}}}catch($e){{{guard}($e,{label},{});}}}}",
+        *instance as u8
+    )
+}
+
+/// A scope whose label is only constructed if this evaluation traps.
+pub fn evaluation(scope: &Scope, label: String, instance: bool) -> Scope {
+    Scope {
+        evaluation: Some((
+            scope.operand(serde_json::to_string(&label).unwrap()),
+            instance,
+        )),
+        ..scope.clone()
+    }
 }
 
 fn wrap(head: &str, t: &Translator<'_>, body: Body) -> String {
@@ -230,15 +414,295 @@ enum Body {
 }
 
 struct Translator<'a> {
+    shared: bool,
     plan: &'a Plan,
     scope: &'a Scope,
     uses: &'a mut Uses,
+    code_len: usize,
     out: String,
     stack: Vec<String>,
     max_depth: usize,
     locals: u16,
     max_local: Option<u16>,
     base_local: u16,
+}
+
+#[derive(Clone, Copy)]
+struct Ternary {
+    then_from: usize,
+    then_to: usize,
+    else_from: usize,
+    else_to: usize,
+    drops: u16,
+}
+
+#[derive(Clone, Copy)]
+enum TernaryState {
+    Unchecked,
+    Rejected,
+    Valid(Ternary),
+}
+
+/// Linear-time recognizer for pure two-way choices (`JumpIfFalse else_pc;
+/// <then>; Jump join_pc; <else>`) over `ins[from..to]` (#2745, #2968).
+struct TernaryScan<'a> {
+    plan: &'a Plan,
+    ins: &'a [Instruction],
+    from: usize,
+    to: usize,
+    end_pc: usize,
+    jump_sources: Vec<(usize, usize)>,
+    memo: Vec<TernaryState>,
+    ternaries: BTreeMap<usize, Ternary>,
+}
+
+impl<'a> TernaryScan<'a> {
+    fn new(plan: &'a Plan, ins: &'a [Instruction], from: usize, to: usize, end_pc: usize) -> Self {
+        let len = to - from;
+        let mut jump_sources = vec![(usize::MAX, 0); len];
+        let mut i = from;
+        while i < to {
+            let x = &ins[i];
+            match x.op {
+                Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfNone => {
+                    let target = x.args[0] as usize;
+                    if let Ok(rel) = ins[from..to].binary_search_by_key(&target, |inst| inst.pc) {
+                        let entry = &mut jump_sources[rel];
+                        entry.0 = entry.0.min(x.pc);
+                        entry.1 = entry.1.max(x.pc);
+                    }
+                }
+                Opcode::Map | Opcode::Filter => {
+                    let end = x.args[0] as usize;
+                    while i + 1 < to && ins[i + 1].pc < end {
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Self {
+            plan,
+            ins,
+            from,
+            to,
+            end_pc,
+            jump_sources,
+            memo: vec![TernaryState::Unchecked; len],
+            ternaries: BTreeMap::new(),
+        }
+    }
+
+    fn index_of(&self, lo: usize, pc: usize) -> Option<usize> {
+        self.ins[lo..self.to]
+            .binary_search_by_key(&pc, |x| x.pc)
+            .ok()
+            .map(|rel| lo + rel)
+    }
+
+    fn ternary_in(&mut self, i: usize, limit_to: usize) -> Option<Ternary> {
+        self.intrinsic(i).filter(|t| t.else_to <= limit_to)
+    }
+
+    fn intrinsic(&mut self, i: usize) -> Option<Ternary> {
+        let slot = i - self.from;
+        match self.memo[slot] {
+            TernaryState::Valid(t) => return Some(t),
+            TernaryState::Rejected => return None,
+            TernaryState::Unchecked => {}
+        }
+        let result = self.compute(i);
+        self.memo[slot] = match result {
+            Some(t) => {
+                self.ternaries.insert(i, t);
+                TernaryState::Valid(t)
+            }
+            None => TernaryState::Rejected,
+        };
+        result
+    }
+
+    fn compute(&mut self, i: usize) -> Option<Ternary> {
+        if self.ins[i].op != Opcode::JumpIfFalse {
+            return None;
+        }
+        let else_pc = self.ins[i].args[0] as usize;
+        let else_idx = self.index_of(i + 1, else_pc)?;
+        if else_idx < i + 2 {
+            return None;
+        }
+        let jump_idx = else_idx - 1;
+        if self.ins[jump_idx].op != Opcode::Jump {
+            return None;
+        }
+        let join_pc = self.ins[jump_idx].args[0] as usize;
+        if join_pc <= else_pc {
+            return None;
+        }
+        let join_idx = if let Some(idx) = self.index_of(else_idx, join_pc) {
+            idx
+        } else if join_pc == self.end_pc {
+            self.to
+        } else {
+            return None;
+        };
+        if join_idx <= else_idx {
+            return None;
+        }
+        // Reject any jump entering the middle of the ternary from outside it.
+        let cond_pc = self.ins[i].pc;
+        let (e_lo, e_hi) = self.jump_sources[else_idx - self.from];
+        if e_lo != cond_pc || e_hi != cond_pc {
+            return None;
+        }
+        let (j_lo, j_hi) = self.jump_sources[jump_idx - self.from];
+        if j_lo != usize::MAX && (j_lo <= cond_pc || j_hi >= join_pc) {
+            return None;
+        }
+        let (then_drops, t_lo, t_hi) = self.expr_arm_drops(i + 1, jump_idx, true)?;
+        if t_lo != usize::MAX && (t_lo <= cond_pc || t_hi >= join_pc) {
+            return None;
+        }
+        let (else_drops, el_lo, el_hi) = self.expr_arm_drops(else_idx, join_idx, false)?;
+        if el_lo != usize::MAX && (el_lo <= cond_pc || el_hi >= join_pc) {
+            return None;
+        }
+        if then_drops != else_drops {
+            return None;
+        }
+        Some(Ternary {
+            then_from: i + 1,
+            then_to: jump_idx,
+            else_from: else_idx,
+            else_to: join_idx,
+            drops: then_drops,
+        })
+    }
+
+    /// Single-expression arm check returning `(drops, min_jump_src, max_jump_src)`.
+    fn expr_arm_drops(
+        &mut self,
+        arm_from: usize,
+        arm_to: usize,
+        check_first_jump: bool,
+    ) -> Option<(u16, usize, usize)> {
+        let mut depth: usize = 0;
+        let mut drops: u16 = 0;
+        let mut min_src = usize::MAX;
+        let mut max_src = 0;
+        let mut i = arm_from;
+        while i < arm_to {
+            if i > arm_from || check_first_jump {
+                let (lo, hi) = self.jump_sources[i - self.from];
+                min_src = min_src.min(lo);
+                max_src = max_src.max(hi);
+            }
+            let x = &self.ins[i];
+            match x.op {
+                Opcode::Number
+                | Opcode::Bool
+                | Opcode::Str
+                | Opcode::None
+                | Opcode::Unit
+                | Opcode::LoadSlot
+                | Opcode::LoadDerive
+                | Opcode::LoadResource
+                | Opcode::LoadParam
+                | Opcode::LoadItem
+                | Opcode::LoadIndex
+                | Opcode::LoadBound
+                | Opcode::LoadLocal
+                | Opcode::PendingResource
+                | Opcode::CurrentResource
+                | Opcode::FailedMutation
+                | Opcode::FailureMutation
+                | Opcode::FailedResource
+                | Opcode::FailureResource
+                | Opcode::PendingMutation => depth += 1,
+                Opcode::Some | Opcode::Unwrap | Opcode::Field | Opcode::Not | Opcode::Neg => {
+                    if depth < 1 {
+                        return None;
+                    }
+                }
+                Opcode::Add
+                | Opcode::Concat
+                | Opcode::Sub
+                | Opcode::Mul
+                | Opcode::Div
+                | Opcode::Rem
+                | Opcode::Lt
+                | Opcode::Le
+                | Opcode::Gt
+                | Opcode::Ge
+                | Opcode::Eq
+                | Opcode::Ne => {
+                    if depth < 2 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                Opcode::Record => {
+                    let n = self.plan.types.get(x.args[0] as usize)?.fields.len as usize;
+                    if depth < n {
+                        return None;
+                    }
+                    depth = depth - n + 1;
+                }
+                Opcode::List => {
+                    let n = x.args[0] as usize;
+                    if depth < n {
+                        return None;
+                    }
+                    depth = depth - n + 1;
+                }
+                Opcode::NativeProps => {
+                    let n = (x.args[0] as usize).checked_mul(2)?;
+                    if depth < n {
+                        return None;
+                    }
+                    depth = depth - n + 1;
+                }
+                Opcode::Call => {
+                    let f = Stdlib::from_wire(x.args[0] as u8)?;
+                    if f == Stdlib::Join || stepped(f as u64) {
+                        return None;
+                    }
+                    let n = f.arity();
+                    if depth < n {
+                        return None;
+                    }
+                    depth = depth - n + 1;
+                }
+                Opcode::DropLocal => drops = drops.checked_add(1)?,
+                Opcode::JumpIfFalse => {
+                    if depth < 1 {
+                        return None;
+                    }
+                    depth -= 1;
+                    let nested = self.ternary_in(i, arm_to)?;
+                    depth += 1;
+                    drops = drops.checked_add(nested.drops)?;
+                    i = nested.else_to;
+                    continue;
+                }
+                Opcode::Jump
+                | Opcode::JumpIfNone
+                | Opcode::Pop
+                | Opcode::BindLocal
+                | Opcode::Map
+                | Opcode::Filter
+                | Opcode::StoreSlot
+                | Opcode::Command
+                | Opcode::Refresh
+                | Opcode::Return
+                | Opcode::Send
+                | Opcode::CallFn => return None,
+            }
+            i += 1;
+        }
+        (depth == 1).then_some((drops, min_src, max_src))
+    }
 }
 
 fn reg(d: usize) -> String {
@@ -257,6 +721,28 @@ impl Translator<'_> {
         } else {
             format!("let {};", names.join(","))
         }
+    }
+
+    /// Resource `i`'s reader: the root's `r_<i>`, or a child's on the
+    /// instance in force (LLP 1035.005.004 D1).
+    fn resource(&self, i: u64) -> Result<String, String> {
+        if self.plan.resources[i as usize].owner.is_none() {
+            return Ok(self.scope.operand(format!("r_{i}")));
+        }
+        let rows = (self.scope.rows.as_ref())
+            .ok_or("a child's resource read with no instance in force")?;
+        Ok(self.scope.row_member(rows, format!("r{i}")))
+    }
+
+    /// Mutation `i`'s object: the root's `m_<i>`, or a child's, the
+    /// instance's in force (LLP 1035.005.004 D6).
+    fn mutation(&self, i: u64) -> Result<String, String> {
+        if self.plan.mutations[i as usize].owner.is_none() {
+            return Ok(self.scope.operand(format!("m_{i}")));
+        }
+        let rows = (self.scope.rows.as_ref())
+            .ok_or("a child's mutation used with no instance in force")?;
+        Ok(self.scope.row_member(rows, format!("m{i}")))
     }
 
     fn push(&mut self, e: String) {
@@ -294,14 +780,29 @@ impl Translator<'_> {
     }
 
     fn range(&mut self, ins: &[Instruction], from: usize, to: usize) -> Result<Body, String> {
-        let end_pc = ins.get(to).map(|i| i.pc).unwrap_or(usize::MAX);
-        // Top-level jumps of this range (callback bodies are their own).
+        let end_pc = ins.get(to).map(|i| i.pc).unwrap_or(self.code_len);
+        // Top-level jumps and pure ternaries of this range (callback bodies are their own).
+        let mut scan = ins[from..to]
+            .iter()
+            .any(|x| x.op == Opcode::JumpIfFalse)
+            .then(|| TernaryScan::new(self.plan, ins, from, to, end_pc));
         let mut targets: Vec<(usize, usize)> = Vec::new(); // (start pc, target pc)
         let mut i = from;
         while i < to {
             let x = &ins[i];
             match x.op {
-                Opcode::Jump | Opcode::JumpIfFalse | Opcode::JumpIfNone => {
+                Opcode::JumpIfFalse => {
+                    if let Some(t) = scan.as_mut().and_then(|s| s.ternary_in(i, to)) {
+                        i = t.else_to;
+                        continue;
+                    }
+                    let target = x.args[0] as usize;
+                    match targets.iter_mut().find(|(_, t)| *t == target) {
+                        Some(e) => e.0 = e.0.min(x.pc),
+                        None => targets.push((x.pc, target)),
+                    }
+                }
+                Opcode::Jump | Opcode::JumpIfNone => {
                     let target = x.args[0] as usize;
                     match targets.iter_mut().find(|(_, t)| *t == target) {
                         Some(e) => e.0 = e.0.min(x.pc),
@@ -336,40 +837,56 @@ impl Translator<'_> {
                 break;
             }
         }
+        let empty = BTreeMap::new();
+        let ternaries = scan.as_ref().map_or(&empty, |s| &s.ternaries);
+        self.emit_range(ins, from, to, end_pc, ternaries, &targets)
+    }
+
+    fn emit_range(
+        &mut self,
+        ins: &[Instruction],
+        from: usize,
+        to: usize,
+        end_pc: usize,
+        ternaries: &BTreeMap<usize, Ternary>,
+        targets: &[(usize, usize)],
+    ) -> Result<Body, String> {
         let label = |t: usize| format!("L{t}");
         let mut depth_at: Vec<(usize, usize, u16)> = Vec::new(); // target, depth, locals
         let mut dead = false;
         let mut i = from;
         while i < to {
             let x = ins[i];
-            // Close blocks ending here, then open blocks starting here.
-            let closing: Vec<usize> = targets
-                .iter()
-                .filter(|(_, t)| *t == x.pc)
-                .map(|(_, t)| *t)
-                .collect();
-            if !closing.is_empty() {
-                let recorded = depth_at.iter().find(|(t, _, _)| *t == x.pc).copied();
-                if dead {
-                    let (_, d, l) = recorded.ok_or("unreached label")?;
-                    self.registers(d);
-                    self.locals = l;
-                } else {
-                    self.flush();
+            if !targets.is_empty() {
+                // Close blocks ending here, then open blocks starting here.
+                let closing: Vec<usize> = targets
+                    .iter()
+                    .filter(|(_, t)| *t == x.pc)
+                    .map(|(_, t)| *t)
+                    .collect();
+                if !closing.is_empty() {
+                    let recorded = depth_at.iter().find(|(t, _, _)| *t == x.pc).copied();
+                    if dead {
+                        let (_, d, l) = recorded.ok_or("unreached label")?;
+                        self.registers(d);
+                        self.locals = l;
+                    } else {
+                        self.flush();
+                    }
+                    for _ in &closing {
+                        self.out.push('}');
+                    }
+                    dead = false;
                 }
-                for _ in &closing {
-                    self.out.push('}');
+                let mut opening: Vec<(usize, usize)> = targets
+                    .iter()
+                    .filter(|(s, _)| *s == x.pc)
+                    .copied()
+                    .collect();
+                opening.sort_by_key(|e| std::cmp::Reverse(e.1));
+                for (_, t) in &opening {
+                    self.out.push_str(&format!("{}:{{", label(*t)));
                 }
-                dead = false;
-            }
-            let mut opening: Vec<(usize, usize)> = targets
-                .iter()
-                .filter(|(s, _)| *s == x.pc)
-                .copied()
-                .collect();
-            opening.sort_by_key(|e| std::cmp::Reverse(e.1));
-            for (_, t) in &opening {
-                self.out.push_str(&format!("{}:{{", label(*t)));
             }
             if dead {
                 return Err(format!("unreachable code at pc {}", x.pc));
@@ -378,8 +895,11 @@ impl Translator<'_> {
                 depth_at.push((target, me.stack.len(), me.locals));
             };
             match x.op {
-                Opcode::Number => self.push(number(x.number)),
-                Opcode::Bool => self.push(if x.args[0] != 0 { "!0" } else { "!1" }.into()),
+                Opcode::Number => self.push(self.scope.operand(number(x.number))),
+                Opcode::Bool => self.push(
+                    self.scope
+                        .operand(if x.args[0] != 0 { "!0" } else { "!1" }.into()),
+                ),
                 Opcode::Str => {
                     let s = self.plan.str(exact_plan::StrId(x.args[0] as u32));
                     let s = serde_json::to_string(s).unwrap();
@@ -389,25 +909,39 @@ impl Translator<'_> {
                     } else {
                         s
                     };
-                    self.push(s)
+                    self.push(self.scope.operand(s))
                 }
                 Opcode::None | Opcode::Unit => self.push("null".into()),
                 Opcode::Some | Opcode::Unwrap => {}
                 Opcode::LoadSlot => {
                     let slot = &self.plan.slots[x.args[0] as usize];
-                    if slot.owner.is_some() {
+                    let getter = if slot.owner.is_some() {
                         let rows = self
                             .scope
                             .rows
                             .clone()
                             .ok_or("a row slot read with no row in force")?;
-                        self.push(format!("{rows}[{}]()", x.args[0]))
+                        format!("{rows}[{}]", self.scope.operand(x.args[0].to_string()))
                     } else {
-                        self.push(format!("s_{}()", x.args[0]))
-                    }
+                        self.scope.operand(format!("s_{}", x.args[0]))
+                    };
+                    let args = getter_args(self.scope.capture, self.shared, None);
+                    self.push(format!("{getter}{args}"))
                 }
-                Opcode::LoadDerive => self.push(format!("d_{}()", x.args[0])),
-                Opcode::LoadResource => self.push(format!("r_{}()", x.args[0])),
+                Opcode::LoadDerive => {
+                    let pc = if self.plan.unsettled_body(x.args[0] as u32).is_some() {
+                        self.uses.budget("$atRead");
+                        Some(x.pc.to_string())
+                    } else {
+                        None
+                    };
+                    let args = getter_args(self.scope.capture, self.shared, pc.as_deref());
+                    self.push(format!("{}{args}", self.scope.derive(x.args[0] as usize)));
+                }
+                Opcode::LoadResource => {
+                    let r = self.resource(x.args[0])?;
+                    self.push(format!("{r}()"))
+                }
                 Opcode::LoadParam => self.push(format!("p{}", x.args[0])),
                 Opcode::LoadItem | Opcode::LoadIndex | Opcode::LoadBound => {
                     let d = x.args[0] as usize;
@@ -423,8 +957,9 @@ impl Translator<'_> {
                         Opcode::LoadIndex => &f.index,
                         _ => &f.bound,
                     }
-                    .clone()
+                    .as_deref()
                     .ok_or("a frame read the frame does not hold")?;
+                    let g = self.scope.frame_binding(g, f.depth);
                     self.push(format!("{g}()"))
                 }
                 Opcode::Field => {
@@ -493,8 +1028,9 @@ impl Translator<'_> {
                             }
                         }
                         self.out.push_str(&format!(
-                            "if(($s+={list}.length)>65536){t}(\"IterationLimit\",{pc});{list}={join}({list},{sep},{pc});",
-                            pc = x.pc
+                            "if(({steps}+={list}.length)>65536){t}(\"IterationLimit\",{pc});{list}={join}({list},{sep},{pc});",
+                            pc = x.pc,
+                            steps = if self.shared { "$budget.s" } else { "$s" }
                         ));
                         self.push(list);
                     } else if stepped(f as u64) {
@@ -515,10 +1051,11 @@ impl Translator<'_> {
                             self.uses.budget(&format!("x_{}", f.name())),
                         );
                         self.out.push_str(&format!(
-                            "{r}={name}({},$s,{pc});$s+={st};",
+                            "{r}={name}({},{steps},{pc});{steps}+={st};",
                             regs.join(","),
                             r = regs[0],
-                            pc = x.pc
+                            pc = x.pc,
+                            steps = if self.shared { "$budget.s" } else { "$s" }
                         ));
                         self.push(regs[0].clone());
                     } else if checked(f) {
@@ -538,6 +1075,38 @@ impl Translator<'_> {
                     dead = true;
                 }
                 Opcode::JumpIfFalse => {
+                    if let Some(&t) = ternaries.get(&i) {
+                        let c = self.pop()?;
+                        let mut arm = |a_from: usize,
+                                       a_to: usize|
+                         -> Result<(String, u16), String> {
+                            let mut sub = Translator {
+                                shared: self.shared,
+                                plan: self.plan,
+                                scope: self.scope,
+                                uses: self.uses,
+                                code_len: self.code_len,
+                                out: String::new(),
+                                stack: Vec::new(),
+                                max_depth: 0,
+                                locals: self.locals,
+                                max_local: None,
+                                base_local: self.locals,
+                            };
+                            let arm_end_pc = ins.get(a_to).map(|x| x.pc).unwrap_or(self.code_len);
+                            match sub.emit_range(ins, a_from, a_to, arm_end_pc, ternaries, &[])? {
+                                Body::Expr(e) if sub.out.is_empty() => Ok((e, sub.locals)),
+                                _ => Err("ternary arm emitted statements".into()),
+                            }
+                        };
+                        let (then_e, then_locals) = arm(t.then_from, t.then_to)?;
+                        let (else_e, else_locals) = arm(t.else_from, t.else_to)?;
+                        debug_assert_eq!(then_locals, else_locals);
+                        self.locals = then_locals;
+                        self.push(format!("({c}?{then_e}:{else_e})"));
+                        i = t.else_to;
+                        continue;
+                    }
                     let c = self.pop()?;
                     self.flush();
                     record(self, x.args[0] as usize);
@@ -575,9 +1144,11 @@ impl Translator<'_> {
                     }
                     let base = self.locals;
                     let mut inner = Translator {
+                        shared: self.shared,
                         plan: self.plan,
                         scope: self.scope,
                         uses: self.uses,
+                        code_len: self.code_len,
                         out: String::new(),
                         stack: Vec::new(),
                         max_depth: 0,
@@ -613,9 +1184,9 @@ impl Translator<'_> {
                             .rows
                             .clone()
                             .ok_or("a row slot write with no row in force")?;
-                        format!("{rows}[{}]", x.args[0])
+                        format!("{rows}[{}]", self.scope.operand(x.args[0].to_string()))
                     } else {
-                        format!("s_{}", x.args[0])
+                        self.scope.operand(format!("s_{}", x.args[0]))
                     };
                     self.out.push_str(&format!("{w}({target},{v});"));
                 }
@@ -628,26 +1199,54 @@ impl Translator<'_> {
                         .str(exact_plan::StrId(x.args[0] as u32))
                         .to_string();
                     let args = self.popn(x.args[1] as usize)?;
-                    self.uses.commands.insert(name.clone());
                     self.flush();
-                    let c = self.uses.rt("C");
-                    self.out.push_str(&format!(
-                        "{c}({},[{}]);",
-                        serde_json::to_string(&name).unwrap(),
-                        args.join(",")
-                    ));
+                    // The app's chosen language (chosen.js) and a reset (persist.js)
+                    // land with the action's writes, imported by a plan that runs them.
+                    if name == "setLocale" || name == "@forget" {
+                        let f = name.trim_start_matches('@');
+                        self.out.push_str(&format!("${f}({});", args.join(",")));
+                        self.uses.commands.insert(name);
+                    } else {
+                        self.uses.commands.insert(name.clone());
+                        let c = self.uses.rt("C");
+                        self.out.push_str(&format!(
+                            "{c}({},[{}]);",
+                            serde_json::to_string(&name).unwrap(),
+                            args.join(",")
+                        ));
+                    }
                 }
                 Opcode::Refresh => {
                     self.flush();
-                    let r = self.uses.rt("R");
-                    self.out.push_str(&format!("{r}(r_{});", x.args[0]));
+                    let refresh = self.uses.rt("R");
+                    let r = self.resource(x.args[0])?;
+                    self.out.push_str(&format!("{refresh}({r});"));
                 }
-                Opcode::PendingResource => self.push(format!("r_{}.p()", x.args[0])),
-                Opcode::FailedMutation => self.push(format!("m_{}.f()", x.args[0])),
-                Opcode::FailureMutation => self.push(format!("m_{}.e()", x.args[0])),
-                Opcode::FailedResource => self.push(format!("r_{}.f()", x.args[0])),
+                Opcode::PendingResource => {
+                    let r = self.resource(x.args[0])?;
+                    self.push(format!("{r}.p()"))
+                }
+                Opcode::CurrentResource => {
+                    let r = self.resource(x.args[0])?;
+                    self.push(format!("{r}.c()"))
+                }
+                Opcode::FailedMutation => {
+                    let m = self.mutation(x.args[0])?;
+                    self.push(format!("{m}.f()"))
+                }
+                Opcode::FailureMutation => {
+                    let m = self.mutation(x.args[0])?;
+                    self.push(format!("{m}.e()"))
+                }
+                Opcode::FailedResource => {
+                    let r = self.resource(x.args[0])?;
+                    self.push(format!("{r}.f()"))
+                }
                 // `none` or the `Failure` record, `[code, message, reason]` (LLP 1109 D3).
-                Opcode::FailureResource => self.push(format!("r_{}.e()", x.args[0])),
+                Opcode::FailureResource => {
+                    let r = self.resource(x.args[0])?;
+                    self.push(format!("{r}.e()"))
+                }
                 Opcode::Return => {
                     match self.stack.pop() {
                         Some(e) => {
@@ -671,15 +1270,18 @@ impl Translator<'_> {
                         .to_string();
                     let args = self.popn(x.args[2] as usize)?;
                     self.flush();
+                    let target = self.mutation(x.args[0])?;
                     let m = self.uses.rt("M");
                     self.out.push_str(&format!(
-                        "{m}(m_{},{},[{}]);",
-                        x.args[0],
+                        "{m}({target},{},[{}]);",
                         serde_json::to_string(&source).unwrap(),
                         args.join(",")
                     ));
                 }
-                Opcode::PendingMutation => self.push(format!("m_{}.p()", x.args[0])),
+                Opcode::PendingMutation => {
+                    let m = self.mutation(x.args[0])?;
+                    self.push(format!("{m}.p()"))
+                }
                 // A native module's props (LLP 1024 D1): the pairs as one
                 // JSON object of strings, as `stdlib::native_props` writes it.
                 Opcode::NativeProps => {
@@ -687,6 +1289,7 @@ impl Translator<'_> {
                     let np = self.uses.budget("NP");
                     self.push(format!("{np}([{}],{})", f.join(","), x.pc))
                 }
+                Opcode::CallFn => return Err("CallFn is not supported".into()),
             }
             i += 1;
         }
@@ -748,7 +1351,8 @@ impl Translator<'_> {
         let add = format!(
             "if(typeof $v===\"string\"){{$c++;$b+=$e?{u}($v):3*$v.length}}else if(typeof $v===\"object\"&&$v!==null){{$c+={p}($v,$e);$b+={eb}}}else $c++;if($c>16777216||$b>67108864&&($e||($e=1,$b={q}($o,{kept}))>67108864)){t}(\"ValueTooLarge\",{pc})"
         );
-        let step = format!("if(++$s>65536){t}(\"IterationLimit\",{pc});");
+        let steps = if self.shared { "$budget.s" } else { "$s" };
+        let step = format!("if(++{steps}>65536){t}(\"IterationLimit\",{pc});");
         let each = if map {
             format!("const $v=$f($a[$k],$k);$o[$k]=$v;{add}")
         } else {
@@ -797,6 +1401,11 @@ pub fn number(n: f64) -> String {
 /// Whether a translated expression is a primitive literal, so `===` is the
 /// VM's equality for it.
 fn primitive(e: &str) -> bool {
+    let e = e
+        .strip_prefix("\0v:")
+        .and_then(|operand| operand.strip_suffix('\0'))
+        .filter(|operand| !operand.contains('\0'))
+        .unwrap_or(e);
     e.starts_with('"')
         || e.starts_with("$$s")
         || e == "!0"
@@ -810,14 +1419,17 @@ mod tests {
     use exact_plan::Stdlib;
 
     /// Every roster entry an `Opcode::Call` can name has its `x_` export in
-    /// rt.js (or roster.js and router.js, which it re-exports, or budget.js,
-    /// the checked string builders); `at`, `formatDate` and `formatNumber` compiled and then failed
+    /// rt.js (or a runtime file it re-exports: clock.js, pieces.js, roster.js
+    /// and router.js; or budget.js, the checked string builders); `at`,
+    /// `formatDate` and `formatNumber` compiled and then failed
     /// the bundle for want of one (an app's diary, 2026-10-04). `map` and
     /// `filter` are opcodes with a callback body, never a call.
     #[test]
     fn every_called_roster_entry_has_a_runtime_export() {
         let rt = [
             include_str!("../rt.js"),
+            include_str!("../clock.js"),
+            include_str!("../pieces.js"),
             include_str!("../roster.js"),
             include_str!("../router.js"),
             include_str!("../format.js"),
@@ -838,4 +1450,51 @@ mod tests {
             .collect();
         assert!(missing.is_empty(), "rt.js lacks x_ exports for {missing:?}");
     }
+
+    #[test]
+    fn a_conditional_with_expression_arms_is_a_conditional_expression() {
+        let plan = contract::compile(
+            "component App\n  state a = true\n  state b = false\n  state c = true\n  derive pick = a ? (b ? \"ab\" : \"a\") : \"none\"\n  derive chain = a and not b and c\n  derive pair = (a and b) == (b or c)\n  action step\n    if a\n      b = true\n    else\n      c = false\n  view\n    column\n      text pick\n      text `${chain}`\n      text `${pair}`\n      button press=step\n        text \"step\"\n",
+        )
+        .unwrap();
+        let js = crate::emit::emit(&plan, false, false).unwrap().js;
+        // Nested ternary and chained `and`/`or` emit `(c?a:b)` with no labelled blocks.
+        assert!(js.contains("?(s_1()?\"ab\":\"a\"):\"none\""), "{js}");
+        assert!(js.contains("l0=(l0?!s_1():l0);"), "{js}");
+        assert!(js.contains("return (l0?s_2():l0);"), "{js}");
+        // In `pair`, the second short-circuit binds `l0` again, flushing the first to `s0` first.
+        assert!(js.contains("s0=(l0?s_1():l0);l0=s_1();"), "{js}");
+        // No `l1` is leaked across chained `and`/`or` once both arms drop `l0`.
+        assert!(!js.contains("let l0,l1"), "{js}");
+        // Only the action's `if/else` statement uses labelled blocks (`break L`), never the derives.
+        let derive_part = js.split("const a_0=").next().unwrap_or(&js);
+        assert!(
+            !derive_part.contains("break L"),
+            "derives kept labelled blocks:\n{derive_part}"
+        );
+    }
+
+    #[test]
+    fn deep_ternary_chains_emit_as_conditionals_and_degrade_cleanly_at_statement_leaves() {
+        let chain = (0..50)
+            .map(|i| format!("name == \"k{i}\" ? \"v{i}\""))
+            .collect::<Vec<_>>()
+            .join(" : ");
+        let pure = format!("fn pick(name: string): string = {chain} : \"\"\ncomponent App\n  state k = \"k49\"\n  view\n    text pick(k)\n");
+        let js = crate::emit::emit(&contract::compile(&pure).unwrap(), false, false)
+            .unwrap()
+            .js;
+        assert!(js.contains("((l0===\"k49\")?\"v49\":\"\")"), "{js}");
+        assert!(!js.contains("break L"), "{js}");
+
+        let impure = format!("fn pick(name: string, xs: string[]): string = {chain} : xs.join(\",\")\ncomponent App\n  state k = \"k49\"\n  state xs = [\"a\", \"b\"]\n  view\n    text pick(k, xs)\n");
+        let js = crate::emit::emit(&contract::compile(&impure).unwrap(), false, false)
+            .unwrap()
+            .js;
+        assert!(js.contains("x_join"), "{js}");
+    }
 }
+
+#[cfg(test)]
+#[path = "code_tests.rs"]
+mod call_fn_tests;

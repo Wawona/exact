@@ -257,6 +257,35 @@ fn process_lease_excludes_parent_and_survives_abandoned_effect() {
     assert_eq!(backend.read("oauth").unwrap(), None);
 }
 
+/// The first save (revision 1) writes slot 1; slot 0 was never written and
+/// reads as zeros. A crash that tears that first write leaves no valid slot,
+/// but the last durable record is the empty marker the file began as.
+#[test]
+fn a_torn_first_marker_write_keeps_the_empty_marker() {
+    let (temp, namespace, backend, coordinator) = fixture();
+    let first = Marker {
+        revision: 1,
+        epoch: 1,
+        poison: false,
+        active: true,
+    }
+    .bytes();
+    std::fs::create_dir_all(&temp.0).unwrap();
+    for torn in [&first[..20], &[0u8; 32][..], &[0xa5u8; 32][..]] {
+        let mut file = vec![0u8; 32];
+        file.extend_from_slice(torn);
+        std::fs::write(temp.0.join(filename("oauth")), &file).unwrap();
+        let stamp = namespace.stamp("oauth");
+        assert!(matches!(stamp.0, Ok(Some((0, false)))), "{:?}", stamp.0);
+        namespace
+            .write("oauth", &stamp, || backend.write("oauth", Some("written")))
+            .unwrap();
+    }
+    let lease = acquire(&coordinator);
+    assert_eq!(lease.read().unwrap().as_deref(), Some("written"));
+    lease.finish().unwrap();
+}
+
 #[test]
 fn ordinary_stamp_does_not_create_persistence_files() {
     let temp = Temp::new();
@@ -302,4 +331,72 @@ fn shared_secret_broker_bounds_waiters_and_releases_cancelled_slots() {
 #[test]
 fn file_secret_durability_is_refused_without_an_acknowledged_platform_primitive() {
     assert!(sync_directory_chain(std::path::Path::new("scratch/secrets")).is_err());
+}
+
+/// A backend over files in `directory` that acknowledges a write as the Linux
+/// and Android host's does (`SecretFiles`): written, then the directory chain
+/// synced.
+#[cfg(unix)]
+struct Files(PathBuf);
+#[cfg(unix)]
+impl Backend for Files {
+    fn read(&self, name: &str) -> Result<Option<String>, String> {
+        match std::fs::read_to_string(self.0.join(name)) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+    fn write(&self, name: &str, value: Option<&str>) -> Result<(), String> {
+        std::fs::write(self.0.join(name), value.unwrap_or_default()).map_err(|e| e.to_string())?;
+        sync_directory_chain(&self.0)
+    }
+}
+
+/// An exclusive transaction's write under a store whose ancestor the app may
+/// not open, as Android's `/data/user/0` is to an app, is acknowledged; the
+/// secrets directory itself unopenable is still an error.
+#[cfg(unix)]
+#[test]
+fn an_exclusive_write_under_an_unopenable_ancestor_is_acknowledged() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let (closed, store) = (temp.0.join("user"), temp.0.join("user/app/cache"));
+    let (leases, secrets) = (store.join("secret-leases"), store.join("secrets"));
+    std::fs::create_dir_all(&leases).unwrap();
+    std::fs::create_dir_all(&secrets).unwrap();
+    let mode = |path: &PathBuf, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    // Traversable, not readable: `open` answers EACCES (unless this runs as root).
+    mode(&closed, 0o311);
+    struct Reopen(PathBuf);
+    impl Drop for Reopen {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _reopen = Reopen(closed.clone());
+    if File::open(&closed).is_ok() {
+        eprintln!("skipped: this process may open a 0311 directory");
+        return;
+    }
+    let coordinator = Coordinator::new(Namespace::disk(leases), Arc::new(Files(secrets.clone())));
+    let lease = acquire(&coordinator);
+    lease.begin_effect().unwrap();
+    lease.write(Some("signed-in")).unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    assert_eq!(
+        acquire(&coordinator).read().unwrap().as_deref(),
+        Some("signed-in")
+    );
+
+    mode(&secrets, 0o300);
+    let refused = sync_directory_chain(&secrets).unwrap_err();
+    mode(&secrets, 0o700);
+    assert!(
+        refused.contains(&secrets.display().to_string()),
+        "{refused}"
+    );
 }

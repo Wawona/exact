@@ -163,9 +163,10 @@ pub fn refusal(name: &str) -> Option<String> {
         ),
         // @ref LLP 1116.016 D5 — each edit means what the refused form did, or says what differs.
         "localeCompare" => "Contract has no locale order (it would differ by device): `a < b` compares by UTF-16 code unit, as TypeScript's `<` does; an order for people to read is the data source's".into(),
-        "floor" | "ceil" | "round" | "sin" | "cos" => format!(
+        "floor" | "ceil" | "round" | "sin" | "cos" | "cbrt" => format!(
             "write `{name}(n)`: `Math.{name}(n)`, written as a function"
         ),
+        "atan2" => "write `atan2(y, x)`: `Math.atan2(y, x)`, written as a function".into(),
         // @ref LLP 1027.000 D1 — a draw is a pure function of a seed passed in.
         "random" => "Contract has no ambient randomness (LLP 1027.000 D1): a draw comes from a seed passed to a pure function. For rolls in an expression, copy `roll(seed, k, n)` from docs/recipes/random-rolls.md: `1 + roll(time.seed, rolls, 6)` is a die, with `time` an `exactTime()` resource and `rolls` a counter in state; a deal or a shuffle is the data module's (docs/recipes/random-and-shuffle.md)".into(),
         "String" => "write `x.toString()`, or a template, `` `${x}` ``".into(),
@@ -194,7 +195,7 @@ pub fn refusal(name: &str) -> Option<String> {
                 "write `parseNumber(s)` for `{name}`: `some(n)` for a decimal number in the text (`\" 12.5 \"`, `\"-3\"`, `\"1e3\"`), `none` for anything else (`\"\"`, `\"12px\"`, hex), so `match parseNumber(s) {{ case some(n) => n, case none => 0 }}` says what an unreadable field counts as; {differs} (LLP 1102 §3.1)"
             )
         }
-        "len" | "count" | "size" => "write `x.length`, of text or of a list".into(),
+        "len" | "count" | "size" => format!("`{name}` is not in Contract: write `x.length`, of text or of a list"),
         "min" | "max" => format!(
             "write `{name}(a, b)` for two numbers; `Math.{name}(...xs)` over a list is refused (LLP 1017.003): compute it in the data source, as the crypto port keeps `lo` and `hi` beside its series"
         ),

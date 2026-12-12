@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 @testable import ExactGroupedLists
 
 /// LLP 1116.005 D3 over `scripts/fixtures/tab-edge.contract`: each route
@@ -121,10 +122,12 @@ final class RouteScrollIOSTests: XCTestCase {
     }
 
     func testAPushedRouteOpensAtItsTopAndBackFindsTheListWhereItWasLeft() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "on iOS 26.5 UIKit finishes an animated tab selection only in a connected scene's window") }
         let session = try fixture()
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController, "the tabs are a UITabBarController")
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController, "the tabs are a UITabBarController")
         for (tab, root, pushed) in [("scrolls", "scrolls", "scrollsPushed"), ("grouped", "grouped", "groupedPushed")] {
             try tap("tab-\(tab)")
+            until("\(tab) is shown") { !Agent(session: session).nativeInFlight() }
             spin(0.6)
             let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
             let list = try scroller(root)

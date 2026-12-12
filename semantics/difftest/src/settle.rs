@@ -51,7 +51,7 @@ pub(crate) fn expand(script: &mut Scripted, plan: Option<&exact_plan::Plan>) -> 
         None => crate::compile(&script.case)?,
     };
     let oracle = crate::oracle::Oracle::for_case(&plan, &script.case);
-    let (mut driver, _) = Driver::new(plan, oracle);
+    let (mut driver, _) = Driver::new(plan.clone(), oracle);
     let spans = std::mem::take(&mut script.delivery.events);
     let mut spans = spans.into_iter();
     let mut expanded = Vec::new();
@@ -70,7 +70,17 @@ pub(crate) fn expand(script: &mut Scripted, plan: Option<&exact_plan::Plan>) -> 
                     skip_land = false;
                     continue;
                 }
-                let input = matches!(e, Event::Tap(_) | Event::Type(..));
+                if let Event::Key(target, key) = &e {
+                    if let Some(why) = driver.key_default(target, key) {
+                        script.delivery.stopped = Some((
+                            last_span,
+                            crate::script::KEY_DEFAULT.into(),
+                            format!("{why}, which the host does and the runner does not"),
+                        ));
+                        break;
+                    }
+                }
+                let input = e.is_input();
                 let lines = driver.step(&e);
                 skip_land = input && !delivered(&lines);
                 expanded.push(Item::Event(e));
@@ -112,7 +122,7 @@ pub(crate) fn expand(script: &mut Scripted, plan: Option<&exact_plan::Plan>) -> 
                     serde_json::Value::Null => "none".into(),
                     _ => unreachable!("the test parser accepts only scalar clock-until literals"),
                 };
-                let got = crate::script::state_value(&lines, &path);
+                let got = crate::state_path::value(&plan, &lines, &path);
                 if got != Some(want.as_str()) {
                     let got = got.unwrap_or("<not printed>");
                     let shown = got

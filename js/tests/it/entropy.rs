@@ -7,7 +7,7 @@
 use exact_js::Module;
 use exact_kernel::Kernel;
 use exact_plan::{Plan, Value};
-use exact_runner::{Answer, DataSource, Outcome, Response, Runner, Store};
+use exact_runner::{Answer, DataSource, Dispatch, Event, Outcome, Response, Runner, Store};
 
 const HBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/entropy.hbc"));
 const APP: &str = "test.entropy";
@@ -22,12 +22,17 @@ component App
   resource plain = plain() as shape string
   resource abc = abcDigest() as shape string
   mutation result as shape string
+  mutation count as shape number
   action atInit
     send result = atInit(form)
   action bytes
     send result = bytes(4)
   action later
     send result = uuidLater()
+  action laterBytes
+    send count = bytesLater()
+  action turn
+    send result = entropyTurn("helper")
   action refusals
     send result = refusals()
   action describe
@@ -77,13 +82,19 @@ fn is_v4(id: &str) -> bool {
 #[test]
 fn a_draw_is_a_counted_read_and_refuses_during_initialization() {
     let mut module = module();
-    for form in ["uuid", "bytes"] {
+    for form in ["uuid", "bytes", "late-uuid", "late-bytes"] {
         let message = module.query("atInit", &[Value::str(form)]).unwrap();
+        // Hermes first drains a module's queued reactions after its first query has ended initialization.
+        let phase = if form.starts_with("late-") {
+            "outside an answer"
+        } else {
+            "during module initialization"
+        };
         assert!(
             message
                 .as_str()
                 .unwrap()
-                .contains("unavailable during module initialization; call it inside an answer"),
+                .contains(&format!("unavailable {phase}; call it inside an answer")),
             "{form}: {message:?}"
         );
     }
@@ -100,6 +111,11 @@ fn a_draw_is_a_counted_read_and_refuses_during_initialization() {
     );
     assert_eq!(bytes.split(',').count(), 4, "{bytes}");
     assert_eq!(store.entropy_draws(), 3);
+    // An empty fill drew nothing
+    module
+        .answer(&mut store, "bytes", &[Value::Number(0.0)])
+        .unwrap();
+    assert_eq!(store.entropy_draws(), 3, "an empty fill draws nothing");
 
     // Refusals and shape: the same strings the browser realms answer.
     let before = store.reads();
@@ -128,6 +144,303 @@ fn a_draw_is_a_counted_read_and_refuses_during_initialization() {
     let later = text(module.parse(&mut store, "uuidLater", &[], reply).unwrap());
     assert!(is_v4(&later));
     assert_eq!(store.entropy_draws(), 4);
+    let answer = module.answer(&mut store, "bytesLater", &[]).unwrap();
+    assert!(matches!(answer, Answer::Later(_)));
+    let reply = Outcome::Response(Response {
+        status: 200,
+        headers: vec![],
+        body: vec![],
+    });
+    assert!(matches!(
+        module.parse(&mut store, "bytesLater", &[], reply).unwrap(),
+        Answer::Now(Value::Number(4.0))
+    ));
+}
+
+#[test]
+fn pending_answer_continuations_may_draw_entropy() {
+    let mut module = module();
+    // Drain the load-time reaction before starting the pending call under test.
+    module.query("plain", &[]).unwrap();
+    let mut store = Store::new(GRANTS, vec![]);
+    for form in [
+        "helper",
+        "json",
+        "yield",
+        "microtask",
+        "cached",
+        "cached",
+        "response",
+        "responseJson",
+    ] {
+        let args = [Value::str(form)];
+        let mut answer = module.answer(&mut store, "entropyTurn", &args).unwrap();
+        if let Answer::Later(request) = answer {
+            let outcome = if form == "yield" {
+                let token = request.continuation.unwrap();
+                assert!(matches!(module.dispatch(token, &store), Dispatch::Again));
+                Dispatch::again_outcome()
+            } else {
+                assert_eq!(form, "json");
+                Outcome::Response(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: b"{}".to_vec(),
+                })
+            };
+            answer = module
+                .parse(&mut store, "entropyTurn", &args, outcome)
+                .unwrap();
+        }
+        let value = text(answer);
+        let (uuid, count) = value.split_once('\n').unwrap();
+        assert!(is_v4(uuid), "{form}: {value}");
+        assert_eq!(count, "4", "{form}");
+    }
+    assert_eq!(store.entropy_draws(), 16);
+}
+
+#[test]
+fn a_let_go_fetch_restores_only_its_async_continuation() {
+    for asynchronous in [false, true] {
+        let mut module = module();
+        module.query("plain", &[]).unwrap();
+        let src = format!(
+            "component App\n  state active = true\n  resource value = entropyKept(active, {asynchronous}) as shape string\n  resource observed = entropyObserved() as shape string\n  action stop\n    active = false\n  view\n    button press=stop testId=\"stop\"\n      text value\n"
+        );
+        let plan = contract::compile(&src).unwrap();
+        module.bind(&plan);
+        let mut runner = Runner::boot(
+            plan,
+            module,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let request = runner.take_requests().pop().unwrap();
+        let stop = runner.kernel().find_by_test_id("stop")[0];
+        let stop = runner.kernel().node_by_key(stop).unwrap().id;
+        runner.dispatch(stop, Event::Press).unwrap();
+        runner
+            .fulfill(
+                request.ticket,
+                Outcome::Response(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                }),
+            )
+            .unwrap();
+        let value = runner.data().query("entropyObserved", &[]).unwrap();
+        let (uuid, count) = value.as_str().unwrap().split_once('\n').unwrap();
+        if asynchronous {
+            assert!(is_v4(uuid), "{uuid}");
+            assert_eq!(count, "4");
+        } else {
+            assert_eq!(
+                uuid,
+                "crypto.randomUUID() is unavailable outside an answer; call it inside an answer"
+            );
+            assert_eq!(count, "crypto.getRandomValues() is unavailable outside an answer; call it inside an answer");
+        }
+        assert_eq!(
+            runner.store().entropy_draws(),
+            if asynchronous { 2 } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn a_let_go_get_refuses_entropy_draws_with_no_store() {
+    let mut module = module();
+    module.query("plain", &[]).unwrap();
+    let src = "component App\n  state active = true\n  resource value = entropyLetGoGet(active) as shape string\n  resource observed = entropyObserved() as shape string\n  action stop\n    active = false\n  view\n    button press=stop testId=\"stop\"\n      text value\n";
+    let plan = contract::compile(src).unwrap();
+    module.bind(&plan);
+    let mut runner = Runner::boot(
+        plan,
+        module,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let _request = runner.take_requests().pop().unwrap();
+    let stop = runner.kernel().find_by_test_id("stop")[0];
+    let stop = runner.kernel().node_by_key(stop).unwrap().id;
+    runner.dispatch(stop, Event::Press).unwrap();
+    let value = runner.data().query("entropyObserved", &[]).unwrap();
+    let lines: Vec<&str> = value.as_str().unwrap().lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "crypto.randomUUID() is unavailable outside an answer; call it inside an answer",
+            "crypto.getRandomValues() is unavailable outside an answer; call it inside an answer",
+            "crypto.subtle.generateKey() is unavailable outside an answer; call it inside an answer",
+        ]
+    );
+    assert_eq!(runner.store().entropy_draws(), 0);
+}
+
+#[test]
+fn a_worker_placed_let_go_turn_counts_its_dropped_entropy_draws() {
+    use exact_runner::{Placement, Reply, Work};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    // 1. Worker-placed TypeScript module: let go while its turn runs, then
+    //    its reply arrives at `Runner::fulfill` after its ticket was dropped.
+    let src = "component App\n  state active = true\n  resource value = entropyWorker(active) as shape string\n  action stop\n    active = false\n  view\n    button press=stop testId=\"stop\"\n      text value\n";
+    let plan = contract::compile(src).unwrap();
+    let mut placed = module().placed(Placement::Worker);
+    placed.bind(&plan);
+    placed.activate().unwrap();
+    let mut runner = Runner::boot(
+        plan,
+        placed,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let request = runner.take_requests().pop().unwrap();
+    let token = request.request.continuation.unwrap();
+    let Dispatch::Run(Work::Later(work)) = runner.dispatch_work(token) else {
+        panic!("expected a worker turn");
+    };
+    let (tx, rx) = channel();
+    work(Reply::new(move |outcome| {
+        let _ = tx.send(outcome);
+    }));
+    let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Let go before delivering the worker turn's reply to `Runner::fulfill`.
+    let stop = runner.kernel().find_by_test_id("stop")[0];
+    let stop = runner.kernel().node_by_key(stop).unwrap().id;
+    runner.dispatch(stop, Event::Press).unwrap();
+    assert!(!runner.holds(request.ticket));
+    runner.fulfill(request.ticket, outcome).unwrap();
+    assert!(
+        runner.store().entropy_draws() >= 2,
+        "dropped worker turn draws must be counted on the store, got {}",
+        runner.store().entropy_draws()
+    );
+    assert!(
+        runner.data().ambient_taint("").1,
+        "dropped worker turn draws must also taint the worker realm"
+    );
+
+    // 2. Worker-placed Rust source: let go WHILE the turn is still blocked on
+    //    its owner thread, and verify both `Runner::fulfill` and reply-dropped-
+    //    before-fulfill (as `Executor::forget` does) count the draw.
+    struct SlowDraw {
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl DataSource for SlowDraw {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, exact_runner::DataError> {
+            Ok(Value::str("idle"))
+        }
+        fn answer(
+            &mut self,
+            store: &mut Store,
+            _: &str,
+            args: &[Value],
+        ) -> Result<Answer, exact_runner::DataError> {
+            if args.first() == Some(&Value::Bool(true)) {
+                let _ = self.started.send(());
+                let _ = self.release.recv();
+                store.observe_entropy();
+                return Ok(Answer::Now(Value::str("drew")));
+            }
+            Ok(Answer::Now(Value::str("idle")))
+        }
+    }
+    for deliver_to_runner in [true, false] {
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let mut worker = exact_data::Placed::new(
+            SlowDraw {
+                started: started_tx,
+                release: release_rx,
+            },
+            Placement::Worker,
+        );
+        let plan = contract::compile(src).unwrap();
+        worker.bind(&plan);
+        worker.activate().unwrap();
+        let mut runner = Runner::boot(
+            plan,
+            worker,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let request = runner.take_requests().pop().unwrap();
+        let token = request.request.continuation.unwrap();
+        let Dispatch::Run(Work::Later(work)) = runner.dispatch_work(token) else {
+            panic!("expected a worker turn");
+        };
+        let (tx, rx) = channel();
+        work(Reply::new(move |outcome| {
+            let _ = tx.send(outcome);
+        }));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Let go while the turn is actively running on the worker thread.
+        let stop = runner.kernel().find_by_test_id("stop")[0];
+        let stop = runner.kernel().node_by_key(stop).unwrap().id;
+        runner.dispatch(stop, Event::Press).unwrap();
+        assert!(!runner.holds(request.ticket));
+        // Now release the worker turn so it draws entropy and completes.
+        release_tx.send(()).unwrap();
+        let outcome = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if deliver_to_runner {
+            runner.fulfill(request.ticket, outcome).unwrap();
+            assert_eq!(
+                runner.store().entropy_draws(),
+                1,
+                "dropped Rust worker turn reply must count its draw on the store"
+            );
+        } else {
+            drop(outcome);
+        }
+        assert!(
+            runner.data().ambient_taint("").1,
+            "deliver={deliver_to_runner}: dropped Rust worker turn draw must taint the realm"
+        );
+    }
+}
+
+#[test]
+fn synchronous_and_asynchronous_mappers_may_draw_entropy() {
+    for asynchronous in [false, true] {
+        let src = format!(
+            "component App\n  resource id = entropyStream({asynchronous}) as shape string\n  view\n    text id\n"
+        );
+        let mut module = module();
+        let plan = contract::compile(&src).unwrap();
+        module.bind(&plan);
+        let mut runner = Runner::boot(
+            plan,
+            module,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let request = runner.take_requests().pop().unwrap();
+        runner
+            .fulfill(
+                request.ticket,
+                Outcome::Message(exact_runner::Message::default()),
+            )
+            .unwrap();
+        let answer = runner.resource("id").unwrap().as_str().unwrap();
+        let (uuid, bytes) = answer.split_once('/').unwrap();
+        assert!(is_v4(uuid), "{answer}");
+        assert_eq!(bytes, "4");
+    }
 }
 
 #[test]
@@ -229,8 +542,21 @@ const SEED_1_UUID: &str = "deb201fb-035c-4c32-bbbf-3da08991a485";
 #[test]
 fn under_the_agent_two_runs_draw_the_same_stream_and_outside_it_the_os() {
     let run = |seed: Option<u64>| {
-        let mut module = module().with_agent_seed(seed);
+        // Seeded before it loads, as a host makes it: the prelude's own probe at load draws nothing.
+        let mut module = Module::new(HBC.to_vec(), APP, GRANTS).with_agent_seed(seed);
+        module.set_budget_ms(f64::INFINITY);
+        module.load().expect("the fixture loads");
+        module.bind(&plan());
+        let said = |module: &mut Module| {
+            (DataSource::take_logs(module).iter())
+                .filter(|line| {
+                    line.starts_with("crypto: the driver seeds this launch's randomness")
+                })
+                .count()
+        };
         let mut store = Store::new(GRANTS, vec![]);
+        text(module.answer(&mut store, "plain", &[]).unwrap());
+        assert_eq!(said(&mut module), 0, "nothing is said before a draw");
         let first = text(module.answer(&mut store, "uuid", &[]).unwrap());
         let bytes = text(
             module
@@ -240,6 +566,8 @@ fn under_the_agent_two_runs_draw_the_same_stream_and_outside_it_the_os() {
         let second = text(module.answer(&mut store, "uuid", &[]).unwrap());
         // Still a device read: bake behaves the same under the agent.
         assert_eq!(store.entropy_draws(), 3);
+        // The journal says once that the draws are seeded, and only when they are.
+        assert_eq!(said(&mut module), usize::from(seed.is_some()));
         (first, bytes, second)
     };
     let a = run(Some(1));

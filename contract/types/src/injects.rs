@@ -1,8 +1,26 @@
 //! Provider checks along component paths, bounded by emitted site depth.
 
-use super::{err, infer, Ref, Scope, Ty, TypeError, Types};
+use super::{err, infer, Ref, Scope, Sink, Ty, TypeError, Types};
 use crate::checks::can_unify;
-use contract_syntax::{Binding, File, Node, Span};
+use contract_syntax::{Binding, Component, File, Node, Span};
+use std::collections::BTreeSet;
+
+#[derive(Clone)]
+struct Provider<'a> {
+    binding: &'a Binding,
+    ty: Result<Ty, TypeError>,
+    computed_action: bool,
+}
+
+impl<'a> Provider<'a> {
+    fn new(binding: &'a Binding, scope: &Scope, types: &Types, file: &File) -> Self {
+        Self {
+            binding,
+            ty: infer(&binding.expr, scope, &types.shapes),
+            computed_action: super::uses::computed_action(&binding.expr, scope, types, file),
+        }
+    }
+}
 
 /// A slot's fill, checked where `children` stands with its caller's scope
 /// and providers (LLP 1035.005.000 D9: the slot's own section does not
@@ -11,28 +29,55 @@ use contract_syntax::{Binding, File, Node, Span};
 struct Fill<'a> {
     nodes: &'a [Node],
     scope: Scope,
-    provides: Vec<(String, Ty, Span)>,
+    provides: Vec<Provider<'a>>,
     outer: Option<Box<Fill<'a>>>,
 }
 
-/// Check the concrete provider path to every inject after component typing:
-/// `provides` is the root's `provide` section, `scope` its scope.
-pub(super) fn check_injects<'a>(
-    nodes: &'a [Node],
-    provides: &[Binding],
+/// Check each inject against the nearest provider on its component path.
+/// A data inject that would repeat its provider's error can be replaced on recovery.
+pub(super) fn check_injects(
+    root: &Component,
     scope: &Scope,
     types: &Types,
-    file: &'a File,
-) -> Result<(), TypeError> {
+    file: &File,
+    sink: &mut Sink,
+    refused: &mut BTreeSet<Span>,
+) -> Vec<TypeError> {
     let mut provided = Vec::new();
-    for b in provides {
-        provided.push((
-            b.name.clone(),
-            infer(&b.expr, scope, &types.shapes)?,
-            b.span,
-        ));
+    for b in &root.provides {
+        let provider = Provider::new(b, scope, types, file);
+        if let Err(error) = &provider.ty {
+            sink.push(error.clone());
+        }
+        provided.push(provider);
     }
-    check_inject_nodes(nodes, scope, types, file, &mut provided, None, 0, 0)
+    for b in &root.exposes {
+        sink.keep(infer(&b.expr, scope, &types.shapes));
+    }
+    let mut errors = InjectErrors {
+        sink,
+        refused,
+        invalid: Vec::new(),
+    };
+    let result = check_inject_nodes(
+        &root.view,
+        scope,
+        types,
+        file,
+        &mut provided,
+        None,
+        0,
+        0,
+        &mut errors,
+    );
+    errors.sink.keep_unit(result);
+    errors.invalid
+}
+
+struct InjectErrors<'a> {
+    sink: &'a mut Sink,
+    refused: &'a mut BTreeSet<Span>,
+    invalid: Vec<TypeError>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -41,10 +86,11 @@ fn check_inject_nodes<'a>(
     scope: &Scope,
     types: &Types,
     file: &'a File,
-    provides: &mut Vec<(String, Ty, Span)>,
+    provides: &mut Vec<Provider<'a>>,
     fill: Option<&Fill<'a>>,
     depth: u32,
     site_depth: usize,
+    errors: &mut InjectErrors<'_>,
 ) -> Result<(), TypeError> {
     for node in nodes {
         let is_site = !matches!(node, Node::Use { .. } | Node::Children { .. });
@@ -67,6 +113,7 @@ fn check_inject_nodes<'a>(
                     fill,
                     depth,
                     next_site_depth,
+                    errors,
                 )?;
             }
             Node::Use {
@@ -86,23 +133,50 @@ fn check_inject_nodes<'a>(
                 let target_c = &file.components[target];
                 let target_t = &types.components[target];
                 for (j, inject) in target_c.injects.iter().enumerate() {
-                    let Some((_, got, provided_at)) = provides
+                    let Some(provider) = provides
                         .iter()
                         .rev()
-                        .find(|(provided, _, _)| provided == &inject.name)
+                        .find(|p| p.binding.name == inject.name)
                     else {
                         continue;
                     };
+                    let Provider {
+                        binding,
+                        ty: got,
+                        computed_action,
+                    } = provider;
                     let want = &target_t.props[target_c.props.len() + j];
+                    let got = match got {
+                        Ok(ty) => ty,
+                        Err(error) => {
+                            // Actions are checked where invoked so their diagnostics can
+                            // name the handler and the binding that supplied it.
+                            if !matches!(want, Ty::Action(_)) && errors.refused.insert(binding.span)
+                            {
+                                errors.invalid.push(error.clone());
+                            }
+                            continue;
+                        }
+                    };
+                    if matches!(want, Ty::Action(_)) {
+                        errors.sink.keep_unit(super::uses::check_action_binding(
+                            &binding.name,
+                            &binding.expr,
+                            binding.span,
+                            *computed_action,
+                            true,
+                        ));
+                    }
                     if !can_unify(want, got) {
-                        return err(
-                            "type-provide",
-                            format!(
-                                "the provided `{}` is `{got}`, but `{name}` injects `{want}`",
-                                inject.name
+                        errors.sink.push(TypeError {
+                            id: "type-provide",
+                            message: format!(
+                                "the provided `{}` is `{got}`, but `{name}` injects `{want}`{}",
+                                inject.name,
+                                super::records::nominal_note(got, want, &types.shapes)
                             ),
-                            *provided_at,
-                        );
+                            span: binding.span,
+                        });
                     }
                 }
                 if depth >= 32 {
@@ -113,16 +187,21 @@ fn check_inject_nodes<'a>(
                     );
                 }
                 let target_scope = types.component_scope(target_c, target_t);
-                let child_fill = target_c.slot.then(|| Fill {
-                    nodes: children,
-                    scope: scope.clone(),
-                    provides: provides.clone(),
-                    outer: fill.cloned().map(Box::new),
+                let child_fill = target_c.slot.then(|| {
+                    let mut fill_provides = provides.clone();
+                    for b in &target_c.exposes {
+                        fill_provides.push(Provider::new(b, &target_scope, types, file));
+                    }
+                    Fill {
+                        nodes: children,
+                        scope: scope.clone(),
+                        provides: fill_provides,
+                        outer: fill.cloned().map(Box::new),
+                    }
                 });
                 let outer = provides.len();
                 for b in &target_c.provides {
-                    let got = infer(&b.expr, &target_scope, &types.shapes)?;
-                    provides.push((b.name.clone(), got, b.span));
+                    provides.push(Provider::new(b, &target_scope, types, file));
                 }
                 let checked = check_inject_nodes(
                     &target_c.view,
@@ -133,6 +212,7 @@ fn check_inject_nodes<'a>(
                     child_fill.as_ref(),
                     depth + 1,
                     next_site_depth,
+                    errors,
                 );
                 provides.truncate(outer);
                 checked?;
@@ -148,6 +228,7 @@ fn check_inject_nodes<'a>(
                         fill.outer.as_deref(),
                         depth,
                         next_site_depth,
+                        errors,
                     )?;
                 }
             }
@@ -163,6 +244,7 @@ fn check_inject_nodes<'a>(
                     fill,
                     depth,
                     next_site_depth,
+                    errors,
                 )?;
                 check_inject_nodes(
                     otherwise,
@@ -173,6 +255,7 @@ fn check_inject_nodes<'a>(
                     fill,
                     depth,
                     next_site_depth,
+                    errors,
                 )?;
             }
             Node::Each {
@@ -201,6 +284,7 @@ fn check_inject_nodes<'a>(
                     fill,
                     depth,
                     next_site_depth,
+                    errors,
                 )?;
             }
             Node::Match {
@@ -228,6 +312,7 @@ fn check_inject_nodes<'a>(
                     fill,
                     depth,
                     next_site_depth,
+                    errors,
                 )?;
                 let mut none_scope = scope.clone();
                 none_scope.push_region(None);
@@ -240,6 +325,7 @@ fn check_inject_nodes<'a>(
                     fill,
                     depth,
                     next_site_depth,
+                    errors,
                 )?;
             }
         }

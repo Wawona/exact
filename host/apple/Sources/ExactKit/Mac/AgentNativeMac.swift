@@ -72,6 +72,7 @@ extension Presenter {
     private func inspectionJudges(_ v: NSView, owner: NodeView?) -> Bool {
         if let n = liveView(v) { return !Self.platformKinds.contains(n.kind) && n.props["hatch"] == nil }
         if v === root || v === session?.view { return true }
+        if fixedOverlay.inspectionOwns(v, under: owner) { return true }
         if let o = owner {
             let containers: [NSView?] = [o.clipBox, o.scroll?.documentView, o.overlay, o.materialContent, o.glassGroupContent]
             if containers.contains(where: { $0 === v }) { return true }
@@ -80,13 +81,17 @@ extension Presenter {
     }
 
     private func inspectionAccount(_ sub: NSView, in parent: NSView, owner: NodeView?) -> (role: String, owner: UInt32?)? {
-        if let o = owner {
+        // A `position: fixed` holder (`FixedOverlayMac.swift`). Nothing of its owner's hangs
+        // in it, so a hatched or platform owner excuses no view there.
+        if fixedOverlay.inspectionOwns(sub, under: owner) { return ("fixed", owner?.id) }
+        if let o = owner, !fixedOverlay.inspectionOwns(parent, under: o) {
             let id = o.id
             if sub === o.symbolClip || sub === o.symbolView || sub === o.symbolShape { return ("glyph", id) }
             if sub === o.materialView || sub === o.glassGroupView || sub === o.glassIsolation || sub === o.materialContent { return ("material", id) }
             if sub === o.clipBox { return ("clip", id) }
             if sub === o.metal || sub === o.overlay { return ("canvas", id) }
             if sub === o.field || sub === o.textArea || sub === o.textAreaScroll { return ("editor", id) }
+            if o.inlineKeyViews.values.contains(where: { $0 === sub }) { return ("editor", id) }
             if sub === o.scroll { return ("scroll", id) }
             if sub === o.video || sub === o.web || sub is FrameScaleHolder { return ("heavy", id) }
             if sub === controls.controls[id] { return ("control", id) }
@@ -95,7 +100,7 @@ extension Presenter {
         }
         // A content region's surface (`RegionController.flush`): this
         // session's, by its controller; its interior is the region's own.
-        if let surface = sub as? RegionSurfaceMac, let regions = session?.regions, surface.owner === regions { return ("region", owner?.id) }
+        if session?.regions.ownsSurface(sub) == true { return ("region", owner?.id) }
         if menus.inspectionOwns(sub) { return ("menu", owner?.id) }
         if dialogs.inspectionOwns(sub) { return ("dialog", owner?.id) }
         if navigation.inspectionOwns(sub) { return ("ground", owner?.id) }
@@ -107,6 +112,8 @@ extension Presenter {
 
     private func inspectionHider(_ n: NodeView) -> String? {
         if n.placementHidden { return "placement" }
+        // Lifted out of a hidden ancestor's view, so hidden itself (`fixedHidden`, LLP 1083.001 D4).
+        if n.props["fixedHidden"] == "true" { return "fixed" }
         if segments.hides(n) { return "segments" }
         if menus.hides(n) { return "menus" }
         if navigation.hides(n) { return "navigation" }
@@ -127,7 +134,7 @@ extension Presenter {
             var e: [String: Any] = ["kind": "view", "depth": d, "class": String(describing: Swift.type(of: v)), "frame": AgreementReport.rect(box(v)),
                                     "hidden": v.isHidden, "alpha": Agent.r2(v.alphaValue)]
             if let layer = v.layer {
-                var l: [String: Any] = ["masksToBounds": layer.masksToBounds, "zPosition": Agent.r2(layer.zPosition)]
+                var l: [String: Any] = ["masksToBounds": layer.masksToBounds, "zPosition": Double(layer.zPosition)]
                 let t = layer.transform
                 if !CATransform3DIsIdentity(t) {
                     if CATransform3DIsAffine(t) {
@@ -139,6 +146,7 @@ extension Presenter {
             }
             let n = liveView(v)
             if let n { e["node"] = Int(n.id) }
+            else if let staged = v as? NodeView, staged.held { e["role"] = "staged"; entries.append(e); return } // LLP 1072 T13
             else if leaving.contains(ObjectIdentifier(v)) { e["role"] = "leaving" }
             else if let parent, let a = inspectionAccount(v, in: parent, owner: owner) { e["role"] = a.role; if let o = a.owner { e["owner"] = Int(o) } }
             else { e["role"] = "unaccounted" }
@@ -174,7 +182,7 @@ extension Presenter {
                 if report.views > AgreementReport.walkCap { report.incomplete("walk-cap"); break walk }
                 if judged { report.judged += 1 } else {
                     report.opaque += 1
-                    if let what = elements.regions.owner(of: sub) { report.opaqueBy[what, default: 0] += 1 }
+                    if let what = elements.regionOwner(of: sub) { report.opaqueBy[what, default: 0] += 1 }
                 }
                 if let n = sub as? NodeView {
                     // In the presenter's map is not alive: the kernel must

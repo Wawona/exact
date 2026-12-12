@@ -8,19 +8,15 @@
 use super::*;
 use crate::instance::collection::{
     IntoView, ReorderBinding, ReorderEnding, ReorderGeometry, ReorderPhase, ReorderProgress,
-    ReorderStart, ReorderStep, ReorderToken,
+    ReorderStart, ReorderStep, ReorderToken, HOLD_MS,
 };
 use exact_kernel::{NodeKey, NodeType, Op, PropId};
 
-/// How long a drop's hold waits for its move, on the session clock (LLP
-/// 1094 D8; §9 Q1).
-pub(super) const HOLD_MS: f64 = 1000.0;
-
 /// One gesture's session; `group` is `None` for a list without one, whose
 /// reorder stays within it (LLP 1041 §8.5).
-#[derive(Debug)]
 pub(crate) struct Session {
     pub(super) token: ReorderToken,
+    pub(super) section: Option<Box<super::mounted_reorder::MountedSection>>,
     /// The list a drop lands in, the source's own at first.
     pub(super) target: NodeKey,
     pub(super) group: Option<String>,
@@ -52,6 +48,31 @@ impl Session {
 }
 
 impl<D: DataSource> Runner<D> {
+    /// The session, as the list engine made it.
+    pub(super) fn session(&self) -> Option<&Session> {
+        self.reorder_session.as_deref()?.downcast_ref()
+    }
+    pub(super) fn session_mut(&mut self) -> Option<&mut Session> {
+        self.reorder_session.as_deref_mut()?.downcast_mut()
+    }
+
+    pub(super) fn sync_reorder_target(&mut self) {
+        let next = self
+            .session()
+            .filter(|s| s.group.is_some() && s.phase == ReorderPhase::Active)
+            .map(|s| s.target);
+        if next == self.reorder_target {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.reorder_target, next);
+        if let Some(list) = previous {
+            self.queue_reorder_target(list, false);
+        }
+        if let Some(list) = next {
+            self.queue_reorder_target(list, true);
+        }
+    }
+
     /// A list's non-empty `reorderGroup` (D1).
     pub(super) fn reorder_group(&self, list: NodeKey) -> Option<String> {
         let node = self.kernel.node_by_key(list)?;
@@ -90,12 +111,15 @@ impl<D: DataSource> Runner<D> {
     /// so the row itself hides until `finish_reorder`. A key's or a custom
     /// action's session (D9) has no ghost. `None` for a list without a
     /// group, or whatever `begin_reorder` refuses.
-    pub fn begin_group_reorder(
+    pub(super) fn begin_group_reorder_linked(
         &mut self,
         binding: ReorderBinding,
         geometry: ReorderGeometry,
         ghost: bool,
     ) -> Result<Option<ReorderStart>, RunnerError> {
+        if binding.unwrapped() {
+            return self.begin_session(binding, geometry, None, ghost);
+        }
         let Some(group) = self.reorder_group(binding.list) else {
             return Ok(None);
         };
@@ -104,9 +128,8 @@ impl<D: DataSource> Runner<D> {
 
     /// The active grouped session `token` names.
     fn grouped(&self, token: ReorderToken) -> Option<&Session> {
-        self.reorder_session
-            .as_deref()
-            .filter(|s| s.token == token && s.group.is_some())
+        self.session()
+            .filter(|s| s.token == token && (s.group.is_some() || s.section.is_some()))
     }
 
     /// Move the gap to `y` in `target`'s unpreviewed content coordinates
@@ -115,7 +138,7 @@ impl<D: DataSource> Runner<D> {
     /// over in one commit (`Outgoing` on the source, `Incoming` on it). A
     /// list that already holds the row is no target: the sticky target
     /// stays and the journal says so once (D1).
-    pub fn preview_reorder_into(
+    pub(super) fn preview_reorder_into_linked(
         &mut self,
         token: ReorderToken,
         target: NodeKey,
@@ -136,6 +159,21 @@ impl<D: DataSource> Runner<D> {
             return Err(group_error("invalid reorder coordinate"));
         }
         let source = token.list;
+        if s.section.is_some() {
+            if target != source {
+                return Ok(ReorderProgress::Stale);
+            }
+            let ghost = s.ghost;
+            let ops = self
+                .edit_section(|section, k| {
+                    section.preview(k, y);
+                    section.paint(k, true, ghost)
+                })
+                .unwrap();
+            return Ok(ReorderProgress::Accepted {
+                receipt: self.apply_reorder_ops(ops)?,
+            });
+        }
         if target != source {
             if self.reorder_group(target) != group {
                 return Ok(ReorderProgress::Stale);
@@ -191,7 +229,7 @@ impl<D: DataSource> Runner<D> {
             ok == Some(true)
         };
         if accepted {
-            if let Some(s) = self.reorder_session.as_deref_mut() {
+            if let Some(s) = self.session_mut() {
                 s.target = target;
                 s.touch(target);
             }
@@ -234,7 +272,7 @@ impl<D: DataSource> Runner<D> {
 
     /// The journal's one line a drag about a list that holds the row (D1).
     fn refuse_holder(&mut self, list: NodeKey) {
-        let Some(s) = self.reorder_session.as_deref_mut() else {
+        let Some(s) = self.session_mut() else {
             return;
         };
         if std::mem::replace(&mut s.warned, true) {
@@ -244,14 +282,6 @@ impl<D: DataSource> Runner<D> {
         self.log(format!(
             "reorderdrop: {id} already holds the dragged row, so it is not a target"
         ));
-    }
-
-    /// A list's `id`, as `ReorderEvent` names it.
-    pub(super) fn list_id(&self, list: NodeKey) -> String {
-        self.kernel
-            .node_by_key(list)
-            .and_then(|n| n.props.str(PropId::Id).map(str::to_owned))
-            .unwrap_or_default()
     }
 
     /// A grouped drop (D2, D8): the target's eligibility consumed once,
@@ -275,8 +305,14 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         }
         let source = token.list;
-        let (item, before) = if target == source {
-            let (drop, _) = self.edit_reorder(source, |c, _, _| c.hold_drop(&geometry))?;
+        let (item, before) = if let Some(section) = s.section.as_ref() {
+            let Some(before) = section.before(true) else {
+                return Ok(None);
+            };
+            (key, before)
+        } else if target == source {
+            let (drop, _) =
+                self.edit_reorder(source, |c, u, _| c.hold_drop(&geometry, u.env.now_ms))?;
             let Some(Some((item, before))) = drop else {
                 return Ok(None);
             };
@@ -296,14 +332,16 @@ impl<D: DataSource> Runner<D> {
         let place = self
             .reorder_collection(source)
             .and_then(|c| c.place_of(&format!("s:{item}")))
-            .map(|(a, b)| (source, a, b));
+            .map(|(a, b)| (source, a, b))
+            .or_else(|| self.mounted_section()?.place(self, &item));
         let deadline = self.now_ms + HOLD_MS;
-        if let Some(s) = self.reorder_session.as_deref_mut() {
+        if let Some(s) = self.session_mut() {
             s.phase = ReorderPhase::Holding;
             s.deadline_ms = Some(deadline);
             s.before = ident(&before);
             s.place = place;
         }
+        self.sync_reorder_target();
         let view = self.kernel.node_by_key(target).unwrap().id;
         self.dropping_from = Some(source);
         let result = self.dispatch(view, Event::ReorderDrop { item, before });
@@ -317,24 +355,6 @@ impl<D: DataSource> Runner<D> {
         result.map(Some)
     }
 
-    /// `reorderdrop`'s `ReorderEvent` (D2): the list the row came from and
-    /// the one it was dropped on, by `id`; the same list for a drop within
-    /// one and for a host's own `reorderdrop`.
-    pub(super) fn reorder_record(&self, view: exact_kernel::ViewId) -> exact_plan::Value {
-        let to = self
-            .kernel
-            .node(view)
-            .and_then(|n| n.props.str(PropId::Id).map(str::to_owned))
-            .unwrap_or_default();
-        let from = self
-            .dropping_from
-            .map_or_else(|| to.clone(), |l| self.list_id(l));
-        exact_plan::Value::record(vec![
-            exact_plan::Value::str(&from),
-            exact_plan::Value::str(&to),
-        ])
-    }
-
     /// Where a hold stands (D8): landed (where it was dropped, or where
     /// the action put it), gone from every grouped list, or still waiting
     /// where it was at the drop.
@@ -346,6 +366,9 @@ impl<D: DataSource> Runner<D> {
             if after == s.before {
                 return Some(ReorderEnding::Landed);
             }
+        }
+        if s.section.is_some() {
+            return self.mounted_outcome(s);
         }
         let group = s.group.as_deref()?;
         let found = self.group_lists(group).into_iter().find_map(|list| {
@@ -369,7 +392,7 @@ impl<D: DataSource> Runner<D> {
         ending: Option<ReorderEnding>,
         instant: bool,
     ) -> Result<Vec<Op>, RunnerError> {
-        let Some(s) = self.reorder_session.as_deref() else {
+        let Some(s) = self.session() else {
             return Ok(Vec::new());
         };
         let (source, target, touched, item, ghost, dropped) = (
@@ -381,22 +404,29 @@ impl<D: DataSource> Runner<D> {
             s.phase == ReorderPhase::Holding,
         );
         let mut ops = Vec::new();
-        let (_, o) = self.edit_reorder(source, |c, u, _| c.end_hold(u, instant))?;
-        ops.extend(o);
-        if target != source {
-            let (_, o) = self.edit_reorder(target, |c, u, _| c.close_incoming(u, instant))?;
+        if s.section.is_some() {
+            ops.extend(
+                self.edit_section(|section, k| section.paint(k, false, ghost))
+                    .unwrap(),
+            );
+        } else {
+            let (_, o) = self.edit_reorder(source, |c, u, _| c.end_hold(u, instant))?;
             ops.extend(o);
+            if target != source {
+                let (_, o) = self.edit_reorder(target, |c, u, _| c.close_incoming(u, instant))?;
+                ops.extend(o);
+            }
+            for list in touched {
+                let hide = (ghost
+                    && self
+                        .reorder_collection(list)
+                        .is_some_and(|c| c.holds(&item)))
+                .then(|| item.clone());
+                let (_, o) = self.edit_reorder(list, |c, u, _| c.set_hidden(u, hide.clone()))?;
+                ops.extend(o);
+            }
         }
-        for list in touched {
-            let hide = (ghost
-                && self
-                    .reorder_collection(list)
-                    .is_some_and(|c| c.holds(&item)))
-            .then(|| item.clone());
-            let (_, o) = self.edit_reorder(list, |c, u, _| c.set_hidden(u, hide.clone()))?;
-            ops.extend(o);
-        }
-        if let Some(s) = self.reorder_session.as_deref_mut() {
+        if let Some(s) = self.session_mut() {
             s.phase = if dropped || ending.is_some() {
                 ReorderPhase::Settling
             } else {
@@ -414,9 +444,8 @@ impl<D: DataSource> Runner<D> {
     /// shows the move or loses the row.
     pub(super) fn reconcile_group(&mut self) -> Result<Vec<Op>, RunnerError> {
         let Some(s) = self
-            .reorder_session
-            .as_deref()
-            .filter(|s| s.group.is_some())
+            .session()
+            .filter(|s| s.group.is_some() || s.section.is_some())
         else {
             return Ok(Vec::new());
         };
@@ -427,7 +456,7 @@ impl<D: DataSource> Runner<D> {
                 None => Ok(Vec::new()),
             },
             ReorderPhase::Active => {
-                if self.reorder_collection(token.list).is_none() {
+                if s.section.is_none() && self.reorder_collection(token.list).is_none() {
                     return Ok(Vec::new());
                 }
                 if !self.has_reorder(token) {
@@ -436,7 +465,7 @@ impl<D: DataSource> Runner<D> {
                 if target != token.list && self.reorder_collection(target).is_none() {
                     let (_, ops) =
                         self.edit_reorder(token.list, |c, u, _| c.set_outgoing(u, false))?;
-                    if let Some(s) = self.reorder_session.as_deref_mut() {
+                    if let Some(s) = self.session_mut() {
                         s.target = token.list;
                     }
                     return Ok(ops);
@@ -449,9 +478,8 @@ impl<D: DataSource> Runner<D> {
 
     /// The hold's deadline, which `timer_due_ms` reports beside the plan's
     /// timers so a host wakes for it (D8).
-    pub(super) fn reorder_deadline(&self) -> Option<f64> {
-        self.reorder_session
-            .as_deref()
+    pub(super) fn reorder_deadline_linked(&self) -> Option<f64> {
+        self.session()
             .filter(|s| s.phase == ReorderPhase::Holding)
             .and_then(|s| s.deadline_ms)
     }
@@ -459,7 +487,7 @@ impl<D: DataSource> Runner<D> {
     /// The deadline passed (D8): the previews close, the row springs onto
     /// wherever it is, and the journal says so. One commit, `ending:
     /// timeout`.
-    pub(super) fn reorder_timeout(&mut self) -> Result<CommitReceipt, RunnerError> {
+    pub(super) fn reorder_timeout_linked(&mut self) -> Result<CommitReceipt, RunnerError> {
         self.log("reorderdrop: the move did not show within 1 s");
         let ops = self.end_session(Some(ReorderEnding::Timeout), false)?;
         self.apply(ops)
@@ -470,7 +498,7 @@ impl<D: DataSource> Runner<D> {
     /// grouped list in tree order that does not hold the row, clamped to
     /// its end; then the gap is kept in view (`scrollIntoView`'s
     /// `nearest`). Its drop needs no measured sample.
-    pub fn reorder_step(
+    pub(super) fn reorder_step_linked(
         &mut self,
         token: ReorderToken,
         step: ReorderStep,
@@ -478,10 +506,25 @@ impl<D: DataSource> Runner<D> {
         let Some(s) = self.grouped(token) else {
             return Ok(Vec::new());
         };
-        let (group, item, current) = (s.group.clone().unwrap(), s.item.clone(), s.target);
         if s.phase != ReorderPhase::Active || !self.has_reorder(token) {
             return Ok(Vec::new());
         }
+        if let Some(section) = &s.section {
+            let Some(by) = step.along() else {
+                return Ok(Vec::new());
+            };
+            let ghost = s.ghost;
+            let ops = if let Some((current, _)) =
+                super::mounted_reorder::MountedSection::new(self, section.binding)
+            {
+                self.edit_section(|section, k| section.step(current, by, k, ghost))
+                    .unwrap()
+            } else {
+                self.end_session(None, false)?
+            };
+            return Ok(self.apply_reorder_ops(ops)?.into_iter().collect());
+        }
+        let (group, item, current) = (s.group.clone().unwrap(), s.item.clone(), s.target);
         let source = token.list;
         let Some((slot, _)) = self.reorder_collection(current).and_then(|c| c.step_slot()) else {
             return Ok(Vec::new());
@@ -530,7 +573,7 @@ impl<D: DataSource> Runner<D> {
                     ops.extend(o);
                     ops.extend(self.leave_target(current, source)?);
                 }
-                if let Some(s) = self.reorder_session.as_deref_mut() {
+                if let Some(s) = self.session_mut() {
                     s.target = target;
                     s.touch(target);
                 }
@@ -546,8 +589,8 @@ impl<D: DataSource> Runner<D> {
             receipts.push(self.scroll_into_view(IntoView {
                 list: format!("#{view}"),
                 key: exact_plan::Value::str(&key),
-                block: crate::instance::collection::Align::Nearest,
-                inline: crate::instance::collection::Align::Nearest,
+                block: crate::list_api::Align::Nearest,
+                inline: crate::list_api::Align::Nearest,
                 row: None,
                 view: Some(view),
                 smooth: false,
@@ -559,32 +602,38 @@ impl<D: DataSource> Runner<D> {
 
     /// `state.reorder` (D12): the session's row, its two lists, the key the
     /// gap is before and its phase; `null` with none.
-    pub fn reorder_json(&self) -> String {
-        let Some(s) = self.reorder_session.as_deref() else {
+    pub(super) fn reorder_json_linked(&self) -> String {
+        let Some(s) = self.session() else {
             return "null".into();
         };
         let before = match s.phase {
+            ReorderPhase::Active if s.section.is_some() => s
+                .section
+                .as_ref()
+                .and_then(|s| s.before(false))
+                .flatten()
+                .map(|k| format!("s:{k}")),
             ReorderPhase::Active => self
                 .reorder_collection(s.target)
                 .and_then(|c| c.gap_before(s.target == s.token.list)),
             _ => s.before.clone(),
         };
         let mut out = String::from("{\"item\":");
-        crate::agent::quote(&s.key, &mut out);
+        crate::json::quote(&s.key, &mut out);
         out.push_str(",\"from\":");
-        crate::agent::quote(&self.list_id(s.token.list), &mut out);
+        crate::json::quote(&self.list_id(s.token.list), &mut out);
         out.push_str(",\"to\":");
-        crate::agent::quote(&self.list_id(s.target), &mut out);
+        crate::json::quote(&self.list_id(s.target), &mut out);
         out.push_str(",\"before\":");
         match before.as_deref().and_then(|b| b.strip_prefix("s:")) {
-            Some(key) => crate::agent::quote(key, &mut out),
+            Some(key) => crate::json::quote(key, &mut out),
             None => out.push_str("null"),
         }
         out.push_str(",\"phase\":");
-        crate::agent::quote(s.phase.name(), &mut out);
+        crate::json::quote(s.phase.name(), &mut out);
         out.push_str(",\"ending\":");
         match s.ending {
-            Some(e) => crate::agent::quote(e.name(), &mut out),
+            Some(e) => crate::json::quote(e.name(), &mut out),
             None => out.push_str("null"),
         }
         out.push('}');
@@ -593,5 +642,5 @@ impl<D: DataSource> Runner<D> {
 }
 
 fn group_error(message: &str) -> RunnerError {
-    crate::instance::InstanceError::Collection(message.into()).into()
+    crate::instance::InstanceError::collection(message).into()
 }

@@ -1,6 +1,6 @@
 export const proofSDK = import.meta.dir + "/..";
 import {refusalMessage} from '../scripts/agent-keys.mjs';
-import {releasePinGaps, statKey, proofInputs, proofInputReader, proofInputFiles, proofInputExcluded, executionInputFiles} from './inputs.mjs';
+import {releasePinGaps, statKey, proofInputs, proofInputReader, proofInputFiles, proofInputExcluded, executionInputFiles, proofInputBytes} from './inputs.mjs';
 export {proofInputs, proofInputReader, proofInputFiles, proofInputExcluded} from './inputs.mjs';
 // Shared lifecycle for game proofs: operations and assertions stay in the game.
 import { createHash } from 'node:crypto';
@@ -17,6 +17,8 @@ import { closeFilesystemReader, filesystemLock } from '../scripts/filesystem.mjs
 import { publicFileCards } from '../host/web/serve.mjs';
 import { takeWarmGame } from '../host/web-js/module.mjs';
 import { webInputDigests } from '../scripts/agent-launch.mjs';
+import { webSourceRoots } from '../host/web/build.mjs';
+import { sourceDateEpoch } from '../scripts/install-page.mjs';
 import { decodePng } from '../scripts/png.mjs';
 
 /** Some runtime-created stacks omit the informative Error message. */
@@ -199,11 +201,15 @@ export function artifactDigest(host, dist, artifacts) {
   } catch { return null; }
 }
 // Shared by the proof and its artifact lifecycle regression: mode is baked only on web.
-export function buildInputHash(host, target, mode = '0', profile = process.env.EXACT_GAME_PROOF_PROFILE ?? 'gpu-dev') {
+export function buildInputHash(host, target, mode = '0', profile = process.env.EXACT_GAME_PROOF_PROFILE ?? 'gpu-dev', env = process.env) {
   // Receipts made before complete directory checks may describe stale artifacts.
   const hash = createHash('sha256').update('exact game proof receipt v4\0').update(host).update(target);
   if (host === 'web') hash.update(mode);
   if (host === 'linux' || host === 'windows' || host === 'web') hash.update(profile);
+  if (host === 'web' || host === 'macos' || host.startsWith('ios')) {
+    const epoch = sourceDateEpoch(env);
+    if (epoch !== null) hash.update(`\0epoch=${epoch.toISOString()}`);
+  }
   return hash;
 }
 export async function ensureBuildReceipt({receipt, inputs, artifact, build}) {
@@ -592,7 +598,7 @@ export function copyProofProducts(root, app, artifacts, destination, expected = 
     copied[kind] = to; products[to] = hash;
     if (existsSync(path+'.proof.json')) { copyFileSync(path+'.proof.json',to+'.proof.json'); products[to+'.proof.json'] = createHash('sha256').update(readFileSync(to+'.proof.json')).digest('hex'); }
   }
-  const inputs = Object.fromEntries(executionInputFiles(root,app).map(file => [file,createHash('sha256').update(readFileSync(resolve(root,file))).digest('hex')]));
+  const inputs = Object.fromEntries(executionInputFiles(root,app).map(file => [file,createHash('sha256').update(proofInputBytes(resolve(root,file), app)).digest('hex')]));
   const receipt = resolve(destination,'products.json');
   writeFileSync(receipt,JSON.stringify({binary:copied.binary,inputs,products}));
   return {...copied,receipt};
@@ -861,6 +867,7 @@ async function runProof(meta, script) {
   if (device && host !== 'ios') throw new Error('--device requires the ios proof host');
   if (args.includes('--phone') && (!device || !phone || phone.startsWith('--'))) throw new Error('--phone requires --device and a device name or identifier');
   const destination = device ? 'ios-device' : host;
+  if (['web', 'macos', 'ios'].includes(host)) sourceDateEpoch(process.env);
   const out = resolve(process.env.EXACT_PROOF_OUT ?? resolve(app, 'artifacts', destination));
   const buildOut = resolve(process.env.EXACT_PROOF_BUILD_OUT ?? resolve(app, 'artifacts'));
   mkdirSync(buildOut, {recursive:true});
@@ -1072,7 +1079,9 @@ async function runProof(meta, script) {
       if (host === 'web' && takeWarmGame(appInfo, dist, {...process.env, EXACT_GAME_PROOF_PROFILE:profile})) {
         const marker = resolve(dist, '.exact-build.json');
         const built = JSON.parse(readFileSync(marker, 'utf8'));
-        built.inputs = webInputDigests(appInfo, false);
+        built.inputsAt = Date.now();
+        built.inputRoots = webSourceRoots(appInfo, false);
+        built.inputs = webInputDigests(appInfo, false, built.inputRoots);
         built.files = await publicFileCards(dist).finally(closeFilesystemReader);
         writeFileSync(marker, JSON.stringify(built) + '\n');
         return;

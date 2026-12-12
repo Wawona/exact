@@ -30,6 +30,7 @@ pub mod flags {
     pub const TINT: u32 = 1;
     pub const STOP_RAMP: u32 = 1 << 2;
     pub const REPEAT: u32 = 1 << 3;
+    pub const PIXELATED: u32 = 1 << 26;
     pub const NEAREST: u32 = 1 << 4;
     pub const COLOR_GLYPH: u32 = 1 << 5;
     pub const CLIP0: u32 = 1 << 6;
@@ -77,10 +78,13 @@ pub struct Instance {
     pub mask_rect: [f32; 4],
     pub mask_uv: [f32; 4],
     /// Normalized x/y/width/height; Ring: inner rect; Shadow: unblurred rect.
+    /// Blur/ColorPass: source offset in device pixels in xy.
     pub uv: [f32; 4],
     /// Ring: inner radii; Shadow: sigma; Layer: opacity in x.
     /// Gradient: linear endpoints, radial center/radii, or conic center/angle.
     /// Pattern: tile x/y/width/height in local coordinates.
+    /// Pixelated image: nearest integer enlargement on x/y.
+    /// Blend/replace: destination origin in xy, replacement image origin in zw.
     pub param: [f32; 4],
 }
 
@@ -190,6 +194,71 @@ pub struct Scissor {
 }
 
 impl Scissor {
+    pub fn full([width, height]: [u32; 2]) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    pub fn outset(self, pixels: u32) -> Self {
+        let x = self.x.saturating_sub(pixels);
+        let y = self.y.saturating_sub(pixels);
+        Self {
+            x,
+            y,
+            width: self.x.saturating_add(self.width).saturating_add(pixels) - x,
+            height: self.y.saturating_add(self.height).saturating_add(pixels) - y,
+        }
+    }
+
+    pub fn from_rect([x, y, w, h]: [f32; 4]) -> Self {
+        let left = x.floor().max(0.) as u32;
+        let top = y.floor().max(0.) as u32;
+        Self {
+            x: left,
+            y: top,
+            width: ((x + w).ceil().max(0.) as u32).saturating_sub(left),
+            height: ((y + h).ceil().max(0.) as u32).saturating_sub(top),
+        }
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.width == 0 || self.height == 0 {
+            return other;
+        }
+        if other.width == 0 || other.height == 0 {
+            return self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let bottom = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
+        Self {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        }
+    }
+
+    pub fn rect(self) -> [f32; 4] {
+        [
+            self.x as f32,
+            self.y as f32,
+            self.width as f32,
+            self.height as f32,
+        ]
+    }
+
     pub fn intersect(self, other: Self) -> Self {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
@@ -222,6 +291,53 @@ pub struct Batch {
 pub struct Frame {
     pub instances: Vec<Instance>,
     pub batches: Vec<Batch>,
+}
+
+impl Frame {
+    /// `bounds` grown by the pixels this frame's draws can write, each within
+    /// its batch's scissor. It stops once they cover `limit`.
+    pub fn draw_bounds(&self, mut bounds: Option<Scissor>, limit: Scissor) -> Option<Scissor> {
+        for batch in &self.batches {
+            let range = batch.instances.start as usize..batch.instances.end as usize;
+            // Every backend refuses a frame with a range out of bounds.
+            for instance in self.instances.get(range).unwrap_or_default() {
+                if bounds.is_some_and(|b| b.intersect(limit) == limit) {
+                    return bounds;
+                }
+                let draw = raster_rect(instance).map_or(batch.scissor, |rect| {
+                    batch.scissor.intersect(Scissor::from_rect(rect))
+                });
+                if draw.width != 0 && draw.height != 0 {
+                    bounds = Some(bounds.map_or(draw, |previous| previous.union(draw)));
+                }
+            }
+        }
+        bounds
+    }
+}
+
+fn raster_rect(instance: &Instance) -> Option<[f32; 4]> {
+    let [x, y, w, h] = instance.rect;
+    let [a, b, c, d, tx, ty] = instance.xform;
+    // Use the batch scissor where CPU and shader arithmetic can disagree
+    // by more than the sampling margin.
+    const MAX: f32 = 65536.;
+    if instance.kind_brush & 65535 == Kind::Coverage as u32 {
+        return ((x.abs() + w <= MAX) && (y.abs() + h <= MAX) && w >= 0. && h >= 0.)
+            .then_some(instance.rect);
+    }
+    let extents = [
+        a.abs(),
+        d.abs(),
+        (x.abs() + w.abs()) * a.abs() + tx.abs(),
+        (y.abs() + h.abs()) * d.abs() + ty.abs(),
+    ];
+    // A NaN extent is not within the bound either.
+    if b != 0. || c != 0. || !extents.into_iter().all(|v| v <= MAX) {
+        return None;
+    }
+    let rect = Encoder::device_rect(instance);
+    rect.iter().all(|value| value.is_finite()).then_some(rect)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -257,10 +373,134 @@ struct ClipState {
     needs_layer: bool,
 }
 
+impl ClipState {
+    fn unclipped(scissor: Scissor) -> Self {
+        Self {
+            scissor,
+            rounded: [None; 2],
+            coverage: None,
+            needs_layer: false,
+        }
+    }
+}
+
 pub struct Encoder {
     frame: Frame,
     state: ClipState,
     stack: Vec<ClipState>,
+    /// Bitmask of texture slots actually sampled by instances in `frame.batches.last()`.
+    last_used: u8,
+}
+
+const SLOT_GLYPH: u8 = 1 << 0;
+const SLOT_COLOR: u8 = 1 << 1;
+const SLOT_PATH: u8 = 1 << 2;
+const SLOT_RAMP: u8 = 1 << 3;
+const SLOT_IMAGE: u8 = 1 << 4;
+const SLOT_MASK: u8 = 1 << 5;
+const SLOT_DEST: u8 = 1 << 6;
+
+/// Texture slots that `ink.wgsl` samples for `instance`.
+#[inline]
+fn used_slots(instance: &Instance) -> u8 {
+    let kb = instance.kind_brush;
+    let f = instance.flags;
+    // Fast paths for the two overwhelmingly common unclipped UI primitives.
+    if f == 0 {
+        if kb == Kind::RoundedRect as u32 {
+            return 0;
+        }
+        if kb == Kind::Glyph as u32 {
+            return SLOT_GLYPH;
+        }
+    }
+    let kind = kb & 0xffff;
+    let brush = kb >> 16;
+    let mut mask = 0u8;
+    if kind == Kind::Glyph as u32 {
+        mask |= if f & flags::COLOR_GLYPH != 0 {
+            SLOT_COLOR
+        } else {
+            SLOT_GLYPH
+        };
+    } else if kind == Kind::Coverage as u32 {
+        mask |= SLOT_PATH;
+    } else if kind >= Kind::Layer as u32 && kind <= Kind::Downsample as u32 {
+        mask |= SLOT_IMAGE;
+    }
+    if kind < Kind::Layer as u32 {
+        if brush == Brush::Gradient as u32 {
+            mask |= SLOT_RAMP;
+        } else if brush == Brush::Image as u32 || brush == Brush::Pattern as u32 {
+            mask |= SLOT_IMAGE;
+        }
+    }
+    if f & flags::LAYER_MASK != 0 {
+        mask |= SLOT_COLOR;
+    }
+    if f & flags::MASK != 0 {
+        mask |= SLOT_MASK;
+    }
+    if f & (flags::REPLACE | flags::BLEND_MASK) != 0 {
+        mask |= SLOT_DEST;
+    }
+    mask
+}
+
+/// Merge `incoming` into `batch` if every texture slot agrees or is unused by the
+/// zero-valued side, never dropping an explicit non-zero binding from `incoming`.
+#[inline]
+fn merge_bindings(
+    batch: &mut Bindings,
+    batch_used: &mut u8,
+    incoming: Bindings,
+    inst_used: u8,
+) -> bool {
+    if *batch == incoming {
+        *batch_used |= inst_used;
+        return true;
+    }
+    if batch.repeat != incoming.repeat {
+        return false;
+    }
+    if inst_used == 0 && incoming == Bindings::default() {
+        return true;
+    }
+    merge_bindings_slow(batch, batch_used, incoming, inst_used)
+}
+
+fn merge_bindings_slow(
+    batch: &mut Bindings,
+    batch_used: &mut u8,
+    incoming: Bindings,
+    inst_used: u8,
+) -> bool {
+    let mut merged = *batch;
+    let check = |dst: &mut TextureId, new: TextureId, bit: u8| -> bool {
+        let cur = *dst;
+        if cur == new {
+            true
+        } else if cur.0 == 0 && (*batch_used & bit) == 0 && (inst_used & bit) != 0 {
+            *dst = new;
+            true
+        } else {
+            new.0 == 0 && (inst_used & bit) == 0
+        }
+    };
+    if check(&mut merged.glyph, incoming.glyph, SLOT_GLYPH)
+        && check(&mut merged.color, incoming.color, SLOT_COLOR)
+        && check(&mut merged.path, incoming.path, SLOT_PATH)
+        && check(&mut merged.ramp, incoming.ramp, SLOT_RAMP)
+        && check(&mut merged.image, incoming.image, SLOT_IMAGE)
+        && check(&mut merged.mask, incoming.mask, SLOT_MASK)
+        && check(&mut merged.destination, incoming.destination, SLOT_DEST)
+    {
+        *batch = merged;
+        *batch_used |= inst_used;
+        true
+    } else {
+        false
+    }
 }
 
 impl Encoder {
@@ -270,12 +510,16 @@ impl Encoder {
             frame: Frame::default(),
             state: self.state,
             stack: Vec::new(),
+            last_used: 0,
         }
     }
 
     /// Replace the effective clip with its rasterized intersection, saving the parent.
     pub fn push_combined_clip(&mut self, coverage: CoverageClip) {
         self.stack.push(self.state);
+        self.state.scissor = self
+            .clip_bounds()
+            .intersect(Scissor::from_rect(coverage.rect));
         self.state.rounded = [None; 2];
         self.state.coverage = Some(coverage);
         self.state.needs_layer = false;
@@ -288,32 +532,86 @@ impl Encoder {
         bindings: Bindings,
         size: [u32; 2],
     ) -> Result<(), NeedsLayer> {
+        self.push_unclipped_in(instance, bindings, Scissor::full(size))
+    }
+
+    /// Draw a composition quad within device bounds without reapplying clips.
+    pub fn push_unclipped_in(
+        &mut self,
+        instance: Instance,
+        bindings: Bindings,
+        scissor: Scissor,
+    ) -> Result<(), NeedsLayer> {
         let saved = self.state;
-        self.state = Self::new(size[0], size[1]).state;
+        self.state = ClipState::unclipped(scissor);
         let result = self.push(instance, bindings);
         self.state = saved;
         result
+    }
+
+    /// Whether the effective clip is only a hardware scissor.
+    pub fn is_scissor_only(&self) -> bool {
+        !self.state.needs_layer && self.state.rounded[0].is_none() && self.state.coverage.is_none()
     }
 
     pub fn scissor(&self) -> Scissor {
         self.state.scissor
     }
 
+    /// Conservative pixel bounds of the effective clips, including antialiasing.
+    pub fn clip_bounds(&self) -> Scissor {
+        let mut bounds = self.state.scissor;
+        for clip in self.state.rounded.into_iter().flatten() {
+            let [x, y, w, h] = clip.rect;
+            // The shader's derivative-based coverage reaches just over one pixel.
+            bounds = bounds.intersect(Scissor::from_rect([x - 2., y - 2., w + 4., h + 4.]));
+        }
+        if let Some(clip) = self.state.coverage {
+            bounds = bounds.intersect(Scissor::from_rect(clip.rect));
+        }
+        bounds
+    }
+
+    pub fn bounds(&self, instance: &Instance) -> Scissor {
+        self.clip_bounds()
+            .intersect(Scissor::from_rect(Self::device_rect(instance)))
+    }
+
+    /// The vertex shader expands rounded quads in local space before transforming.
+    fn device_rect(instance: &Instance) -> [f32; 4] {
+        let kind = instance.kind_brush & 65535;
+        let mut rect = instance.rect;
+        if kind != Kind::Coverage as u32 {
+            let [a, b, c, d, tx, ty] = instance.xform;
+            if kind <= Kind::Ring as u32 {
+                let determinant = (a * d - b * c).abs().max(0.000001);
+                let fx = c.hypot(d) / determinant;
+                let fy = a.hypot(b) / determinant;
+                rect = [
+                    rect[0] - fx,
+                    rect[1] - fy,
+                    rect[2] + 2. * fx,
+                    rect[3] + 2. * fy,
+                ];
+            }
+            let [x, y, w, h] = rect;
+            let points = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+                .map(|(x, y)| (a * x + c * y + tx, b * x + d * y + ty));
+            let left = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+            let top = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+            let right = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+            let bottom = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+            rect = [left, top, right - left, bottom - top];
+        }
+        rect
+    }
+
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             frame: Frame::default(),
-            state: ClipState {
-                scissor: Scissor {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                rounded: [None; 2],
-                coverage: None,
-                needs_layer: false,
-            },
+            state: ClipState::unclipped(Scissor::full([width, height])),
             stack: Vec::new(),
+            last_used: 0,
         }
     }
 
@@ -384,26 +682,43 @@ impl Encoder {
             return Ok(());
         }
         let replace = instance.flags & (flags::REPLACE | flags::BLEND_MASK) != 0;
+        let inst_used = used_slots(&instance);
         let index = u32::try_from(self.frame.instances.len()).expect("instance count fits u32");
-        if let Some(batch) =
-            self.frame.batches.last_mut().filter(|b| {
-                !replace && !b.replace && b.scissor == scissor && b.bindings == bindings
+        let merged = if !replace {
+            self.frame.batches.last_mut().is_some_and(|batch| {
+                if !batch.replace
+                    && batch.scissor == scissor
+                    && merge_bindings(
+                        &mut batch.bindings,
+                        &mut self.last_used,
+                        bindings,
+                        inst_used,
+                    )
+                {
+                    batch.instances.end = index + 1;
+                    true
+                } else {
+                    false
+                }
             })
-        {
-            batch.instances.end = index + 1;
         } else {
+            false
+        };
+        if !merged {
             self.frame.batches.push(Batch {
                 replace,
                 instances: index..index + 1,
                 scissor,
                 bindings,
             });
+            self.last_used = inst_used;
         }
         self.frame.instances.push(instance);
         Ok(())
     }
 
     pub fn take_frame(&mut self) -> Frame {
+        self.last_used = 0;
         std::mem::take(&mut self.frame)
     }
 

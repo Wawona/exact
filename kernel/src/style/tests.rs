@@ -146,10 +146,10 @@ fn defaults_are_the_css_defaults() {
     assert_eq!(s.flex_direction, taffy::style::FlexDirection::Row);
     assert_eq!(s.flex_shrink, 1.0);
     // `normal`, which each layout mode resolves (flex: stretch).
-    assert_eq!(s.align_items, None);
-    assert_eq!(s.justify_content, None);
-    assert_eq!(s.align_content, None);
-    assert_eq!(s.justify_items, None);
+    assert_eq!(s.align_items, taffy::style::AlignItems::NORMAL);
+    assert_eq!(s.justify_content, taffy::style::JustifyContent::NORMAL);
+    assert_eq!(s.align_content, taffy::style::AlignContent::NORMAL);
+    assert_eq!(s.justify_items, taffy::style::AlignItems::NORMAL);
     assert_eq!(s.position, taffy::style::Position::Static);
     assert_eq!(s.overflow.y, taffy::style::Overflow::Visible);
 }
@@ -241,9 +241,31 @@ fn a_colour_parses_as_css_writes_it() {
         "lightgoldenrodyellowish",
         "blurple",
         "oklch(0.7 0.1 200)",
+        // Forms CSS refuses (CSS Color 4 §4.1, §5.1; CSS Syntax 3 §4.3.4,
+        // §4.3.13), which the web drops: a native host does too.
+        "rgb(255 0 0 0.5)",
+        "rgb(255 0 0 50%)",
+        "rgba(255 0 0 0.5)",
+        "rgb(100%, 0, 0)",
+        "rgb(0, 100%, 0)",
+        "rgb(none, 0, 0)",
+        "hsl(none, 100%, 50%)",
+        "rgb(5. 0 0)",
+        "hsl(120. 100% 50%)",
+        "rgb (255 0 0)",
+        "hsl (120 100% 50%)",
     ] {
         assert_eq!(Color::parse(text), None, "{text}");
     }
+    assert_eq!(Color::parse("rgba(255 0 0 / 50%)"), half);
+    assert_eq!(
+        Color::parse("rgb(none 0 0)"),
+        Some(Color::rgba(0, 0, 0, 255))
+    );
+    assert_eq!(
+        Color::parse("RGB(.5e1 +0 0)"),
+        Some(Color::rgba(5, 0, 0, 255))
+    );
     // The rest of CSS Color 4's sRGB forms, as the web paints them: one
     // parser for every host (feed F13).
     assert_eq!(Color::parse("hsl(0, 100%, 50%)"), red);
@@ -354,6 +376,34 @@ fn a_colour_row_holds_a_light_dark_pair_and_the_host_resolves_it() {
 }
 
 #[test]
+fn a_function_is_named_in_any_case() {
+    // CSS function names are ASCII case-insensitive, as a browser reads them.
+    for (upper, lower) in [
+        ("Light-Dark(#000, #fff)", "light-dark(#000, #fff)"),
+        (
+            "LIGHT-DARK(oklch(0.9 0.05 200), #000)",
+            "light-dark(oklch(0.9 0.05 200), #000)",
+        ),
+    ] {
+        let want = ColorValue::parse_light_dark(lower);
+        assert!(want.is_some(), "{lower}");
+        assert_eq!(ColorValue::parse_light_dark(upper), want, "{upper}");
+    }
+    StyleProps::default()
+        .set_dynamic(
+            StyleId::TextColor,
+            &StyleValue::Text("LIGHT-DARK(#000,#fff)".into()),
+        )
+        .expect("a colour row takes the function in capitals");
+    assert!(BoxShadows::check("0 1px 2px Light-Dark(#000, #fff)").is_ok());
+    assert!(TextShadow::check("0 1px 2px Light-Dark(#000, #fff)").is_ok());
+    assert!(crate::gradient::BackgroundImage::check(
+        "linear-gradient(Light-Dark(#000, #fff), red)"
+    )
+    .is_ok());
+}
+
+#[test]
 fn a_colour_row_takes_a_pair_dynamically_as_a_dimension_takes_env() {
     let mut s = StyleProps::default();
     s.set_dynamic(
@@ -448,7 +498,7 @@ fn unpadded_reads_what_the_engine_style_would() {
         Dimension::Env(Edge::Top, -62.0),
     ] {
         let mut p = StyleProps::default();
-        p.padding_bottom = d;
+        p.padding_bottom = d.clone();
         assert_eq!(p.unpadded(&env), engine(&p), "{d:?}");
     }
     for (style, width) in [
@@ -467,6 +517,7 @@ fn unpadded_reads_what_the_engine_style_would() {
 
 #[test]
 fn calc_lengths_parse_one_percent_and_one_pixel_term_and_resolve_by_basis() {
+    let _lowering = super::handles::Lowering::new();
     for (text, percent, points) in [
         ("calc(100% - 89px)", 100.0, -89.0),
         ("calc(50% + 12.5px)", 50.0, 12.5),
@@ -615,6 +666,33 @@ fn segment_lengths_parse_resolve_and_refuse_by_name() {
             "calc(env(viewport-segment-width 0) + 1px)",
             EnvRefusal::IndexCount,
         ),
+        // A calculation's index that is no integer, as written: a number
+        // whose value is one, a dimension, an escaped digit.
+        (
+            "calc(env(viewport-segment-width 1.0 0) + 1px)",
+            EnvRefusal::IndexForm,
+        ),
+        (
+            "calc(env(viewport-segment-width 1px 0) + 1px)",
+            EnvRefusal::IndexForm,
+        ),
+        (
+            "calc(env(viewport-segment-width \\31  0) + 1px)",
+            EnvRefusal::IndexForm,
+        ),
+        (
+            "calc(env(viewport-segment-width 2147483648 0) + 1px)",
+            EnvRefusal::IndexRange,
+        ),
+        // A no-break space is part of an identifier and of a unit.
+        (
+            "calc(env(viewport-segment-width \u{a0}0 0) + 1px)",
+            EnvRefusal::IndexForm,
+        ),
+        (
+            "calc(env(viewport-segment-width 16\u{a0} 0) + 1px)",
+            EnvRefusal::IndexForm,
+        ),
     ] {
         let parsed = super::calc::parse(bad).map_err(|r| match r {
             super::calc::Refused::Env(e) => e,
@@ -758,7 +836,7 @@ fn segment_lengths_round_trip_the_wire() {
             Dimension::Segment(var, 15, 15, 3.0),
         ] {
             let mut w = Writer::new();
-            w.dimension(d);
+            w.dimension(d.clone());
             let bytes = w.into_vec();
             assert_eq!(bytes.len(), 7, "{d:?}");
             assert_eq!(bytes[0], 8 + var as u8);
@@ -869,6 +947,16 @@ fn a_profiles_colour_is_the_platforms_to_draw() {
 }
 
 #[test]
+fn every_style_codec_has_a_row() {
+    use crate::generated::StyleCodec;
+
+    let codecs: std::collections::HashSet<_> =
+        StyleId::ALL.into_iter().map(StyleId::codec).collect();
+    // Enum is the last variant; StyleCodec's discriminants start at zero.
+    assert_eq!(codecs.len(), StyleCodec::Enum as usize + 1, "{codecs:?}");
+}
+
+#[test]
 fn takes_text_is_what_set_dynamic_reads_on_a_number_row() {
     use crate::generated::StyleCodec;
     // A text of each form a number row's conversion has an arm for.
@@ -880,6 +968,7 @@ fn takes_text_is_what_set_dynamic_reads_on_a_number_row() {
         "none",
         "auto",
         "normal",
+        "true",
         "45deg",
         "thin",
         "medium",
@@ -910,15 +999,11 @@ fn takes_text_is_what_set_dynamic_reads_on_a_number_row() {
             assert!(takes_text(row), "{row:?}");
         }
     }
-    for row in [
-        StyleId::Opacity,
-        StyleId::FlexGrow,
-        StyleId::ZIndex,
-        StyleId::FontWeight,
-    ] {
+    for row in [StyleId::Opacity, StyleId::FlexGrow, StyleId::FontWeight] {
         assert!(!takes_text(row), "{row:?}");
     }
     for row in [
+        StyleId::ZIndex,
         StyleId::FontSize,
         StyleId::LetterSpacing,
         StyleId::StrokeWidth,
@@ -947,4 +1032,78 @@ fn clip_keeps_content_minimums_without_becoming_a_scroll_container() {
         let layout = style.to_taffy(NodeType::View, &Env::default());
         assert_eq!((layout.overflow.x, layout.overflow.y), expected);
     }
+}
+
+#[test]
+fn scroll_snap_admits_each_axis_strictness_and_alignment() {
+    let mut style = StyleProps::default();
+    for name in [
+        "none",
+        "x mandatory",
+        "y mandatory",
+        "both mandatory",
+        "x",
+        "y",
+        "both",
+    ] {
+        style
+            .set_dynamic(StyleId::ScrollSnapType, &StyleValue::Text(name.into()))
+            .unwrap();
+        assert_eq!(style.scroll_snap_type.name(), name);
+    }
+    for name in ["none", "start", "center", "end", "start center"] {
+        style
+            .set_dynamic(StyleId::ScrollSnapAlign, &StyleValue::Text(name.into()))
+            .unwrap();
+        assert_eq!(style.scroll_snap_align.name(), name);
+    }
+    // A strictness left unsaid is `proximity`, which the row spells as the axis alone.
+    style
+        .set_dynamic(
+            StyleId::ScrollSnapType,
+            &StyleValue::Text("y proximity".into()),
+        )
+        .unwrap();
+    assert_eq!(style.scroll_snap_type.name(), "y");
+    for name in ["block mandatory", "x y", "none mandatory"] {
+        assert!(style
+            .set_dynamic(StyleId::ScrollSnapType, &StyleValue::Text(name.into()))
+            .is_err());
+    }
+}
+#[test]
+fn native_visual_codecs_parse_and_round_trip_without_registration() {
+    use crate::wire::codec::{Reader, Writer};
+
+    for (id, text) in [
+        (
+            StyleId::BoxShadow,
+            "0 2px 4px #000, inset 1px 2px 3px 4px #fff",
+        ),
+        (StyleId::TextShadow, "1px 2px 3px light-dark(#000, #fff)"),
+        (StyleId::CornerShape, "bevel scoop superellipse(3) round"),
+        (StyleId::Rotate, "0 0 -1 30deg"),
+        (StyleId::RotateAxis, "1 1 0 30deg"),
+        (StyleId::TextStrokeWidth, "1px light-dark(#f00, #00f)"),
+        (StyleId::TextStrokeColor, "1px light-dark(#f00, #00f)"),
+        (StyleId::SymbolPalette, "#f00 light-dark(#000, #fff)"),
+    ] {
+        let mut style = StyleProps::default();
+        style
+            .set_dynamic(id, &StyleValue::Text(text.into()))
+            .unwrap();
+        let mut writer = Writer::new();
+        style.encode_patch(&mut writer);
+        let bytes = writer.into_vec();
+        let decoded = StyleProps::decode_patch(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(decoded, style, "{}: {text}", id.name());
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "line-height ratio must fit the wire")]
+fn the_wire_refuses_a_ratio_that_would_round() {
+    let mut writer = crate::wire::codec::Writer::new();
+    writer.line_height(LineHeight::Number(22.0 / 17.0));
 }

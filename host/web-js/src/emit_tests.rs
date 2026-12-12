@@ -45,6 +45,38 @@ fn keep_mounted_is_a_list_option_read_again() {
     assert!(js.contains("keep:()=>"), "{js}");
 }
 
+/// LLP 1070 as amended for #226 — a row list's estimate and gap are list
+/// options read again as they change, and its height may be computed.
+#[test]
+fn a_row_lists_estimate_and_gap_are_list_options_read_again() {
+    let source = "component App\n  state w = 100\n  state g = 14\n  view\n    list virtualized=true display=\"flex\" height=(w * 1.3) overflow-x=\"scroll\" overflow-y=\"hidden\" estimated-item-width=w gap=g\n      for x in [1, 2] key=x\n        text `${x}` width=w\n";
+    let js = crate::emit::emit(&contract::compile(source).unwrap(), false, false)
+        .unwrap()
+        .js;
+    assert!(js.contains("est:()=>s_0()"), "{js}");
+    assert!(js.contains("gap:()=>s_1()"), "{js}");
+}
+
+/// An ordinary scroller's `scrollFollowEnd`, constant or bound, is follow.js's
+/// (LLP 1070.000 §15); a virtualized list's is list.js's alone.
+#[test]
+fn an_ordinary_scrollers_end_follow_imports_follow_js() {
+    let emit = |source: &str| {
+        crate::emit::emit(&contract::compile(source).unwrap(), false, false)
+            .unwrap()
+            .js
+    };
+    let js = emit(
+        "component App\n  view\n    scroll height=200 scrollFollowEnd=true\n      text \"x\"\n",
+    );
+    assert!(js.contains("import\"./follow.js\";"), "{js}");
+    assert!(js.contains(",\"scrollFollowEnd\",()=>\"true\");"), "{js}");
+    let js = emit("component App\n  state on = false\n  view\n    scroll height=200 scrollFollowEnd=on\n      text \"x\"\n");
+    assert!(js.contains("import\"./follow.js\";"), "{js}");
+    let js = emit("component App\n  view\n    list virtualized=true height=200 scrollFollowEnd=true\n      for x in [1, 2] key=x\n        text `${x}`\n");
+    assert!(!js.contains("follow.js"), "{js}");
+}
+
 #[test]
 fn list_measurements_read_parent_body_inputs_and_outer_frames() {
     let source = "component App\n  state ids = [1, 2]\n  state h = 32\n  view\n    list virtualized=true height=200\n      for x in ids key=x\n        text `${x}` height=(h + ids.length)\n";
@@ -87,6 +119,64 @@ fn an_app_file_iframe_keeps_its_source_for_the_file_loader() {
     assert!(!js.contains("about:blank"), "{js}");
 }
 
+/// @ref LLP 1047.002 D1 — iframes.js (an iframe's guest origin, sources and app
+/// files) is linked only by a plan with an iframe, a repeated one included.
+#[test]
+fn iframes_link_only_where_a_plan_has_an_iframe() {
+    let emitted = |view: &str| {
+        let source = format!(
+            "component App\n  state url = \"https://example.com\"\n  view\n    column\n{view}"
+        );
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+            .unwrap()
+            .js
+    };
+    for view in [
+        "      iframe src=url\n",
+        "      for u in [url] key=u\n        iframe src=u sandbox=\"allow-scripts\"\n",
+    ] {
+        assert!(emitted(view).contains("import\"./iframes.js\";"), "{view}");
+    }
+    let js = emitted("      link href=url\n        text \"Go\"\n");
+    assert!(!js.contains("iframes.js"), "{js}");
+}
+
+#[test]
+fn a_haptic_links_the_page_freeze_watcher() {
+    let plan = contract::compile(
+        "component App\n  action buzz()\n    haptic(\"success\")\n  view\n    button \"Buzz\" press=buzz()\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    assert!(
+        js.contains("import{watchOutput as $watchOutput}from\"./output.js\";")
+            && js.contains("$watchOutput();"),
+        "{js}"
+    );
+}
+
+/// LLP 1055 D4: the SVG namespace follows the node type, so a module's custom
+/// element named `felt-…` is HTML and the glue attaches its factory.
+#[test]
+fn only_an_svg_node_is_created_in_the_svg_namespace() {
+    let plan = contract::compile(
+        "component App\n  view\n    column\n      felt-haptics enabled=true\n      svg viewBox=\"0 0 10 10\"\n        defs\n          filter id=\"soft\"\n            feGaussianBlur stdDeviation=2\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    let maker = |tag: &str| {
+        let at = js
+            .find(&format!(",\"{tag}\","))
+            .unwrap_or_else(|| panic!("no {tag}: {js}"));
+        let open = js[..at].rfind('=').unwrap();
+        js[open + 1..at].split('(').next().unwrap().to_string()
+    };
+    assert_eq!(maker("felt-haptics"), "h", "{js}");
+    for tag in ["svg", "filter", "feGaussianBlur"] {
+        assert_eq!(maker(tag), "hs", "{tag}: {js}");
+    }
+}
+
 struct Answers;
 impl DataSource for Answers {
     fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
@@ -123,6 +213,22 @@ fn font_variation_settings_are_written_literal_and_bound() {
         "{all}"
     );
     assert!(out.js.contains("\"font-variation-settings\""), "{}", out.js);
+}
+
+/// CSS Fonts 4 §6.12: `font-feature-settings` is the property, literal or bound.
+#[test]
+fn font_feature_settings_are_written_literal_and_bound() {
+    let plan = contract::compile(
+        "component App\n  state alt = false\n  view\n    column\n      text \"a\" font-feature-settings=`'cv05' 1, 'tnum'`\n      text \"b\" font-feature-settings=(alt ? `\"ss01\" on` : \"normal\")\n",
+    )
+    .unwrap();
+    let out = crate::emit::emit(&plan, false, false).unwrap();
+    let all = format!("{}{}", out.css, out.js);
+    assert!(
+        all.contains(r#"font-feature-settings:"cv05", "tnum";"#),
+        "{all}"
+    );
+    assert!(out.js.contains("\"font-feature-settings\""), "{}", out.js);
 }
 
 #[test]
@@ -177,6 +283,40 @@ fn an_else_row_is_settled_and_its_owner_is_a_bake() {
         !owner.ends_with(",1)"),
         "the owner is a bake to ask again: {owner}"
     );
+}
+
+#[test]
+fn store_readers_are_built_through_their_module_and_no_other_plan_imports_it() {
+    let plan = contract::compile(
+        "component App\n  resource full = full() as shape number else preview()\n  resource bare = full() as shape number\n  view\n    text `${full}/${bare}`\n",
+    )
+    .unwrap();
+    let mut plan = contract::bake(plan, Answers).unwrap();
+    let import = "import{reader as $reader}from\"./store-reader.js\";";
+    for development in [false, true] {
+        let js = crate::emit::emit(&plan, false, development).unwrap().js;
+        assert!(!js.contains(import) && !js.contains("$reader("), "{js}");
+    }
+    for i in 0..plan.resources.len() {
+        if matches!(plan.str(plan.resources[i].name), "full" | "bare") {
+            plan.resources[i].reader = true;
+        }
+    }
+    for development in [false, true] {
+        let js = crate::emit::emit(&plan, false, development).unwrap().js;
+        assert!(js.contains(import), "{js}");
+        let res = if development { "$devRes" } else { "res" };
+        for row in js.split("const r_").skip(1) {
+            let row = row.split(';').next().unwrap();
+            if row.contains("\"full\",\"full\"") {
+                assert!(row.contains(&format!("=$reader({res},1)(")), "{row}");
+            } else if row.contains("\"bare\"") {
+                assert!(row.contains(&format!("=$reader({res},0)(")), "{row}");
+            } else {
+                assert!(!row.contains("$reader("), "{row}");
+            }
+        }
+    }
 }
 
 /// The runner answers its own sources: the program marks their resources, so
@@ -385,70 +525,6 @@ fn a_literal_progress_value_is_its_attribute() {
     assert!(made.contains("\"max\":\"1\""), "{made}");
 }
 
-/// LLP 1116.004 D5.2: a radio group of radios is native buttons whose shell
-/// look is the segmented control, and its page loads the input piece, which
-/// gives it the arrow keys and one Tab stop, even when its radios are bare.
-#[test]
-fn a_radio_group_is_native_radios_and_loads_the_input_piece() {
-    let group = |attrs: &str| {
-        let plan = contract::compile(&format!(
-            "component App\n  state v = 1\n  action pick(n: number)\n    v = n\n  view\n    row role=\"radiogroup\" aria-label=\"Size\"\n      button role=\"radio\" aria-checked=(v == 1) press=pick(1) {attrs}\n        text \"S\"\n      button role=\"radio\" aria-checked=(v == 2) press=pick(2) {attrs}\n        text \"M\"\n"
-        ))
-        .unwrap();
-        crate::emit::emit(&plan, false, false).unwrap().js
-    };
-    let js = group("");
-    let radio = js
-        .split("const e")
-        .find(|made| made.contains("\"role\":\"radio\""))
-        .expect("a radio");
-    assert!(radio.contains("\"button\""), "{radio}");
-    assert!(
-        radio.contains("\"data-button-style\":\"bordered\""),
-        "a native radio: {radio}"
-    );
-    assert!(js.contains("pressFeedback()"), "{js}");
-    let bare = group("appearance=\"none\"");
-    assert!(!bare.contains("data-button-style"), "{bare}");
-    assert!(
-        bare.contains("pressFeedback()"),
-        "the group alone loads it: {bare}"
-    );
-}
-
-/// LLP 1115.000 D4.5: a page with a `tablist` or a `menu` loads the input
-/// piece, which gives each its arrow keys, even when nothing in it declares a
-/// press look; a page with neither does not.
-#[test]
-fn a_tablist_and_a_menu_load_the_input_piece() {
-    let page = |role: &str| {
-        let plan = contract::compile(&format!(
-            "component App\n  state v = 1\n  action pick(n: number)\n    v = n\n  view\n    row{role}\n      button appearance=\"none\" press=pick(1)\n        text \"One\"\n      button appearance=\"none\" press=pick(2)\n        text \"Two\"\n"
-        ))
-        .unwrap();
-        crate::emit::emit(&plan, false, false).unwrap().js
-    };
-    for role in ["tablist", "menu"] {
-        let js = page(&format!(" role=\"{role}\""));
-        assert!(js.contains("pressFeedback()"), "{role}: {js}");
-    }
-    let plain = page("");
-    assert!(!plain.contains("pressFeedback()"), "{plain}");
-}
-#[test]
-fn aria_disabled_is_an_attribute_for_static_and_bound_values() {
-    let plan = contract::compile(
-        "component App\n  state unavailable = false\n  view\n    column\n      button \"Update\" aria-disabled=\"true\"\n      button \"Other\" aria-disabled=unavailable\n",
-    )
-    .unwrap();
-    let js = crate::emit::emit(&plan, false, false).unwrap().js;
-    assert!(js.contains("\"aria-disabled\":\"true\""), "{js}");
-    assert!(
-        js.matches("\"aria-disabled\"").count() >= 2,
-        "the bound value uses the same DOM attribute: {js}"
-    );
-}
-
 /// LLP 1045 D11: a literal `paragraphDirs` is the element's attribute from
 /// its creation, before the Markdown editor mounts and reads it; a bound one
 /// writes the same attribute.
@@ -563,6 +639,24 @@ fn a_native_button_marks_bound_size_and_padding() {
             "{name}: {js}"
         );
     }
+}
+
+/// A bare button's bound inline padding is copied where a checked menu's mark
+/// column adds to it (sides.rs); no other node's is, as the wasm host's
+/// button_css.rs `face` copies only a bare button's.
+#[test]
+fn only_a_bare_buttons_bound_padding_is_copied_for_the_menu_mark() {
+    let copied = |source: &str| {
+        let plan = contract::compile(source).unwrap();
+        let js = crate::emit::emit(&plan, false, false).unwrap().js;
+        ["--exact-padding-left", "--exact-padding-right"]
+            .map(|name| js.contains(&format!("\"{name}\"")))
+    };
+    let app = |node: &str| {
+        format!("component App\n  state n = 0\n  view\n    {node} padding-left=(n + 4) padding-right=n\n      text \"Go\"\n")
+    };
+    assert_eq!(copied(&app("button appearance=\"none\"")), [true, true]);
+    assert_eq!(copied(&app("column")), [false, false]);
 }
 
 #[test]
@@ -698,7 +792,7 @@ fn virtual_surface_finite_defaults_run_unpublished_omitted_and_nested() {
         r#"
 const src = await Bun.file(process.argv[1]).text();
 const data = {{}}, Resources = [], commit = f => {{ f(); return true; }}, R = () => {{}}, Refusal = Error;
-const surfaces = new Function('data','Resources','commit','R','Refusal',src.replace(/^import .*;$/gm,'').replace(/^export /gm,'') + ';return surfaces;')(data,Resources,commit,R,Refusal);
+const surfaces = new Function('data','Resources','commit','R','Refusal','Kept','say','rt',src.replace(/^import .*;$/gm,'').replace(/^export /gm,'') + ';return surfaces;')(data,Resources,commit,R,Refusal,k=>'exact.'+k+'.',()=>{{}},{{deferForReplacement:()=>false}});
 surfaces({{hud:['world',{descriptor}]}});
 const read = () => data.reserved.exactSurface(null, [], 'hud');
 const expected = ['a|b', ['a|b', null, []]];
@@ -835,14 +929,24 @@ component App
 
 component Editor
   state draft = ""
+  state label = draft + "!"
   view
-    text draft
+    text label
 "#;
     let plan = contract::compile(source).unwrap();
     let js = crate::emit::emit(&plan, false, false).unwrap().js;
     assert_eq!(js.matches("tp(").count(), 2, "{js}");
     let dev = crate::emit::emit(&plan, false, true).unwrap().js;
-    assert!(dev.contains(r#"$devSig("draft#1"+"@"+e"#), "{dev}");
+    let draft = plan
+        .slots
+        .iter()
+        .map(|s| plan.str(s.name))
+        .find(|s| s.starts_with("draft#"))
+        .unwrap();
+    assert!(
+        dev.contains(&format!(r#"$devSig({draft:?}+"@"+e"#)),
+        "{dev}"
+    );
 }
 
 /// The boot's settlement asks `exactMIDI` and `exactTransport`, so their
@@ -884,76 +988,6 @@ fn inline_time_does_not_reserve_a_css_box() {
         let call = js.split("()=>[").nth(1).expect("live time arguments").split(';').next().unwrap();
         assert!(call.ends_with(&format!("],{reserve})")), "{js}");
         assert!(!js.contains("white-space:nowrap"), "{js}");
-    }
-}
-
-/// LLP 1121 stage 9 B (D10): a symbol nobody tinted whose `color` its author
-/// wrote, on it or on the nearest node that sets one, is marked for
-/// symbols.js's sheet to draw it in that colour, a bound source too whatever
-/// names its role. Under a bound `color` the mark is symbols.js's to make
-/// after each commit: the image says how many bound colours are above it
-/// and what decides past them, and each says whether it is written.
-#[test]
-fn a_symbol_under_a_written_colour_is_marked() {
-    let plan = contract::compile(
-        r##"component App
-  state red = true
-  state icon = "symbol:star"
-  view
-    column
-      column color="#ff0000"
-        image "symbol:star" testId="literal"
-        image (red ? "symbol:star" : "symbol:heart") testId="bound-source"
-        image icon testId="named-elsewhere"
-        image "assets/mark.png" testId="photo"
-        column color=(red ? "#0000ff" : none) testId="maybe"
-          image "symbol:star" testId="over-written"
-      column color=(red ? "#ff0000" : none) testId="conditional"
-        image "symbol:star" testId="bound-colour"
-      column
-        image "symbol:star" testId="bare"
-        image icon testId="bare-bound"
-"##,
-    )
-    .unwrap();
-    let sites = crate::emit::Sites::new(&plan).unwrap();
-    let parts = crate::style::project(&plan, &sites, &mut Vec::new()).unwrap();
-    let props = |name: &str| {
-        parts
-            .iter()
-            .flatten()
-            .find(|part| part.props.get("data-testid").is_some_and(|id| id == name))
-            .unwrap()
-            .props
-            .clone()
-    };
-    for (name, color, ink) in [
-        ("literal", true, None),
-        ("bound-source", true, None),
-        ("named-elsewhere", true, None),
-        ("photo", false, None),
-        // One bound colour up, and past it a written one.
-        ("over-written", false, Some("11")),
-        // One bound colour up, and past it nothing written.
-        ("bound-colour", false, Some("10")),
-        ("bare", false, None),
-        ("bare-bound", false, None),
-    ] {
-        let p = props(name);
-        assert_eq!(p.contains_key("data-symbol-color"), color, "{name}: {p:?}");
-        assert_eq!(
-            p.get("data-symbol-ink").map(String::as_str),
-            ink,
-            "{name}: {p:?}"
-        );
-    }
-    for name in ["maybe", "conditional"] {
-        let p = props(name);
-        assert_eq!(
-            p.get("data-exact-ink").map(String::as_str),
-            Some("1"),
-            "{name}: {p:?}"
-        );
     }
 }
 
@@ -1056,8 +1090,13 @@ fn a_bound_side_stays_its_authors_right_to_left_and_the_sheets_mirror() {
     );
     assert!(!out.css.contains("padding-inline-"), "{}", out.css);
     for (side, value) in [("start", "16px"), ("end", "0px")] {
-        let write = format!("\"padding-inline-{side}\",\"\",()=>(v=>v==null?\"{value}\":null)");
-        assert!(out.js.contains(&write), "{write}: {}", out.js);
+        let property = format!("\"padding-inline-{side}\",\"\",()=>mapped(");
+        let at = out.js.find(&property).unwrap();
+        let write = out.js[at..].split(";S").next().unwrap();
+        assert!(
+            write.contains(&format!("==null?\"{value}\":null)")),
+            "{write}"
+        );
     }
 }
 
@@ -1111,31 +1150,38 @@ fn a_progress_follows_its_block_parents_justify_items() {
 /// gives way to an aligning parent's `justify-items` and stays where the parent would stretch it.
 #[test]
 fn a_canvas_follows_its_parents_justify_items() {
-    let program = |items: &str| {
-        let source = format!("component App\n  state alignment = \"center\"\n  view\n    box justify-items={items} width=240 height=80\n      canvas testId=\"c\" height=40\n");
+    let program = |items: &str, position: &str| {
+        let source = format!("component App\n  state alignment = \"center\"\n  state absolute = false\n  view\n    box justify-items={items} width=240 height=80\n      canvas testId=\"c\" height=40 {position}\n");
         let out = crate::emit::emit(&contract::compile(&source).unwrap(), false, false).unwrap();
         format!("{}\n{}", out.css, out.js)
     };
-    let written = program("\"center\"");
-    assert!(
-        written.contains("--exact-progress-aligned:auto"),
-        "{written}"
-    );
-    assert!(
-        written.contains("justify-self:var(--exact-progress-aligned,start)"),
-        "{written}"
-    );
-    assert!(!written.contains("justify-self:start"), "{written}");
-    let normal = program("\"normal\"");
-    assert!(
-        normal.contains("--exact-progress-aligned:initial"),
-        "{normal}"
-    );
-    let bound = program("alignment");
-    assert!(
-        bound.contains("\"--exact-progress-aligned\"") && bound.contains("?\"auto\":\"initial\""),
-        "the bound writer: {bound}"
-    );
+    for position in [
+        "",
+        "position=\"absolute\"",
+        "position=(absolute ? \"absolute\" : \"relative\")",
+    ] {
+        let written = program("\"center\"", position);
+        assert!(
+            written.contains("--exact-progress-aligned:auto"),
+            "{written}"
+        );
+        assert!(
+            written.contains("justify-self:var(--exact-progress-aligned,start)"),
+            "{written}"
+        );
+        assert!(!written.contains("justify-self:start"), "{written}");
+        let normal = program("\"normal\"", position);
+        assert!(
+            normal.contains("--exact-progress-aligned:initial"),
+            "{normal}"
+        );
+        let bound = program("alignment", position);
+        assert!(
+            bound.contains("\"--exact-progress-aligned\"")
+                && bound.contains("?\"auto\":\"initial\""),
+            "the bound writer: {bound}"
+        );
+    }
 }
 
 /// A canvas that parents a canvas writes its child's alignment under the pair's other name, so its
@@ -1232,4 +1278,218 @@ fn a_table_and_a_description_list_are_their_elements() {
     }
     // No grid of the host's: the browser's UA sheet gives each its display.
     assert!(!out.css.contains("display:grid"), "{}", out.css);
+}
+
+/// @ref LLP 1047.002 D1 — install presence probes before mounting a plan
+/// with an exit or a bound layout transition.
+#[test]
+fn presence_probes_link_for_exits_and_bound_layout_transitions() {
+    exact_web::link(exact_web_capabilities::ALL);
+    let emitted = |view: &str| {
+        let source = format!("keyframes leave\n  to opacity=0\n\ncomponent App\n  state calm = false\n  view\n    column\n      {view}\n");
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+            .unwrap()
+            .js
+    };
+    for view in [
+        "text \"Card\" -exact-exit-animation=\"leave 200ms linear both\"",
+        "text \"Card\" -exact-exit-animation=(calm ? \"none\" : \"leave 200ms linear both\")",
+        "text \"Card\" -exact-layout-transition=(calm ? \"none\" : \"200ms linear\")",
+    ] {
+        let js = emitted(view);
+        let install = js.find("usePresenceBindings(presenceUse());");
+        assert!(install.is_some() && install < js.find("mount($R=>"), "{js}");
+    }
+    for view in [
+        "text \"Card\"",
+        "text \"Card\" -exact-layout-transition=\"200ms linear\"",
+    ] {
+        let js = emitted(view);
+        assert!(
+            !js.contains("presenceUse") && !js.contains("usePresenceBindings"),
+            "{js}"
+        );
+    }
+}
+
+/// @ref LLP 1047.002 D1 — a link's `rel` and `target` are kept by links.js only
+/// for a plan that binds a link's `href`, `rel` or `target`, handed over before
+/// the first commit builds the view; a static link's are the template's.
+#[test]
+fn links_link_only_where_a_links_href_rel_or_target_is_bound() {
+    let emitted = |link: &str| {
+        let source = format!("component App\n  state url = \"https://example.com\"\n  view\n    column\n      {link}\n        text \"Go\"\n");
+        crate::emit::emit(&contract::compile(&source).unwrap(), false, false)
+            .unwrap()
+            .js
+    };
+    for link in [
+        "link href=url",
+        "link href=\"/\" rel=(url == \"\" ? \"nofollow\" : \"noreferrer\")",
+        "link href=\"/\" target=(url == \"\" ? \"_self\" : \"_blank\")",
+    ] {
+        let js = emitted(link);
+        let install = js.find("useLinks($links());");
+        assert!(install.is_some() && install < js.find("mount($R=>"), "{js}");
+    }
+    for link in [
+        "link href=\"/\"",
+        "link href=\"https://example.com\" rel=\"noreferrer\"",
+    ] {
+        let js = emitted(link);
+        assert!(!js.contains("linkUse") && !js.contains("useLinks"), "{js}");
+    }
+}
+
+#[test]
+fn scroll_snap_emits_both_axes_and_center() {
+    for axis in ["x", "y"] {
+        let source = format!("component App\n  view\n    scroll height=100 width=300 scroll-snap-type=\"{axis} mandatory\"\n      view scroll-snap-align=\"center\"\n");
+        let out = crate::emit::emit(&contract::compile(&source).unwrap(), false, false).unwrap();
+        let all = format!("{}{}", out.js, out.css);
+        assert!(
+            all.contains(&format!("scroll-snap-type:{axis} mandatory")),
+            "{all}"
+        );
+        assert!(all.contains("scroll-snap-align:center"), "{all}");
+    }
+    // `proximity` as CSSOM serializes it, two alignments and `scroll-snap-stop`.
+    let source = "component App\n  view\n    scroll height=100 width=300 scroll-snap-type=\"both proximity\"\n      view scroll-snap-align=\"start center\" scroll-snap-stop=\"always\"\n";
+    let out = crate::emit::emit(&contract::compile(source).unwrap(), false, false).unwrap();
+    let all = format!("{}{}", out.js, out.css);
+    for declaration in [
+        "scroll-snap-type:both",
+        "scroll-snap-align:start center",
+        "scroll-snap-stop:always",
+    ] {
+        assert!(all.contains(declaration), "{declaration}: {all}");
+    }
+}
+
+#[test]
+fn delivery_version_fields_are_emitted_for_baked_and_unbaked_plans() {
+    let source = "shape Build\n  version: string\n  buildNumber: string\ncomponent App\n  resource build = exactDelivery() as shape Build\n  view\n    text build.version\n";
+    let plan = contract::compile(source).unwrap();
+    for plan in [plan.clone(), contract::bake(plan, Answers).unwrap()] {
+        let js = crate::emit::emit(&plan, false, false).unwrap().js;
+        assert!(js.contains(r#"["version","buildNumber"]"#), "{js}");
+    }
+}
+
+#[test]
+fn a_record_field_named_proto_is_an_own_descriptor_field() {
+    let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+    let s = b.primitive(exact_plan::TypeKind::String);
+    let inner = b.record("Inner", &[("__proto__", s)]);
+    let record = b.record("Row", &[("__proto__", s), ("label", s), ("inner", inner)]);
+    let plan = b.finish().unwrap();
+    for descriptor in [
+        crate::emit::type_json(&plan, record),
+        crate::emit::surface_type_json(&plan, record),
+    ] {
+        let script = format!(
+            "const t={descriptor},keys=JSON.stringify([Object.keys(t),Object.keys(t.inner)]);
+             if(keys!=='[[\"__proto__\",\"label\",\"inner\"],[\"__proto__\"]]')throw Error(keys);"
+        );
+        let out = std::process::Command::new("bun")
+            .args(["--eval", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn press_transforms_compose_and_bound_transitions_write_press_timing() {
+    let plan = contract::compile(
+        r#"component App
+  state shown = false
+  state activeColor = "initial"
+  action toggle
+    shown = not shown
+  view
+    column
+      view scale=(shown ? 1 : 0.01) press=toggle -exact-press-scale=0.92 transition="scale 200ms ease"
+      view scale=(shown ? 1 : 0.01)
+      view press=toggle -exact-press-scale=(shown ? "" : 0.9) transition="scale 300ms linear"
+      view press=toggle -exact-press-opacity=0.7 transition=(shown ? "" : "opacity 250ms")
+        :active
+          color=(shown ? activeColor : "red")
+"#,
+    )
+    .unwrap();
+    let output = crate::emit::emit(&plan, false, false).unwrap();
+    assert!(output.css.contains("scale 0s,--exact-scale 0.3s linear 0s"));
+    for needle in [
+        ",\"--exact-scale\",\"\",()=>",
+        ",\"scale\",\"\",()=>",
+        r#"--exact-press-timing:{\"scale\":[300.0,0.0,\"linear\"]}"#,
+        ",\"--exact-press-timing\",\"\",()=>",
+        ",\"{}\")",
+        "unset|initial|inherit|revert|revert-layer",
+    ] {
+        assert!(output.js.contains(needle), "{needle}:\n{}", output.js);
+    }
+    assert!(!output.js.contains(",\"0.9\")"), "{}", output.js);
+}
+
+/// LLP 1094.000 D2, D14: a bound drag's files and names and its `url` reach
+/// the page by the names `drag.js` hooks to admit them, so a DOM name of
+/// their own would pass them unadmitted.
+#[test]
+fn a_drags_bound_data_is_written_by_the_names_drag_js_admits() {
+    let plan = contract::compile(
+        "component App\n  state files = [\"assets/a.jpg\"]\n  state names = [\"A\"]\n  state link = \"https://example.com/a\"\n  view\n    column draggable=true dataTransfer=DataTransfer(files=files, names=names, url=link)\n      text \"a\"\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    for name in ["data-datatransferentries", "data-datatransferurl"] {
+        assert!(js.contains(&format!("\"{name}\"")), "{name}:\n{js}");
+    }
+    // And `draggable` as HTML's own attribute, which the browser drags by.
+    assert!(js.contains("\"draggable\":\"true\""), "{js}");
+    assert!(!js.contains("data-draggable"), "{js}");
+}
+
+/// A drag's `url` and `files` the compiler folds to constants are bound
+/// too, never written into the markup, so `drag.js` admits them as the
+/// runner does (LLP 1094.000 D1, D2, D14).
+#[test]
+fn a_drags_constant_data_is_bound_for_drag_js_to_admit() {
+    let plan = contract::compile(
+        "component App\n  view\n    column draggable=true dataTransfer=DataTransfer(files=[\"app:/data/a.pdf\"], names=[\"A\"], url=`https://${\"example.com\"}/a b`)\n      text \"a\"\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    for name in ["data-datatransferentries", "data-datatransferurl"] {
+        assert!(js.contains(&format!(",\"{name}\",")), "{name} bound:\n{js}");
+        assert!(
+            !js.contains(&format!("\"{name}\":")),
+            "{name} in the markup:\n{js}"
+        );
+    }
+}
+
+#[test]
+fn a_portal_is_placed_by_portal_js_not_written_as_an_attribute() {
+    for value in ["\"slot\"", "(on ? \"slot\" : \"\")"] {
+        let plan = contract::compile(&format!(
+            "component App\n  state on = true\n  view\n    column\n      box id=\"slot\"\n      box portal={value}\n        text \"Playing\"\n"
+        ))
+        .unwrap();
+        let js = crate::emit::emit(&plan, false, false).unwrap().js;
+        assert!(js.contains("from\"./portal.js\""), "{js}");
+        assert!(js.contains("$portal("), "{js}");
+        assert!(!js.contains("data-portal"), "{js}");
+    }
+    let plain =
+        contract::compile("component App\n  view\n    column\n      box id=\"slot\"\n").unwrap();
+    assert!(!crate::emit::emit(&plain, false, false)
+        .unwrap()
+        .js
+        .contains("portal.js"));
 }

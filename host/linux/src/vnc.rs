@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tiny_skia::Pixmap;
@@ -82,12 +82,39 @@ impl PixelFormat {
 }
 
 struct Shared {
+    viewers: AtomicUsize,
+    refresh: AtomicBool,
     frame: Mutex<(Option<Arc<Pixmap>>, u64)>,
     changed: Condvar,
     events: Mutex<Vec<InputEvent>>,
     wake: Mutex<UnixStream>,
     width: u32,
     height: u32,
+}
+
+struct Viewer<'a>(&'a Shared);
+
+impl<'a> Viewer<'a> {
+    fn joined(shared: &'a Shared) -> Self {
+        let mut slot = shared.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.viewers.fetch_add(1, Ordering::AcqRel) == 0 {
+            // Frames may have reached the panel with no readback while it was unobserved.
+            slot.0 = None;
+            shared.refresh.store(true, Ordering::Release);
+            drop(slot);
+            wake(shared);
+        }
+        Self(shared)
+    }
+}
+
+impl Drop for Viewer<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.0.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.viewers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            slot.0 = None;
+        }
+    }
 }
 
 /// The server: frames in, input out.
@@ -108,6 +135,8 @@ impl Vnc {
         let (wake_tx, wake_rx) = UnixStream::pair()?;
         wake_rx.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
+            viewers: AtomicUsize::new(0),
+            refresh: AtomicBool::new(false),
             frame: Mutex::new((None, 0)),
             changed: Condvar::new(),
             events: Mutex::new(Vec::new()),
@@ -138,6 +167,16 @@ impl Vnc {
     /// The descriptor to poll: readable when input arrived.
     pub fn fd(&self) -> RawFd {
         self.wake_rx.as_raw_fd()
+    }
+
+    /// An authenticated viewer is following the display.
+    pub fn has_viewers(&self) -> bool {
+        self.shared.viewers.load(Ordering::Acquire) != 0
+    }
+
+    /// The first viewer after an idle interval needs a current picture.
+    pub fn take_refresh(&self) -> bool {
+        self.shared.refresh.swap(false, Ordering::AcqRel) && self.has_viewers()
     }
 
     /// A new frame for every client.
@@ -182,6 +221,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, key: [u8; 8]) -> io::Result
     stream.set_nodelay(true)?;
     auth::handshake(&mut stream, &key)?;
     let _shared_flag = read_exact::<1>(&mut stream)?;
+    let _viewer = Viewer::joined(&shared);
     let mut init = Vec::new();
     init.extend_from_slice(&(shared.width as u16).to_be_bytes());
     init.extend_from_slice(&(shared.height as u16).to_be_bytes());
@@ -308,10 +348,10 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, key: [u8; 8]) -> io::Result
                     let pressed = mask & !buttons;
                     let released = buttons & !mask;
                     if pressed & 1 != 0 {
-                        push(&shared, InputEvent::Button(true));
+                        push(&shared, InputEvent::MouseDown(std::time::SystemTime::now()));
                     }
                     if released & 1 != 0 {
-                        push(&shared, InputEvent::Button(false));
+                        push(&shared, InputEvent::ButtonUp);
                     }
                     // RFB's middle (2) and right (4) are the web's 4 and 2.
                     for (rfb, bit) in [(2, 4), (4, 2)] {
@@ -340,7 +380,10 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, key: [u8; 8]) -> io::Result
             }
         }
     })();
-    if buttons & 1 != 0 {
+    // A button the client still held (primary 1, middle 2, right 4) is never
+    // released: the next client starts from none. The cancel releases the
+    // hold whichever button took it.
+    if buttons & 0b111 != 0 {
         push(&shared, InputEvent::Cancel);
     }
     for code in held {
@@ -368,6 +411,10 @@ fn push(shared: &Shared, event: InputEvent) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(event);
+    wake(shared);
+}
+
+fn wake(shared: &Shared) {
     let _ = shared
         .wake
         .lock()
@@ -428,6 +475,17 @@ fn keysym(sym: u32) -> Option<(u16, Option<bool>)> {
             0xff09 => 15,
             0xff0d => 28,
             0xff8d => 96,
+            // XK_KP_Multiply to XK_KP_9, then XK_F1 to XK_F12.
+            0xffaa => 55,
+            0xffab => 78,
+            0xffad => 74,
+            0xffae => 83,
+            0xffaf => 98,
+            0xffb0 => 82,
+            0xffb1..=0xffb9 => [79, 80, 81, 75, 76, 77, 71, 72, 73][(sym - 0xffb1) as usize],
+            0xffbe..=0xffc7 => 59 + (sym - 0xffbe) as u16,
+            0xffc8 => 87,
+            0xffc9 => 88,
             0xff1b => 1,
             0xff50 => 102,
             0xff51 => 105,
@@ -497,12 +555,36 @@ mod tests {
         assert_eq!(keysym(0xffffffff), None);
     }
     #[test]
+    fn keypad_and_function_keysyms_reach_their_physical_keys() {
+        for (sym, code) in [
+            (0xffaa, 55),
+            (0xffab, 78),
+            (0xffad, 74),
+            (0xffae, 83),
+            (0xffaf, 98),
+            (0xffb0, 82),
+            (0xffb1, 79),
+            (0xffb5, 76),
+            (0xffb9, 73),
+            (0xffbe, 59),
+            (0xffc7, 68),
+            (0xffc8, 87),
+            (0xffc9, 88),
+        ] {
+            assert_eq!(keysym(sym), Some((code, None)), "{sym:#x}");
+        }
+        // A typed '*' is still Shift+8 on the main row, not the keypad's.
+        assert_eq!(keysym(u32::from(b'*')), Some((9, Some(true))));
+    }
+    #[test]
     fn wire_keys_repeat_release_and_disconnect_release_held_key() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (wake, _rx) = UnixStream::pair().unwrap();
         let shared = Arc::new(Shared {
-            frame: Mutex::new((None, 0)),
+            viewers: AtomicUsize::new(0),
+            refresh: AtomicBool::new(false),
+            frame: Mutex::new((Some(Arc::new(Pixmap::new(1, 1).unwrap())), 1)),
             changed: Condvar::new(),
             events: Mutex::new(Vec::new()),
             wake: Mutex::new(wake),
@@ -524,6 +606,9 @@ mod tests {
             u32::from_be_bytes(init[20..24].try_into().unwrap()).into(),
         )
         .unwrap();
+        assert_eq!(shared.viewers.load(Ordering::Acquire), 1);
+        assert!(shared.refresh.load(Ordering::Acquire));
+        assert!(shared.frame.lock().unwrap().0.is_none());
         for (down, key) in [(true, b'w'), (true, b'w'), (false, b'w'), (true, b'd')] {
             client
                 .write_all(&[4, u8::from(down), 0, 0, 0, 0, 0, key])
@@ -534,6 +619,7 @@ mod tests {
             task.join().unwrap().unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
+        assert_eq!(shared.viewers.load(Ordering::Acquire), 0);
         assert_eq!(
             *shared.events.lock().unwrap(),
             vec![
@@ -579,10 +665,35 @@ mod contact_tests {
 
     #[test]
     fn disconnect_while_down_queues_cancel_and_never_a_successful_release() {
+        let events = disconnect_holding(1);
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, InputEvent::MouseDown(_))));
+        assert_eq!(events.last(), Some(&InputEvent::Cancel));
+        assert!(!events.contains(&InputEvent::ButtonUp));
+    }
+
+    /// RFB's middle (2) and right (4) buttons are the web's 4 and 2: a
+    /// disconnect holding either cancels the hold its press took.
+    #[test]
+    fn disconnect_holding_the_middle_or_right_button_cancels_too() {
+        for (rfb, bit) in [(2, 4), (4, 2)] {
+            let events = disconnect_holding(rfb);
+            assert!(events.contains(&InputEvent::Aux(bit, true)), "{rfb}");
+            assert_eq!(events.last(), Some(&InputEvent::Cancel), "{rfb}");
+            assert!(!events.contains(&InputEvent::Aux(bit, false)), "{rfb}");
+        }
+    }
+
+    /// The events a session queues when its client presses the buttons of
+    /// `mask` and disconnects without releasing them.
+    fn disconnect_holding(mask: u8) -> Vec<InputEvent> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (wake, _read) = UnixStream::pair().unwrap();
         let shared = Arc::new(Shared {
+            viewers: AtomicUsize::new(0),
+            refresh: AtomicBool::new(false),
             frame: Mutex::new((None, 0)),
             changed: Condvar::new(),
             events: Mutex::new(Vec::new()),
@@ -613,7 +724,7 @@ mod contact_tests {
             u32::from_be_bytes(init[20..24].try_into().unwrap()) as u64,
         )
         .unwrap();
-        client.write_all(&[5, 1, 0, 20, 0, 40]).unwrap();
+        client.write_all(&[5, mask, 0, 20, 0, 40]).unwrap();
         client.shutdown(std::net::Shutdown::Both).unwrap();
         drop(client);
         assert_eq!(
@@ -622,8 +733,6 @@ mod contact_tests {
         );
         worker.join().unwrap();
         let events = shared.events.lock().unwrap();
-        assert!(events.contains(&InputEvent::Button(true)));
-        assert_eq!(events.last(), Some(&InputEvent::Cancel));
-        assert!(!events.contains(&InputEvent::Button(false)));
+        events.clone()
     }
 }

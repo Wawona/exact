@@ -1,5 +1,6 @@
 package dev.exact.canvas
 
+import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
@@ -39,6 +40,29 @@ import kotlin.math.roundToInt
  */
 internal class FieldText(context: Context) : EditText(unadjusted(context)) {
     var selected: ((Int, Int) -> Unit)? = null
+    var scrolled: ((Int, Int) -> Unit)? = null
+
+    /** The node the field is ([Fields.make]). */
+    var node = 0
+    /** Whether its own node takes drops, as exact2 last told it: its `EditText` then marks no drop place under a drag. */
+    var ownsDrops = false
+    /** Whether it takes no touch and no focus (disabled, or covered), as exact2 last told it. */
+    var inert = false
+
+    /** A drag over the field (LLP 1094.001 D2): the root tells exact2 where it is and may take it ([DragIn.field]);
+     * a drop the field takes itself sends the nodes under the drag their leave. */
+    override fun onDragEvent(event: android.view.DragEvent): Boolean {
+        val drags = generateSequence(parent) { it.parent }.firstNotNullOfOrNull { (it as? Root)?.drags } ?: return super.onDragEvent(event)
+        drags.field(this, event)?.let { return it }
+        val took = super.onDragEvent(event)
+        if (event.action == android.view.DragEvent.ACTION_DROP) drags.fieldDropped()
+        return took
+    }
+
+    override fun onScrollChanged(x: Int, y: Int, oldX: Int, oldY: Int) {
+        super.onScrollChanged(x, y, oldX, oldY)
+        scrolled?.invoke(x, y)
+    }
     /** `x_log_fields=1`: what the keyboard asks of the field's input connection, to the log. Its composition is
      * between it and the field, and shows nowhere else. */
     var heard: ((String) -> Unit)? = null
@@ -50,10 +74,36 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
      * what its author named it; null while that tree does not have it. The field reports itself, as any `EditText`
      * does: this only says where, and by what name. */
     var stand: Access.Stand? = null
+    /** Keyboard hint override for `EditorInfo.inputType` when `inputmode` asks for a keypad on a text field. */
+    var imeInputType: Int? = null
+    override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
+        if (stand?.node?.performCustom(action) == true) return true
+        if (keyListener == null && action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT) return false
+        return super.performAccessibilityAction(action, arguments)
+    }
 
     override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
         super.onInitializeAccessibilityNodeInfo(info)
+        if (keyListener == null) {
+            info.isEditable = false
+            info.removeAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT)
+        }
         stand?.place(info)
+    }
+
+    override fun getAutofillType(): Int =
+        if (keyListener == null) AUTOFILL_TYPE_NONE else super.getAutofillType()
+
+    override fun autofill(value: android.view.autofill.AutofillValue?) {
+        if (keyListener == null) return
+        super.autofill(value)
+    }
+
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        if (keyListener == null && (id == android.R.id.cut || id == android.R.id.paste ||
+                id == android.R.id.pasteAsPlainText || id == android.R.id.replaceText ||
+                id == android.R.id.undo || id == android.R.id.redo)) return false
+        return super.onTextContextMenuItem(id)
     }
 
     /** Bold Text's step is in the weight the field is given ([unadjusted]): a change of the device's font weight
@@ -69,6 +119,11 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
 
     override fun onCreateInputConnection(info: EditorInfo): InputConnection? {
         val own = super.onCreateInputConnection(info) ?: return null
+        // The framework gives every multi-line field a new-line key; a textarea with an action (its `enterkeyhint`)
+        // shows that action instead, as a Compose text field with an `ImeAction` does.
+        if ((info.imeOptions and EditorInfo.IME_MASK_ACTION) > EditorInfo.IME_ACTION_NONE)
+            info.imeOptions = info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION.inv()
+        imeInputType?.let { info.inputType = it }
         val say = { what: String -> heard?.invoke(what) }
         val done = { did: Boolean -> asked?.invoke(); did }
         return object : InputConnectionWrapper(own, false) {
@@ -86,7 +141,7 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
  * The app's text fields (LLP 1115.001 D8). Each `input` of a text type and each `textarea` is the framework's own
  * [EditText], with no background of its own, over the container exact2 paints for it. The IME and its composition,
  * autofill, the selection handles, the magnifier, the floating toolbar and the spell checker are the platform's,
- * because the field is. `host/linux/src/presenter/hosted.rs` is exact2's side and has the words that cross.
+ * because the field is. `host/painted/src/presenter/hosted.rs` is exact2's side and has the words that cross.
  *
  * **Where a field is.** exact2 lays it out and says, with each stream, where its content box was painted, under
  * which clip, and among which scroller's rows ([told], [Native.fields]). The view is put there for real (its
@@ -117,8 +172,9 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
  * it. Not seen on a phone (`QUEUE.md`): the rule is held at exact2's side (`presenter/hosted_tests.rs`).
  */
 internal class Fields(context: Context) : FrameLayout(context) {
-    /** What a field shows through: its clip, in the reader's view. A drawing-less layout the size of the clip, so
-     * that the platform, which hides a selection handle outside the field's ancestors, hides one the clip cuts. */
+    /** What a field shows through: its box within its clip, in the reader's view. A drawing-less layout of that size,
+     * so that the platform, which hides a selection handle outside the field's ancestors, hides one the clip cuts, and
+     * gives a drag over another field to that field ([position]). */
     class Port(context: Context) : FrameLayout(context) {
         init { clipChildren = false; setWillNotDraw(true) }
         override fun dispatchDraw(canvas: Canvas) {}
@@ -140,6 +196,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
         var look: IntArray? = null
         /** The count of the person's edits here, and the last told to exact2. */
         var edits = 0
+        var answered = 0
         var edited = false
         var moved = false
         /** Whether its text composes, as exact2 was last told. */
@@ -149,6 +206,11 @@ internal class Fields(context: Context) : FrameLayout(context) {
         /** What the action key says it does ([Native.fieldAction]'s numbers), and whether Enter breaks a line. */
         var action = 0
         var multiline = false
+        /** The input type [style] last chose from the field's look, even while read-only clears `text.inputType`. */
+        var rawInputType = 0
+        /** Whether the field is read-only (`READONLY`) or suppresses the soft keyboard (`READONLY` or `NO_KEYBOARD`). */
+        var readonly = false
+        var noKeyboard = false
         /** The colours of its caret and of its handles, and those its drawables were last given. */
         var caret = 0
         var accent = 0
@@ -163,12 +225,14 @@ internal class Fields(context: Context) : FrameLayout(context) {
 
     private val fields = HashMap<Int, Field>()
     private val byView = HashMap<View, Field>()
+    private val fieldVis = android.graphics.RectF()
     private val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
     /** The reader is changing a field itself (a value exact2 told, a focus it asked for): nothing to tell back. */
     private var quiet = false
     /** The field that holds the focus, and the one exact2 asked the focus for before it was told of it. */
     private var focused: Field? = null
     private var wanted = 0
+    private var wantedKeyboard = true
     private var scheduled = false
     private var flushing = false
     /** `x_log_fields=1` (exact2's EXACT_LOG_FIELDS): each edit told to exact2, with the composing region, to the log. */
@@ -241,6 +305,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
     fun adopted(by: ExactView) {
         view = by
         away = false
+        by.nativeOrigins.tracksFields = fields.isNotEmpty()
         for (f in fields.values) f.dirty = true
     }
 
@@ -249,7 +314,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
     /**
      * exact2's statement of its fields ([Native.fields]), taken before the stream it came with is drawn: a count, then
      * for each field its id, generation, flags and scroller; its box and its clip as float bits; the edit it answers
-     * and the value as of it; its look (eighteen words) and three strings. A field it leaves out is gone.
+     * and the value as of it; its look (eighteen words) and five strings. A field it leaves out is gone.
      */
     fun told(w: IntArray) {
         if (w.isEmpty()) return
@@ -263,17 +328,20 @@ internal class Fields(context: Context) : FrameLayout(context) {
             val (placeholder, afterHint) = string(w, look + LOOK)
             val (autocomplete, afterFill) = string(w, afterHint)
             val (family, afterFamily) = string(w, afterFill)
-            val (axes, end) = string(w, afterFamily)
+            val (axes, afterAxes) = string(w, afterFamily)
+            val (features, end) = string(w, afterAxes)
             seen.add(id)
             var f = fields[id]
             // A view made for a field exact2 already knows (the activity was made again) starts at exact2's count
             // of its edits, and so takes the value told with it.
-            if (f == null) f = make(id, generation).also { it.edits = w[i + 12] }
+            if (f == null) f = make(id, generation).also { it.edits = w[i + 12]; it.answered = it.edits }
             // Its node is another row's item now (LLP 1078): the view starts over, with nothing of the last one's.
             else if (f.generation != generation) renew(f, generation)
             val placed = w[i + 2] and PLACED != 0
             val shown = placed && f.flags and PLACED == 0
             f.flags = w[i + 2]; f.group = w[i + 3]
+            f.text.inert = f.flags and INERT != 0
+            f.text.ownsDrops = f.flags and DROP_OWN != 0
             // A field with no place (its row was not painted) has no box to tell: it keeps the size it had.
             val nw = if (placed) max(0, fl(w[i + 6]).roundToInt()) else f.w
             val nh = if (placed) max(0, fl(w[i + 7]).roundToInt()) else f.h
@@ -286,28 +354,37 @@ internal class Fields(context: Context) : FrameLayout(context) {
                 f.look = words
                 // Setting an input type sets the text again: no edit of the person's.
                 quiet = true
-                try { style(f, w, look, placeholder, autocomplete, family, axes) } finally { quiet = false }
+                try { style(f, w, look, placeholder, autocomplete, family, axes, features) } finally { quiet = false }
             }
             if (sized) size(f) else if (shown) f.dirty = true
             position(f)
             // The value answers the field's newest edit, or it is older than what the person has typed since.
-            if (w[i + 12] == f.edits && value != f.text.text.toString()) replace(f, value)
+            val current = w[i + 12] == f.edits
+            if (current) {
+                if (value != f.text.text.toString()) replace(f, value, f.answered != f.edits)
+                if (!f.composing) f.answered = f.edits
+            }
             val rev = w[look + 15]
-            if (rev != f.select) { f.select = rev; select(f, w[look + 16], w[look + 17]) }
+            if (rev != f.select) {
+                f.select = rev
+                if (current) select(f, w[look + 16], w[look + 17])
+            }
             if (f.dirty) record(f)
             i = end
         }
         if (fields.size > seen.size) for (f in fields.values.filter { !seen.contains(it.id) }) release(f)
-        if (wanted != 0) fields[wanted]?.let { focus(it.id) }
+        view?.nativeOrigins?.tracksFields = fields.isNotEmpty()
+        if (wanted != 0) fields[wanted]?.let { focus(it.id, wantedKeyboard) }
         if (log && fields.size != had) Log.i(TAG, "fields: ${w[0]} told, $had held before, ${(System.nanoTime() - began) / 1000} us")
     }
 
     private fun make(id: Int, generation: Int): Field {
         val text = bare(FieldText(context))
+        text.node = id
         if (log) text.heard = { Log.i(TAG, "field $id keyboard: $it") }
         val port = Port(context)
-        port.addView(text, LayoutParams(1, 1))
-        addView(port, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        port.addView(text, LayoutParams(1, 1, Gravity.TOP or Gravity.LEFT))
+        addView(port, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.TOP or Gravity.LEFT))
         val f = Field(id, port, text, RenderNode("exact field"))
         f.generation = generation
         fields[id] = f
@@ -320,6 +397,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
     /** What the field tells: its edits and its selection (as they settle, [flush]), the focus it takes or loses, its
      * action key and a hardware keyboard's Enter and Tab. */
     private fun listen(f: Field) {
+        f.text.scrolled = { x, y -> if (f.multiline && fields[f.id] === f) Exact.fieldScrolled(f.id, f.generation, x, y) }
         val text = f.text
         text.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -335,7 +413,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
         text.selected = { _, _ -> if (!quiet) { f.moved = true; later() } }
         // Any IME call is real input (a backspace in an empty field included, which changes nothing it reports):
         // a held state lets go (LLP 1122 D8).
-        text.asked = { Exact.fieldInput(f.id, f.generation); later() }
+        text.asked = { Exact.fieldInput(f.id, f.generation, 0); later() }
         text.setOnFocusChangeListener { _, has ->
             if (has) {
                 focused = f
@@ -350,8 +428,9 @@ internal class Fields(context: Context) : FrameLayout(context) {
             }
         }
         text.setOnEditorActionListener { _, id, event ->
-            // A textarea's Enter breaks its line, which is the field's own to do.
-            if (f.multiline) return@setOnEditorActionListener false
+            // A textarea's Enter breaks its line, which is the field's own to do; the action key its `enterkeyhint`
+            // names (no key event) is told, and its line break, unless prevented, is exact2's.
+            if (f.multiline && (event != null || f.action == 0)) return@setOnEditorActionListener false
             // A hardware keyboard's Enter arrives down and then up: the down acts.
             if (event != null && event.action != KeyEvent.ACTION_DOWN) return@setOnEditorActionListener true
             val action = when (id) {
@@ -362,10 +441,11 @@ internal class Fields(context: Context) : FrameLayout(context) {
                 else -> f.action
             }
             // The key commits what is composing, so a value the app writes for it (a field cleared as it submits)
-            // is not held behind a word the keyboard still has marked.
+            // is not held behind a word the keyboard still has marked. Avoid `restartInput` here so Gboard's active
+            // InputConnection is not torn down mid-action; `replace` restarts only if the action rewrites the buffer.
             if (BaseInputConnection.getComposingSpanStart(text.editableText) >= 0) {
-                BaseInputConnection.removeComposingSpans(text.editableText)
-                imm.restartInput(text)
+                text.clearComposingText()
+                imm.updateSelection(text, text.selectionStart, text.selectionEnd, -1, -1)
             }
             flush()
             Exact.fieldAction(f.id, f.generation, action)
@@ -373,7 +453,11 @@ internal class Fields(context: Context) : FrameLayout(context) {
         }
         text.setOnKeyListener { _, code, event ->
             // Any key down is real input, which lets a held state go (LLP 1122 D8).
-            if (event.action == KeyEvent.ACTION_DOWN) Exact.fieldInput(f.id, f.generation)
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val ime = event.flags and (KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE) != 0
+                val kind = if (ime || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) 0 else 2
+                Exact.fieldInput(f.id, f.generation, kind)
+            }
             if (code != KeyEvent.KEYCODE_TAB || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return@setOnKeyListener false
             // Tab is the page's: exact2 moves the focus through its own order, which knows the painted controls.
             if (event.action == KeyEvent.ACTION_DOWN) {
@@ -405,7 +489,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
                 Exact.fieldComposing(f.id, f.generation, composing, e.toString())
             }
             if (!f.edited && !f.moved) continue
-            val start = max(0, f.text.selectionStart); val end = max(start, f.text.selectionEnd)
+            val (start, end) = ordered(f.text.selectionStart, f.text.selectionEnd)
             if (f.edited) {
                 if (log) Log.i(TAG, "field ${f.id} edit ${f.edits}: ${e.length} units, selection $start..$end, composing " +
                     "${BaseInputConnection.getComposingSpanStart(e)}..${BaseInputConnection.getComposingSpanEnd(e)}")
@@ -423,14 +507,24 @@ internal class Fields(context: Context) : FrameLayout(context) {
      * limits, not the app's: its `maxlength`, and the characters its keyboard's kind admits (a number field's key
      * listener drops a "." the app sets, and the caret was then put past the end of what was left: a crash, seen on
      * a Pixel with Shelf's own test of its pages field). */
-    private fun replace(f: Field, value: String) {
+    private fun replace(f: Field, value: String, filtered: Boolean) {
         val e = f.text.editableText ?: return
         val old = e.toString()
         val start = f.text.selectionStart; val end = f.text.selectionEnd
-        val at = { o: Int ->
-            if (o < 0) value.length
-            else if (o <= old.length && value.endsWith(old.substring(o))) value.length - (old.length - o)
-            else min(o, value.length)
+        var prefix = 0
+        val limit = min(old.length, value.length)
+        while (prefix < limit && old[prefix] == value[prefix]) prefix++
+        var suffix = 0
+        while (suffix < limit - prefix && old[old.lastIndex - suffix] == value[value.lastIndex - suffix]) suffix++
+        val oldEnd = old.length - suffix
+        val newEnd = value.length - suffix
+        fun at(offset: Int) = when {
+            offset < 0 -> value.length
+            !filtered -> if (offset <= old.length && value.endsWith(old.substring(offset)))
+                value.length - (old.length - offset) else min(offset, value.length)
+            offset <= prefix -> offset
+            offset < oldEnd -> min(offset, newEnd)
+            else -> newEnd + (offset - oldEnd)
         }
         quiet = true
         try {
@@ -441,7 +535,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
             e.filters = filters
             val n = e.length
             val a = min(at(start), n); val b = min(at(end), n)
-            f.text.setSelection(min(a, b), max(a, b))
+            if (filtered) f.text.setSelection(a, b) else f.text.setSelection(min(a, b), max(a, b))
         } finally { quiet = false }
         if (f.text.isFocused) imm.restartInput(f.text)
         // Where the caret is now, for the app's next `input`.
@@ -458,7 +552,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
 
     private fun renew(f: Field, generation: Int) {
         f.generation = generation
-        f.edits = 0; f.edited = false; f.moved = false; f.select = 0; f.composing = false
+        f.edits = 0; f.answered = 0; f.edited = false; f.moved = false; f.select = 0; f.composing = false
         quiet = true
         // A new text and a new history: nothing of the last item's is undone into this one.
         try { f.text.setText("") } finally { quiet = false }
@@ -479,19 +573,92 @@ internal class Fields(context: Context) : FrameLayout(context) {
         Extensions.webauthnField(f.text, false)
     }
 
-    /** The field's look and its keyboard, from the look's words ([Native.fields]) and its four strings. */
-    private fun style(f: Field, w: IntArray, at: Int, placeholder: String, autocomplete: String, family: String, axes: String) {
+    /** The field's look and its keyboard, from the look's words ([Native.fields]) and its five strings. */
+    private fun style(f: Field, w: IntArray, at: Int, placeholder: String, autocomplete: String, family: String, axes: String, features: String) {
         val what = w[at]; val keyboard = w[at + 1]; val enter = w[at + 3]
         val text = f.text
         f.multiline = what and MULTILINE != 0
-        val type = inputType(what, keyboard, w[at + 2])
-        if (text.inputType != type) text.inputType = type
+        val fixed = what and READONLY != 0
+        val wasNoKeyboard = f.noKeyboard
+        // `inputmode` on a text field is a keyboard hint only: installing a numeric or dialer
+        // KeyListener on the EditText strips locale decimal commas and pasted punctuation.
+        val keyboardHint = what and KEYBOARD_HINT != 0
+        val hint = if (keyboardHint) inputType(what, keyboard, w[at + 2]) else null
+        val hintChanged = text.imeInputType != hint
+        text.imeInputType = hint
+        val type = inputType(
+            if (keyboardHint) what or NO_SUGGEST else what,
+            if (keyboardHint) 0 else keyboard,
+            if (keyboardHint) 0 else w[at + 2],
+        )
+        val typeChanged = f.rawInputType != type
+        f.rawInputType = type
+        // Read-only: it shows and selects, and takes no key and no keyboard. With no key listener its input type is
+        // TYPE_NULL, and a TextView then selects nothing (`textCanBeSelected`), so it is made selectable as a
+        // read-only TextView is: it focuses, selects and copies, and offers no cut and no paste. Guard redundant
+        // setters while read-only so unrelated style updates do not restart input or clear selection; input-type
+        // changes while read-only still preserve focus and selection. Leaving read-only restores the key listener,
+        // interaction flags, focus and selection `setTextIsSelectable(false)` clears.
+        val clearPassword = {
+            if (what and PASSWORD == 0 && text.transformationMethod is android.text.method.PasswordTransformationMethod)
+                text.transformationMethod = null
+        }
+        var restarted = false
+        if (fixed) {
+            val wasFocused = text.isFocused
+            val selStart = text.selectionStart; val selEnd = text.selectionEnd
+            if (typeChanged) {
+                clearPassword()
+                text.inputType = type
+            }
+            if (text.keyListener != null) text.keyListener = null
+            val needSelect = !text.isTextSelectable
+            if (needSelect || typeChanged) {
+                if (needSelect) text.setTextIsSelectable(true)
+                else if (text.movementMethod !is android.text.method.ArrowKeyMovementMethod)
+                    text.movementMethod = android.text.method.ArrowKeyMovementMethod.getInstance()
+                if (wasFocused && f.flags and INERT == 0 && !text.isFocused) text.requestFocus()
+                if (selStart >= 0 && selEnd >= 0) {
+                    val n = text.length()
+                    text.setSelection(selStart.coerceIn(0, n), selEnd.coerceIn(0, n))
+                }
+            }
+        } else if (f.readonly || text.isTextSelectable) {
+            val wasFocused = text.isFocused
+            val selStart = text.selectionStart; val selEnd = text.selectionEnd
+            text.setTextIsSelectable(false)
+            clearPassword()
+            text.inputType = type
+            restarted = true
+            text.movementMethod = android.text.method.ArrowKeyMovementMethod.getInstance()
+            text.isClickable = true
+            text.isLongClickable = true
+            if (f.flags and INERT == 0) {
+                text.isFocusable = true
+                text.isFocusableInTouchMode = true
+                if (wasFocused && !text.isFocused) text.requestFocus()
+            }
+            if (selStart >= 0 && selEnd >= 0) {
+                val n = text.length()
+                text.setSelection(selStart.coerceIn(0, n), selEnd.coerceIn(0, n))
+            }
+        } else if (text.inputType != type || text.keyListener == null) {
+            clearPassword()
+            text.inputType = type
+            restarted = true
+        }
+        if (!fixed && hintChanged && !restarted && text.isFocused) {
+            imm.restartInput(text)
+            if (f.composing) later()
+        }
+        f.readonly = fixed
+        f.noKeyboard = fixed || keyboard == NO_KEYBOARD
+        if (f.noKeyboard && !wasNoKeyboard && text.isFocused) hide()
         // Its type after its input type, which sets a password in a monospace face.
-        face(text, fl(w[at + 11]), w[at + 12], what and ITALIC != 0, fl(w[at + 13]), fl(w[at + 14]), family, axes)
+        face(text, fl(w[at + 11]), w[at + 12], what and ITALIC != 0, fl(w[at + 13]), fl(w[at + 14]), family, axes, features)
         f.action = when {
-            f.multiline -> 0
             enter in DONE..SEND -> enter
-            enter == 1 -> 0
+            f.multiline || enter == 1 -> 0
             // Unsaid: a search field searches and a field that submits goes; else the platform's own default for a
             // field, Next where another field follows it and Done where none does.
             keyboard == SEARCHES -> SEARCH
@@ -508,8 +675,11 @@ internal class Fields(context: Context) : FrameLayout(context) {
         if (text.imeOptions != options) { text.imeOptions = options; if (text.isFocused) imm.restartInput(text) }
         val limit = w[at + 4]
         text.filters = if (limit >= 0) arrayOf<InputFilter>(InputFilter.LengthFilter(limit)) else arrayOf()
+        val rtl = what and RTL != 0
+        text.layoutDirection = if (rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        text.textDirection = if (rtl) View.TEXT_DIRECTION_RTL else View.TEXT_DIRECTION_LTR
         text.gravity = (if (f.multiline) Gravity.TOP else Gravity.CENTER_VERTICAL) or
-            when (w[at + 5]) { 1 -> Gravity.CENTER_HORIZONTAL; 2 -> Gravity.END; else -> Gravity.START }
+            when (w[at + 5]) { 1 -> Gravity.CENTER_HORIZONTAL; 2 -> Gravity.RIGHT; else -> Gravity.LEFT }
         text.setTextColor(w[at + 6])
         text.setHintTextColor(w[at + 7])
         text.highlightColor = w[at + 10]
@@ -518,10 +688,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
         if (text.hint?.toString() != placeholder) text.hint = placeholder
         val off = what and DISABLED != 0
         if (text.isEnabled == off) text.isEnabled = !off
-        // Read-only: it shows and selects, and takes no key and no keyboard.
-        val fixed = what and READONLY != 0
-        if (fixed) text.keyListener = null
-        text.showSoftInputOnFocus = !fixed && keyboard != NO_KEYBOARD
+        text.showSoftInputOnFocus = !f.noKeyboard
         val hints = hints(autocomplete)
         text.importantForAutofill = if (autocomplete == "off") View.IMPORTANT_FOR_AUTOFILL_NO else View.IMPORTANT_FOR_AUTOFILL_AUTO
         text.setAutofillHints(*hints)
@@ -545,7 +712,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
 
     private fun size(f: Field) {
         val w = max(1, f.w); val h = max(1, f.h)
-        f.text.layoutParams = LayoutParams(w, h)
+        f.text.layoutParams = LayoutParams(w, h, Gravity.TOP or Gravity.LEFT)
         f.text.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
         f.text.layout(0, 0, w, h)
         f.dirty = true
@@ -559,7 +726,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
 
     private fun position(f: Field) {
         val inert = f.flags and INERT != 0
-        if (f.text.isFocusable == inert) {
+        if (f.text.isFocusable == inert || f.text.isFocusableInTouchMode == inert) {
             // A field that is covered while it holds the focus (a route was pushed over its own) gives the focus up
             // itself, before it stops being focusable. Left to the platform, a view that can no longer hold the
             // focus drops it with the keyboard still up and still connected to it: the page on top then sat under
@@ -572,38 +739,72 @@ internal class Fields(context: Context) : FrameLayout(context) {
             if (inert || f.flags and PLACED == 0) IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS else IMPORTANT_FOR_ACCESSIBILITY_AUTO
         if (f.flags and PLACED == 0) {
             // Not painted (its row is out of the page's view): it keeps its view, its focus and its keyboard, out of
-            // sight, as a field scrolled out of a ScrollView does.
+            // sight, as a field scrolled out of a ScrollView does, its port with it.
             f.atX = -(f.w + AWAY); f.atY = f.y
-            f.port.translationX = 0f; f.port.translationY = 0f
-            f.text.translationX = f.atX; f.text.translationY = f.atY
+            if (f.port.translationX != f.atX) f.port.translationX = f.atX
+            if (f.port.translationY != f.atY) f.port.translationY = f.atY
+            if (f.text.translationX != 0f) f.text.translationX = 0f
+            if (f.text.translationY != 0f) f.text.translationY = 0f
             return
         }
-        val g = if (f.group != 0) view?.group(f.group) else null
-        f.atX = (f.x + (g?.translationX ?: 0f)).roundToInt().toFloat()
-        f.atY = (f.y + (g?.translationY ?: 0f)).roundToInt().toFloat()
-        val clipped = f.clipW >= 0f
-        val px = if (clipped) f.clipX.roundToInt() else 0
-        val py = if (clipped) f.clipY.roundToInt() else 0
-        val pw = if (clipped) max(1, f.clipW.roundToInt()) else LayoutParams.MATCH_PARENT
-        val ph = if (clipped) max(1, f.clipH.roundToInt()) else LayoutParams.MATCH_PARENT
+        val gx = if (f.group != 0) view?.groupOffsetX(f.group) ?: 0f else 0f
+        val gy = if (f.group != 0) view?.groupOffsetY(f.group) ?: 0f else 0f
+        f.atX = (f.x + gx).roundToInt().toFloat()
+        f.atY = (f.y + gy).roundToInt().toFloat()
+        // The port is the field's box within its clip: Android gives a drag to the frontmost view under it that takes
+        // drags, and looks no further than that view's children, so a port larger than its field would keep a drag
+        // from the fields under it (LLP 1094.001 D5)
+        var left = f.atX; var top = f.atY; var right = f.atX + f.w; var bottom = f.atY + f.h
+        if (f.group != 0 && view?.hasParentGroup(f.group) == true &&
+            view?.fieldVisible(f.node, f.w.toFloat(), f.h.toFloat(), fieldVis) == true) {
+            if (fieldVis.isEmpty) { left = 0f; top = 0f; right = 0f; bottom = 0f }
+            else { left = fieldVis.left; top = fieldVis.top; right = fieldVis.right; bottom = fieldVis.bottom }
+        } else if (f.clipW >= 0f) {
+            left = max(left, f.clipX); top = max(top, f.clipY)
+            right = min(right, f.clipX + f.clipW); bottom = min(bottom, f.clipY + f.clipH)
+        }
+        val px = left.roundToInt()
+        val py = top.roundToInt()
+        // A field clipped away whole has an empty port, which no drag finds
+        val whole = right > left && bottom > top
+        val pw = if (whole) (right - left).roundToInt() else 0
+        val ph = if (whole) (bottom - top).roundToInt() else 0
         val lp = f.port.layoutParams
-        if (lp.width != pw || lp.height != ph) f.port.layoutParams = LayoutParams(pw, ph)
-        f.port.translationX = px.toFloat(); f.port.translationY = py.toFloat()
-        f.text.translationX = f.atX - px; f.text.translationY = f.atY - py
+        if (lp.width != pw || lp.height != ph || f.port.right != pw || f.port.bottom != ph) {
+            // Update the clip port's bounds directly so scroll-edge clipping does not trigger ViewRootImpl layout.
+            lp.width = pw; lp.height = ph
+            f.port.setLeftTopRightBottom(0, 0, pw, ph)
+        }
+        val pxf = px.toFloat(); val pyf = py.toFloat()
+        if (f.port.translationX != pxf) f.port.translationX = pxf
+        if (f.port.translationY != pyf) f.port.translationY = pyf
+        val txf = f.atX - px; val tyf = f.atY - py
+        if (f.text.translationX != txf) f.text.translationX = txf
+        if (f.text.translationY != tyf) f.text.translationY = tyf
     }
 
     // The focus and the keyboard.
 
-    /** exact2 asks the keyboard for field [id] ([Requests], kind 6): the field takes the focus and its keyboard
-     * shows. A field the reader has not been told of yet takes it when it is. */
-    fun focus(id: Int) {
-        val f = fields[id] ?: run { wanted = id; return }
-        wanted = 0
+    /** exact2 asks focus for field [id] ([Requests], kind 6): the field takes the focus and shows its keyboard when
+     * [keyboard] is true and the field accepts one; otherwise any open keyboard is hidden without blurring the field.
+     * A field the reader has not been told of yet takes it when it is. */
+    fun focus(id: Int, keyboard: Boolean = true) {
+        val f = fields[id] ?: run { wanted = id; wantedKeyboard = keyboard; return }
         if (!f.text.isFocused) {
             quiet = true
-            try { f.text.requestFocus() } finally { quiet = false }
+            val took = try { f.text.requestFocus() } finally { quiet = false }
+            if (!took) {
+                wanted = id; wantedKeyboard = keyboard
+                if (!keyboard || f.noKeyboard) hide()
+                return
+            }
         }
-        if (android.os.Build.VERSION.SDK_INT >= 30) f.text.windowInsetsController?.show(WindowInsets.Type.ime()) else Legacy.showKeyboard(f.text)
+        wanted = 0
+        if (keyboard && !f.noKeyboard) {
+            if (android.os.Build.VERSION.SDK_INT >= 30) f.text.windowInsetsController?.show(WindowInsets.Type.ime()) else Legacy.showKeyboard(f.text)
+        } else {
+            hide()
+        }
     }
 
     /** exact2 says no hosted field holds the focus: the one that did lets go of it and the keyboard goes. Where
@@ -625,6 +826,20 @@ internal class Fields(context: Context) : FrameLayout(context) {
     }
 
     private fun hide() { imm.hideSoftInputFromWindow(windowToken, 0) }
+
+    /** A drag put the keyboard away ([Dismissal]): the field that holds the focus lets go of it, which exact2 hears
+     * as the person's, and the keyboard goes. */
+    fun dismiss() {
+        clearFocusOnly()
+        hide()
+    }
+
+    /** Clear the focused field's focus without sending a second `hideSoftInputFromWindow` while a controlled drag
+     * animation finishes (LLP 1039 D11). */
+    fun clearFocusOnly() {
+        val f = focused
+        if (f != null && view?.requestFocus() != true) f.text.clearFocus()
+    }
 
     /** A surface of the top layer is over the page ([on]), or no longer ([Surfaces], LLP 1115.001 D10). Under one
      * the page is inert, so no field can take the focus, whatever would hand it one: a hardware key ends touch mode,
@@ -686,26 +901,34 @@ internal class Fields(context: Context) : FrameLayout(context) {
         return true
     }
 
-    /** exact2's answer for touch [serial]: the hosted field under it, or 0. The field's, the touch goes to the field
-     * from its down; anything else's (the field is under a bar, a sheet), it goes to exact2 as any touch does. */
-    fun under(serial: Int, field: Int) {
-        if (serial != this.serial || state != HOLDING) return
+    /**
+     * exact2's answer for touch [serial]: the hosted field under it, or 0. The field's, the touch goes to the field
+     * from its down; anything else's (the field is under a bar, a sheet), it goes to exact2 as any touch does.
+     * [scrolls] takes each held event after the down before the field or exact2 has it, as a live event is taken
+     * ([Scrolling.next]): once it says the scroll has the touch, what is left is not theirs, and the scroll has
+     * cancelled the touch where it was ([cancel]).
+     */
+    fun under(serial: Int, field: Int, scrolls: () -> Boolean = { false }): Boolean {
+        if (serial != this.serial || state != HOLDING) return false
         val f = target
         val events = ArrayList(held)
         held.clear()
-        if (f != null && f.id == field && fields[field] === f) {
+        val own = f != null && f.id == field && fields[field] === f
+        if (own) {
             state = OWNED
-            Exact.fieldInput(f.id, f.generation) // a finger down in it: real input, which lets a held state go
-            for (e in events) {
+            Exact.fieldInput(f.id, f.generation, 1)
+        } else { state = NONE; target = null }
+        var scrolled = false
+        for ((k, e) in events.withIndex()) {
+            scrolled = scrolled || (k > 0 && scrolls())
+            if (scrolled) { e.recycle(); continue }
+            if (own) {
                 send(e)
                 if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) { state = NONE; target = null }
-            }
-        } else {
-            state = NONE; target = null
-            val v = view
-            if (v != null) for (e in events) v.fingers.relay(e)
+            } else view?.fingers?.relay(e)
+            e.recycle()
         }
-        for (e in events) e.recycle()
+        return own
     }
 
     /** A scroll took the touch ([Scrolling]): the field's touch is cancelled, or what was held is let go. Whether
@@ -755,6 +978,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
         private const val LOOK = 18
         private const val PLACED = 1
         private const val INERT = 2
+        private const val DROP_OWN = 4
         /** The look's first word ([Native.fields]). */
         private const val MULTILINE = 1
         private const val PASSWORD = 2
@@ -765,6 +989,8 @@ internal class Fields(context: Context) : FrameLayout(context) {
         private const val ITALIC = 64
         private const val SUBMITS = 128
         private const val FOLLOWED = 256
+        private const val RTL = 512
+        private const val KEYBOARD_HINT = 1024
         /** Its keyboard: a search's, and none at all. */
         private const val SEARCHES = 6
         private const val NO_KEYBOARD = 7
@@ -783,9 +1009,18 @@ internal class Fields(context: Context) : FrameLayout(context) {
         /** How far out of sight a field with no place is kept, px. */
         private const val AWAY = 100000f
 
-        /** The context a measuring field is made in: the activity that reads the host, for its theme. */
+        /** The activity that reads the host, whose theme a measuring field is made in ([detached]). */
         @Volatile internal var context: Context? = null
         private val measurer = ThreadLocal<EditText>()
+
+        /** [context]'s theme over the application context. The measuring field is kept as long as exact2's thread,
+         * which outlives every activity (LLP 1115.001 D15.1), so it must not hold the activity it was made for. */
+        private fun detached(context: Context): Context {
+            val theme = (context as? Activity)?.let {
+                runCatching { it.packageManager.getActivityInfo(it.componentName, 0).themeResource }.getOrNull()
+            } ?: context.applicationInfo.theme
+            return ContextThemeWrapper(context.applicationContext, theme)
+        }
         private val faces = ConcurrentHashMap<String, Typeface>()
 
         /** An [EditText] with nothing of its style's that would move its text: no background and so no padding, no
@@ -803,18 +1038,22 @@ internal class Fields(context: Context) : FrameLayout(context) {
          * height in px (0: the font's own), the face's file with its index in a collection (`path#index`; empty:
          * the device's default family) and its axes as CSS writes `font-variation-settings` (empty: the weight's
          * alone). The default family's typeface takes no axes, so a field that moves one names the file text is drawn
-         * from instead. */
-        private fun face(v: EditText, size: Float, weight: Int, italic: Boolean, spacing: Float, line: Float, family: String, axes: String) {
+         * from instead. Features combine the numeric and ligature variants with explicit settings, which win for
+         * the same tag; empty restores the font's defaults. */
+        private fun face(v: EditText, size: Float, weight: Int, italic: Boolean, spacing: Float, line: Float, family: String, axes: String, features: String) {
             v.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
             v.typeface = faces.getOrPut("$family|$weight|$italic|$axes") {
                 val w = weight.coerceIn(1, 1000)
                 val hash = family.lastIndexOf('#')
                 val made = if (hash <= 0) null else try {
-                    Typeface.Builder(File(family.substring(0, hash))).setTtcIndex(family.substring(hash + 1).toIntOrNull() ?: 0)
-                        .setFontVariationSettings(axes.ifEmpty { "'wght' $w" }).setWeight(w).setItalic(italic).build()
+                    val builder = Typeface.Builder(File(family.substring(0, hash)))
+                        .setTtcIndex(family.substring(hash + 1).toIntOrNull() ?: 0)
+                    try { builder.setFontVariationSettings(axes.ifEmpty { "'wght' $w" }) } catch (e: RuntimeException) {}
+                    builder.setWeight(w).setItalic(italic).build()
                 } catch (e: RuntimeException) { null }
                 made ?: Typeface.create(Typeface.DEFAULT, w, italic)
             }
+            v.fontFeatureSettings = features.ifEmpty { null }
             v.letterSpacing = spacing
             if (line > 0f) v.setLineHeight(max(1, line.roundToInt())) else v.setLineSpacing(0f, 1f)
         }
@@ -872,11 +1111,11 @@ internal class Fields(context: Context) : FrameLayout(context) {
          * first baseline in px, 21 bits each, or -1 when there is no reader to measure in. [flags]: bit 0 italic, bit
          * 1 a textarea, whose lines wrap at [width] px (negative: as long as they are).
          */
-        @JvmStatic fun measure(size: Float, weight: Int, flags: Int, spacing: Float, line: Float, family: String, axes: String, text: String, width: Float): Long {
+        @JvmStatic fun measure(size: Float, weight: Int, flags: Int, spacing: Float, line: Float, family: String, axes: String, features: String, text: String, width: Float): Long {
             val context = context ?: return -1L
             // A host booting on a thread of exact2's own: a view wants a looper to be made on.
             if (Looper.myLooper() == null) Looper.prepare()
-            val v = measurer.get() ?: bare(EditText(unadjusted(context))).also {
+            val v = measurer.get() ?: bare(EditText(unadjusted(detached(context)))).also {
                 it.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
                 // Never attached, so no parent gives it these; once it has a layout, setText reads them
                 // (TextView.checkForResize) and would throw without them.
@@ -887,7 +1126,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
             val type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
                 (if (multiline) InputType.TYPE_TEXT_FLAG_MULTI_LINE else 0)
             if (v.inputType != type) v.inputType = type
-            face(v, size, weight, flags and 1 != 0, spacing, line, family, axes)
+            face(v, size, weight, flags and 1 != 0, spacing, line, family, axes, features)
             v.setText(text)
             val free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
             val wide = if (multiline && width >= 0f) MeasureSpec.makeMeasureSpec(ceil(width).toInt(), MeasureSpec.EXACTLY) else free
@@ -902,6 +1141,10 @@ internal class Fields(context: Context) : FrameLayout(context) {
 /** [context] with no font weight adjustment, for a field's [EditText]: Bold Text's step is in the weight the kernel
  * gives it (LLP 1115.000 D12.3, UIKit's step, which light weights take too), and a `TextView` would otherwise add the
  * device's adjustment to every typeface it is set in, the one it measures in included. */
+/** An `EditText`'s selection as exact2 reads it, start then end: Android gives a selection made backward (Shift+Left)
+ * its anchor first, and -1 where there is none. */
+internal fun ordered(anchor: Int, edge: Int): Pair<Int, Int> = max(0, min(anchor, edge)) to max(0, max(anchor, edge))
+
 internal fun unadjusted(context: Context): Context = ContextThemeWrapper(context, context.theme).apply {
     if (android.os.Build.VERSION.SDK_INT >= 31) applyOverrideConfiguration(Configuration().apply { fontWeightAdjustment = 0 })
 }

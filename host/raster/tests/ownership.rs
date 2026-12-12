@@ -33,6 +33,7 @@ fn demand(view: u64, source: u64, output_mib: u64, scratch_mib: u64) -> Demand {
         },
         cost: DecodeCost::checked(1024, pixels.height, scratch_mib * MIB, 0).unwrap(),
         priority: Priority::Visible,
+        rank: 0,
     }
 }
 
@@ -65,6 +66,102 @@ fn complete(permit: DecodePermit, drops: &Arc<AtomicUsize>) {
 fn total(session: &RasterSession) -> u64 {
     let s = session.stats();
     s.resident_bytes + s.reserved_bytes
+}
+
+#[test]
+fn rest_retains_recent_cold_pictures_and_pressure_drops_them() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let drops = Arc::new(AtomicUsize::new(0));
+    for source in 1..=3 {
+        let request = session.request(demand(source, source, 2, 0)).unwrap();
+        complete(gate.next_decode().unwrap(), &drops);
+        drop(session.take_ready(request).unwrap());
+        session.cancel(request);
+    }
+    let live = session.request(demand(4, 4, 2, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    let displayed = session.take_ready(live).unwrap();
+
+    session.trim_to(4 * MIB);
+    assert_eq!(session.stats().cold_bytes, 4 * MIB);
+    assert_eq!(session.stats().evicted, 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let again = session.request(demand(2, 2, 2, 0)).unwrap();
+    assert!(gate.next_decode().is_none());
+    drop(session.take_ready(again).unwrap());
+    session.cancel(again);
+
+    session.trim_to(2 * MIB);
+    assert_eq!(session.stats().cold_bytes, 2 * MIB);
+    assert_eq!(session.stats().evicted, 2);
+    let recent = session.request(demand(2, 2, 2, 0)).unwrap();
+    assert!(gate.next_decode().is_none());
+    drop(session.take_ready(recent).unwrap());
+    session.cancel(recent);
+    assert_eq!(session.stats().dedup_hits, 2);
+
+    session.trim();
+    assert_eq!(session.stats().cold_bytes, 0);
+    assert_eq!(session.stats().cold_entries, 0);
+    assert_eq!(session.stats().evicted, 3);
+    assert_eq!(drops.load(Ordering::SeqCst), 3);
+    assert_eq!(session.stats().pinned_bytes, 2 * MIB);
+    assert_eq!(total(&session), 2 * MIB);
+    session.cancel(live);
+    drop(displayed);
+    session.trim();
+    assert_eq!(total(&session), 0);
+}
+
+#[test]
+fn trimming_a_generation_drops_only_its_cold_pictures() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let small = demand(1, 1, 1, 0);
+    let live = session.request(demand(2, 1, 2, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    let displayed = session.take_ready(live).unwrap();
+    let request = session.request(small).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    drop(session.take_ready(request).unwrap());
+    session.cancel(request);
+
+    let pinned = session.request(demand(3, 1, 3, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    let lease = session.take_ready(pinned).unwrap();
+    session.cancel(pinned);
+    let mut other = demand(4, 2, 1, 0);
+    other.key.generation = 2;
+    let request = session.request(other).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    drop(session.take_ready(request).unwrap());
+    session.cancel(request);
+    let queued = session.request(demand(5, 1, 4, 0)).unwrap();
+
+    session.trim_generation(1);
+    assert_eq!(session.stats().cold_entries, 1);
+    assert_eq!(session.stats().evicted, 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(session.stats().subscribers, 2);
+    assert_eq!(session.status(live), Some(RequestStatus::Ready));
+    assert_eq!(session.status(queued), Some(RequestStatus::Queued));
+    assert_eq!(session.stats().pinned_bytes, 5 * MIB);
+    assert_eq!(total(&session), 6 * MIB);
+    assert_eq!(displayed.key().pixels.height, 2 * 1024);
+    assert_eq!(lease.key().pixels.height, 3 * 1024);
+
+    let request = session.request(other).unwrap();
+    assert_eq!(session.status(request), Some(RequestStatus::Ready));
+    session.cancel(request);
+    session.cancel(queued);
+    let request = session.request(small).unwrap();
+    let permit = gate.next_decode().unwrap();
+    assert_eq!(permit.key(), small.key);
+    complete(permit, &drops);
+    drop(session.take_ready(request).unwrap());
+    assert_eq!(session.stats().dedup_hits, 1);
 }
 
 #[test]
@@ -138,19 +235,21 @@ fn cancelled_allocated_decoders_keep_budget_and_slots_until_real_owner_drop() {
 }
 
 #[test]
-fn two_unconsumed_results_do_not_starve_other_sessions() {
+fn full_unconsumed_mailbox_does_not_starve_other_sessions() {
     let gate = Gate::new();
     let a = gate.session();
     let b = gate.session();
     let c = gate.session();
     let drops = Arc::new(AtomicUsize::new(0));
-    for i in 1..=3 {
+    for i in 1..=(DELIVERY_CELLS as u64 + 1) {
         a.request(demand(i, i, 1, 0)).unwrap();
     }
-    complete(gate.next_decode().unwrap(), &drops);
-    complete(gate.next_decode().unwrap(), &drops);
-    assert_eq!(a.stats().ready, 2);
-    assert_eq!(a.stats().delivery_cells, 2);
+    for _ in 0..DELIVERY_CELLS {
+        complete(gate.next_decode().unwrap(), &drops);
+    }
+    assert_eq!(a.stats().ready, DELIVERY_CELLS);
+    assert_eq!(a.stats().delivery_cells, DELIVERY_CELLS);
+    assert_eq!(a.stats().queued, 1);
     assert_eq!(gate.stats().running, 0);
     b.request(demand(1, 10, 1, 0)).unwrap();
     c.request(demand(1, 11, 1, 0)).unwrap();
@@ -161,7 +260,7 @@ fn two_unconsumed_results_do_not_starve_other_sessions() {
     a.pause();
     assert_eq!(
         drops.load(Ordering::SeqCst),
-        2,
+        DELIVERY_CELLS,
         "no UI consumer needed to destroy results"
     );
     assert_eq!(a.stats().delivery_cells, 0);
@@ -535,8 +634,8 @@ fn reclaimed_cold_bytes_admit_visible_before_smaller_overscan() {
     assert_eq!(total(&session), 8 * MIB);
     let second = gate.next_decode().unwrap();
     assert_eq!(second.key().source, 3);
-    assert_eq!(gate.stats().running, RUNNING_DECODES);
-    assert_eq!(session.stats().delivery_cells, DELIVERY_CELLS);
+    assert_eq!(gate.stats().running, 2);
+    assert_eq!(session.stats().delivery_cells, 2);
     drop(first);
     drop(second);
 }
@@ -566,6 +665,40 @@ fn a_decode_short_of_budget_evicts_only_the_oldest_cold_bytes_it_needs() {
     let again = session.request(demand(5, 3, 20, 0)).unwrap();
     assert_eq!(session.status(again), Some(RequestStatus::Ready));
     assert_eq!(session.stats().dedup_hits, 1);
+}
+
+#[test]
+fn a_decode_all_cold_bytes_cannot_make_room_for_evicts_none() {
+    let gate = Gate::new();
+    let session = gate.session_with_budget(64 * MIB);
+    let drops = Arc::new(AtomicUsize::new(0));
+    // 8 MiB cold, 40 MiB shown: 16 MiB free of 64.
+    let cold = session.request(demand(1, 1, 8, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    drop(session.take_ready(cold).unwrap());
+    assert!(session.cancel(cold));
+    let shown = session.request(demand(2, 2, 40, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    let displayed = session.take_ready(shown).unwrap();
+    assert_eq!(session.stats().cold_bytes, 8 * MIB);
+    // 30 MiB is 14 short: evicting every cold picture still leaves it short.
+    let waiting = session.request(demand(3, 3, 30, 0)).unwrap();
+    assert!(gate.next_decode().is_none());
+    assert_eq!(session.status(waiting), Some(RequestStatus::WaitingBudget));
+    assert_eq!(
+        session.stats().evicted,
+        0,
+        "an eviction that admits nothing"
+    );
+    assert_eq!(session.stats().cold_bytes, 8 * MIB);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    // The cold picture is still cached: asking again decodes nothing.
+    let again = session.request(demand(4, 1, 8, 0)).unwrap();
+    assert_eq!(session.status(again), Some(RequestStatus::Ready));
+    session.cancel(again);
+    session.cancel(waiting);
+    session.cancel(shown);
+    drop(displayed);
 }
 
 #[test]
@@ -813,7 +946,7 @@ fn blocked_waiter_skips_full_mailbox_when_another_session_becomes_runnable() {
     let gate = Gate::new();
     let paused_ui = gate.session();
     let next_session = gate.session();
-    for source in 1..=3 {
+    for source in 1..=(DELIVERY_CELLS as u64 + 1) {
         paused_ui.request(demand(source, source, 1, 0)).unwrap();
     }
     for _ in 0..DELIVERY_CELLS {
@@ -855,6 +988,57 @@ fn blocked_waiter_skips_full_mailbox_when_another_session_becomes_runnable() {
     assert_eq!(gate.stats().running, 1);
     drop(permit);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_decodes_peak_uses_the_sessions_current_budget() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let large = demand(1, 1, 4, 44);
+    assert_eq!(session.request(large), Err(Refusal::TooLarge));
+    session.set_budget(64 * MIB);
+    let first = session.request(large).unwrap();
+    let permit = gate.next_decode().unwrap();
+    assert_eq!(total(&session), 48 * MIB);
+    let second = session.request(demand(2, 2, 4, 44)).unwrap();
+    assert!(gate.next_decode().is_none());
+    assert_eq!(session.status(second), Some(RequestStatus::WaitingBudget));
+    assert_eq!(session.request(demand(2, 3, 4, 61)), Err(Refusal::TooLarge));
+    assert_eq!(session.status(second), Some(RequestStatus::WaitingBudget));
+    session.set_budget(32 * MIB);
+    session.cancel(first);
+    drop(permit);
+    assert_eq!(total(&session), 0);
+    assert!(gate.next_decode().is_none());
+    session.set_budget(64 * MIB);
+    let permit = gate.next_decode().unwrap();
+    assert_eq!(permit.cost(), large.cost);
+    assert_eq!(total(&session), 48 * MIB);
+    session.cancel(second);
+    drop(permit);
+    assert_eq!(total(&session), 0);
+    assert!(session.stats().peak_bytes <= 64 * MIB);
+}
+
+#[test]
+fn a_decode_in_flight_leaves_a_waiting_one_its_room() {
+    let gate = Gate::new();
+    let session = gate.session_with_budget(64 * MIB);
+    let first = session.request(demand(1, 1, 4, 44)).unwrap();
+    let permit = gate.next_decode().unwrap();
+    let second = session.request(demand(2, 2, 4, 44)).unwrap();
+    assert!(gate.next_decode().is_none());
+    assert_eq!(session.status(second), Some(RequestStatus::WaitingBudget));
+    assert_eq!(session.available_bytes(), 16 * MIB);
+    assert_eq!(session.unheld_bytes(), 64 * MIB);
+    // Landed and shown, it is held; let go of, it is cold.
+    complete(permit, &Arc::new(AtomicUsize::new(0)));
+    let lease = session.take_ready(first).unwrap();
+    assert_eq!(session.unheld_bytes(), 60 * MIB);
+    drop(lease);
+    session.cancel(first);
+    assert_eq!(session.unheld_bytes(), 64 * MIB);
+    session.cancel(second);
 }
 
 #[test]
@@ -950,7 +1134,12 @@ fn a_variant_names_its_bytes_per_pixel_and_an_unknown_one_is_refused() {
     let session = gate.session();
     // 256 pixels wide: 1024 bytes a row at 4 bytes a pixel, 2048 at 8.
     let base = demand(1, 1, 1, 0);
-    for v in [variant::SRGB8, variant::OWN8, variant::REDUCED8] {
+    for v in [
+        variant::SRGB8,
+        variant::OWN8,
+        variant::REDUCED8,
+        variant::HARDWARE_SRGB8,
+    ] {
         let mut d = base;
         d.key.variant = v;
         d.view.view = u64::from(v);
@@ -969,7 +1158,7 @@ fn a_variant_names_its_bytes_per_pixel_and_an_unknown_one_is_refused() {
         d.key.pixels.height /= 2;
         assert!(session.request(d).is_ok(), "variant {v} at 8 bytes a pixel");
     }
-    for v in [0, 6, u32::MAX] {
+    for v in [0, 7, u32::MAX] {
         let mut d = base;
         d.key.variant = v;
         d.view.view = 100 + u64::from(v % 1000);
@@ -1061,4 +1250,204 @@ fn a_wake_while_the_worker_looked_ends_its_wait_at_once() {
         .is_none());
     let waited = started.elapsed();
     assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+}
+
+#[test]
+fn published_images_share_the_budget_and_eviction_falls_back_to_the_file() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let first = demand(1, 1, 16, 0);
+    let second = demand(2, 2, 16, 0);
+    let third = demand(3, 3, 16, 0);
+    for d in [first, second] {
+        session.publish(d, |charge| (d.key.source, charge)).unwrap();
+    }
+    let sub = session.request_cached(first).unwrap();
+    let lease = session.take_ready(sub).unwrap();
+    session.cancel(sub);
+    assert_eq!(session.stats().pinned_bytes, 16 * MIB);
+    session.publish(third, |charge| (3u64, charge)).unwrap();
+    assert_eq!(session.request_cached(second), Err(Refusal::Stale));
+    assert_eq!(session.stats().resident_bytes, 32 * MIB);
+    assert_eq!(session.stats().pending_jobs, 0);
+    // An offer that cannot fit even after evicting every cold picture evicts none.
+    let fourth = demand(4, 4, 24, 0);
+    assert_eq!(
+        session.publish(fourth, |charge| (4u64, charge)),
+        Err(Refusal::Budget)
+    );
+    assert_eq!(session.stats().cold_bytes, 16 * MIB);
+    assert_eq!(lease.payload::<(u64, AllocationCharge)>().unwrap().0, 1);
+    drop(lease);
+    session.retire_generation(first.key.generation);
+    assert_eq!(session.stats().resident_bytes, 0);
+}
+
+/// Published pixels are lent to the readers of their file: once the last
+/// lets go they leave, since only a file that still holds them could serve
+/// them again (expo/exact#1315).
+#[test]
+fn a_published_picture_leaves_when_its_last_reader_lets_go() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let still = demand(1, 1, 8, 0);
+    session.publish(still, |charge| (1u64, charge)).unwrap();
+    // Unread, it waits for its readers, through one that leaves untaken.
+    let left = session.request_cached(demand(3, 1, 8, 0)).unwrap();
+    session.cancel(left);
+    assert_eq!(session.stats().cold_bytes, 8 * MIB);
+    let canvas = session.request_cached(demand(2, 1, 8, 0)).unwrap();
+    let image = session.request_cached(still).unwrap();
+    let held = session.take_ready(canvas).unwrap();
+    let shown = session.take_ready(image).unwrap();
+    session.cancel(canvas);
+    session.cancel(image);
+    drop(held);
+    assert_eq!(session.stats().pinned_bytes, 8 * MIB);
+    drop(shown);
+    assert_eq!(session.stats().resident_bytes, 0);
+    assert_eq!(session.request_cached(still), Err(Refusal::Stale));
+}
+
+/// A canvas's picture is the canvas's: released, it leaves. The same
+/// picture a view asked for stays cold for the next view.
+#[test]
+fn a_held_picture_leaves_unless_a_view_keeps_it() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let request = session.request_held(demand(1, 1, 4, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    let lease = session.take_ready(request).unwrap();
+    session.cancel(request);
+    assert_eq!(session.stats().pinned_bytes, 4 * MIB);
+    drop(lease);
+    assert_eq!(
+        (session.stats().resident_bytes, drops.load(Ordering::SeqCst)),
+        (0, 1)
+    );
+
+    let canvas = session.request_held(demand(1, 2, 4, 0)).unwrap();
+    let view = session.request(demand(2, 2, 4, 0)).unwrap();
+    complete(gate.next_decode().unwrap(), &drops);
+    drop(session.take_ready(canvas).unwrap());
+    drop(session.take_ready(view).unwrap());
+    session.cancel(canvas);
+    session.cancel(view);
+    assert_eq!(session.stats().cold_bytes, 4 * MIB);
+
+    // One view that asks again to keep it, too.
+    let held = session.request_held(demand(3, 3, 4, 0)).unwrap();
+    assert_eq!(session.request(demand(3, 3, 4, 0)), Ok(held));
+    complete(gate.next_decode().unwrap(), &drops);
+    drop(session.take_ready(held).unwrap());
+    session.cancel(held);
+    assert_eq!(session.stats().cold_bytes, 8 * MIB);
+}
+
+/// A forgotten source's cold pictures go at once and its held ones at
+/// their release; another source's stay cached.
+#[test]
+fn a_forgotten_sources_pictures_leave_the_cache() {
+    let gate = Gate::new();
+    let session = gate.session();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut leases = Vec::new();
+    for source in 1..=3 {
+        let request = session.request(demand(source, source, 2, 0)).unwrap();
+        complete(gate.next_decode().unwrap(), &drops);
+        leases.push(session.take_ready(request).unwrap());
+        session.cancel(request);
+    }
+    let shown = leases.pop().unwrap();
+    leases.clear();
+    assert_eq!(session.stats().cold_bytes, 4 * MIB);
+    session.forget_source(1, 1);
+    session.forget_source(3, 1);
+    assert_eq!(session.stats().cold_bytes, 2 * MIB);
+    assert_eq!(session.stats().pinned_bytes, 2 * MIB);
+    drop(shown);
+    assert_eq!(session.stats().resident_bytes, 2 * MIB);
+    // A source's id in another generation is another source.
+    session.forget_source(2, 9);
+    assert_eq!(session.stats().cold_bytes, 2 * MIB);
+}
+
+#[test]
+fn running_limit_scales_by_cores_caps_live_admission_and_wakes_all_waiters() {
+    assert_eq!(running_decodes_for_cores(1), 2);
+    assert_eq!(running_decodes_for_cores(2), 2);
+    assert_eq!(running_decodes_for_cores(4), 2);
+    assert_eq!(running_decodes_for_cores(6), 3);
+    assert_eq!(running_decodes_for_cores(7), 3);
+    assert_eq!(running_decodes_for_cores(8), 4);
+    assert_eq!(running_decodes_for_cores(16), 4);
+    let default = default_running_decodes();
+    assert!((MIN_RUNNING_DECODES..=MAX_RUNNING_DECODES).contains(&default));
+
+    let gate = Gate::with_limits(MAX_RUNNING_DECODES, DELIVERY_CELLS);
+    assert_eq!(gate.running_limit(), MAX_RUNNING_DECODES);
+    assert_eq!(gate.delivery_cells(), DELIVERY_CELLS);
+    let session = gate.session();
+    for i in 1..=6 {
+        session.request(demand(i, i, 1, 0)).unwrap();
+    }
+    let mut active: Vec<_> = (0..MAX_RUNNING_DECODES)
+        .map(|_| gate.next_decode().unwrap())
+        .collect();
+    assert!(gate.next_decode().is_none());
+    // Lowering below running count lets in-flight permits finish and blocks new ones.
+    gate.set_running_limit(1);
+    assert_eq!(gate.running_limit(), 1);
+    drop(active.pop());
+    assert!(gate.next_decode().is_none());
+    active.drain(1..);
+    assert!(gate.next_decode().is_none());
+
+    // Two waiters blocked at limit 1 both wake together when the limit rises to 3.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (permit_tx, permit_rx) = std::sync::mpsc::channel();
+    let waiters: Vec<_> = (0..2)
+        .map(|_| {
+            let g = gate.clone();
+            let started = started_tx.clone();
+            let sent = permit_tx.clone();
+            std::thread::spawn(move || {
+                started.send(()).unwrap();
+                sent.send(g.wait_decode(std::time::Duration::from_secs(3)))
+                    .unwrap();
+            })
+        })
+        .collect();
+    for _ in 0..2 {
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+    }
+    assert!(matches!(
+        permit_rx.recv_timeout(std::time::Duration::from_millis(30)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    gate.set_running_limit(3);
+    let woken = [
+        permit_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+        permit_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap(),
+    ];
+    assert_eq!(gate.stats().running, 3);
+    assert!(gate.next_decode().is_none());
+    drop(woken);
+    drop(active);
+    for w in waiters {
+        w.join().unwrap();
+    }
+    gate.set_running_limit(0);
+    assert_eq!(gate.running_limit(), 1);
+    gate.set_running_limit(usize::MAX);
+    assert_eq!(gate.running_limit(), MAX_RUNNING_DECODES);
 }

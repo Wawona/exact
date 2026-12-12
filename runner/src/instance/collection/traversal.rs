@@ -9,6 +9,13 @@ impl Collection {
             stack.extend(row.row.roots.iter().filter(|c| inner.may_hold(c)));
         }
     }
+    /// [`Self::add_children`] for a walk that changes the rows' lists.
+    pub(in crate::instance) fn add_children_mut<'a>(&'a mut self, stack: &mut Vec<&'a mut Child>) {
+        let Some(inner) = &self.inner else { return };
+        for row in &mut self.mounted {
+            stack.extend(row.row.roots.iter_mut().filter(|c| inner.may_hold(c)));
+        }
+    }
     /// How many rows the list has, mounted or not.
     pub(in crate::instance) fn logical_len(&self) -> usize {
         self.index.len()
@@ -28,7 +35,7 @@ impl Collection {
         position: usize,
         frames: &[Frame],
     ) -> Result<Row, InstanceError> {
-        self.create_row(u, position, frames)
+        self.finish(self.create_row(u, position, frames))
     }
     /// Whether `view` belongs to a mounted row.
     pub(in crate::instance) fn contains(&self, view: ViewId) -> bool {
@@ -113,7 +120,7 @@ impl Tree {
         // pixel's, and is not counted either.
         let half = 0.5 / f64::from(kernel.display_scale());
         let unit = |v: f64| (v * 64.0).round() / 64.0;
-        let mut position = c.index.row_at(offset.max(0.0)).ok()??;
+        let mut position = c.index.row_at(offset.max(c.index.fixed_size(0))).ok()??;
         // Past each row drawn before the port: `row_at` passes rows of no
         // height, and this, rows too short to reach it.
         while let Some(end) = c.index.prefix(position + 1) {
@@ -154,6 +161,10 @@ impl Tree {
         }
         find_collection(&self.children, view).map(Collection::snapshot)
     }
+    /// Whether list `view` has shown its settled first rows ([`Collection::live`]).
+    pub fn collection_live(&self, view: ViewId) -> bool {
+        self.has_collections && find_collection(&self.children, view).is_some_and(|c| c.live())
+    }
     /// `view`'s mounted rows as (wrapper, epoch) into `out` (cleared first):
     /// which rows are mounted and bound to what, without their geometry.
     pub fn collection_mounted(&self, view: ViewId, out: &mut Vec<(ViewId, u64)>) {
@@ -185,9 +196,11 @@ impl Tree {
                         ));
                         collection.add_children(&mut stack);
                     }
-                    stack.extend(node.children.iter());
+                    if node.contains_collections {
+                        stack.extend(node.children.iter());
+                    }
                 }
-                Child::Region(region) => match &region.active {
+                Child::Region(region) if region.contains_collections => match &region.active {
                     Active::Arm { roots, .. } => stack.extend(roots.iter()),
                     Active::Rows { rows } => {
                         for row in rows {
@@ -195,6 +208,7 @@ impl Tree {
                         }
                     }
                 },
+                Child::Region(_) => {}
             }
         }
         out
@@ -212,9 +226,11 @@ impl Tree {
                         out.push(collection.snapshot_rows(rows));
                         collection.add_children(&mut stack);
                     }
-                    stack.extend(node.children.iter());
+                    if node.contains_collections {
+                        stack.extend(node.children.iter());
+                    }
                 }
-                Child::Region(region) => match &region.active {
+                Child::Region(region) if region.contains_collections => match &region.active {
                     Active::Arm { roots, .. } => stack.extend(roots.iter()),
                     Active::Rows { rows } => {
                         for row in rows {
@@ -222,6 +238,7 @@ impl Tree {
                         }
                     }
                 },
+                Child::Region(_) => {}
             }
         }
         out.sort_by_key(|c| c.view);
@@ -247,7 +264,7 @@ impl Tree {
         roots
             .try_reserve_exact(max_traversal)
             .map_err(|_| "collection root stack allocation")?;
-        let mut counts = (0usize, 0usize);
+        let mut counts = (0usize, 0usize, 0usize);
         // First pass is borrowed only, including each wrapper's first authored root.
         self.visit_collections_bounded(&mut stack, max_traversal, |c| {
             counts.0 = counts.0.checked_add(1).ok_or("collection count overflow")?;
@@ -258,6 +275,14 @@ impl Tree {
             if counts.0 > max_collections || counts.1 > max_rows {
                 return Err("collection projection capacity");
             }
+            if let Some(fixed) = &c.fixed {
+                for roots in &fixed.roots {
+                    counts.2 = counts
+                        .2
+                        .checked_add(roots.len())
+                        .ok_or("collection fixed roots overflow")?;
+                }
+            }
             for row in &c.mounted {
                 first_root_bounded(&row.row.roots, &mut roots, max_traversal)?;
             }
@@ -265,12 +290,19 @@ impl Tree {
         })?;
         // JSON has no source strings. 1024 per row includes two worst-case
         // finite f64 decimal spellings, integer identities, names and punctuation;
-        // 1024 per collection includes extent and correction. No snapshot clone
-        // precedes this conservative wire admission.
+        // 1024 per collection includes fixed metadata, extent, correction and travel bounds.
+        // Each fixed root adds a u32 and its separator (at most 12 bytes).
+        // No snapshot clone precedes this conservative wire admission.
         let wire = counts
             .0
             .checked_add(counts.1)
             .and_then(|n| n.checked_mul(1024))
+            .and_then(|n| {
+                counts
+                    .2
+                    .checked_mul(12)
+                    .and_then(|roots| n.checked_add(roots))
+            })
             .and_then(|n| n.checked_add(2))
             .ok_or("collection wire overflow")?;
         if wire > max_json_bytes {
@@ -289,7 +321,7 @@ impl Tree {
                     root: first_root_bounded(&row.row.roots, &mut roots, max_traversal)?,
                     index: row.position,
                     start: c.index.prefix(row.position).unwrap(),
-                    size: c.index.height(row.position).unwrap(),
+                    size: (c.index.height(row.position).unwrap() - c.index.item_gap()).max(0.0),
                     epoch: row.epoch,
                     measured: c.index.is_measured_at(row.position),
                 });
@@ -299,16 +331,20 @@ impl Tree {
                 axis: c.axis,
                 parent: c.parent,
                 restored: c.restored,
+                live: c.live,
+                at_end: c.at_end,
                 seeking: c.target.is_some() && !c.request_waits(),
                 waiting: c.request_waits(),
                 request: c.request,
                 revision: c.revision,
                 scroll_sequence: c.geometry.as_ref().map_or(0, |g| g.scroll_sequence),
                 count: c.index.len(),
+                fixed: c.fixed_snapshot(),
                 total_extent: c.index.total_height(),
                 rows,
                 correction: c.correction,
                 pending: c.asks_report(),
+                window: c.built_window(),
             });
             Ok(())
         })?;
@@ -346,27 +382,70 @@ impl Tree {
         }
         Ok(())
     }
+    /// Consume a host's latest quiet offset without evaluating or publishing.
+    pub(crate) fn collection_travel(
+        &mut self,
+        view: ViewId,
+        revision: u64,
+        sequence: u64,
+        offset: f64,
+    ) {
+        if !offset.is_finite() || offset.abs() > f64::from(f32::MAX) {
+            return;
+        }
+        let Some(c) = find_collection_mut(&mut self.children, view) else {
+            return;
+        };
+        if revision < c.offset_revision || revision > c.revision {
+            return;
+        }
+        if revision < c.revision && c.correction.is_some() {
+            return;
+        }
+        if let Some(g) = c
+            .geometry
+            .as_mut()
+            .filter(|g| sequence >= g.scroll_sequence)
+        {
+            g.offset = offset;
+            g.scroll_sequence = sequence;
+            if revision == c.revision {
+                // Main applied this snapshot's correction before noting travel.
+                c.correction = None;
+            }
+        }
+    }
+
     /// Targeted geometry update. Never evaluates collection data or key expressions,
     /// settles resources, or traverses unmounted rows. An edge is returned only
     /// for accepted geometry; the runner dispatches it after committing the ops.
     pub(crate) fn update_collection(
         &mut self,
         u: &mut Update<'_>,
-        feedback: CollectionFeedback,
+        mut feedback: CollectionFeedback,
         fill: CollectionFill,
     ) -> Result<(bool, Option<CollectionEdges>), InstanceError> {
         if !self.has_collections {
             self.last_work = u.work;
             return Ok((false, None));
         }
-        feedback
-            .validate()
-            .map_err(|_| invalid("invalid collection feedback"))?;
-        let Some(target) = find_collection(&self.children, feedback.view) else {
+        let Some(target) = find_collection_mut(&mut self.children, feedback.view) else {
             self.last_work = u.work;
             return Ok((false, None));
         };
-        let Some(by_view) = target.prepare_feedback(&feedback, fill)? else {
+        // A queued build uses travel consumed before its owner job. Immediate
+        // reports still reject an older sequence: only main may retire rows.
+        if fill.create_only && feedback.revision == target.revision {
+            if let Some(g) = target
+                .geometry
+                .as_ref()
+                .filter(|g| g.scroll_sequence > feedback.scroll_sequence)
+            {
+                feedback.offset = g.offset;
+                feedback.scroll_sequence = g.scroll_sequence;
+            }
+        }
+        let Some(by_view) = target.finish(target.prepare_feedback(&feedback, fill))? else {
             self.last_work = u.work;
             return Ok((false, None));
         };
@@ -374,11 +453,32 @@ impl Tree {
             feedback.focus_view.is_some(),
             feedback.interaction_view.is_some(),
         ];
-        let released = if categories.into_iter().any(|transfer| transfer) {
-            release_other_pins(&mut self.children, u, &[], feedback.view, categories)?
+        let transfers = categories.into_iter().any(|transfer| transfer);
+        let (target, released) = if transfers {
+            let released =
+                release_other_pins(&mut self.children, u, &[], feedback.view, categories)?;
+            (
+                find_collection_mut(&mut self.children, feedback.view),
+                released,
+            )
         } else {
-            false
+            (Some(target), false)
         };
+        if let Some(target) = target {
+            if let Some(edge) =
+                target.operate(|c| c.feedback_within(u, &feedback, &by_view, fill))?
+            {
+                if transfers {
+                    u.detach_before_destroy();
+                }
+                self.last_work = u.work;
+                return Ok((released, edge));
+            }
+        }
+        #[cfg(test)]
+        {
+            self.collection_walks += 1;
+        }
         let (changed, edge) = feedback_walk(&mut self.children, u, &[], &feedback, &by_view, fill)?
             .unwrap_or((false, None));
         u.detach_before_destroy();
@@ -399,10 +499,12 @@ impl Tree {
     /// Reuses the hosts' bounded feedback scheduling, even for unchanged rows.
     pub(crate) fn wake_collection_edge(&mut self, view: ViewId) -> Result<(), InstanceError> {
         if let Some(collection) = find_collection_mut(&mut self.children, view) {
-            for row in &mut collection.mounted {
-                row.epoch = advance(&mut collection.next_epoch)?;
-            }
-            advance(&mut collection.revision)?;
+            collection.operate(|c| {
+                for row in &mut c.mounted {
+                    row.epoch = advance(&mut c.next_epoch)?;
+                }
+                c.bump_revision()
+            })?;
         }
         Ok(())
     }
@@ -416,6 +518,11 @@ impl Tree {
                 _ => unreachable!("collection edge"),
             };
             collection.edge_armed[index] = true;
+            // Nothing was asked: an unanswered `reachstart` is not left
+            // behind to take an edit for its page.
+            if index == 0 {
+                collection.start_asked = false;
+            }
         }
     }
     /// Consume the second candidate after the runner established a pure no-op.
@@ -441,10 +548,10 @@ fn feedback_walk(
     for child in children {
         let found = match child {
             Child::Node(node) => {
-                if let Some(collection) = crate::instance::rare::list_mut(&mut node.rare) {
+                if let Some(collection) = super::state::list_mut(&mut node.rare) {
                     if collection.view == feedback.view {
                         return collection
-                            .feedback(u, frames, feedback.clone(), by_view, fill)
+                            .operate(|c| c.feedback(u, frames, feedback.clone(), by_view, fill))
                             .map(Some);
                     }
                     // An inner list is only where the plan can put one.
@@ -468,9 +575,13 @@ fn feedback_walk(
                         }
                     }
                 }
-                feedback_walk(&mut node.children, u, frames, feedback, by_view, fill)?
+                if node.contains_collections {
+                    feedback_walk(&mut node.children, u, frames, feedback, by_view, fill)?
+                } else {
+                    None
+                }
             }
-            Child::Region(region) => match &mut region.active {
+            Child::Region(region) if region.contains_collections => match &mut region.active {
                 Active::Arm { roots, frame, .. } => {
                     let mut inner = frames.to_vec();
                     inner.push(frame.scope());
@@ -489,6 +600,7 @@ fn feedback_walk(
                     None
                 }
             },
+            Child::Region(_) => None,
         };
         if found.is_some() {
             return Ok(found);
@@ -508,9 +620,11 @@ fn find_collection(children: &[Child], view: ViewId) -> Option<&Collection> {
                     }
                     collection.add_children(&mut stack);
                 }
-                stack.extend(node.children.iter());
+                if node.contains_collections {
+                    stack.extend(node.children.iter());
+                }
             }
-            Child::Region(region) => match &region.active {
+            Child::Region(region) if region.contains_collections => match &region.active {
                 Active::Arm { roots, .. } => stack.extend(roots.iter()),
                 Active::Rows { rows } => {
                     for row in rows {
@@ -518,6 +632,7 @@ fn find_collection(children: &[Child], view: ViewId) -> Option<&Collection> {
                     }
                 }
             },
+            Child::Region(_) => {}
         }
     }
     None
@@ -532,14 +647,14 @@ fn find_collection_mut(children: &mut [Child], view: ViewId) -> Option<&mut Coll
                     return node.collection_mut();
                 }
                 // A nested collection lives in a mounted row (LLP 1070 N1).
-                if let Some(collection) = crate::instance::rare::list_mut(&mut node.rare) {
-                    for row in &mut collection.mounted {
-                        stack.extend(row.row.roots.iter_mut());
-                    }
+                if let Some(collection) = super::state::list_mut(&mut node.rare) {
+                    collection.add_children_mut(&mut stack);
                 }
-                stack.extend(node.children.iter_mut());
+                if node.contains_collections {
+                    stack.extend(node.children.iter_mut());
+                }
             }
-            Child::Region(region) => match &mut region.active {
+            Child::Region(region) if region.contains_collections => match &mut region.active {
                 Active::Arm { roots, .. } => stack.extend(roots.iter_mut()),
                 Active::Rows { rows } => {
                     for row in rows {
@@ -547,6 +662,7 @@ fn find_collection_mut(children: &mut [Child], view: ViewId) -> Option<&mut Coll
                     }
                 }
             },
+            Child::Region(_) => {}
         }
     }
     None
@@ -563,12 +679,12 @@ fn release_other_pins(
     for child in children {
         match child {
             Child::Node(node) => {
-                if let Some(collection) = crate::instance::rare::list_mut(&mut node.rare) {
+                if let Some(collection) = super::state::list_mut(&mut node.rare) {
                     // The addressed list's ancestors keep their rows: the new
                     // pin's chain runs through them (LLP 1070 N5), and
                     // releasing one would retire the row that holds it.
                     if collection.view != target && !collection.contains(target) {
-                        changed |= collection.release_pins(u, frames, categories)?;
+                        changed |= collection.operate(|c| c.release_pins(u, frames, categories))?;
                     }
                     for row in &mut collection.mounted {
                         let mut inner = frames.to_vec();
@@ -577,9 +693,12 @@ fn release_other_pins(
                             release_other_pins(&mut row.row.roots, u, &inner, target, categories)?;
                     }
                 }
-                changed |= release_other_pins(&mut node.children, u, frames, target, categories)?;
+                if node.contains_collections {
+                    changed |=
+                        release_other_pins(&mut node.children, u, frames, target, categories)?;
+                }
             }
-            Child::Region(region) => match &mut region.active {
+            Child::Region(region) if region.contains_collections => match &mut region.active {
                 Active::Arm { roots, frame, .. } => {
                     let mut inner = frames.to_vec();
                     inner.push(frame.scope());
@@ -594,6 +713,7 @@ fn release_other_pins(
                     }
                 }
             },
+            Child::Region(_) => {}
         }
     }
     Ok(changed)
@@ -638,7 +758,7 @@ pub(super) fn validate_nesting(
                     {
                         continue;
                     }
-                    let code = plan.code(binding.expr);
+                    let code = plan.read_code(plan.code(binding.expr)).0;
                     if code == constant(0) {
                         continue;
                     }
@@ -722,8 +842,8 @@ pub(in crate::instance) fn invalidate_typography(
     for child in children {
         match child {
             Child::Node(node) => {
-                if let Some(collection) = crate::instance::rare::list_mut(&mut node.rare) {
-                    collection.invalidate_measurements(u, frames)?;
+                if let Some(collection) = super::state::list_mut(&mut node.rare) {
+                    collection.operate(|c| c.invalidate_measurements(u, frames))?;
                     for row in &mut collection.mounted {
                         let mut inner = frames.to_vec();
                         inner.push(row.row.frame.clone());
@@ -755,7 +875,7 @@ impl Tree {
     pub(crate) fn reorder_collection(&self, view: ViewId) -> Option<&Collection> {
         find_collection(&self.children, view)
     }
-    pub(crate) fn edit_reorder<T>(
+    pub(crate) fn edit_collection<T>(
         &mut self,
         view: ViewId,
         u: &mut Update<'_>,
@@ -776,7 +896,7 @@ fn edit_walk<T>(
             Child::Node(n) => {
                 if let Some(c) = n.collection_mut() {
                     if c.view == view {
-                        return edit(c, u, frames).map(Some);
+                        return c.operate(|c| edit(c, u, frames)).map(Some);
                     }
                     // Enabled nested virtual collections are forbidden. Ordinary
                     // row descendants cannot own another private collection.

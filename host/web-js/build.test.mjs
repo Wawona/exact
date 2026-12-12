@@ -6,8 +6,427 @@ import { tmpdir } from 'node:os';
 import { brotliDecompressSync } from 'node:zlib';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { moduleGrants, webCompiler, fresh, freshCompiler } from './module.mjs';
+import { moduleGrants, webCompiler } from './module.mjs';
+import { builtFile } from './content-names.mjs';
 import { spawnOwned } from '../../scripts/test-children.mjs';
+import { open } from '../../scripts/agent.mjs';
+import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+import { patchLines } from '../../scripts/app.mjs';
+import { pinned } from '../../scripts/test-workspace.mjs';
+
+test('a media-only page applies its audio policy while activation waits and preserves a claim when the agent loads', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/audio-session-'));
+  const dist = resolve(dir, 'dist');
+  let browser, server;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Media', app: { id: 'test.media', name: 'Media' }, audio_session: 'ambient', host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), 'routes nav\n  home "/" render=build activate=interaction\n\ncomponent App\n  view\n    column\n      audio controls=true\n');
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', 'media', '--out', dist, '--render', 'js'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    browser = await suiteBrowser();
+    const p = await browser.newPage(), errors = [], scripts = [];
+    p.on('pageerror', e => errors.push(e.message));
+    p.on('request', r => { if (r.url().endsWith('.js')) scripts.push(new URL(r.url()).pathname); });
+    await p.addInitScript(() => {
+      let type = 'auto';
+      window.sessionWrites = [];
+      Object.defineProperty(navigator, 'audioSession', { value: { get type() { return type; }, set type(value) { sessionWrites.push(value); type = value; } } });
+      window.contexts = 0;
+      window.AudioContext = class { constructor() { contexts++; throw new Error('unexpected sound output'); } };
+    });
+    await p.goto(server.url.href);
+    await p.locator('audio').click();
+    expect(await p.evaluate(() => ({ type: navigator.audioSession.type, ready: !!globalThis.exact?.ready, contexts }))).toEqual({ type: 'ambient', ready: false, contexts: 0 });
+    expect(scripts).toEqual([`/${builtFile(dist, 'audio-session.js')}`]);
+    await p.goto(new URL('shell.html', server.url).href);
+    await p.waitForFunction(() => globalThis.exact?.ready);
+    const agent = readdirSync(dist).find(name => /^agent-.*\.js$/.test(name));
+    expect(agent).toBeDefined();
+    expect(await p.evaluate(async agent => {
+      navigator.audioSession.type = 'play-and-record';
+      await import('./' + agent);
+      return { type: navigator.audioSession.type, writes: sessionWrites, contexts };
+    }, agent)).toEqual({ type: 'play-and-record', writes: ['ambient', 'play-and-record'], contexts: 0 });
+    expect(errors).toEqual([]);
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 60000);
+
+test.each([[false, false], [true, false], [true, true]])('a list first opened offline uses prepared chunks without evaluating them at boot (production: %s, interaction: %s)', async (production, interaction) => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/offline-list-')), dist = resolve(dir, 'dist');
+  let browser, server;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Offline List', app: { id: 'test.offline-list', name: 'Offline List' }, host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), (interaction ? 'routes nav\n  home "/" render=build activate=interaction\n\n' : '') + `component OfflineList
+  state wakes = 0
+  state shown = false
+  state items = [${Array.from({ length: 100 }, (_, i) => i).join(', ')}]
+  action boot
+    wakes = wakes + 1
+  action reveal
+    shown = true
+  view
+    column
+      button \`Wake \${wakes}\` press=boot testId="boot"
+      button "Show list" press=reveal testId="reveal"
+      if shown
+        list virtualized=true estimated-item-height=40 height=120 width=320 testId="rows"
+          for item in items key=item
+            text \`Row \${item}\` height=40 testId=\`row-\${item}\`\n`);
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', 'offline-list', '--out', dist, '--render', interaction ? 'js' : 'none',
+      ...(production ? ['--production'] : [])], { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8' });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    expect(built.stdout).toMatch(/own plan code by component \(shared bodies counted per use\)[\s\S]*OfflineList: \d+ B \(1 instance\)/);
+    expect(built.stdout).toContain(`${dist}: ${builtFile(dist, 'app.js')} ${statSync(resolve(dist, builtFile(dist, 'app.js'))).size} B, built`);
+    const collection = readdirSync(dist).find(name => /^collection-glue-.*\.js$/.test(name));
+    expect(collection).toBeDefined();
+    if (production) {
+      const moduleBytes = Object.keys(JSON.parse(readFileSync(resolve(dist, '.gen/module-bytes.json'), 'utf8')));
+      expect(moduleBytes).toContain(builtFile(dist, 'app.js'));
+      expect(moduleBytes).toContain(collection);
+    }
+    // A probe in the deferred chunk distinguishes preparation from evaluation.
+    writeFileSync(resolve(dist, collection), 'globalThis.collectionEvaluated = true;\n' + readFileSync(resolve(dist, collection), 'utf8'));
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))), { headers: { 'cache-control': 'no-store' } });
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage(), errors = [], failed = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('requestfailed', request => failed.push(request.url()));
+    await page.addInitScript(() => {
+      globalThis.preparedModules = [];
+      document.addEventListener('load', event => {
+        if (event.target instanceof HTMLLinkElement && event.target.rel === 'modulepreload') preparedModules.push(event.target.href);
+      }, true);
+    });
+    await page.goto(server.url.href);
+    await page.getByTestId('reveal').waitFor();
+    if (interaction) {
+      await page.getByTestId('boot').dispatchEvent('click');
+      await page.waitForFunction(() => document.querySelector('[data-testid=boot]')?.textContent === 'Wake 1');
+    }
+    // The entry prepares the list's controller as it starts: the head names only what runs then.
+    await page.waitForFunction(() => preparedModules.some(href => /\/collection-glue-/.test(href))
+      && [...document.querySelectorAll('link[rel=modulepreload]')].every(link => preparedModules.includes(link.href)));
+    expect(await page.evaluate(() => globalThis.collectionEvaluated)).toBeUndefined();
+    expect(await page.getByTestId('rows').count()).toBe(0);
+    await page.context().setOffline(true);
+    await page.getByTestId('reveal').dispatchEvent('click');
+    await page.evaluate(() => exact.lists.pending());
+    expect(errors).toEqual([]);
+    expect(failed).toEqual([]);
+    expect(await page.evaluate(() => globalThis.collectionEvaluated)).toBe(true);
+    await page.getByTestId('rows').evaluate(el => { el.scrollTop = 3600; });
+    await page.getByTestId('row-90').waitFor();
+    expect(await page.getByTestId('row-0').count()).toBe(0);
+  } finally {
+    await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
+
+function deferredList(entryCode) {
+  const match = entryCode.match(/for\((?:const|let) \w+ of ?(\[[^\]]*\]|`[^`]*`\.split\([^)]+\))\)document\.head\.append\(Object\.assign\(document\.createElement\(["'`]link["'`]\),\{rel:["'`]modulepreload["'`]/);
+  expect(match).not.toBeNull();
+  return new Function(`return ${match[1]}`)();
+}
+
+test('authored import() chunks load on demand while build splits and their shared chunks stay prepared', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/authored-prepare-')), dist = resolve(dir, 'dist');
+  let browser, server;
+  const writeExt = (ext, source, code) => {
+    const pkg = resolve(dir, 'node_modules/@fixture', ext);
+    mkdirSync(resolve(pkg, 'web'), { recursive: true });
+    writeFileSync(resolve(pkg, 'package.json'), JSON.stringify({ name: `@fixture/${ext}`, version: '1.0.0', exports: { '.': './exact.json', './web': './web/exact.json' } }));
+    writeFileSync(resolve(pkg, 'exact.json'), JSON.stringify({ kind: 'interface', name: `@fixture/${ext}`, version: '1.0.0', substitute: 'implementation', names: [{ source, answers: 'string', substitute: { default: ext } }] }));
+    writeFileSync(resolve(pkg, 'web/exact.json'), JSON.stringify({ kind: 'implementation', implements: `@fixture/${ext}@^1.0`, platform: 'web', targets: ['web'], sources: { javascript: ['index.js'] } }));
+    writeFileSync(resolve(pkg, 'web/index.js'), code);
+  };
+  try {
+    mkdirSync(resolve(dir, 'node_modules/@fixture'), { recursive: true });
+    writeFileSync(resolve(dir, 'node_modules/@fixture/shared.js'), `export const sharedMark = (v) => 'shared:' + v + ':' + '${'s'.repeat(120)}';\n`);
+    writeExt('demo', 'demoVal', "import { sharedMark } from '../../shared.js';\nexport function implementation() { return { demoVal: () => sharedMark('demo'), runLazy: () => import('./demo-lazy.js').then(m => m.lazy()) }; }\n");
+    writeFileSync(resolve(dir, 'node_modules/@fixture/demo/web/demo-lazy.js'), "import { sharedMark } from '../../shared.js';\nexport const lazy = () => sharedMark('lazy');\n");
+    writeExt('other', 'otherVal', "import { sharedMark } from '../../shared.js';\nexport function implementation() { return { otherVal: () => sharedMark('other') }; }\n");
+    writeFileSync(resolve(dir, 'package.json'), JSON.stringify({ name: 'authored-prepare', dependencies: { '@fixture/demo': '1.0.0', '@fixture/other': '1.0.0' } }));
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Authored Prepare', app: { id: 'test.authored-prepare', name: 'Authored Prepare' }, host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), [
+      'use demoVal from "@fixture/demo"', 'use otherVal from "@fixture/other"',
+      'routes nav', '  home "/" render=build activate=idle', '  notfound render=build activate=idle',
+      'component App', '  state lang = "none"',
+      '  resource extA = demoVal() as shape string', '  resource extB = otherVal() as shape string', '  resource copy = loadCopy(lang) as shape string',
+      '  action pickEn', '    lang = "en"', '  action pickJa', '    lang = "ja"', '  action follow(url: string)', '    nav = go(nav, url)',
+      '  view', '    main navigationKey=`${top(nav).id}` navigate=follow', '      for e in stack(nav) key=e.id', '        column navigationKey=`${e.id}`',
+      '          text extA testId="ext-a"', '          text extB testId="ext-b"', '          text copy testId="copy"',
+      '          button "English" press=pickEn testId="en"', '          button "Japanese" press=pickJa testId="ja"', '',
+    ].join('\n'));
+    writeFileSync(resolve(dir, 'authored-only.ts'), `export const tag = (lang: string, label: string) => \`[\${lang}] \${label}:\${'a'.repeat(120)}\`;\n`);
+    writeFileSync(resolve(dir, 'lang-en.ts'), "import { tag } from './authored-only';\nexport const message = () => tag('en', 'Hello');\n");
+    writeFileSync(resolve(dir, 'lang-ja.ts'), "import { tag } from './authored-only';\nexport const message = () => tag('ja', 'Konnichiwa');\n");
+    writeFileSync(resolve(dir, 'app.ts'), "export const grants = '';\nconst loaders: Record<string, () => Promise<{ message: () => string }>> = { en: () => import('./lang-en'), ja: () => import('./lang-ja') };\nexport const answer = async (_source: string, [lang]: [string]): Promise<string> => lang === 'none' ? 'initial' : (await loaders[lang]()).message();\n");
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', 'authored-prepare', '--out', dist, '--production'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    const files = readdirSync(dist).filter(name => name.endsWith('.js'));
+    const [tsData, extDemo, extOther, shared, inputGlue, langEn, langJa, authoredOnly, demoLazy] =
+      ['ts-data-', 'ext-demo-', 'ext-other-', 'shared-', 'input-glue-', 'lang-en-', 'lang-ja-', 'authored-only-', 'demo-lazy-'].map(p => files.find(name => name.startsWith(p)));
+    for (const chunk of [tsData, extDemo, extOther, shared, inputGlue, langEn, langJa, authoredOnly, demoLazy]) expect(chunk).toBeDefined();
+    // `shared` is statically imported by both build splits (`ext-demo`, `ext-other`) and the package's dynamic entry (`demo-lazy`).
+    for (const importer of [extDemo, extOther, demoLazy]) expect(readFileSync(resolve(dist, importer), 'utf8')).toContain(shared);
+    const deferred = deferredList(readFileSync(resolve(dist, builtFile(dist, 'app.js')), 'utf8'));
+    for (const kept of [tsData, extDemo, extOther, shared, inputGlue]) expect(deferred).toContain(kept);
+    for (const omitted of [langEn, langJa, authoredOnly, demoLazy]) expect(deferred).not.toContain(omitted);
+    // `.gen/module-bytes.json` (which `scripts/metrics.mjs --web-bytes` sums for eager closure) covers only the
+    // entry, its static imports, and prepared build splits, never on-demand authored `import()` chunks.
+    const eager = [...readFileSync(resolve(dist, 'index.html'), 'utf8').matchAll(/<link rel="modulepreload" href="\.\/([^"]+)"(?![^>]*data-exact-asks)/g)].map(m => m[1]);
+    const moduleBytes = Object.keys(JSON.parse(readFileSync(resolve(dist, '.gen/module-bytes.json'), 'utf8'))).sort();
+    expect(moduleBytes).toEqual([...new Set([...eager, ...deferred])].sort());
+    for (const omitted of [langEn, langJa, authoredOnly, demoLazy]) expect(moduleBytes).not.toContain(omitted);
+
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))), { headers: { 'cache-control': 'no-store' } });
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage(), errors = [], requested = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+    page.on('request', r => { if (r.url().endsWith('.js')) requested.push(new URL(r.url()).pathname.slice(1)); });
+    await page.addInitScript(() => {
+      globalThis.preparedModules = [];
+      document.addEventListener('load', e => {
+        if (e.target instanceof HTMLLinkElement && e.target.rel === 'modulepreload') preparedModules.push(e.target.href);
+      }, true);
+    });
+    await page.goto(server.url.href);
+    await page.waitForFunction(() => globalThis.exact?.ready === true
+      && document.querySelectorAll('link[rel=modulepreload]').length > 0
+      && [...document.querySelectorAll('link[rel=modulepreload]')].every(link => preparedModules.includes(link.href)));
+    for (const kept of [tsData, extDemo, extOther, shared]) expect(requested).toContain(kept);
+    for (const omitted of [langEn, langJa, authoredOnly, demoLazy]) expect(requested).not.toContain(omitted);
+
+    requested.length = 0;
+    await page.getByTestId('en').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid=copy]')?.textContent?.startsWith('[en] Hello'));
+    expect(requested).toContain(langEn);
+    expect(requested).toContain(authoredOnly);
+    expect(requested).not.toContain(langJa);
+
+    requested.length = 0;
+    await page.getByTestId('ja').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid=copy]')?.textContent?.startsWith('[ja] Konnichiwa'));
+    expect(requested).toContain(langJa);
+    expect(errors).toEqual([]);
+  } finally {
+    await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
+
+test('an app with no authored import() prepares every non-eager build chunk, including container hatches', () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/no-authored-prepare-')), dist = resolve(dir, 'dist');
+  try {
+    mkdirSync(resolve(dir, 'modules/web'), { recursive: true });
+    writeFileSync(resolve(dir, 'modules/web/index.js'), 'export function navigation() {}\n');
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Plain Prepare', app: { id: 'test.plain-prepare', name: 'Plain Prepare' }, host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), [
+      'component Plain', '  state shown = false', '  state items = [1, 2, 3]',
+      '  action reveal', '    shown = true',
+      '  view', '    column', '      button "Show" press=reveal', '      if shown',
+      '        list virtualized=true estimated-item-height=40 height=120 width=320',
+      '          for item in items key=item', '            text `Row ${item}` height=40', '',
+    ].join('\n'));
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', 'plain-prepare', '--out', dist, '--render', 'none', '--production'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    const routes = JSON.parse(readFileSync(resolve(dist, 'routes.json'), 'utf8'));
+    const eager = [...readFileSync(resolve(dist, 'index.html'), 'utf8').matchAll(/<link rel="modulepreload"[^>]*href="\.\/([^"]+)"/g)].map(m => m[1]);
+    const nonEntryChunks = Object.entries(routes.files).filter(([k, v]) => k === v && /-[A-Za-z0-9_-]{8}\.js$/.test(k)).map(([k]) => k).sort();
+    const deferred = deferredList(readFileSync(resolve(dist, routes.files['app.js']), 'utf8'));
+    expect(deferred).toEqual(nonEntryChunks.filter(name => !eager.includes(name)));
+    expect(deferred.some(name => name.startsWith('native-'))).toBe(true);
+    expect(deferred.some(name => name.startsWith('collection-glue-'))).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 60000);
+
+test.each([false, true])('named focus, blur, scheme, clipboard and haptic commands work (production: %s)', async production => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/linked-commands-'));
+  const dist = resolve(dir, 'dist');
+  let browser, server;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Commands', app: { id: 'test.linked-commands', name: 'Commands' } }));
+    writeFileSync(resolve(dir, 'app.contract'), `component Commands
+  action apply
+    focus("field")
+    blur("other")
+    setScheme("dark")
+    copyText("copied")
+    haptic("selection")
+  action clear
+    blur("field")
+    setScheme("system")
+  action windowFocus
+    focus()
+    blur()
+    haptic("success")
+  view
+    column
+      input id="field" testId="field"
+      input id="other"
+      button "Apply" press=apply testId="apply"
+      button "Clear" press=clear testId="clear"
+      button "Window" press=windowFocus testId="window"
+`);
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', 'commands', '--out', dist, '--render', 'none',
+      ...(production ? ['--production'] : [])], { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8' });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage(), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(() => {
+      globalThis.calls = [];
+      window.focus = () => calls.push('window');
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: text => calls.push(text) } });
+      Object.defineProperty(navigator, 'vibrate', { value: ms => calls.push(ms) });
+    });
+    // Production refuses agent mode even when the URL asks for it.
+    await page.goto(server.url.href + '?agent');
+    await page.getByTestId('apply').waitFor();
+    await page.getByTestId('apply').dispatchEvent('click');
+    expect(await page.evaluate(() => [document.activeElement.id, document.documentElement.style.colorScheme, calls]))
+      .toEqual(['field', 'dark', production ? ['copied', 5] : [5]]);
+    await page.getByTestId('clear').dispatchEvent('click');
+    expect(await page.evaluate(() => [document.activeElement === document.body, document.documentElement.style.colorScheme]))
+      .toEqual([true, '']);
+    await page.getByTestId('field').focus();
+    await page.getByTestId('window').dispatchEvent('click');
+    expect(await page.evaluate(() => [document.activeElement === document.body, calls]))
+      .toEqual([true, production ? ['copied', 5, 'window', 12] : [5, 12]]);
+    if (!production) expect(await page.evaluate(() => exact.journal.some(line => line.endsWith(' focus window')))).toBe(true);
+    await page.evaluate(() => { exact.held = { scheme: true }; });
+    await page.getByTestId('apply').dispatchEvent('click');
+    expect(await page.evaluate(() => [document.documentElement.style.colorScheme, exact.asked.scheme.value])).toEqual(['', 'dark']);
+    await page.evaluate(() => exact.asked.scheme.apply());
+    expect(await page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark');
+    // The choice is kept, held or not, and the next load is in it when the page first renders.
+    expect(await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.endsWith('#scheme')).map(([, v]) => v))).toEqual(['"dark"']);
+    await page.addInitScript(() => {
+      new MutationObserver((_, o) => {
+        if (!document.getElementById('exact-root')?.firstChild) return;
+        globalThis.firstScheme = document.documentElement.style.colorScheme;
+        o.disconnect();
+      }).observe(document, { childList: true, subtree: true });
+    });
+    await page.reload();
+    await page.getByTestId('apply').waitFor();
+    expect(await page.evaluate(() => globalThis.firstScheme)).toBe('dark');
+    await page.getByTestId('field').focus();
+    expect(await page.evaluate(() => document.activeElement.id)).toBe('field');
+    await page.getByTestId('clear').dispatchEvent('click');
+    expect(await page.evaluate(() => Object.keys(localStorage).filter(k => k.endsWith('#scheme')))).toEqual([]);
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    expect(errors).toEqual([]);
+  } finally {
+    await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
+
+test.each([
+  ['empty list first', [], false],
+  ['two elements first', [1, 2], false],
+  ['title before one element', [1], true],
+  ['title before two elements', [1, 2], true],
+  ['two open elements', [1, 2], false, true],
+  ['kept answers with no arguments', [1, 2], false, false, true],
+  ['title alone', null, true],
+])('rendered checkpoints keep the declared resource types: %s', async (_label, ids, titleFirst, streaming = false, keeps = false) => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/resource-render-'));
+  const previousApp = process.env.EXACT_APP_DIR, itemText = id => keeps ? 'item' : `item ${id}`;
+  let server, browser;
+  try {
+    const title = '  resource title = title() as shape string\n';
+    const each = ids === null ? '' : `  resource each = item(${keeps ? '' : 'id'}) for id in ids as shape R\n`;
+    const dist = resolve(dir, 'dist');
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      const url = new URL(req.url), path = url.pathname;
+      if (path === '/events') return new Response(new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode(`data: item ${url.searchParams.get('id')}\n\n`));
+      } }), { headers: { 'content-type': 'text/event-stream' } });
+      const file = Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1)));
+      return await file.exists() ? new Response(file) : new Response(null, { status: 404 });
+    } });
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Resource Render', app: { id: 'test.resource-render', name: 'Resource Render' }, host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), `routes nav
+  home "/" render=build
+shape R
+  text: string
+component Probe
+  state ids: number[] = ${JSON.stringify(ids ?? [])}
+${titleFirst ? title + each : each + title}  view
+    column
+      text title testId="title"
+${ids === null ? '' : '      for r in each key=r.text\n        text r.text\n'}`);
+    writeFileSync(resolve(dir, 'app.ts'), streaming ? `export const grants = 'net.fetch ${server.url.origin}';
+export const answer = (source: string, [id]: number[]): any => source === 'item' ? fetch('${server.url.origin}/events?id=' + id, {
+  exactStream: (event: any) => ({ text: event.data }),
+} as RequestInit) : 'Hello';
+` : keeps ? `export const grants = '';
+const saved = new Map<string, any>();
+export const kept = (source: string, args: any[], value: any) => saved.set(source + JSON.stringify(args), value);
+export const answer = (source: string, args: any[]): any => saved.get(source + JSON.stringify(args)) ?? (source === 'item' ? { text: 'item' } : 'Hello');
+` : `export const grants = '';
+export const answer = ${ids === null ? "() => 'Hello'" : "(source: string, [id]: number[]) => source === 'item' ? { text: 'item ' + id } : 'Hello'"};
+`);
+    const result = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'resource-render', '--out', dist], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, stdout: 'pipe', stderr: 'pipe',
+    });
+    const [status, stdout, stderr] = await Promise.all([result.exited, new Response(result.stdout).text(), new Response(result.stderr).text()]);
+    expect(status, stdout + stderr).toBe(0);
+    const html = readFileSync(resolve(dist, 'index.html'), 'utf8');
+    const checkpoint = JSON.parse(html.match(/<script type="application\/vnd\.exact\.checkpoint"[^>]*>(.*?)<\/script>/s)[1]);
+    const titleAnswer = ['title', 'title', [], 'Hello'];
+    const listAnswers = (ids ?? []).map(id => ['each', 'item', keeps ? [] : [id], { r: [itemText(id)] }]);
+    expect(checkpoint.answers).toEqual(titleFirst ? [titleAnswer, ...listAnswers] : [...listAnswers, titleAnswer]);
+    expect(checkpoint.open ?? []).toEqual(streaming ? listAnswers.map((_, i) => i) : []);
+    for (const id of ids ?? []) expect(html).toContain(itemText(id));
+    browser = await open({ host: 'web', app: dir, webDist: dist, url: server.url.href });
+    await browser.clock('settle');
+    const state = await browser.state();
+    expect(state.resources).toEqual({ title: 'Hello', ...(ids === null ? {} : { each: ids.map(id => ({ text: itemText(id) })) }) });
+    expect(state.resourceStatus.title.resource).toBe(titleFirst ? 0 : 1);
+    const members = Object.entries(state.resourceStatus).filter(([name]) => name.startsWith('each['));
+    expect(members).toHaveLength(ids?.length ?? 0);
+    for (const [, status] of members) expect(status.resource).toBe(titleFirst ? 1 : 0);
+    expect(await browser.carrier.evaluate('document.querySelector("[data-testid=title]").textContent')).toBe('Hello');
+    for (const id of ids ?? []) expect(await browser.carrier.evaluate('document.getElementById("exact-root").textContent')).toContain(itemText(id));
+  } finally {
+    try {
+      await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
+    } finally {
+      if (previousApp === undefined) delete process.env.EXACT_APP_DIR;
+      else process.env.EXACT_APP_DIR = previousApp;
+    }
+  }
+  expect(process.env.EXACT_APP_DIR).toBe(previousApp);
+}, 60000);
 
 test.each([
   ['empty', ''],
@@ -17,25 +436,31 @@ test.each([
   const root = resolve(import.meta.dir, '../..');
   mkdirSync(resolve(root, 'target'), { recursive: true });
   const dir = mkdtempSync(resolve(root, 'target/module-grants-')), path = resolve(dir, 'app.module.wasm');
-  writeFileSync(path, new Uint8Array());
+  // The smallest module, its magic and version: it imports nothing, so the import check passes it.
+  writeFileSync(path, new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
   const memory = new WebAssembly.Memory({ initial: 1 }), out = 1024, bytes = [];
   const u32 = n => bytes.push(n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24 & 255);
   const string = s => { const b = new TextEncoder().encode(s); u32(b.length); bytes.push(...b); };
-  u32(4); bytes.push(0); string('test.grants'); string(grants);
+  u32(13); bytes.push(0); string('test.grants'); string(grants);
   new Uint8Array(memory.buffer, out, bytes.length).set(bytes);
   const output = mock(() => out);
-  const instantiate = spyOn(WebAssembly, 'instantiate').mockResolvedValue({ instance: { exports: {
-    memory, exact_logic_abi: () => 4, exact_logic_create: () => 1, exact_logic_alloc: () => 0,
+  let abi = 13;
+  // Given a compiled module, `instantiate` answers the instance itself.
+  const instantiate = spyOn(WebAssembly, 'instantiate').mockResolvedValue({ exports: {
+    memory, exact_logic_abi: () => abi, exact_logic_create: () => 1, exact_logic_alloc: () => 16,
     exact_logic_call(_session, pointer, length) {
       const request = new DataView(memory.buffer, pointer, length);
-      return length === 5 && request.getUint32(0, true) === 4 && request.getUint8(4) === 0 ? 0 : 1;
+      return length === 5 && request.getUint32(0, true) === 13 && request.getUint8(4) === 0 ? 0 : 1;
     },
     exact_logic_output: output, exact_logic_output_len: () => bytes.length,
-  } } });
+  } });
   try {
     const actual = await moduleGrants(path);
+    expect(instantiate.mock.calls[0][0]).toBeInstanceOf(WebAssembly.Module);
     expect(output).toHaveBeenCalledTimes(1);
     expect(actual).toBe(grants);
+    abi = 9;
+    await expect(moduleGrants(path)).rejects.toThrow('Rust module ABI 9 is not 13');
   } finally {
     instantiate.mockRestore();
     rmSync(dir, { recursive: true, force: true });
@@ -68,12 +493,11 @@ export const answer = () => value as never;
     const stderr = result.stderr.replace(/\x1b\[[0-9;]*m/g, '');
     if (authored) {
       for (const name of ['kept', 'overlay', 'other']) {
-        expect(stderr).toContain(`BuildMessage: Import "${name}" will always be undefined`);
         expect(stderr).toContain(`[IMPORT_IS_UNDEFINED] Import \`${name}\` will always be undefined`);
       }
       expect(stderr).toContain('.gen/typescript/ts-data.js:');
       expect(stderr).not.toContain('.gen/ts-data.js:');
-      expect(stderr.match(/BuildMessage: Import /g)).toHaveLength(3);
+      expect(stderr.match(/\[IMPORT_IS_UNDEFINED\] Import /g)).toHaveLength(6);
     } else {
       expect(stderr).not.toContain('IMPORT_IS_UNDEFINED');
       expect(stderr).not.toContain('will always be undefined');
@@ -83,14 +507,121 @@ export const answer = () => value as never;
   }
 }, 30000);
 
-test('production lazy host modules ignore agent storage and entropy parameters', async () => {
+
+test('the web build resolves drawing exports through the module graph', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..');
+  const dir = mkdtempSync(resolve(root, 'target/web-js-exports-')), out = resolve(dir, 'dist');
+  const base = "export const grants = '';\nexport const answer = () => 'answer';\n";
+  const contract = 'component App\n  resource message = message() as shape string\n  view\n    column\n      text message\n';
+  const optional = "import type { Draw } from './app.contract.d.ts';\n"
+    + "export const surfaces = { spark: 0 };\nexport const draw: Draw = (_surface, _args, ctx) => { ctx.fillRect(0, 0, 1, 1); return false; };\n";
+  const build = () => spawnSync(process.execPath, ['host/web-js/build.mjs', dir, '--out', out, '--render', 'none'],
+    { cwd: root, encoding: 'utf8', env: { ...process.env, EXACT_APP_DIR: dir } });
+  let browser, server;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Optional', app: { id: 'test.optional', name: 'Optional' }, rust: false }));
+    writeFileSync(resolve(dir, 'app.contract'), contract + '      canvas surface=spark() width=10 height=10\n');
+    writeFileSync(resolve(dir, 'optional.ts'), optional);
+    writeFileSync(resolve(dir, 'drawing.cjs'), "exports.surfaces = { spark: 0 }; exports.draw = (_surface, _args, ctx) => { ctx.fillRect(0, 0, 1, 1); return false; };");
+    for (const declaration of [
+      "export * from './optional';",
+      "export { draw, surfaces } from './optional';",
+      "import * as made from './optional'; export var draw = made.draw, surfaces = made.surfaces;",
+      "import * as made from './optional'; export const { draw, surfaces } = made;",
+      "export\n{ draw, surfaces } from './optional';",
+      "export { draw } from './drawing.cjs'; export * from './drawing.cjs';",
+    ]) {
+      writeFileSync(resolve(dir, 'app.ts'), base + declaration);
+      const built = build();
+      expect(built.status, declaration + '\n' + built.stdout + built.stderr).toBe(0);
+      expect(readFileSync(resolve(out, '.gen/draw.js'), 'utf8')).toContain("export { drawer }");
+    }
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(out, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage();
+    await page.goto(server.url.href);
+    await page.waitForFunction(() => {
+      const canvas = document.querySelector('canvas');
+      return canvas?.getContext('2d').getImageData(0, 0, 1, 1).data[3] === 255;
+    });
+    expect(await page.locator('body').innerText()).toContain('answer');
+    writeFileSync(resolve(dir, 'app.contract'), contract);
+    writeFileSync(resolve(dir, 'helper.cjs'), 'exports.helper = 1;');
+    for (const declaration of [
+      "/* export function draw() {} */\n// export const surfaces = {};\n",
+      "export * from './helper.cjs';",
+      "export type { draw, surfaces } from './optional';",
+    ]) {
+      writeFileSync(resolve(dir, 'app.ts'), base + declaration);
+      const absent = build();
+      expect(absent.status, absent.stdout + absent.stderr).toBe(0);
+      expect(readFileSync(resolve(out, '.gen/draw.js'), 'utf8')).toContain('drawer = null');
+    }
+    for (const declaration of ["export { draw } from './optional';", "export { surfaces } from './optional';"]) {
+      writeFileSync(resolve(dir, 'app.ts'), base + declaration);
+      const refused = build();
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toContain('exports `draw` and `surfaces` together');
+    }
+    // A `draw` that is not a function fails the type check, as the native bake's seam does.
+    writeFileSync(resolve(dir, 'app.contract'), contract + '      canvas surface=spark() width=10 height=10\n');
+    writeFileSync(resolve(dir, 'number.ts'), 'export const surfaces = { spark: 0 };\nexport const draw = 42;\n');
+    for (const declaration of ['export var draw = 42; export var surfaces = { spark: 0 };', "export * from './number';"]) {
+      writeFileSync(resolve(dir, 'app.ts'), base + declaration);
+      const refused = build();
+      expect(refused.status, declaration + '\n' + refused.stdout + refused.stderr).toBe(1);
+      expect(refused.stderr).toContain('not assignable');
+    }
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 60000);
+
+test('a mount whose own tsconfig.json extends a file outside it builds for the web', () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..');
+  mkdirSync(resolve(root, 'target'), { recursive: true });
+  const dir = mkdtempSync(resolve(root, 'target/web-js-mount-tsconfig-')), app = resolve(dir, 'app');
+  try {
+    // A monorepo's package: its tsconfig.json extends the repository's.
+    mkdirSync(resolve(dir, 'lib')); mkdirSync(app);
+    writeFileSync(resolve(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(resolve(dir, 'lib/tsconfig.json'), JSON.stringify({ extends: '../tsconfig.json' }));
+    writeFileSync(resolve(dir, 'lib/greet.ts'), 'export const greet = (name: string): string => `Hello from ${name}.`;\n');
+    writeFileSync(resolve(app, 'app.json'), JSON.stringify({ name: 'Mounted', app: { id: 'test.mounted', name: 'Mounted' }, typescript: { sources: { lib: '../lib' } } }));
+    writeFileSync(resolve(app, 'app.contract'), 'component App\n  resource greeting = greeting("Mounted") as shape string\n  view\n    text greeting\n');
+    writeFileSync(resolve(app, 'app.ts'), "import { greet } from './lib/greet';\nexport const grants = '';\nexport const answer = (_source: string, [name]: [string]) => greet(name) as never;\n");
+    const out = resolve(app, 'dist');
+    const result = spawnSync(process.execPath, ['host/web-js/build.mjs', 'mounted', '--out', out], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8',
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(readFileSync(resolve(out, '.gen/server.js'), 'utf8')).toContain('Hello from ');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
+test('production pages and lazy host modules ignore agent facts, storage and entropy parameters', async () => {
   if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
   mkdirSync(resolve(root, 'target'), { recursive: true });
   const dir = mkdtempSync(resolve(root, 'target/web-js-agent-'));
   try {
     writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Agent gate', id: 'test.agent-gate', app: { id: 'test.agent-gate', name: 'Agent gate' } }));
-    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    input type="file"\n');
+    writeFileSync(resolve(dir, 'app.contract'), `shape Time
+  epochAtZero: number
+  locale: string
+component App
+  resource time = exactTime() as shape Time
+  view
+    column
+      input type="file"
+      text time.epochAtZero.toString() testId="epoch"
+      text time.locale testId="locale"
+`);
     const build = (out, args = []) => {
       const result = spawnSync(process.execPath, ['host/web-js/build.mjs', 'agent-gate', '--out', out, '--render', 'none', ...args], {
         cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
@@ -102,6 +633,33 @@ test('production lazy host modules ignore agent storage and entropy parameters',
     build(dev);
     build(prod, ['--production', '--plan', resolve(dev, 'app.plan')]);
     build(webOnly, ['--production']);
+    const browser = await suiteBrowser();
+    try {
+      for (const dist of [dev, prod, webOnly]) {
+        const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+          const path = new URL(request.url).pathname;
+          return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
+        } });
+        const page = await browser.newPage();
+        try {
+          await page.goto(server.url.href + '?agent&epoch=1&seed=3&locale=zz');
+          await page.waitForFunction(() => globalThis.exact?.ready);
+          const epoch = Number(await page.getByTestId('epoch').textContent());
+          const locale = await page.getByTestId('locale').textContent();
+          if (dist === dev) {
+            expect([epoch, locale]).toEqual([1, 'zz']);
+          } else {
+            expect(epoch).toBeGreaterThan(1e12);
+            expect(locale).toBe(await page.evaluate(() => navigator.language));
+          }
+        } finally {
+          await page.close();
+          server.stop(true);
+        }
+      }
+    } finally {
+      await browser.close();
+    }
     const development = await import(pathToFileURL(resolve(dev, 'storage-environment.js')).href);
     const appId = 'test.agent-gate', own = development.storageKey(appId, 'https://example.test/');
     expect(own).toMatch(/^test\.agent-gate@[a-f0-9]{12}$/);
@@ -117,13 +675,21 @@ test('production lazy host modules ignore agent storage and entropy parameters',
         expect(production.agentSeed(origin + '/?agent&seed=7')).toBeNull();
       }
       const shipped = readdirSync(release, { recursive: true }).filter(name => /\.m?js$/.test(name));
-      expect(shipped).toContain('picker-glue.js');
+      expect(shipped).toContain(builtFile(release, 'picker-glue.js'));
       expect(shipped).toContain('storage-environment.js');
-      expect(shipped).toContain('navigation.js');
+      expect(shipped).toContain('.gen/navigation.js');
       for (const name of shipped) {
         expect(readFileSync(resolve(release, name), 'utf8'), name).not.toContain('const AGENT_ADMITTED = true;');
       }
+      // Nor the input piece's hold and press readout, the agent's, or the wasm host's pointer and link paths (LLP
+      // 1047.002 D4.1).
+      const piece = readFileSync(resolve(release, shipped.find(name => /^input-glue-.*\.js$/.test(name))), 'utf8');
+      for (const marker of ['holdQuiet', 'pressShown', 'exactPointerDown', 'exact_route_match']) expect(piece, marker).not.toContain(marker);
     }
+    // A development page keeps the agent's and still not the wasm host's.
+    const piece = readFileSync(resolve(dev, readdirSync(dev).find(name => /^input-glue-.*\.js$/.test(name))), 'utf8');
+    expect(piece).toContain('holdQuiet');
+    expect(piece).not.toContain('exactPointerDown');
     // With no bake, the page links its web manifest and no envelope, and the install pages name a release.
     const page = readFileSync(resolve(webOnly, 'index.html'), 'utf8');
     expect(page).toContain('<link rel="manifest" href="./manifest.json">');
@@ -157,7 +723,7 @@ test('web-build --out refuses a directory it would destroy', () => {
     }
     for (const [out, why] of [[app, /it is or holds the app/], [dir, /it is or holds the app/], [resolve(dir, 'link'), /it is or holds the app/],
       [root, /it is or holds this exact2 checkout/], [resolve(root, '..'), /it is or holds this exact2 checkout/], [resolve(app, 'site'), /inside the app, the build goes in dist/], [resolve(app, '.site'), /inside the app/],
-      [resolve(dir, 'notes'), /holds files that are not a web build/], [resolve(dir, 'file'), /is not a directory/], [resolve(dir, 'export'), /export\.gen is there and is not builds kept by generation/]]) {
+      [resolve(dir, 'notes'), /holds files this build did not write/], [resolve(dir, 'file'), /is not a directory/], [resolve(dir, 'export'), /export\.gen is there and is not builds kept by generation/]]) {
       const r = spawnSync(process.execPath, ['host/web/build.mjs', app, '--out', out], { cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8' });
       expect([out, r.status, why.test(r.stderr)], r.stderr).toEqual([out, 2, true]);
     }
@@ -179,6 +745,101 @@ test('web-build --out refuses a directory it would destroy', () => {
   }
 }, 30000);
 
+// A canvas whose surface no GPU module registers is a Canvas 2D surface, which a data source draws; with none that can,
+// the build refuses, naming the surface, rather than ship a canvas that stays blank.
+test('the web build refuses undrawn surfaces and routes primary and declared GPU surfaces', () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const dir = pinned(realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-undrawn-'))));
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Spark', app: { id: 'test.exact.spark', name: 'Spark' }, rust: false }));
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    canvas surface=spark(1) width=10 height=10\n');
+    const build = () => spawnSync(process.execPath, ['host/web/build.mjs', 'spark', '--render', 'none'], { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir, EXACT_WEB_DIST: resolve(dir, 'dist') }, encoding: 'utf8' });
+    let r = build();
+    expect([r.status, r.stderr.includes('spark: nothing draws the canvas surface spark: the app has no GPU module, and it has no data source to draw on Canvas 2D')], r.stderr).toEqual([1, true]);
+    writeFileSync(resolve(dir, 'app.ts'), "export const appId = 'test.exact.spark';\nexport const grants = '';\n");
+    r = build();
+    expect([r.status, r.stderr.includes('spark: nothing draws the canvas surface spark: the app has no GPU module, and app.ts exports no `draw`')], r.stderr).toEqual([1, true]);
+    // The cached stand-ins register the primary and the declared module without a GPU toolchain build.
+    const cache = resolve(dir, 'target/web-js-gpu/spark'), deps = resolve(dir, 'target/wasm32-unknown-unknown/web');
+    for (const d of [resolve(dir, 'gpu/src'), resolve(cache, 'gpu'), deps]) mkdirSync(d, { recursive: true });
+    writeFileSync(resolve(dir, 'gpu/src/lib.rs'), '');
+    writeFileSync(resolve(dir, 'Cargo.toml'), `[workspace]\nmembers=["gpu","gpu-world"]\nresolver="2"\n[patch.crates-io]\n${patchLines(dir).join('\n')}\n`);
+    for (const name of ['gpu', 'gpu-world']) {
+      mkdirSync(resolve(dir, name, 'src'), { recursive: true });
+      writeFileSync(resolve(dir, name, 'src/lib.rs'), '');
+      writeFileSync(resolve(dir, name, 'Cargo.toml'), `[package]\nname="spark-${name}"\nversion="0.1.0"\nedition="2021"\n`);
+    }
+    const locked = spawnSync('cargo', ['generate-lockfile', '--offline'], { cwd: dir, encoding: 'utf8' });
+    expect(locked.status, locked.stderr).toBe(0);
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Spark', app: { id: 'test.exact.spark', name: 'Spark' }, rust: false, gpu: { modules: { world: ['spark'] } } }));
+    const glue = "export function initSync() {}\nexport function gpu_surfaces() { return '[\"repel\"]'; }\n";
+    for (const stem of ['gpu', 'gpu/world']) {
+      writeFileSync(resolve(cache, `${stem}.js`), stem === 'gpu' ? glue : glue.replace('repel', 'spark'));
+      writeFileSync(resolve(cache, `${stem}_bg.wasm`), '');
+    }
+    writeFileSync(resolve(cache, '.modules.json'), JSON.stringify([['gpu', 'spark-gpu'], ['gpu/world', 'spark-gpu-world']]));
+    for (const crate of ['spark_gpu', 'spark_gpu_world']) writeFileSync(resolve(deps, `${crate}.d`), `${crate}: ${resolve(dir, 'app.json')}\n`);
+    utimesSync(resolve(dir, 'app.json'), 0, 0);
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    canvas surface=repel(1) width=10 height=10\n');
+    rmSync(resolve(dir, 'app.ts'));
+    r = build();
+    expect(r.status, r.stderr).toBe(0);
+    // The generator names a canvas's element by how it mounts it (`e0` at the root, `v0` in a shared mount), so the
+    // pattern takes the name `cv` was given.
+    const routes = surface => new RegExp(`cv\\((\\w+)\\);gs\\(\\1,"${surface}"`).test(readFileSync(resolve(dir, 'dist/.gen/app.js'), 'utf8'));
+    expect([r.status, routes('repel')], r.stderr).toEqual([0, true]);
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    column\n      canvas surface=repel(1) width=10 height=10\n      canvas surface=spark(1) width=10 height=10\n');
+    r = build();
+    expect(r.status, r.stderr).toBe(0);
+    expect([routes('repel'), routes('spark')]).toEqual([true, true]);
+    expect(readFileSync(resolve(dir, 'dist/.gen/main.js'), 'utf8')).toContain('gpuModules: {"world":["spark"]}');
+    const shipped = readdirSync(resolve(dir, 'dist'));
+    expect(shipped).toContain('gpu-glue.js');
+    expect(shipped.filter(name => name.startsWith('gpu-jobs'))).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
+
+// Issue #104: `web-build --json` names the build it made. The JS target is a release under `--out` alone, so the trust
+// it reports is that, never an inherited EXACT_UPDATE_TRUST the page did not build under.
+test('web-build --json reports the trust the JS target built under, not the environment\'s', () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-json-trust-')));
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Trust', app: { id: 'test.exact.trust', name: 'Trust' }, rust: false }));
+    const children = ['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth'];
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    column\n' + children.map(name => `      ${name}()\n`).join('')
+      + children.map(name => `component ${name}\n  view\n    text "${name} 😀"\n`).join(''));
+    let stdout;
+    const build = (...args) => {
+      const r = spawnSync(process.execPath, ['host/web/build.mjs', 'trust', '--render', 'none', '--json', ...args], { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir, EXACT_WEB_DIST: resolve(dir, 'target/web-dist'), EXACT_UPDATE_TRUST: 'production' }, encoding: 'utf8' });
+      expect(r.status, r.stderr).toBe(0);
+      // Run alone, the object is stdout's last line, after the build's own.
+      stdout = r.stdout;
+      return JSON.parse(r.stdout.trim().split('\n').at(-1));
+    };
+    const development = build();
+    expect(development).toEqual({ path: resolve(dir, 'target/web-dist'), target: 'web', trust: 'development' });
+    expect(readdirSync(development.path).some((name) => name.startsWith('agent-')), 'a development page carries agent support').toBe(true);
+    const dist = resolve(dir, 'dist');
+    expect(build('--out', dist)).toEqual({ path: dist, target: 'web', trust: 'production' });
+    const entry = builtFile(dist, 'app.js'), bytes = readFileSync(resolve(dist, entry));
+    build('--out', dist, '--sizes');
+    expect(builtFile(dist, 'app.js')).toBe(entry);
+    expect(readFileSync(resolve(dist, entry)).equals(bytes)).toBe(true);
+    expect(readdirSync(dist, { recursive: true }).some(path => path.endsWith('.js.map'))).toBe(false);
+    const header = stdout.split('Contract VM bytecode by component')[1].split('Launch script')[0];
+    expect(header).toContain('across 7 components');
+    for (const name of ['App', ...children]) expect(header).toContain(` B  ${name} (1 instance)`);
+    const report = stdout.split('Minified bytes by source module\n')[1].split('\n').filter(line => /^  \d+ B  /.test(line));
+    expect(report.some(line => line.endsWith(' B  app.js'))).toBe(true);
+    expect(report.reduce((sum, line) => sum + parseInt(line), 0)).toBe(bytes.length);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120000);
+
 // LLP 1153 D3: `web-build --out` writes a site any static host serves (its pages, the shell, the route table and
 // 404.html, none of the build's intermediates but the server bundle), ends saying how a host serves it, and serve.mjs
 // serves it so; `serve` (serve.mjs as the verb runs it) renders a `render=request` route's page for each request and
@@ -191,7 +852,7 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
   try {
     mkdirSync(app);
     writeFileSync(resolve(app, 'app.json'), JSON.stringify({ name: 'Site', app: { id: 'test.site', name: 'Site' } }));
-    const source = 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=build\n  item "/item/:id"\n  live "/live" render=request\n  feed "/feed" render=cached\n  notfound render=build\n\n'
+    const source = 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=build\n  item "/item/:id"\n  live "/live" render=request\n  feed "/feed" render=cached\n  doc "/doc/:id" render=request\n  notfound render=build\n\n'
       + 'component App\n  resource note = note("rendered") as shape Note\n  view\n    column\n      text top(nav).url\n      text note.text\n';
     writeFileSync(resolve(app, 'app.contract'), source);
     writeFileSync(resolve(app, 'app.ts'), "import type { Answer, Result, Sources } from './app.contract.d.ts';\nexport const appId = 'test.site';\nexport const grants = '';\n"
@@ -204,17 +865,18 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
     expect(built.stdout).toContain('/item/:id: render=client, the default, so the browser draws the page only once app.js and its data have loaded; a page every reader sees alike arrives whole sooner as render=request');
     expect(built.stdout).toContain('/live: render=request, so serve renders its page for each request; a static host serves its shell');
     expect(built.stdout).toContain('/feed: render=cached, so serve renders its page and keeps it 60 s; a static host serves its shell');
-    expect(built.stdout.trimEnd().split('\n').slice(-3).join('\n')).toMatch(/dist: the site, for any static host\. bun host\/web\/serve\.mjs .*dist serves it[^]*shell\.html with status 200; else 404\.html with status 404\.\n {2}A host with a single fallback page serves shell\.html/);
+    expect(built.stdout.trimEnd().split('\n').slice(-4).join('\n')).toMatch(/dist: the site, for any static host\. bun host\/web\/serve\.mjs .*dist serves it[^]*shell\.html with status 200; else 404\.html with status 404\.\n {2}A host with a single fallback page serves shell\.html[^]*\n {2}routes\.json `files` names the files named by their content: a host may cache them for good/);
     expect(JSON.parse(readFileSync(resolve(out, 'routes.json'), 'utf8')).routes).toEqual([
       { name: 'home', pattern: '/', render: 'build', notfound: false },
       { name: 'item', pattern: '/item/:id', render: 'client', notfound: false },
       { name: 'live', pattern: '/live', render: 'request', notfound: false },
       { name: 'feed', pattern: '/feed', render: 'cached', notfound: false },
+      { name: 'doc', pattern: '/doc/:id', render: 'request', notfound: false },
       { name: 'notfound', pattern: '', render: 'build', notfound: true },
     ]);
     const files = readdirSync(out);
     for (const name of ['index.html', 'shell.html', '404.html', 'routes.json', '.exact-build.json']) expect(files).toContain(name);
-    expect(readdirSync(resolve(out, '.gen')).sort()).toEqual(['page-style.json', 'server.js']);
+    expect(readdirSync(resolve(out, '.gen')).sort()).toEqual(['nodes.json', 'page-style.json', 'server.js']);
     expect(files).not.toContain('app.plan.map.json');
     expect(JSON.parse(readFileSync(resolve(out, '.exact-build.json'), 'utf8')).inputs).toBeUndefined();
     // A site to host is a release, as delivery builds one: no file of it admits agent mode, and its install pages say so.
@@ -222,6 +884,9 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
       expect(readFileSync(resolve(out, name), 'utf8'), name).not.toContain('const AGENT_ADMITTED = true;');
     }
     expect(readFileSync(resolve(out, '.exact/install.json'), 'utf8')).toContain('"mode": "Release build"');
+    // The entry leads with V8's compile hint (build.mjs `postBanner`): without it Chrome compiles the plan's function on
+    // the main thread at its first call, inside the start's task.
+    expect(readFileSync(resolve(out, files.find((name) => /^app-.*\.js$/.test(name))), 'utf8').startsWith('//# allFunctionsCalledOnLoad\n')).toBe(true);
     expect(readFileSync(resolve(out, 'index.html'), 'utf8')).toContain('<link rel="manifest" href="./manifest.json">');
     // Expect only the site and the persistent lock its swap takes beside it (build-lock.mjs)
     expect(readdirSync(app).filter((name) => name.startsWith('dist'))).toEqual(['dist', 'dist.lock']);
@@ -238,16 +903,29 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
       // (A served document names its build's generation in its base.)
       expect([path, accept, r.status, (await r.text()).replace(/<base href="[^"]*">/, '<base href="/">')]).toEqual([path, accept, status, page(file)]);
     }
+    writeFileSync(resolve(out, 'index.md'), '# Home\n');
+    writeFileSync(resolve(out, 'live.md'), '# Live\n');
+    for (const [path, accept, type, body] of [['/', 'text/markdown', 'text/markdown', '# Home\n'], ['/live', 'text/markdown, text/html;q=0.9', 'text/markdown', '# Live\n'],
+      ['/live', 'text/html, text/markdown;q=0.5', 'text/html', null], ['/item/7', 'text/markdown, text/html;q=0.9', 'text/html', null], ['/live', 'text/markdown;q=0.5, text/html', 'text/html', null], ['/', 'text/markdown, */*;q=0.1', 'text/markdown', '# Home\n']]) {
+      const r = await fetch(url(path), { headers: { accept } });
+      expect([path, accept, r.status, r.headers.get('content-type').split(';')[0], r.headers.get('vary')]).toEqual([path, accept, 200, type, 'Accept']);
+      if (body) expect(await r.text()).toBe(body);
+    }
+    writeFileSync(resolve(out, '404.md'), '# Not found\n');
+    for (const [accept, type, body] of [['text/markdown', 'text/markdown', '# Not found\n'], ['text/markdown, text/html;q=0.9', 'text/markdown', '# Not found\n'], ['text/html, text/markdown;q=0.5', 'text/html', page('404.html')]]) {
+      const r = await fetch(url('/no/such/route'), { headers: { accept } });
+      expect([accept, r.status, r.headers.get('content-type').split(';')[0], r.headers.get('vary'), (await r.text()).replace(/<base href="[^"]*">/, '<base href="/">')]).toEqual([accept, 404, type, 'Accept', body]);
+    }
     // A page sent before the build is replaced still loads its build's files: the build replaced is kept beside the
     // output by its generation (`dist.gen`), as target/web-dist's is.
     const generation = async () => /<base href="\/\.exact\/gen\/([0-9a-f]{32})\/">/.exec(await (await fetch(url('/'), { headers: html })).text())?.[1];
-    const before = await generation(), script = readFileSync(resolve(out, 'app.js'));
+    const before = await generation(), entry = builtFile(out, 'app.js'), script = readFileSync(resolve(out, entry));
     writeFileSync(resolve(app, 'app.contract'), source.replace('text note.text\n', 'text note.text\n      text "Changed."\n'));
     const rebuilt = build();
     expect(rebuilt.status, rebuilt.stdout + rebuilt.stderr).toBe(0);
-    const after = await generation(), kept = await fetch(url(`/.exact/gen/${before}/app.js`));
+    const after = await generation(), kept = await fetch(url(`/.exact/gen/${before}/${entry}`));
     expect([before === after, kept.status, Buffer.from(await kept.arrayBuffer()).equals(script)]).toEqual([false, 200, true]);
-    expect(readFileSync(resolve(out, 'app.js')).equals(script)).toBe(false);
+    expect(builtFile(out, 'app.js')).not.toBe(entry);
     expect(readdirSync(app).filter((name) => name.startsWith('dist')).sort()).toEqual(['dist', 'dist.gen', 'dist.lock']);
     // As `serve` serves it: each route's page rendered with its data, the live one per request, the cached one once.
     serve = await serving(root, out);
@@ -265,13 +943,30 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
     const raw = (path) => new Promise((ok, no) => httpGet({ host: '127.0.0.1', port: serve.port, path, headers: { accept: 'text/html', 'accept-encoding': 'br, gzip' } },
       (r) => { const chunks = []; r.on('data', (c) => chunks.push(c)); r.on('end', () => ok({ headers: r.headers, body: Buffer.concat(chunks) })); }).on('error', no));
     const sent = await raw('/live');
-    expect([sent.headers['content-encoding'], sent.headers.vary, brotliDecompressSync(sent.body).toString().includes('The note, rendered.')]).toEqual(['br', 'Accept-Encoding', true]);
-    const file = await raw('/app.js');
+    expect([sent.headers['content-encoding'], sent.headers.vary, brotliDecompressSync(sent.body).toString().includes('The note, rendered.')]).toEqual(['br', 'Accept-Encoding, Accept', true]);
+    // A page rendered for the request varies by Accept too, and a page with no Markdown beside it is rendered for its own
+    // path when Markdown is preferred, not for the `.md` path asked for first.
+    writeFileSync(resolve(out, 'live.md'), '# Live\n');
+    const md = await fetch(`http://127.0.0.1:${serve.port}/live`, { headers: { accept: 'text/markdown' } });
+    expect([md.headers.get('content-type'), md.headers.get('vary'), await md.text()]).toEqual(['text/markdown; charset=utf-8', 'Accept, Accept-Encoding', '# Live\n']);
+    const docAsked = await fetch(`http://127.0.0.1:${serve.port}/doc/7`, { headers: { accept: 'text/markdown, text/html;q=0.9' } });
+    const docBody = await docAsked.text();
+    expect([docAsked.status, docBody.includes('>/doc/7<'), docBody.includes('>/doc/7.md<')]).toEqual([200, true, false]);
+    // A file the build named by its content is kept for good; one with a fixed name is asked about again (LLP 1153.004).
+    const file = await raw(`/${builtFile(out, 'app.js')}`), fixed = await raw('/app.plan');
     const hosted = await serving(root, out, { fromEnv: true });
     try { expect((await hosted.get('/live')).body).toContain('The note, rendered.'); } finally { await hosted.stop(); }
-    expect([file.headers['cache-control'], /^"[\w-]+"$/.test(file.headers.etag ?? '')]).toEqual(['no-cache', true]);
+    expect([file.headers['cache-control'], /^"[\w-]+"$/.test(file.headers.etag ?? ''), fixed.headers['cache-control']])
+      .toEqual(['public, max-age=31536000, immutable', true, 'no-cache']);
     expect(await get('/item/7')).toMatchObject({ status: 200, body: expect.not.stringContaining('The note, rendered.') });
     expect((await get('/no/such/route')).status).toBe(404);
+    // A bad percent escape is no file, and a link in the build to a file outside it is not served (render.mjs
+    // --serve serves through the same `serve`).
+    writeFileSync(resolve(dir, 'outside.txt'), 'outside the build\n');
+    symlinkSync(resolve(dir, 'outside.txt'), resolve(out, 'leak.js'));
+    const statuses = await Promise.all(['/%', '/%ZZ', '/leak.js'].map(async (path) => (await fetch(`http://127.0.0.1:${serve.port}${path}`)).status));
+    expect(statuses).toEqual([404, 404, 404]);
+    rmSync(resolve(out, 'leak.js'));
     // Asked as curl asks (any type, or no Accept), a page rendered per request is sent as to a browser; the client's
     // route is no such page, and a request for another type gets the 404 page.
     const asked = async (path, headers) => { const r = await fetch(`http://127.0.0.1:${serve.port}${path}`, { headers }); return [r.status, (await r.text()).includes(`>${path}<`)]; };
@@ -279,7 +974,7 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
       .toEqual([[200, true], [200, true], [404, false], [404, false]]);
     // A rendered page is its build's, as a document from a file is: its base names its generation, whose runtime its
     // reader loads from there, even once another build replaces it.
-    const rendered = await get('/live'), id = generationIn(rendered.body), runtime = readFileSync(resolve(out, 'app.js'));
+    const rendered = await get('/live'), id = generationIn(rendered.body), loaded = builtFile(out, 'app.js'), runtime = readFileSync(resolve(out, loaded));
     expect(id).toBe(after);
     // Asked for under its generation (as a page's own navigation asks), the same page is rendered, not the notfound route.
     const under = await fetch(`http://127.0.0.1:${serve.port}/.exact/gen/${id}/live`, { headers: html });
@@ -287,17 +982,39 @@ test('web-build --out writes a site that serve.mjs serves by the hosting rule, r
     writeFileSync(resolve(app, 'app.contract'), source.replace('text note.text\n', 'text note.text\n      text "Changed again."\n'));
     const again = build();
     expect(again.status, again.stdout + again.stderr).toBe(0);
-    const next = await get('/live'), old = await fetch(`http://127.0.0.1:${serve.port}/.exact/gen/${id}/app.js`);
+    const next = await get('/live'), old = await fetch(`http://127.0.0.1:${serve.port}/.exact/gen/${id}/${loaded}`);
     expect([generationIn(next.body) === id, next.body.includes('Changed again.'), old.status, Buffer.from(await old.arrayBuffer()).equals(runtime)]).toEqual([false, true, 200, true]);
     // A source changed since the build: serve builds the site again before it answers a navigation, and answers a
-    // build that fails with its output (LLP 1153.001 D3).
+    // build that fails with its output (LLP 1153.001 D3). A source is one however deep in the app it is.
+    const deep = resolve(app, 'a/b/c/d/e/part.ts'), rebuilds = (text) => text.split('a source changed since the build: building it again').length - 1;
+    mkdirSync(dirname(deep), { recursive: true });
+    writeFileSync(deep, "export const part = 'one';\n");
     writeFileSync(resolve(app, 'app.contract'), source.replace('text note.text\n', 'text note.text\n      text "Edited."\n'));
     await new Promise(ok => setTimeout(ok, 350));
     expect((await get('/live')).body).toContain('Edited.');
+    await heard((text) => rebuilds(text) === 1);
+    writeFileSync(deep, "export const part = 'two';\n");
+    await new Promise(ok => setTimeout(ok, 350));
+    expect((await get('/live')).status).toBe(200);
+    await heard((text) => rebuilds(text) === 2);
+    // A source gone is a change too, though no file is newer than the build: an asset deleted is no longer served once
+    // the next page has built the site again.
+    mkdirSync(resolve(app, 'assets')); writeFileSync(resolve(app, 'assets/demo.txt'), 'Old asset\n');
+    await new Promise(ok => setTimeout(ok, 350));
+    expect((await get('/live')).status).toBe(200);
+    await heard((text) => rebuilds(text) === 3);
+    const asset = await fetch(`http://127.0.0.1:${serve.port}/assets/demo.txt`);
+    expect([asset.status, await asset.text()]).toEqual([200, 'Old asset\n']);
+    rmSync(resolve(app, 'assets/demo.txt')); await new Promise(ok => setTimeout(ok, 350));
+    expect((await get('/live')).status).toBe(200);
+    await heard((text) => rebuilds(text) === 4);
+    expect((await fetch(`http://127.0.0.1:${serve.port}/assets/demo.txt`)).status).toBe(404);
     writeFileSync(resolve(app, 'app.contract'), source.replace('text note.text\n', 'text note.text\n      nosuchtag "x"\n'));
     await new Promise(ok => setTimeout(ok, 350));
-    const broken = await get('/live');
-    expect([broken.status, broken.body.startsWith("The app's build failed"), broken.body.includes('nosuchtag')]).toEqual([500, true, true]);
+    writeFileSync(resolve(out, 'live.md'), '# Stale live\n');
+    const broken = await fetch(`http://127.0.0.1:${serve.port}/live`, { headers: { accept: 'text/markdown' } });
+    const brokenBody = await broken.text();
+    expect([broken.status, brokenBody.startsWith("The app's build failed"), brokenBody.includes('nosuchtag')]).toEqual([500, true, true]);
   } finally {
     await serve?.stop();
     if (server) { server.closeAllConnections(); await new Promise(ok => server.close(ok)); }
@@ -335,10 +1052,13 @@ test.each(['request', 'cached'])('serve renders home "/" render=%s and a notfoun
 test('serve preserves the retry delay for unfinished pages, request and cached, GET and HEAD', async () => {
   const root = resolve(import.meta.dir, '../..');
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-site-retry-')), app = resolve(dir, 'site'), out = resolve(app, 'dist');
+  // A fetch its server never answers: work still in flight at the deadline. (A promise nothing settles holds no page,
+  // as the render host settles: render-storage.test.mjs.)
+  const silent = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Promise(() => {}) });
   let serve;
   try {
     site(app, 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=request\n  feed "/feed" render=cached\n\ncomponent App\n  resource note = note("waiting") as shape Note\n  view\n    text note.text\n');
-    writeFileSync(resolve(app, 'app.ts'), "export const grants = '';\nexport const answer = () => new Promise<never>(() => {});\n");
+    writeFileSync(resolve(app, 'app.ts'), `export const grants = 'net.fetch ${silent.url.origin}';\nexport const answer = (): any => fetch('${silent.url.origin}/').then(r => r.json());\n`);
     const built = spawnSync(process.execPath, ['host/web/build.mjs', app, '--out', out], { cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8' });
     expect(built.status, built.stdout + built.stderr).toBe(0);
     serve = await serving(root, out);
@@ -348,12 +1068,263 @@ test('serve preserves the retry delay for unfinished pages, request and cached, 
     const head = await fetch(`http://127.0.0.1:${serve.port}/feed`, { method: 'HEAD', headers: { accept: 'text/html', 'accept-encoding': 'gzip' } });
     expect([head.status, head.headers.get('retry-after'), head.headers.get('content-encoding'), await head.text()]).toEqual([503, '1', 'gzip', '']);
   } finally {
-    await serve?.stop();
+    await serve?.stop(); silent.stop(true);
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60000);
 
 /** The test app `site` in `app` with `source` as its app.contract and a data source `note`. */
+test('host.web.head is in the head of the shell, a page built ahead, one rendered per request and the 404 page, once', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-site-head-')), app = resolve(dir, 'site'), out = resolve(app, 'dist');
+  let serve;
+  try {
+    site(app, 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=build\n  live "/live" render=request\n  notfound render=build\n\n'
+      + 'component App\n  resource note = note("rendered") as shape Note\n  view\n    column\n      text top(nav).url\n      text note.text\n');
+    writeFileSync(resolve(app, 'app.json'), JSON.stringify({ name: 'Site', app: { id: 'test.site', name: 'Site' }, host: { web: { head: [
+      { link: { rel: 'preconnect', href: 'https://analytics.example' } },
+      { script: { async: true, src: 'https://analytics.example/tag.js?id=1&x=2' } },
+      { script: { text: "for (let i = 0; i<scripts.length; i++); window.seen = '\\x3C/SCRIPT>\\x3C!--';" } },
+      { script: { type: 'application/ld+json', text: { '@type': 'Person', name: '</script>' } } },
+      // Text that spells the shell's root and a preload line: the renderers find the shell's own places, not these.
+      { script: { text: 'const root = \'<div id="exact-root"></div>\', preload = `<link rel="modulepreload" href="./x.js">\n`;' } },
+    ] } } }));
+    const head = '<link rel="preconnect" href="https://analytics.example">\n<script async src="https://analytics.example/tag.js?id=1&amp;x=2"></script>\n'
+      + "<script>for (let i = 0; i<scripts.length; i++); window.seen = '\\x3C/SCRIPT>\\x3C!--';</script>\n<script type=\"application/ld+json\">{\"@type\":\"Person\",\"name\":\"\\u003C/script>\"}</script>\n"
+      + '<script>const root = \'<div id="exact-root"></div>\', preload = `<link rel="modulepreload" href="./x.js">\n`;</script>\n';
+    const built = spawnSync(process.execPath, ['host/web/build.mjs', app, '--out', out], { cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8' });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    // Once, and before the root: only head elements come before it.
+    const placed = (html) => [html.split(head).length - 1, html.indexOf(head) + head.length <= html.lastIndexOf('<div id="exact-root"')];
+    for (const name of ['shell.html', 'index.html', '404.html']) expect([name, ...placed(readFileSync(resolve(out, name), 'utf8'))]).toEqual([name, 1, true]);
+    serve = await serving(root, out);
+    const live = await serve.get('/live');
+    expect([live.status, live.body.includes('The note, rendered.'), ...placed(live.body)]).toEqual([200, true, 1, true]);
+  } finally {
+    await serve?.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 300_000);
+
+// An `--inline` shell holds the bundle in its entry's place, after the root, and the bundle carries the app's text: a
+// text and a head script that spell the root are both outside the shell's own places (render.mjs `blanked`).
+test('a page built from an --inline shell is composed in the shell\'s own root and entry, whatever its scripts spell', () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-site-inline-')), app = resolve(dir, 'site'), out = resolve(app, 'dist');
+  try {
+    site(app, 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=build\n\n'
+      + 'component App\n  resource note = note("rendered") as shape Note\n  view\n    column\n      text note.text\n      text "<div id=\\"exact-root\\"></div>"\n');
+    const entry = '<script>const r = \'<div id="exact-root"></div>\';</script>\n';
+    writeFileSync(resolve(app, 'app.json'), JSON.stringify({ name: 'Site', app: { id: 'test.site', name: 'Site' },
+      host: { web: { head: [{ script: { text: "const r = '<div id=\"exact-root\"></div>';" } }] } } }));
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', app, '--out', out, '--inline'], { cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8' });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    const shell = readFileSync(resolve(out, 'shell.html'), 'utf8'), page = readFileSync(resolve(out, 'index.html'), 'utf8');
+    const inline = `<script type="module" data-entry="./${builtFile(out, 'app.js')}">`;
+    expect(shell.includes(inline) && shell.indexOf(inline) > shell.lastIndexOf(entry)).toBe(true);
+    // The head entry once and before the document; the document in the root; the checkpoint in the entry's place,
+    // which names the entry the capture script loads, so the bundle is not in the page, once or twice.
+    const document = page.indexOf('The note, rendered.'), checkpoint = page.indexOf('<script type="application/vnd.exact.checkpoint"');
+    expect([page.split(entry).length - 1, page.indexOf(entry) < document, document < checkpoint, page.includes(inline),
+      page.split('<script type="application/vnd.exact.checkpoint"').length - 1]).toEqual([1, true, true, false, 1]);
+    expect(page.slice(0, document).lastIndexOf('<div id="exact-root">')).toBeGreaterThan(page.indexOf(entry) + entry.length - 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 300_000);
+
+// A title holds text, not tags: an app named "Learn <script> tags" is written `&lt;script>` in the shell's title, and a
+// head entry's attribute value holding `<script>` is escaped too; the renderers find the shell's own root and entry.
+test('an app whose name or head entry spells a script tag renders its pages in the shell\'s own root', () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-site-title-')), app = resolve(dir, 'site'), out = resolve(app, 'dist');
+  try {
+    site(app, 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=build\n\ncomponent App\n  resource note = note("rendered") as shape Note\n  view\n    column\n      text note.text\n');
+    writeFileSync(resolve(app, 'app.json'), JSON.stringify({ name: 'Learn <script> tags', app: { id: 'test.site', name: 'Site' },
+      host: { web: { head: [{ meta: { name: 'keywords', content: '<script>, </script>' } }] } } }));
+    const built = spawnSync(process.execPath, ['host/web/build.mjs', app, '--out', out], { cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8' });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    const shell = readFileSync(resolve(out, 'shell.html'), 'utf8'), page = readFileSync(resolve(out, 'index.html'), 'utf8');
+    expect(shell).toContain('<title>Learn &lt;script> tags</title>');
+    expect(shell).toContain('<meta name="keywords" content="&lt;script&gt;, &lt;/script&gt;">');
+    const document = page.indexOf('The note, rendered.');
+    expect([document > page.lastIndexOf('<div id="exact-root">'), page.split('<div id="exact-root">').length - 1, page.includes('<title>Learn &lt;script&gt; tags</title>')]).toEqual([true, 1, true]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 300_000);
+
+// The build puts its compiled Markdown before the shell's own entry: not before a head entry that is a module script,
+// nor inside a head script's text that spells one (render.mjs `markdownAt`).
+test("compiled Markdown goes before the shell's own entry, whatever the head's scripts are or spell", async () => {
+  const { markdownAt } = await import('./render.mjs');
+  const entry = '<script type="module" data-entry src="./app.js"></script>', inline = '<script type="module" data-entry="./app.js">const a = "<script type=\\"module\\">";</script>';
+  const head = '<script type="module" src="https://cdn.example/x.js"></script>\n<script>const s = \'<script type="module" src="./app.js">\';</script>\n';
+  for (const tail of [entry, inline]) {
+    const shell = `<!doctype html>\n<html lang="en">\n<title>T</title>\n<meta name="viewport" content="x">\n<style>p{}</style>\n${head}<div id="exact-root"></div>\n${tail}\n`;
+    expect(markdownAt(shell)).toBe(shell.lastIndexOf(tail));
+  }
+});
+
+// The render realm runs no code from a string by any route (#128): the module's `Function` and `eval` throw Hermes's
+// error, and a function's own `constructor` throws the realm's EvalError, as under the render server's CSP.
+test('a page rendered at build runs no code from a string, by any name or through a function\'s constructor', () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const dir = mkdtempSync(resolve(root, 'target/site-strings-')), app = resolve(dir, 'site'), out = resolve(app, 'dist');
+  try {
+    site(app, 'shape Note\n  text: string\n\nroutes nav\n  home "/" render=build\n\ncomponent App\n  resource note = note("x") as shape Note\n  view\n    column\n      text note.text\n');
+    // A module that names only `eval`, never `globalThis`: its `eval` is the stand-in all the same (build.mjs `scopedModule`).
+    // A parameter named `globalThis` stands between no `eval` and the stand-in.
+    writeFileSync(resolve(app, 'evals.ts'), "export const direct = () => eval('6*7'), indirect = () => (0, eval)('6*7');\n"
+      + "export function captured(globalThis: { eval(source: string): unknown }) { return eval('1'); }\n"
+      + "export function probe(globalThis: null) { return typeof eval; }\n");
+    // CommonJS permits a binding named `eval`; its call must stay local.
+    const local = resolve(app, 'node_modules/local-eval');
+    mkdirSync(local, { recursive: true });
+    writeFileSync(resolve(local, 'package.json'), JSON.stringify({ name: 'local-eval', version: '1.0.0', main: 'index.cjs', types: 'index.d.ts' }));
+    writeFileSync(resolve(local, 'index.cjs'), `exports.probe = function(eval) { return eval('1'); };`);
+    writeFileSync(resolve(local, 'index.d.ts'), 'export function probe(evaluate: (source: string) => number): number;\n');
+    writeFileSync(resolve(app, 'app.ts'), "import type { Answer, Result, Sources } from './app.contract.d.ts';\nimport { captured, direct, indirect, probe } from './evals';\nimport { probe as local } from 'local-eval';\nexport const appId = 'test.site';\nexport const grants = '';\n"
+      + "const tried = (f: () => unknown) => { try { return `ran ${String(f())}`; } catch (e) { return (e as Error).name; } };\n"
+      + "const F = Function;\n"
+      + "const sources: Sources = { note: (): Result<'note'> => ({ text: [tried(() => new Function('return 1')()), tried(() => new F('return 1')()), tried(() => Reflect.construct(Function, ['return 1'])), tried(() => globalThis.Function('return 1')),\n"
+      + "  tried(direct), tried(indirect), tried(() => globalThis.eval('1')), tried(() => captured({ eval: () => 1 })), String(Function instanceof Function), String(eval instanceof Function),\n"
+      + "  tried(() => probe(null)), tried(() => local(() => 42)),\n"
+
+      + "  tried(() => new ((function () {}).constructor as FunctionConstructor)('return 1')())].join(' ') }) };\n"
+      + 'export const answer: Answer = (source, args, store, storage, native) => sources[source](args, store, storage, native);\n');
+    const built = spawnSync(process.execPath, ['host/web/build.mjs', app, '--out', out], { cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8' });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    // Free uses of `Function` and `eval` reach the module's stand-ins; a bound `eval` stays local.
+    expect(readFileSync(resolve(out, 'index.html'), 'utf8')).toContain(`>${Array(8).fill('SyntaxError').join(' ')} true true ran function ran 42 EvalError<`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 300_000);
+
+test('authored names cannot capture the eval stand-in in rendered pages or the page bundle', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/eval-bindings-'));
+  const app = resolve(dir, 'site'), out = resolve(app, 'dist');
+  let browser, server;
+  try {
+    site(app, `shape Note
+  text: string
+
+routes nav
+  home "/" render=build
+
+component App
+  state phase: string = "build"
+  resource note = note(phase) as shape Note
+  action probe
+    phase = "page"
+  view
+    column
+      text note.text testId="result"
+      button "Probe" press=probe testId="probe"
+`);
+    const probes = {
+      'parameter.js': `export function probe(__exact_eval) { try { return eval('1'); } catch { return -1; } }`,
+      'module.js': `const __exact_eval = () => 42;
+export function probe() { try { return eval('1'); } catch { return -1; } }`,
+      'nested.js': `export function probe() {
+  const __exact_eval = () => 42;
+  return ((__exact_eval1) => {
+    const __exact_eval2 = () => 44;
+    try { return (0, eval)('1'); } catch { return -1; }
+  })(() => 43);
+}`,
+      'escaped.js': `export function probe(\\u005f_exact_eval, \\u005f_exact_eval1) {
+  try { return eval('1'); } catch { return -1; }
+}`,
+      'reference.js': `export function probe() {
+  try { eval('1'); } catch {}
+  return typeof __exact_eval;
+}`,
+      'jsx-member.jsx': `/** @jsx createElement */
+/** @jsxRuntime classic */
+const createElement = type => typeof type;
+export function probe(__exact_eval) {
+  try { eval('1'); } catch {}
+  try { return <__exact_eval1.Child />; } catch (e) { return e.name; }
+}`,
+      'jsx-bare.jsx': `/** @jsx createElement */
+/** @jsxRuntime classic */
+const createElement = type => typeof type;
+export function probe(__exact_eval) {
+  try { eval('1'); } catch {}
+  try { return <__exact_eval1 />; } catch (e) { return e.name; }
+}`,
+      'jsx-unsuffixed.jsx': `/** @jsx createElement */
+/** @jsxRuntime classic */
+const createElement = type => typeof type;
+export function probe() {
+  try { eval('1'); } catch {}
+  try { return <__exact_eval.Child />; } catch (e) { return e.name; }
+}`,
+      'jsx-factory.jsx': `/** @jsx __exact_eval1 */
+/** @jsxRuntime classic */
+export function probe(__exact_eval) {
+  try { return <div />; } catch (e) { return e.name; }
+}`,
+      'jsx-fragment.jsx': `/** @jsx createElement */
+/** @jsxFrag __exact_eval1 */
+/** @jsxRuntime classic */
+const createElement = type => typeof type;
+export function probe(__exact_eval) {
+  try { return <></>; } catch (e) { return e.name; }
+}`,
+    };
+    for (const [name, code] of Object.entries(probes)) {
+      if (!name.endsWith('.jsx')) { writeFileSync(resolve(app, name), code); continue; }
+      const pkg = name.slice(0, -4), at = resolve(app, 'node_modules', pkg);
+      mkdirSync(at, { recursive: true });
+      writeFileSync(resolve(at, 'package.json'), JSON.stringify({ name: pkg, version: '1.0.0', main: 'index.jsx', types: 'index.d.ts' }));
+      writeFileSync(resolve(at, 'index.jsx'), code);
+      writeFileSync(resolve(at, 'index.d.ts'), 'export function probe(evaluate?: () => number): string;\n');
+    }
+    writeFileSync(resolve(app, 'app.ts'), `import type { Answer } from './app.contract.d.ts';
+import { probe as parameter } from './parameter.js';
+import { probe as module } from './module.js';
+import { probe as nested } from './nested.js';
+import { probe as escaped } from './escaped.js';
+import { probe as reference } from './reference.js';
+import { probe as jsxMember } from 'jsx-member';
+import { probe as jsxBare } from 'jsx-bare';
+import { probe as jsxUnsuffixed } from 'jsx-unsuffixed';
+import { probe as jsxFactory } from 'jsx-factory';
+import { probe as jsxFragment } from 'jsx-fragment';
+export const appId = 'test.site';
+export const grants = '';
+export const answer: Answer = (_source, [phase]) => ({ text: [phase, parameter(() => 42), module(), nested(),
+  escaped(() => 42, () => 43), reference(), jsxMember(() => 42), jsxBare(() => 42), jsxUnsuffixed(),
+  jsxFactory(() => 42), jsxFragment(() => 42)].join(' ') });
+`);
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', app, '--out', out], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8',
+    });
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    const result = '-1 -1 -1 -1 undefined ReferenceError ReferenceError ReferenceError ReferenceError ReferenceError';
+    const html = readFileSync(resolve(out, 'index.html'), 'utf8');
+    expect(/data-testid="result"[^>]*>([^<]*)</.exec(html)?.[1]).toBe(`build ${result}`);
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(out, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage(), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(server.url.href + '?agent=1');
+    await page.waitForFunction(() => globalThis.exact?.ready);
+    await page.evaluate(async () => { await exact.ready; });
+    expect(errors).toEqual([]);
+    await page.getByTestId('probe').click();
+    await page.waitForFunction(expected => document.querySelector('[data-testid=result]')?.textContent === expected, `page ${result}`);
+    expect(errors).toEqual([]);
+  } finally {
+    await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
+
 function site(app, source) {
   mkdirSync(app, { recursive: true });
   writeFileSync(resolve(app, 'app.json'), JSON.stringify({ name: 'Site', app: { id: 'test.site', name: 'Site' } }));
@@ -363,6 +1334,62 @@ function site(app, source) {
     + 'export const answer: Answer = (source, args, store, storage, native) => sources[source](args, store, storage, native);\n');
 }
 const generationIn = (body) => /<base href="\/\.exact\/gen\/([0-9a-f]{32})\/">/.exec(body)?.[1];
+
+test('source capture skips nested dot directories in apps and mounts and names refused links', async () => {
+  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/hidden-capture-'));
+  const app = resolve(dir, 'app'), shared = resolve(dir, 'shared'), out = resolve(dir, 'dist');
+  const build = () => spawnSync(process.execPath, ['host/web-js/build.mjs', app, '--out', out, '--render', 'none'],
+    { cwd: root, encoding: 'utf8', env: process.env });
+  let browser, server;
+  try {
+    site(app, 'shape Note\n  text: string\n\ncomponent App\n  resource note = note("ready") as shape Note\n  view\n    text note.text testId="note"\n');
+    mkdirSync(shared);
+    const manifest = JSON.parse(readFileSync(resolve(app, 'app.json'), 'utf8'));
+    manifest.typescript = { sources: { shared: '../shared' } };
+    writeFileSync(resolve(app, 'app.json'), JSON.stringify(manifest));
+    writeFileSync(resolve(shared, '.settings.json'), '{}');
+    writeFileSync(resolve(shared, 'model.ts'), "export const word = 'ready';\n");
+    const source = readFileSync(resolve(app, 'app.ts'), 'utf8');
+    writeFileSync(resolve(app, 'app.ts'), "import { word } from './shared/model';\n" + source.replace('`The note, ${what}.`', '`The note, ${word}.`'));
+    for (const from of [app, shared]) {
+      for (const cache of ['backend/.elixir_ls/build/lib/app', 'server/.venv/bin']) {
+        const at = resolve(from, cache);
+        mkdirSync(at, { recursive: true });
+        mkdirSync(resolve(from, 'backend/priv'), { recursive: true });
+        writeFileSync(resolve(at, 'cache.json'), '{}');
+        symlinkSync(resolve(from, 'backend/priv'), resolve(at, 'priv'));
+        symlinkSync('missing-python', resolve(at, 'python'));
+      }
+    }
+    const built = build();
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    expect(existsSync(resolve(out, '.gen/typescript/shared/.settings.json'))).toBe(true);
+    for (const from of ['', 'shared']) for (const cache of ['backend/.elixir_ls', 'server/.venv']) {
+      expect(existsSync(resolve(out, '.gen/typescript', from, cache))).toBe(false);
+    }
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname;
+      return new Response(Bun.file(resolve(out, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    browser = await suiteBrowser();
+    const page = await browser.newPage();
+    await page.goto(server.url.href);
+    await page.getByTestId('note').waitFor();
+    expect(await page.getByTestId('note').innerText()).toBe('The note, ready.');
+    await browser.close(); browser = null;
+    const link = resolve(app, 'backend/helper.ts');
+    symlinkSync('../app.ts', link);
+    const refused = build();
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain(`error: app: source links are not captured: ${link}`);
+    expect(refused.stderr).not.toContain('failed the type check');
+    rmSync(link);
+    writeFileSync(resolve(app, 'app.ts'), source + '\nconst bad: number = "wrong";\n');
+    const mistyped = build();
+    expect(mistyped.status).toBe(1);
+    expect(mistyped.stderr).toContain('failed the type check');
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 60000);
 
 /** serve.mjs on `out` as the `serve` verb runs it (`--loopback`), on a free port: `get(path)` a navigation's answer,
  * `renders(path)` how many pages of it serve said it rendered, `heard(done)` once what it said satisfies `done`. */
@@ -425,7 +1452,7 @@ export const answer: Answer = (name) => sources[name]();
     writeFileSync(resolve(dir, '__exact_entry.ts'), "export * from './app.ts';\n");
     writeFileSync(resolve(dir, 'app.contract.d.ts'), declarations);
     writeFileSync(resolve(dir, '__exact_paths.json'), JSON.stringify({app:dir, mounts:snapback ? [['adapter',resolve(root,'snapback4/online')]] : []}));
-    configure(dir, false, parseSync); // as build.mjs configures a stage
+    await configure(dir, false, parseSync); // as build.mjs configures a stage
     return check(dir, resolve(libraries, 'tsc'), libraries);
   };
   try {
@@ -451,28 +1478,18 @@ export const answer: Answer = (name) => sources[name]();
 }, 30_000);
 
 
-test('compiler reuse is invalidated by dependency manifests and the workspace lockfile', () => {
-  const dir = mkdtempSync(resolve(tmpdir(), 'exact-compiler-fresh-'));
-  const product = resolve(dir, 'compiler'), crate = resolve(dir, 'dep'), source = resolve(crate, 'src/lib.rs');
-  const lock = resolve(import.meta.dir, '../../Cargo.lock'), previous = statSync(lock), fast = process.env.EXACT_WEB_COMPILER;
+test('package declarations over the cap are named by package, size and the captured file that reached them', async () => {
+  const { stagePackages } = await import('../../js/bake/src/typescript.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-declarations-cap-')), app = resolve(dir, 'app'), stage = resolve(dir, 'stage');
+  const write = (path, text) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); };
   try {
-    mkdirSync(resolve(crate, 'src'), { recursive: true });
-    writeFileSync(source, 'pub fn run() {}'); writeFileSync(resolve(crate, 'Cargo.toml'), '[package]\nname="fixture"\nversion="0.1.0"\n');
-    writeFileSync(product, 'compiler fixture'); writeFileSync(`${product}.d`, `${product}: ${source}\n`);
-    const built = Date.now() / 1000 + 10;
-    utimesSync(product, built, built);
-    process.env.EXACT_WEB_COMPILER = product;
-    expect(freshCompiler(product)).toBe(true); expect(webCompiler().cmd).toBe(product);
-    utimesSync(resolve(crate, 'Cargo.toml'), built + 1, built + 1);
-    expect(fresh(product, `${product}.d`)).toBe(true);
-    expect(freshCompiler(product)).toBe(false); expect(webCompiler().cmd).not.toBe(product);
-    utimesSync(resolve(crate, 'Cargo.toml'), built - 1, built - 1);
-    utimesSync(lock, built + 1, built + 1);
-    expect(fresh(product, `${product}.d`)).toBe(true);
-    expect(freshCompiler(product)).toBe(false); expect(webCompiler().cmd).not.toBe(product);
-  } finally {
-    utimesSync(lock, previous.atime, previous.mtime);
-    if (fast === undefined) delete process.env.EXACT_WEB_COMPILER; else process.env.EXACT_WEB_COMPILER = fast;
-    rmSync(dir, { recursive: true, force: true });
-  }
+    // A web page's source beside app.ts imports a package whose declarations import a heavy one.
+    write(resolve(app, 'node_modules/diagram/package.json'), '{"name":"diagram","version":"1.0.0","types":"index.d.ts"}');
+    write(resolve(app, 'node_modules/diagram/index.d.ts'), "export * from 'heavy';\n");
+    write(resolve(app, 'node_modules/heavy/package.json'), '{"name":"heavy","version":"1.0.0","types":"index.d.ts"}');
+    write(resolve(app, 'node_modules/heavy/index.d.ts'), 'export type Heavy = 1;\n'.repeat(3 << 20));
+    for (const root of [app, stage]) write(resolve(root, 'page/main.ts'), "import { Heavy } from 'diagram';\nexport const h: Heavy = 1;\n");
+    write(resolve(stage, '__exact_paths.json'), JSON.stringify({ app, mounts: [] }));
+    expect(() => stagePackages(stage)).toThrow(/^package declarations exceed 64 MiB: heavy 69\.0 MiB \(through diagram, from page\/main\.ts\), diagram 0\.0 MiB \(from page\/main\.ts\)\. .*whose name starts with a dot$/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

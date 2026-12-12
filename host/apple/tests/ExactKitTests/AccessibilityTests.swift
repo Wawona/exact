@@ -285,7 +285,7 @@ final class AccessibilityTests: XCTestCase {
         withExtendedLifetime(w) {}
     }
     /// LLP 1116 D8: a drawn `role="progressbar"` is AppKit's progress
-    /// indicator (#278), its value `aria-valuenow` between `aria-valuemin`
+    /// indicator, its value `aria-valuenow` between `aria-valuemin`
     /// and `aria-valuemax` (ARIA's 0 and 100 where unsaid), `aria-valuetext`
     /// its description, and its children unread.
     func testARangeRoleIsOneElementWithItsValue() {
@@ -313,6 +313,124 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertEqual(bar.rangeValueText, "25%", "what UIKit speaks")
         bar.applyProps(set: ["accessibilityRole": "slider"], clear: [])
         XCTAssertEqual(bar.accessibilityRole(), .slider)
+        // A spin button has no bounds unless it says them (WAI-ARIA 1.2), and
+        // its value is its number on iOS too.
+        bar.applyProps(set: ["accessibilityRole": "spinbutton", "accessibilityValueNow": "3"], clear: ["accessibilityValueMax"])
+        XCTAssertEqual(bar.accessibilityRole(), .incrementor)
+        XCTAssertEqual(bar.accessibilityValue() as? NSNumber, 3)
+        XCTAssertNil(bar.accessibilityMinValue())
+        XCTAssertNil(bar.accessibilityMaxValue())
+        XCTAssertEqual(bar.rangeValueText, "3", "what UIKit speaks")
+        withExtendedLifetime(w) {}
+    }
+    /// A drawn `slider` or `spinbutton` offers increment and decrement, which
+    /// are the keys WebKit sends an ARIA range: down and up at the node,
+    /// ArrowRight and ArrowLeft for a slider (swapped where its `direction`
+    /// is `rtl`, which the document's sets unless the node says its own),
+    /// ArrowUp and ArrowDown for a vertical one and a spin button. A
+    /// `progressbar` offers neither.
+    func testADrawnSliderOrSpinbuttonStepsByItsKeys() throws {
+        let (p, w, reset, _) = fixture()
+        let node = NodeView(id: 20, kind: "view", presenter: p)
+        node.frame = NSRect(x: 0, y: 100, width: 200, height: 30)
+        p.root.addSubview(node); p.views[node.id] = node
+        node.handlers = ["key", "keyup"]
+        var heard: [String] = []
+        p.onKey = { id, press in heard.append("\(id):\(press.up ? "up" : "down"):\(press.chord):\(press.code)") }
+        node.applyProps(set: ["accessibilityRole": "slider", "accessibilityValueNow": "30"], clear: [])
+        XCTAssertTrue(node.isAccessibilitySelectorAllowed(#selector(NSView.accessibilityPerformIncrement)))
+        XCTAssertTrue(node.isAccessibilitySelectorAllowed(#selector(NSView.accessibilityPerformDecrement)))
+        XCTAssertTrue(node.accessibilityPerformIncrement())
+        XCTAssertTrue(node.accessibilityPerformDecrement())
+        XCTAssertEqual(heard, ["20:down:ArrowRight:ArrowRight", "20:up:ArrowRight:ArrowRight", "20:down:ArrowLeft:ArrowLeft", "20:up:ArrowLeft:ArrowLeft"])
+        func keys(_ step: () -> Void) -> [String] {
+            heard = []
+            step()
+            return heard.filter { $0.contains(":down:") }.map { String($0.split(separator: ":")[2]) }
+        }
+        p.apply(wireBatch([["op": "language", "lang": "ar", "dir": "rtl"]]))
+        XCTAssertEqual(keys { _ = node.accessibilityPerformIncrement(); _ = node.accessibilityPerformDecrement() }, ["ArrowLeft", "ArrowRight"])
+        // The node's own computed `direction` wins over the document's.
+        node.applyStyle(["direction": "ltr"])
+        XCTAssertEqual(keys { _ = node.accessibilityPerformIncrement(); _ = node.accessibilityPerformDecrement() }, ["ArrowRight", "ArrowLeft"])
+        p.apply(wireBatch([["op": "language", "lang": "en", "dir": "ltr"]]))
+        node.applyStyle(["direction": "rtl"])
+        XCTAssertEqual(keys { _ = node.accessibilityPerformIncrement(); _ = node.accessibilityPerformDecrement() }, ["ArrowLeft", "ArrowRight"])
+        node.applyProps(set: ["accessibilityOrientation": "vertical"], clear: [])
+        XCTAssertEqual(keys { _ = node.accessibilityPerformIncrement(); _ = node.accessibilityPerformDecrement() }, ["ArrowUp", "ArrowDown"])
+        node.applyProps(set: ["accessibilityRole": "spinbutton"], clear: ["accessibilityOrientation"])
+        XCTAssertEqual(keys { _ = node.accessibilityPerformIncrement(); _ = node.accessibilityPerformDecrement() }, ["ArrowUp", "ArrowDown"])
+        XCTAssertEqual(NodeView.idRefs("one\ntwo\rthree\r\nfour\tfive\u{c}six"), ["one", "two", "three", "four", "five", "six"])
+        XCTAssertEqual(NodeView.idRefs("one \u{301}two\u{b}three\u{a0}four"), ["one", "\u{301}two\u{b}three\u{a0}four"])
+        reset.handlers = ["press"]
+        reset.applyProps(set: ["id": "reset", "accessibilityLabel": "Reset quantity"], clear: [])
+        p.chrome.note(reset.id, props: reset.props)
+        node.applyProps(set: ["accessibilityActions": "reset"], clear: [])
+        node.applyProps(set: ["tabIndex": "0"], clear: [])
+        XCTAssertTrue(w.makeFirstResponder(node))
+        var presses: [UInt32] = []
+        p.onPress = { presses.append($0); _ = w.makeFirstResponder(reset) }
+        let action = try XCTUnwrap(node.accessibilityCustomActions()?.first)
+        XCTAssertEqual(action.name, "Reset quantity")
+        XCTAssertEqual(action.handler?(), true)
+        waitFor("the accepted press runs") { presses == [reset.id] }
+        XCTAssertTrue(w.firstResponder === node)
+        let outside = NSTextField()
+        w.contentView?.addSubview(outside)
+        var movedOutside = false
+        p.onPress = { _ in movedOutside = w.makeFirstResponder(outside) }
+        XCTAssertEqual(action.handler?(), true)
+        waitFor("the handler moved focus outside Exact") { movedOutside }
+        XCTAssertTrue(w.firstResponder === outside || (w.firstResponder as? NSTextView)?.delegate === outside)
+        p.onPress = { presses.append($0) }
+        reset.applyProps(set: ["accessibilityLabel": "Start over"], clear: [])
+        XCTAssertEqual(node.accessibilityCustomActions()?.map(\.name), ["Start over"])
+        XCTAssertEqual(action.handler?(), true)
+        waitFor("the renamed target is pressed") { presses == [reset.id, reset.id] }
+        let label = NodeView(id: 21, kind: "text", presenter: p)
+        p.views[label.id] = label
+        p.root.addSubview(label)
+        label.applyProps(set: ["id": "caption", "text": "Referenced name"], clear: [])
+        p.chrome.note(label.id, props: label.props)
+        reset.applyProps(set: ["accessibilityLabelledBy": "caption"], clear: [])
+        XCTAssertEqual(node.accessibilityCustomActions()?.map(\.name), ["Referenced name"])
+        let caption: [String: Any] = ["id": 23, "parent": 21, "paint": true,
+                                     "props": ["id": "run-caption", "text": "Inline name", "accessibilityLabel": "", "accessibilityElementsHidden": "true"]]
+        p.apply(wireBatch([["op": "paragraph", "id": 21, "runs": [caption]]]))
+        reset.applyProps(set: ["accessibilityLabelledBy": "run-caption"], clear: [])
+        XCTAssertEqual(reset.authoredLabel, "Inline name")
+        XCTAssertEqual(node.accessibilityCustomActions()?.map(\.name), ["Inline name"])
+        p.apply(wireBatch([["op": "paragraph", "id": 21, "runs": []]]))
+        XCTAssertNil(p.chrome.accessibilityID("run-caption"))
+        reset.applyProps(set: [:], clear: ["accessibilityLabelledBy", "accessibilityLabel"])
+        XCTAssertNil(node.accessibilityCustomActions())
+        XCTAssertEqual(action.handler?(), false)
+        reset.applyProps(set: ["accessibilityLabel": "Reset quantity"], clear: [])
+        let hidden = NodeView(id: 22, kind: "view", presenter: p)
+        p.root.addSubview(hidden)
+        hidden.addSubview(reset)
+        hidden.applyProps(set: ["accessibilityDisabled": "true"], clear: [])
+        XCTAssertNil(node.accessibilityCustomActions())
+        reset.applyProps(set: ["accessibilityDisabled": "false"], clear: [])
+        XCTAssertEqual(node.accessibilityCustomActions()?.map(\.name), ["Reset quantity"])
+        hidden.applyProps(set: ["accessibilityElementsHidden": "true"], clear: [])
+        XCTAssertNil(node.accessibilityCustomActions())
+        hidden.applyProps(set: [:], clear: ["accessibilityElementsHidden"])
+        reset.isHidden = true
+        XCTAssertNil(node.accessibilityCustomActions())
+        XCTAssertEqual(action.handler?(), false)
+        p.chrome.forget(reset.id)
+        let replacement = NodeView(id: 24, kind: "button", presenter: p)
+        p.views[replacement.id] = replacement
+        p.root.addSubview(replacement)
+        replacement.handlers = ["press"]
+        replacement.applyProps(set: ["id": "reset", "accessibilityLabel": "Reset quantity"], clear: [])
+        p.chrome.note(replacement.id, props: replacement.props)
+        XCTAssertEqual(action.handler?(), true)
+        waitFor("the retained action presses the mounted button") { presses.last == replacement.id }
+        node.applyProps(set: ["accessibilityRole": "progressbar"], clear: [])
+        XCTAssertFalse(node.isAccessibilitySelectorAllowed(#selector(NSView.accessibilityPerformIncrement)))
+        XCTAssertEqual(keys { XCTAssertFalse(node.accessibilityPerformIncrement()) }, [])
         withExtendedLifetime(w) {}
     }
     private final class Opened: ExactSessionDelegate {
@@ -579,6 +697,9 @@ final class AccessibilityTests: XCTestCase {
         box.applyProps(set: ["accessibilityRole": "group"], clear: [])
         XCTAssertEqual(box.accessibilityRole(), .group)
         XCTAssertNil(box.accessibilitySubrole(), "a status become a group")
+        box.applyProps(set: ["accessibilityRole": "list"], clear: [])
+        XCTAssertEqual(box.accessibilityRole(), .list)
+        XCTAssertTrue(box.isAccessibilityElement())
         box.applyProps(set: ["accessibilityRole": "none"], clear: [])
         XCTAssertFalse(box.isAccessibilityElement(), "role=\"none\"")
         withExtendedLifetime(w) {}
@@ -661,8 +782,8 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertTrue(w.firstResponder === late, "a later mount focuses at once")
         withExtendedLifetime(w) {}
     }
-    /// A carried restart before the release leaves the launch autofocus
-    /// pending. After the release, a restart restores the focus it found.
+    /// A carried restart before the release, with nothing focused, leaves the
+    /// launch autofocus pending. After the release, a restart keeps the focus it found.
     func testARestartBeforeTheReleaseKeepsTheLaunchAutofocus() throws {
         let (session, w) = try launchFixture()
         defer { session.destroy() }
@@ -673,11 +794,11 @@ final class AccessibilityTests: XCTestCase {
         spin { p.focusedNode != nil }
         XCTAssertEqual(p.focusedNode?.props["testId"], "edit")
         XCTAssertTrue(session.apply(plan))
-        XCTAssertEqual(p.focusedNode?.props["testId"], "edit", "restoreFocus puts it back")
+        XCTAssertEqual(p.focusedNode?.props["testId"], "edit", "the kept field holds it")
         withExtendedLifetime(w) {}
     }
-    /// A restart before the release that cannot restore the focus it found
-    /// consumes the launch autofocus, as any restart with a focus does.
+    /// A restart before the release that loses the focus it found with its
+    /// view consumes the launch autofocus, as any restart with a focus does.
     func testARestartThatLosesAChosenFocusConsumesTheLaunchAutofocus() throws {
         let (session, w) = try launchFixture(extra: "      input testId=\"other\" value=\"\"\n")
         defer { session.destroy() }
@@ -698,6 +819,50 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertNil(p.focusedNode)
         withExtendedLifetime(w) {}
     }
+    /// `autofocus` does not run at a replacement (LLP 1029.000.002 D6): a field one adds takes no focus.
+    /// However much the replacement adds, its tree is in when it returns.
+    func testAReplacementRunsNoAutofocus() throws {
+        let minimum = StagePlan.minimumOps; StagePlan.minimumOps = 10 // any other batch adding these rows is staged (LLP 1072 T13)
+        defer { StagePlan.minimumOps = minimum }
+        let (session, w) = try launchFixture()
+        defer { session.destroy() }
+        let p = session.presenter
+        session.drawReceipt().drawn()
+        spin { p.focusedNode != nil }
+        XCTAssertTrue(w.makeFirstResponder(nil))
+        let rows = (0..<12).map { "        text \"row \($0)\"\n" }.joined()
+        XCTAssertTrue(session.apply(try compile(Self.launchSource + "      column\n" + rows + "      input testId=\"added\" value=\"\" autofocus=true\n")))
+        XCTAssertFalse(session.batchesWaiting, "a replacement's batch is not staged")
+        p.syncAccessibility() // a later batch's sync
+        XCTAssertNil(p.focusedNode)
+        withExtendedLifetime(w) {}
+    }
+    func testReferencedLinksFollowTheirDestinationOnce() throws {
+        final class Links: ExactSessionDelegate {
+            var opened: [String] = []
+            func exactSession(_ session: ExactSession, command name: String, args: [Any]) {
+                if name == "openURL", let url = args.first as? String { opened.append(url) }
+            }
+        }
+        let (session, window) = try launchFixture(extra: """
+              column aria-label="Read" aria-actions="docs help" testId="links"
+                button "Docs" id="docs" href="https://example.com/docs"
+                text
+                  text "Help" id="help" href="https://example.com/help"
+
+        """)
+        defer { session.destroy() }
+        let links = Links()
+        session.delegate = links
+        let owner = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "links" })
+        let actions = try XCTUnwrap(owner.accessibilityCustomActions())
+        XCTAssertEqual(actions.map(\.name), ["Docs", "Help"])
+        for action in actions { XCTAssertEqual(action.handler?(), true) }
+        waitFor("both link presses") { links.opened.count == 2 }
+        XCTAssertEqual(links.opened, ["https://example.com/docs", "https://example.com/help"])
+        withExtendedLifetime(window) {}
+    }
+
     /// Runs the main run loop until `done` holds, for at most `timeout` seconds.
     private func spin(timeout: TimeInterval = 10, until done: () -> Bool) {
         let end = Date().addingTimeInterval(timeout)

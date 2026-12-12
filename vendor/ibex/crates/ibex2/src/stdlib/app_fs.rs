@@ -6,12 +6,14 @@ mod implementation;
 #[path = "app_fs_windows.rs"]
 mod implementation;
 #[cfg(any(unix, windows))]
+pub use implementation::staging::claim_staging;
+#[cfg(any(unix, windows))]
 pub use implementation::*;
 #[cfg(any(unix, windows))]
 pub(crate) use implementation::{atomic_native, document, document_file};
 
 #[cfg(unix)]
-pub(crate) use implementation::{remove_native, run_below, Below};
+pub(crate) use implementation::{create_below, remove_native, run_below, Below};
 
 #[cfg(not(any(unix, windows)))]
 mod implementation {
@@ -112,8 +114,15 @@ mod implementation {
             Err(unsupported())
         }
     }
+    pub fn claim_staging<P: AsRef<Path>>(_roots: &[P]) {}
     impl Staged {
         pub fn write_all(&mut self, _bytes: &[u8]) -> Result<(), HostError> {
+            Err(unsupported())
+        }
+        pub fn publish_if(
+            self,
+            _admit: impl FnOnce() -> Result<(), HostError>,
+        ) -> Result<(), HostError> {
             Err(unsupported())
         }
         pub fn publish(self) -> Result<(), HostError> {

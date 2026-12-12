@@ -1,9 +1,13 @@
 //! LLP 1116.017: the three forms the compiler accepts, each compiled to the
-//! plan of the form it means, byte for byte.
+//! plan of the form it means, byte for byte with source places omitted.
+
+use contract::{compile_for_comparison, ComparisonInput::Text as ComparisonText};
 
 fn same(written: &str, means: &str) {
-    let a = contract::compile(written).unwrap_or_else(|e| panic!("{e}\n{written}"));
-    let b = contract::compile(means).unwrap_or_else(|e| panic!("{e}\n{means}"));
+    let a = compile_for_comparison(ComparisonText(written))
+        .unwrap_or_else(|e| panic!("{e}\n{written}"));
+    let b =
+        compile_for_comparison(ComparisonText(means)).unwrap_or_else(|e| panic!("{e}\n{means}"));
     assert_eq!(a.encode(), b.encode(), "\n{written}\nis not\n{means}");
 }
 
@@ -70,4 +74,16 @@ fn a_footer_that_chooses_its_text_is_one_text() {
         let e = contract::compile(&list(footer)).unwrap_err();
         assert_eq!(e.id, "lower-grouped-list", "{e}");
     }
+}
+
+#[test]
+fn a_footer_that_chooses_its_text_by_a_match_is_one_text() {
+    let list = |footer: &str| {
+        let footer: String = footer.lines().map(|l| format!("        {l}\n")).collect();
+        format!("component App\n  state who: option<string> = some(\"Ada\")\n  view\n    list appearance=\"auto\"\n      section\n        row\n          text \"x\"\n{footer}")
+    };
+    same(
+        &list("footer\n  match who\n    case some(n)\n      text `Signed in as ${n}` testId=\"f\"\n    case none\n      text \"Signed out\" testId=\"f\""),
+        &list("footer\n  text (match who { case some(n) => `Signed in as ${n}`, case none => \"Signed out\" }) testId=\"f\""),
+    );
 }

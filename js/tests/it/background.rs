@@ -3,6 +3,7 @@
 //! the module's background work under one round at a time, every operation
 //! of the module runs in one queue in the order issued, and what fails is
 //! journaled.
+#![cfg(exact_js_engine)]
 use super::storage::{args, call, plan, text, Root, GRANTS};
 use exact_js::Module;
 use exact_kernel::{Kernel, PropId};
@@ -100,7 +101,7 @@ pub(crate) fn drive(
 }
 
 fn read_file(root: &Root, name: &str) -> String {
-    std::fs::read_to_string(root.0.join("data").join(name)).unwrap_or_default()
+    std::fs::read_to_string(root.0.join("data").join(name)).unwrap()
 }
 
 #[test]
@@ -277,7 +278,8 @@ fn background_rounds_equal_deliveries_and_an_idle_module_hands_out_none() {
 
 /// D1: an answer that starts a write and does not await it replies in its
 /// own turn; the write lands under the background round. One that awaits
-/// its write replies after it.
+/// its write replies after it. Landing is the write's completion reaching
+/// the module: the store may write the file before the reply.
 #[test]
 fn an_unawaited_write_lands_after_the_reply_and_an_awaited_one_before() {
     let root = Root::new();
@@ -289,8 +291,8 @@ fn an_unawaited_write_lands_after_the_reply_and_an_awaited_one_before() {
         matches!(m.answer(&mut s, "work", &a).unwrap(), Answer::Now(_)),
         "replied in its own turn"
     );
-    assert_eq!(read_file(&root, "song"), "", "not yet written");
-    assert_eq!(m.background_state().unwrap().in_flight, 1);
+    let state = m.background_state().unwrap();
+    assert_eq!((state.in_flight, state.done), (1, 0), "not yet landed");
     assert_eq!(rounds(&mut m, &s), 1);
     assert_eq!(read_file(&root, "song"), "first");
     assert_eq!(m.background_state().unwrap().done, 1);
@@ -401,6 +403,22 @@ fn background_work_cannot_fetch_or_call_native() {
         assert!(journal.iter().any(|l| l == line), "{line}: {journal:#?}");
     }
     assert_eq!(m.in_flight(), 0, "no answer claimed a request");
+}
+
+/// LLP 1069.005 D3: background work draws randomness, through a combinator and
+/// a database's step as directly (host/web-js/seeded-entropy.test.mjs).
+#[test]
+fn background_work_may_draw_randomness() {
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut s = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    for op in ["save-then-draw", "save-all-then-draw", "query-then-draw"] {
+        assert_eq!(call(&mut m, &mut s, op, "a"), "saved a");
+        rounds(&mut m, &s);
+        assert_eq!(call(&mut m, &mut s, "last-error", ""), "36/4", "{op}");
+        assert_eq!(call(&mut m, &mut s, "reset-error", ""), "reset");
+    }
 }
 
 /// D8: a failing background write rejects the app's own promise and is
@@ -653,54 +671,66 @@ fn a_let_go_chain_behind_a_background_write_finishes() {
     assert!(!host.runner.has_pending());
 }
 
-/// A storage continuation that fails (the 30s timeout, here passed in)
-/// settles the head. The answer fails, the failure is journaled, and a
-/// later storage call is issued instead of waiting on that promise.
+/// A storage wait's failure rejects the answer, while its operation stays
+/// owned by the module until actual completion. Later writes keep their order.
 #[test]
-fn a_failed_storage_continuation_releases_the_queue() {
-    let root = Root::new();
-    let mut m = root.module();
-    m.activate().unwrap();
-    let mut s = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
-    let a = args("file", "first");
-    assert!(matches!(
-        m.answer(&mut s, "work", &a).unwrap(),
-        Answer::Later(_)
-    ));
-    let err = m
-        .parse(
-            &mut s,
-            "work",
-            &a,
-            Outcome::Failed {
-                kind: FailureKind::Aborted,
-                message: "storage continuation timed out".into(),
-            },
-        )
-        .unwrap_err();
-    // A storage call's failure the module let through (LLP 1109 D3).
-    let DataError::Failed(FailureCode::Storage, message, _) = err else {
-        panic!("{err:?}");
-    };
-    assert!(message.contains("timed out"), "{message}");
-    let logs = DataSource::take_logs(&mut m);
-    assert!(
-        logs.iter()
-            .any(|l| l.contains("storage failed:") && l.contains("timed out")),
-        "{logs:?}"
-    );
-    let saved = args("save", "after");
-    assert!(matches!(
-        m.answer(&mut s, "work", &saved).unwrap(),
-        Answer::Now(_)
-    ));
-    // The timed-out write's task can still complete. Its delivery is ignored
-    // (`op.settled`); the save, issued after the head was cleared, lands in
-    // a later round.
-    assert!(rounds(&mut m, &s) >= 1, "the save was never delivered");
-    assert_eq!(read_file(&root, "song"), "after");
-    let state = m.background_state().unwrap();
-    assert_eq!(state.queued + state.in_flight, 0);
+fn a_failed_storage_continuation_keeps_in_flight_work_owned() {
+    for unload in [false, true] {
+        let root = Root::new();
+        let mut m = root.module();
+        m.activate().unwrap();
+        let mut s = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+        let a = args("timeout-queue", "first");
+        assert!(matches!(
+            m.answer(&mut s, "work", &a).unwrap(),
+            Answer::Later(_)
+        ));
+        let err = m
+            .parse(
+                &mut s,
+                "work",
+                &a,
+                Outcome::Failed {
+                    kind: FailureKind::Aborted,
+                    message: "storage continuation timed out".into(),
+                },
+            )
+            .unwrap_err();
+        // A storage call's failure the module let through (LLP 1109 D3).
+        let DataError::Failed(FailureCode::Storage, message, _) = err else {
+            panic!("{err:?}");
+        };
+        assert!(message.contains("timed out"), "{message}");
+        let state = m.background_state().unwrap();
+        assert_eq!((state.queued, state.in_flight, state.failed), (0, 1, 2));
+        let logs = DataSource::take_logs(&mut m);
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("storage failed:") && l.contains("timed out")),
+            "{logs:?}"
+        );
+        let saved = args("save", "after");
+        assert!(matches!(
+            m.answer(&mut s, "work", &saved).unwrap(),
+            Answer::Now(_)
+        ));
+        assert!(m.background_state().unwrap().in_flight > 0);
+        if unload {
+            m.unload();
+        } else {
+            // The first round delivers the timed-out write before the save starts.
+            assert!(rounds(&mut m, &s) >= 1, "the save was never delivered");
+            let state = m.background_state().unwrap();
+            assert_eq!(state.queued + state.in_flight, 0);
+        }
+        assert_eq!(read_file(&root, "song"), "after");
+        for name in ["song-orphan", "song-reaction"] {
+            assert!(
+                !root.0.join("data").join(name).exists(),
+                "{name} was issued"
+            );
+        }
+    }
 }
 
 #[test]

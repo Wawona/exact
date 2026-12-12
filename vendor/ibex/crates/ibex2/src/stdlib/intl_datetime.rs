@@ -1,4 +1,4 @@
-//! Rust-owned ECMA-402 DateTimeFormat policy for the Linux and Windows Hermes
+//! Rust-owned ECMA-402 DateTimeFormat policy for the Linux, Android and Windows Hermes
 //! adapters.
 //!
 //! JavaScript performs the observable `Get`, ToPrimitive, and object-shape
@@ -396,8 +396,9 @@ impl DateTimeFormat {
         let effective_hour_cycle = match hour12 {
             Some(true) if matches!(default_hour_cycle.as_str(), "h11" | "h23") => "h11",
             Some(true) => "h12",
-            Some(false) if matches!(default_hour_cycle.as_str(), "h11" | "h23") => "h23",
-            Some(false) => "h24",
+            // ECMA-402 2024 takes the locale's [[hourCycle24]]: h23 unless its data uses h24.
+            Some(false) if default_hour_cycle == "h24" => "h24",
+            Some(false) => "h23",
             None => locale_hour_cycle,
         };
 

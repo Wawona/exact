@@ -1,0 +1,80 @@
+{
+  "$schema": "../../scripts/app.schema.json",
+  "name": "Wawona",
+  "short_name": "Wawona",
+  "id": "com.aspauldingcode.wawona.exact",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#1162a0",
+  "background_color": "#1162a0",
+  "icons": [
+    {
+      "src": "assets/icon.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icon-maskable.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "assets/icon-mono.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "monochrome"
+    },
+    {
+      "src": "assets/icon-tv.png",
+      "sizes": "1280x1280",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "app": {
+    "id": "com.aspauldingcode.wawona.exact",
+    "name": "Wawona"
+  },
+  "modules": [{"tag": "wayland-present", "hosts": ["ios", "tvos", "macos"]}],
+  "host": {
+    "ios": {
+      "icon": "art/Wawona.icon",
+      "minimumOS": "17.0",
+      "deviceFamily": ["iphone", "ipad"]
+    },
+    "macos": {
+      "icon": "art/Wawona.icon",
+      "minimumOS": "26.0",
+      "window": {
+        "width": 1100,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 520
+      }
+    },
+    "windows": {
+      "window": {
+        "width": 1100,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 520
+      },
+      "painter": "cpu"
+    },
+    "web": {},
+    "linux": {},
+    "asteroid": {}
+  },
+  "deploy": {
+    "store": {
+      "web": "0",
+      "macos": "0",
+      "ios": "0",
+      "windows": "0",
+      "linux": "0",
+      "asteroid": "0"
+    }
+  }
+}

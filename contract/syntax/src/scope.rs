@@ -7,11 +7,13 @@
 use crate::ast::*;
 use crate::parser::SyntaxError;
 use crate::Span;
+use exact_motion::animation::{is_easing, Role, Slots};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// Status intrinsics resolve their target before looking up a function.
-pub const STATUS_CALLS: &[&str] = &["pending", "failed", "failure"];
+pub const STATUS_CALLS: &[&str] = &["pending", "failed", "failure", "current"];
 
 /// The namespaces a top-level name lives in. Shapes and `fn`s share one:
 /// both are called as `Name(…)`.
@@ -80,10 +82,13 @@ pub struct Scope {
     /// Each name this file may write, by namespace, to the program-unique
     /// name of the declaration it means: its own declarations and its uses.
     pub names: HashMap<(Kind, String), String>,
-    /// Names other loaded files declare that this file does not see, to the
-    /// file that declares them, so a reference to one is refused with the
-    /// `use` that would bring it rather than resolved behind the author's back.
-    pub elsewhere: HashMap<(Kind, String), Elsewhere>,
+    /// The loader's index of this file, excluded from shared refusal lookups.
+    pub unit: usize,
+    /// Every declared name, to the first file that declares it, shared by
+    /// every file's scope. A name another file declares and this file does
+    /// not see ([`Scope::elsewhere`]) is refused with the `use` that would
+    /// bring it rather than resolved behind the author's back.
+    pub elsewhere: Arc<HashMap<(Kind, String), Elsewhere>>,
     /// Every reference [`rescope`] met to a name in `elsewhere`, in order:
     /// the loader refuses them together, naming each `use` line the file
     /// lacks, so one compile shows them all (rules: every failure in one run).
@@ -97,23 +102,52 @@ pub struct Scope {
     /// The types the compiler declares (`PointerEvent`, `Geometry`, …):
     /// every file sees them, so another file's `fn` of the name is never
     /// what a type means.
-    pub builtin_types: std::collections::HashSet<String>,
+    pub builtin_types: Arc<HashSet<String>>,
     /// The program-unique names that are shapes, not `fn`s: a call of a
     /// shape named `path` is the router's `path()`, as the checker reads it.
-    pub shapes: std::collections::HashSet<String>,
-    /// Shapes other files declare that this file does not see as shapes:
-    /// a written type of one of these names is refused even when this file
-    /// has a `fn` of the name, which is no type.
-    pub foreign_shapes: std::collections::HashMap<String, String>,
+    pub shapes: Arc<HashSet<String>>,
+    /// Every file's shapes, by their declared and their generated name, to
+    /// the files that declare them (the loader's index and the path a
+    /// refusal shows), in the loader's order, shared by every file's scope.
+    /// A shape another file declares that this file does not see as a shape
+    /// ([`Scope::foreign_shape`]) is refused as a written type even when
+    /// this file has a `fn` of the name, which is no type.
+    pub foreign_shapes: Arc<HashMap<String, Vec<(usize, String)>>>,
     /// The program-unique names that are native modules' sources and sends
     /// (LLP 1133.001): a resource or a `send` naming one in scope takes its
     /// name, where a data source's name is left as written.
-    pub modules: std::collections::HashSet<String>,
+    pub modules: Arc<HashSet<String>>,
 }
 
 impl Scope {
     fn get(&self, kind: Kind, name: &str) -> Option<&str> {
         self.names.get(&(kind, name.to_owned())).map(String::as_str)
+    }
+
+    /// The declaration of a name another loaded file declares and this file
+    /// does not see.
+    pub fn elsewhere(&self, kind: Kind, name: &str) -> Option<&Elsewhere> {
+        let key = (kind, name.to_owned());
+        self.elsewhere
+            .get(&key)
+            .filter(|e| e.unit != self.unit && !self.names.contains_key(&key))
+    }
+
+    /// The file that declares a shape of `name` this file does not see as a
+    /// shape, the last in the loader's order of the files other than this one.
+    pub fn foreign_shape(&self, name: &str) -> Option<&str> {
+        if self
+            .get(Kind::Call, name)
+            .is_some_and(|to| self.shapes.contains(to))
+        {
+            return None;
+        }
+        self.foreign_shapes
+            .get(name)?
+            .iter()
+            .rev()
+            .find(|(owner, _)| *owner != self.unit)
+            .map(|(_, file)| file.as_str())
     }
 
     /// The program-unique name `name` means here; `Ok(None)` for a name no
@@ -124,7 +158,7 @@ impl Scope {
         if let Some(to) = self.get(kind, name) {
             return Ok(Some(to));
         }
-        if self.elsewhere.contains_key(&(kind, name.to_owned())) {
+        if self.elsewhere(kind, name).is_some() {
             self.missing.borrow_mut().push(Missing {
                 kind,
                 name: name.to_owned(),
@@ -132,17 +166,6 @@ impl Scope {
             });
         }
         Ok(None)
-    }
-
-    /// A resource's or a `send`'s source: a module name in scope takes its
-    /// program-unique name; any other is the data seam's, left as written.
-    fn rename_source(&self, name: &mut String) {
-        if let Some(to) = self
-            .get(Kind::Call, name)
-            .filter(|to| self.modules.contains(*to))
-        {
-            *name = to.to_owned();
-        }
     }
 
     fn rename(&self, kind: Kind, name: &mut String, span: Span) -> Result<(), SyntaxError> {
@@ -183,6 +206,13 @@ pub fn calls(file: &mut File) -> std::collections::HashSet<String> {
     seen.called
 }
 
+/// Every source named by a resource, send, command, placeholder or route.
+pub fn sources(file: &mut File) -> std::collections::HashSet<String> {
+    let mut seen = Seen::default();
+    walk(file, &Scope::default(), Some(&mut seen)).expect("an empty scope refuses nothing");
+    seen.sources
+}
+
 /// Every named type referenced by annotations in `file`.
 pub fn type_names(file: &mut File) -> std::collections::HashSet<String> {
     let mut seen = Seen::default();
@@ -196,22 +226,18 @@ struct Seen {
     bound: std::collections::HashSet<String>,
     called: std::collections::HashSet<String>,
     typed: std::collections::HashSet<String>,
+    sources: std::collections::HashSet<String>,
 }
 
 fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), SyntaxError> {
-    let mut r = Rewriter {
-        scope,
-        locals: Vec::new(),
-        callable: Vec::new(),
-        seen,
-    };
     let File {
-        names: _,
+        names,
         routes,
         uses: _,
         fonts: _,
         sounds: _,
         shapes,
+        enums,
         styles,
         decorations,
         decoration_scopes: _,
@@ -224,10 +250,13 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
         // The theme's names are the app's, as roles are (LLP 1095 D4).
         theme: _,
         design: _,
+        design_searched: _,
         package_designs: _,
         library: _,
         library_packages: _,
         fns,
+        // A declared source's name is a source's, which no `use` scopes.
+        sources,
         modules,
         tests,
         properties: _,
@@ -237,6 +266,14 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
         // Decided by the loader once the component is whole.
         deferred: _,
     } = file;
+    let mut r = Rewriter {
+        scope,
+        written: &mut names.written,
+        locals: Vec::new(),
+        bound: HashMap::new(),
+        callable: Vec::new(),
+        seen,
+    };
     for m in modules {
         r.scope.rename(Kind::Call, &mut m.name, m.span)?;
         let words = m.words.iter_mut().flat_map(|w| &mut w.words);
@@ -247,11 +284,18 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
             r.ty(ty)?;
         }
     }
+    for source in sources {
+        r.params(&mut source.params)?;
+        r.ty(&mut source.shape)?;
+    }
     for shape in shapes {
         r.scope.rename(Kind::Call, &mut shape.name, shape.span)?;
         for field in &mut shape.fields {
             r.ty(&mut field.ty)?;
         }
+    }
+    for e in enums {
+        r.scope.rename(Kind::Call, &mut e.name, e.span)?;
     }
     for style in styles {
         r.scope.rename(Kind::Style, &mut style.name, style.span)?;
@@ -289,18 +333,44 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
                 // `pages=source(args)` names a data source, as a resource
                 // does; only its arguments are Contract.
                 match (&*field.name, &mut field.value) {
-                    ("pages", Expr::Call(_, args, _)) => r.exprs(args)?,
+                    ("pages", Expr::Call(source, args, _)) => {
+                        r.source(source);
+                        r.exprs(args)?;
+                    }
                     _ => r.expr(&mut field.value)?,
                 }
             }
         }
     }
-    for test in tests {
-        for step in &mut test.steps {
-            if let Step::ExpectState { value, .. } = step {
-                r.expr(value)?;
+    fn rewrite_test_steps(r: &mut Rewriter<'_>, steps: &mut [Step]) -> Result<(), SyntaxError> {
+        for step in steps {
+            match step {
+                Step::ExpectState {
+                    value: crate::StateOperand::Literal(value),
+                    ..
+                }
+                | Step::ExpectSent {
+                    value: crate::StateOperand::Literal(value),
+                    ..
+                } => r.expr(value)?,
+                Step::Perf { steps, .. } => rewrite_test_steps(r, steps)?,
+                Step::Drag { during, path, .. } => {
+                    for op in during
+                        .iter_mut()
+                        .chain(path.iter_mut().flat_map(|leg| &mut leg.during))
+                    {
+                        if let crate::DuringOp::Expect(step) = op {
+                            rewrite_test_steps(r, std::slice::from_mut(step.as_mut()))?;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        Ok(())
+    }
+    for test in tests {
+        rewrite_test_steps(&mut r, &mut test.steps)?;
     }
     for c in components {
         r.component(c, true)?;
@@ -315,10 +385,13 @@ fn walk(file: &mut File, scope: &Scope, seen: Option<&mut Seen>) -> Result<(), S
 
 struct Rewriter<'a> {
     scope: &'a Scope,
+    written: &'a mut BTreeMap<Span, String>,
     /// The bindings in scope where the rewrite stands — a component's
     /// members, an action's or `fn`'s parameters, `for`, `match`, arrow and
     /// `let` binders. A call of one is the binding's, never a top-level name.
     locals: Vec<String>,
+    /// Counts keep an outer binding visible after an inner binding is removed.
+    bound: HashMap<String, usize>,
     /// For each of `locals`, whether it is an action, prop or inject: the
     /// innermost binding of `t` being one stops `t(…)` being the strings
     /// intrinsic, as the type checker reads it.
@@ -339,6 +412,7 @@ impl Rewriter<'_> {
             props,
             injects,
             provides,
+            exposes,
             slot: _,
             states,
             persist: _,
@@ -382,11 +456,11 @@ impl Rewriter<'_> {
                 .chain(mutations.iter().map(|m| m.name.clone())),
         );
         self.bind_callable(actions.iter().map(|a| a.name.clone()));
-        for b in provides.iter_mut().chain(derives) {
+        for b in provides.iter_mut().chain(exposes).chain(derives) {
             self.expr(&mut b.expr)?;
         }
         for res in resources {
-            self.scope.rename_source(&mut res.source);
+            self.rename_source(&mut res.source, res.span);
             // Over a list, the arguments and the key read the element.
             let inner = match &mut res.each {
                 Some(each) => {
@@ -403,8 +477,12 @@ impl Rewriter<'_> {
             if let Some(inner) = inner {
                 self.unbind(inner);
             }
+            if let Some(gate) = &mut res.gate {
+                self.expr(gate)?;
+            }
             self.ty(&mut res.shape)?;
             if let Some(p) = &mut res.placeholder {
+                self.source(&p.source);
                 self.exprs(&mut p.args)?;
             }
         }
@@ -451,7 +529,14 @@ impl Rewriter<'_> {
     }
 
     fn unbind(&mut self, mark: usize) {
-        self.locals.truncate(mark);
+        for name in self.locals.drain(mark..) {
+            if let Some(count) = self.bound.get_mut(&name) {
+                *count -= 1;
+                if *count == 0 {
+                    self.bound.remove(&name);
+                }
+            }
+        }
         self.callable.truncate(mark);
     }
 
@@ -466,6 +551,9 @@ impl Rewriter<'_> {
     fn bind_as(&mut self, names: impl IntoIterator<Item = String>, callable: bool) -> usize {
         let mark = self.locals.len();
         self.locals.extend(names);
+        for name in &self.locals[mark..] {
+            *self.bound.entry(name.clone()).or_default() += 1;
+        }
         self.callable.resize(self.locals.len(), callable);
         if let Some(seen) = self.seen.as_deref_mut() {
             seen.bound.extend(self.locals[mark..].iter().cloned());
@@ -474,7 +562,7 @@ impl Rewriter<'_> {
     }
 
     fn local(&self, name: &str) -> bool {
-        self.locals.iter().any(|l| l == name)
+        self.bound.contains_key(name)
     }
 
     fn params(&mut self, params: &mut [Param]) -> R {
@@ -508,7 +596,7 @@ impl Rewriter<'_> {
                 // A `fn` of the name here, which is no type: another file's
                 // shape of the name is not reachable past it by a `use`.
                 Some(_) => {
-                    if let Some(file) = self.scope.foreign_shapes.get(name.as_str()) {
+                    if let Some(file) = self.scope.foreign_shape(name) {
                         self.scope.refused.borrow_mut().push(SyntaxError {
                             id: "contract-use-missing",
                             message: format!(
@@ -525,6 +613,27 @@ impl Rewriter<'_> {
         }
     }
 
+    fn source(&mut self, name: &str) {
+        if let Some(seen) = &mut self.seen {
+            seen.sources.insert(name.to_owned());
+        }
+    }
+
+    /// A resource's or a send's source, at the construct `span`: a module
+    /// name in scope takes its program-unique name, and the name it replaces
+    /// is kept in `written`; any other is the data seam's, left as written.
+    fn rename_source(&mut self, name: &mut String, span: Span) {
+        self.source(name);
+        if let Some(to) = self
+            .scope
+            .get(Kind::Call, name)
+            .filter(|&to| to != name && self.scope.modules.contains(to))
+        {
+            self.written
+                .insert(span, std::mem::replace(name, to.to_owned()));
+        }
+    }
+
     fn stmts(&mut self, stmts: &mut [Stmt]) -> R {
         let mark = self.locals.len();
         for stmt in stmts {
@@ -535,15 +644,17 @@ impl Rewriter<'_> {
                 }
                 Stmt::Assign { expr, .. } => self.expr(expr)?,
                 // A send that answers nothing is a statement (LLP 1133.004 D5).
-                Stmt::Command { name, args, .. } => {
-                    self.scope.rename_source(name);
+                Stmt::Command { name, args, span } => {
+                    self.rename_source(name, *span);
                     self.exprs(args)?
                 }
-                Stmt::Send { source, args, .. } => {
-                    self.scope.rename_source(source);
+                Stmt::Send {
+                    source, args, span, ..
+                } => {
+                    self.rename_source(source, *span);
                     self.exprs(args)?
                 }
-                Stmt::Refresh { .. } => {}
+                Stmt::Forget { .. } | Stmt::Refresh { .. } => {}
                 Stmt::If {
                     cond,
                     then,
@@ -726,12 +837,12 @@ impl Rewriter<'_> {
     }
 
     /// Resolve and rename the keyframes names in a literal's text parts,
-    /// read as `motion`'s grammar reads the shorthand (its `Animations::
-    /// grammar`, mirrored here, which `contract` cannot depend on): split at
-    /// top-level commas and spaces, each animation's parts taking, in turn,
-    /// a time, an easing, a count, a direction, a fill mode, a play state,
-    /// and then the name — so a keyword whose slot is full is the name. A
-    /// computed part's role is unknown until it runs; it fills no slot.
+    /// read with `motion`'s own [`Slots`], as its grammar reads the
+    /// shorthand: split at top-level commas and spaces, each animation's
+    /// parts taking, in turn, a time, an easing, a count, a direction, a fill
+    /// mode, a play state, and then the name — so a keyword whose slot is
+    /// full is the name, and a keyword in any case is the keyword. A computed
+    /// part's role is unknown until it runs; it fills no slot.
     fn keyframes_in(&self, parts: &mut [Part<'_>], shorthand: bool, span: Span) -> R {
         const HOLE: char = '\u{1}';
         let combined: String = parts
@@ -744,7 +855,7 @@ impl Rewriter<'_> {
         let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         for (at, decl) in split_top(&combined, ',', 0) {
             // As `motion` reads it: each animation trimmed, then split at
-            // spaces alone.
+            // white space.
             let lead = decl.len() - decl.trim_start().len();
             let tokens: Vec<(usize, &str)> = split_top(decl.trim(), ' ', at + lead)
                 .into_iter()
@@ -806,7 +917,8 @@ impl Rewriter<'_> {
                 } else {
                     (token, start)
                 };
-                if name == "none" {
+                // `none` is no name, in any case unquoted (`motion` drops it).
+                if name == "none" || (!quoted && name.eq_ignore_ascii_case("none")) {
                     continue;
                 }
                 if let Some(to) = self.scope.resolve(Kind::Keyframes, name, span)? {
@@ -901,22 +1013,6 @@ impl Rewriter<'_> {
 
     fn expr(&mut self, e: &mut Expr) -> R {
         match e {
-            Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) | Expr::Ident(..) => {
-                Ok(())
-            }
-            Expr::List(items, _) => self.exprs(items),
-            Expr::Template(parts, _) => {
-                for part in parts {
-                    if let TemplatePart::Expr(e) = part {
-                        self.expr(e)?;
-                    }
-                }
-                Ok(())
-            }
-            Expr::Some(inner, _)
-            | Expr::Member(inner, _, _)
-            | Expr::NamedArg(_, inner, _)
-            | Expr::Unary(_, inner, _) => self.expr(inner),
             Expr::Call(name, args, span) => {
                 if let Some(seen) = self.seen.as_deref_mut() {
                     seen.called.insert(name.clone());
@@ -943,46 +1039,17 @@ impl Rewriter<'_> {
                 }
                 self.exprs(args)
             }
-            Expr::Binary(_, a, b, _) => {
-                self.expr(a)?;
-                self.expr(b)
-            }
-            Expr::Ternary(c, a, b, _) => {
-                self.expr(c)?;
-                self.expr(a)?;
-                self.expr(b)
-            }
-            Expr::Match {
-                subject,
-                var,
-                some,
-                none,
-                ..
-            } => {
-                self.expr(subject)?;
-                let mark = self.bind([var.clone()]);
-                self.expr(some)?;
-                self.unbind(mark);
-                self.expr(none)
-            }
-            Expr::Arrow { params, body, .. } => {
-                let mark = self.bind(params.iter().cloned());
-                self.expr(body)?;
-                self.unbind(mark);
-                Ok(())
-            }
-            Expr::Let {
-                name, value, body, ..
-            } => {
-                self.expr(value)?;
-                let mark = self.bind([name.clone()]);
-                self.expr(body)?;
-                self.unbind(mark);
-                Ok(())
-            }
             Expr::Typed(inner, ty, _) => {
                 self.expr(inner)?;
                 self.ty(ty)
+            }
+            _ => {
+                for (child, binds) in e.scoped_operands_mut() {
+                    let mark = self.bind(binds.iter().map(String::from));
+                    self.expr(child)?;
+                    self.unbind(mark);
+                }
+                Ok(())
             }
         }
     }
@@ -994,98 +1061,7 @@ enum Part<'a> {
     Computed,
 }
 
-/// One animation's slots, filled in the order `motion` fills them.
-#[derive(Default, Clone, PartialEq, Eq, Hash)]
-struct Shorthand {
-    named: bool,
-    times: u32,
-    eased: bool,
-    counted: bool,
-    directed: bool,
-    filled: bool,
-    stated: bool,
-}
-
-impl Shorthand {
-    /// Fill a computed part's slot, as `motion` would fill it with a
-    /// value of that kind; `None` where that value would be refused.
-    fn fill(&mut self, role: Role) -> Option<bool> {
-        let free = |slot: &mut bool| (!std::mem::replace(slot, true)).then_some(false);
-        match role {
-            Role::Time => {
-                self.times = self.times.saturating_add(1);
-                (self.times <= 2).then_some(false)
-            }
-            Role::Easing => free(&mut self.eased),
-            Role::Count => free(&mut self.counted),
-            Role::Direction => free(&mut self.directed),
-            Role::Fill => free(&mut self.filled),
-            Role::Play => free(&mut self.stated),
-            Role::Name => free(&mut self.named).map(|_| true),
-        }
-    }
-
-    /// Fill `part` in as `motion` does: `Some(true)` for the name,
-    /// `Some(false)` for a slot, `None` where `motion` refuses the shorthand
-    /// (a third time, a second name, a word that is nothing).
-    fn take(&mut self, part: &str) -> Option<bool> {
-        // `motion` parses numbers as Rust does: `inf` and `nan` are numbers.
-        let number = |n: &str| n.parse::<f64>().ok();
-        let time = part
-            .strip_suffix("ms")
-            .or_else(|| part.strip_suffix('s'))
-            .and_then(number)
-            .is_some();
-        if time {
-            self.times = self.times.saturating_add(1);
-            return (self.times <= 2).then_some(false);
-        }
-        let easing = matches!(
-            part,
-            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end"
-        ) || ["cubic-bezier(", "steps(", "linear(", "-exact-spring("]
-            .iter()
-            .any(|f| part.starts_with(f));
-        let free = |slot: &mut bool| !std::mem::replace(slot, true);
-        if easing && free(&mut self.eased) {
-            return Some(false);
-        }
-        if (part == "infinite" || number(part).is_some_and(|n| n >= 0.0)) && free(&mut self.counted)
-        {
-            return Some(false);
-        }
-        if matches!(
-            part,
-            "normal" | "reverse" | "alternate" | "alternate-reverse"
-        ) && free(&mut self.directed)
-        {
-            return Some(false);
-        }
-        if matches!(part, "none" | "forwards" | "backwards" | "both") && free(&mut self.filled) {
-            return Some(false);
-        }
-        if matches!(part, "running" | "paused") && free(&mut self.stated) {
-            return Some(false);
-        }
-        if is_name(part) && free(&mut self.named) {
-            return Some(true);
-        }
-        None
-    }
-}
-
-/// What a computed part of a shorthand may be.
-#[derive(Clone, Copy)]
-enum Role {
-    Time,
-    Easing,
-    Count,
-    Direction,
-    Fill,
-    Play,
-    Name,
-}
-
+/// What a computed part of a shorthand may be: any part.
 const ROLES: [Role; 7] = [
     Role::Time,
     Role::Easing,
@@ -1105,19 +1081,16 @@ const ROLES: [Role; 7] = [
 fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
     use std::collections::HashSet;
     // What a computed part's own text settles: a quoted one is a name, a
-    // function's (`steps(${n}, …)`) an easing. Any other may be any kind of
-    // value — its literal text says nothing for certain (`${x}ms` may read
-    // `items`) — and one that is the value alone may also be empty.
+    // function's (`steps(${n}, …)`, in any case) an easing. Any other may be
+    // any kind of value — its literal text says nothing for certain (`${x}ms`
+    // may read `items`) — and one that is the value alone may also be empty.
     let known = |t: &str| {
         let quoted = t.len() >= 2
             && ((t.starts_with('"') && t.ends_with('"'))
                 || (t.starts_with('\'') && t.ends_with('\'')));
         if quoted {
             Some(Role::Name)
-        } else if ["cubic-bezier(", "steps(", "linear(", "-exact-spring("]
-            .iter()
-            .any(|f| t.starts_with(f))
-        {
+        } else if t.contains('(') && is_easing(t) {
             Some(Role::Easing)
         } else {
             None
@@ -1125,20 +1098,20 @@ fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
     };
     // The slots after `token` from `state`, each with whether it was the
     // name: one for a literal, one per kind for an unknown computed part.
-    let step = |state: &Shorthand, token: &str| -> Vec<(Shorthand, bool)> {
+    let step = |state: &Slots, token: &str| -> Vec<(Slots, bool)> {
         let mut out = Vec::new();
         if !token.contains(hole) {
             let mut next = state.clone();
-            if let Some(named) = next.take(token) {
-                out.push((next, named));
+            if let Some(role) = next.take(token) {
+                out.push((next, role == Role::Name));
             }
             return out;
         }
         match known(token) {
             Some(role) => {
                 let mut next = state.clone();
-                if let Some(named) = next.fill(role) {
-                    out.push((next, named));
+                if next.fill(role) {
+                    out.push((next, role == Role::Name));
                 }
             }
             None => {
@@ -1150,19 +1123,19 @@ fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
                 // next (`spin 1s ${sep} pulse 1s`); what it adds on either
                 // side is read as more of this kind of guess, so here it is
                 // a fresh animation's slots.
-                out.push((Shorthand::default(), false));
+                out.push((Slots::default(), false));
                 // …and what follows the comma in the same value fills the
                 // next animation's slots.
                 for role in ROLES {
-                    let mut next = Shorthand::default();
-                    if let Some(named) = next.fill(role) {
-                        out.push((next, named));
+                    let mut next = Slots::default();
+                    if next.fill(role) {
+                        out.push((next, role == Role::Name));
                     }
                 }
                 for role in ROLES {
                     let mut next = state.clone();
-                    if let Some(named) = next.fill(role) {
-                        out.push((next, named));
+                    if next.fill(role) {
+                        out.push((next, role == Role::Name));
                     }
                 }
             }
@@ -1170,10 +1143,10 @@ fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
         out
     };
     let n = tokens.len();
-    let mut forward: Vec<HashSet<Shorthand>> = vec![HashSet::new(); n + 1];
-    forward[0].insert(Shorthand::default());
+    let mut forward: Vec<HashSet<Slots>> = vec![HashSet::new(); n + 1];
+    forward[0].insert(Slots::default());
     for i in 0..n {
-        let next: HashSet<Shorthand> = forward[i]
+        let next: HashSet<Slots> = forward[i]
             .iter()
             .flat_map(|s| step(s, tokens[i].1).into_iter().map(|(t, _)| t))
             .collect();
@@ -1181,10 +1154,10 @@ fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
     }
     // Any slots at the end read: an animation with no name is dropped by
     // `motion`, not refused.
-    let mut alive: Vec<HashSet<Shorthand>> = vec![HashSet::new(); n + 1];
+    let mut alive: Vec<HashSet<Slots>> = vec![HashSet::new(); n + 1];
     alive[n] = forward[n].clone();
     for i in (0..n).rev() {
-        let keep: HashSet<Shorthand> = forward[i]
+        let keep: HashSet<Slots> = forward[i]
             .iter()
             .filter(|s| {
                 step(s, tokens[i].1)
@@ -1214,33 +1187,9 @@ fn literal_roles(tokens: &[(usize, &str)], hole: char) -> Vec<(bool, bool)> {
         .collect()
 }
 
-/// `motion`'s `is_name`: a CSS custom-ident or a quoted string, not a
-/// CSS-wide keyword.
-fn is_name(part: &str) -> bool {
-    if part.len() >= 2
-        && ((part.starts_with('"') && part.ends_with('"'))
-            || (part.starts_with('\'') && part.ends_with('\'')))
-    {
-        return true;
-    }
-    let Some(first) = part.chars().next() else {
-        return false;
-    };
-    let starts = first.is_ascii_alphabetic()
-        || first == '_'
-        || (first == '-' && part.len() > 1 && !part[1..].starts_with(|c: char| c.is_ascii_digit()));
-    starts
-        && part
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        && !matches!(
-            part,
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
-        )
-}
-
 /// `s` split at `sep` outside parentheses, each piece with its byte offset
-/// (plus `base`), as `motion`'s `split_top_level` splits.
+/// (plus `base`), as `motion`'s `split_top_level` splits: a space stands for
+/// any CSS white space (tab, line feed, carriage return, form feed).
 fn split_top(s: &str, sep: char, base: usize) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
     let (mut depth, mut start) = (0i32, 0);
@@ -1248,7 +1197,9 @@ fn split_top(s: &str, sep: char, base: usize) -> Vec<(usize, &str)> {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
-            c if c == sep && depth == 0 => {
+            c if depth == 0
+                && (c == sep || (sep == ' ' && matches!(c, '\t' | '\n' | '\r' | '\u{c}'))) =>
+            {
                 out.push((base + start, &s[start..i]));
                 start = i + c.len_utf8();
             }

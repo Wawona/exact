@@ -1,48 +1,27 @@
 //! The store directory: what this client has, what it boots, and the check
 //! that stages the next bundle.
 //!
-//! @ref LLP 1026 D9 (the store; selection at launch; entry zero) / D11
-//! (signing, anti-rollback, crash recovery, assets by digest, the check off the
-//! boot path) / LLP 1030 D3a (the stream's own path on the origin) / D5 (the
-//! sunset card; check and activate are two acts) / D9 (an unknown record codec
-//! selects entry zero and is left alone)
+//! @ref LLP 1026 D9 / D11 / LLP 1030 D3a / D5 / D9
 //!
-//! The shape on disk:
-//!
-//! ```text
-//! record.json                              { codec, selected, lastGood, failures, stream, bad }
-//! blobs/<sha256>                            each file's bytes, once, verified before reuse
-//! entries/<canonical envelope sha256>/exact.json  the head, as it arrived
-//! entries/<envelope sha256>/app.plan        a hard link to its blob (a copy where refused)
-//! entries/<envelope sha256>/assets/<name>   likewise
-//! entries/.tmp-<something>/                 an entry being built; never selected
-//! ```
-//! A Current head keeps only `exact.json` as its durable signed floor witness.
-//!
-//! Only the selected, pending, last-good and running entries and the head
-//! accepted at the floor are kept, and only the blobs they name.
-//!
-//! Three rules hold the whole thing up:
-//!
-//! 1. **An entry is whole or absent.** Every file is written under a temporary
-//!    name and the directory is renamed into place, so a client that dies
-//!    mid-download leaves nothing selectable behind (LLP 1023 D3's atomic swap,
-//!    on disk).
-//! 2. **Entry zero is never in the store and never deleted.** `selected: null`
-//!    means the bundle the binary embeds; it is what a bad update falls back
-//!    to, and it is the whole of LLP 1030 D9's promise.
-//! 3. **The counter must not share fate with what it recovers.** The failure
-//!    count is written before the boot it counts and cleared after first pixel,
-//!    so a bundle that never reaches first pixel is demoted at the launch after
-//!    next (LLP 1026 D11; LLP 0421 invariant 11).
+//! Disk layout: `record.json` (selection, last-good, failures, stream, bad),
+//! `blobs/<sha256>` (verified files), `entries/<envelope sha256>/{exact.json,
+//! app.plan, assets.json, assets/<name>}`, staged via `entries/.tmp-…` atomic
+//! rename so every entry is whole or absent (LLP 1023 D3). Entry zero
+//! (`selected: null`) is the embedded bundle and is never deleted. The failure
+//! counter persists before boot and clears after first pixel (LLP 1026 D11).
 
 mod disk;
+mod record;
+pub mod refusal;
 
-use crate::envelope::{resolve_url, safe_name, sha256_hex, Card, Envelope, FileCard};
+use crate::envelope::{safe_name, Card, Envelope, FileCard};
+use crate::signing::TrustRoot;
 use disk::{
-    read_bounded, read_card, regular_file, sweep, sync_dir, temporary_name, write_atomic,
-    write_file, Blobs,
+    hold_entry, lock_entry, read_bounded, read_card, regular_file, remove_entry,
+    replace_entry_in_place, swap_entry, sweep, sync_dir, temporary_name, write_atomic, write_file,
+    Blobs,
 };
+use record::{read_record, Record, RecordFile};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -76,9 +55,8 @@ pub struct Embedded {
     /// checks is `(channel, compatibility id)`, and a head for another
     /// channel — signed for it, replayed here — is refused.
     pub channel: String,
-    /// The developer's verification keys, by key id — raw Ed25519 public keys.
-    /// Empty never grants unsigned admission. Rotation is a new binary.
-    pub verification_keys: Vec<(String, [u8; 32])>,
+    /// Embedded trust root: keys of one algorithm kind. Empty never admits unsigned heads.
+    pub verification_keys: TrustRoot,
     /// Whether unsigned development heads are permitted by this artifact.
     pub trust: Trust,
     /// The SHA-256 of the plan the binary embeds — what a binary can actually
@@ -98,15 +76,26 @@ pub struct Embedded {
 }
 
 impl Embedded {
-    /// Admit an unsigned head only under an explicit development policy.
+    /// Admit an unsigned head only under development trust without a composite root.
     /// Supplied signatures are always verified, including in development.
     pub fn verify(&self, envelope: &Envelope) -> Result<(), String> {
-        if self.trust == Trust::Development && envelope.signature.is_none() {
+        if self.verification_keys.admits_unsigned(self.trust) && envelope.signature.is_none() {
             Ok(())
         } else {
             envelope.verify(&self.verification_keys)
         }
     }
+}
+
+/// An asset the binary carries under some name: the SHA-256 of its bytes,
+/// and the file that holds them, which the store reads again and checks
+/// against a card before keeping it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedAsset {
+    /// The digest, lowercase hex, as the host hashed the file.
+    pub sha256: String,
+    /// The file that holds them.
+    pub path: PathBuf,
 }
 
 /// What to boot (LLP 1026 D9). `plan` is `None` for entry zero — the bundle in
@@ -170,6 +159,22 @@ impl AssetSet {
     /// also the tombstone boundary for embedded or predecessor assets.
     pub fn names(&self) -> Vec<String> {
         self.cards.keys().cloned().collect()
+    }
+
+    /// The directory the names resolve under (`entries/<entry>/assets`).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Read every asset and check it against its signed card, for a reader
+    /// that opens files by path rather than through [`AssetSet::resolve`].
+    /// The first mismatch is the error; no bytes are kept.
+    pub fn verify(&self) -> Result<(), String> {
+        for (name, card) in self.cards.iter() {
+            safe_name(name)?;
+            read_card(&self.root.join(name), card)?;
+        }
+        Ok(())
     }
 
     /// Resolve one name. `Ok(None)` means the complete roster omits it;
@@ -279,13 +284,23 @@ pub struct Status {
     pub sunset: Option<Card>,
     /// The entry this process booted, or `None` for entry zero.
     pub entry: Option<String>,
+    /// Typed non-leaking code for the last refused check or boot selection, or `""` when none.
+    pub refused_reason: &'static str,
+    /// Refused candidate's stream `seq`, or `0` when unknown.
+    pub refused_seq: u64,
 }
 
 /// The store: bundles on disk, the record that selects one, and the check.
 #[derive(Debug)]
 pub struct Store {
-    // Held for the owner's lifetime; dropping or process exit releases the OS lock.
+    // Locked for the owner's lifetime; dropping or process exit releases the
+    // OS lock. A reader's is open and unlocked.
     _owner: std::sync::Arc<std::fs::File>,
+    /// Another process owns the store: this one boots the selection it read
+    /// at open and writes nothing (LLP 1026 D9: selection is a stat and a read).
+    reader: bool,
+    // A reader's shared lock on the entry it runs, so the owner keeps it.
+    _running_lock: Option<std::sync::Arc<std::fs::File>>,
     dir: PathBuf,
     embedded: Embedded,
     record: Record,
@@ -306,6 +321,11 @@ pub struct Store {
     /// A selected entry rejected while opening, retained until the host asks
     /// for the launch candidate so it can publish the fallback note/status.
     launch_refusal: Option<(String, String)>,
+    /// Non-fatal reason this launch opened at entry zero (foreign codec,
+    /// demoted entry, or reader-mode entry drop; LLP 1156.008.000 D2).
+    launch_note: Option<String>,
+    /// The selection this process refused at boot ([`Store::entry_refused`]).
+    refused: Option<String>,
 }
 
 /// The selected entry, validated: it exists, it parses, and it is this app's
@@ -318,30 +338,6 @@ struct EntryView {
     assets: Vec<FileCard>,
 }
 
-/// The record, in memory. Its JSON is `{ "codec", "selected", "pending",
-/// "lastGood", "failures", "stream": { "channel", "compatibilityId",
-/// "seq" }, "bad" }`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Record {
-    selected: Option<String>,
-    /// An entry on disk whole that no launch boots until the app activates
-    /// it — the `app-decides` policy (LLP 1030.000 D4): `check` puts it
-    /// here instead of `selected`, and `activate` promotes it.
-    pending: Option<String>,
-    last_good: Option<String>,
-    failures: u64,
-    compatibility_id: String,
-    channel: String,
-    /// The highest stream sequence this client has admitted, including an
-    /// embedded generation or a head found current while entry zero ran.
-    seq: u64,
-    digest: Option<String>,
-    /// Entries that failed to reach first pixel twice. A head that names one is
-    /// refused rather than staged again, so a bad bundle cannot loop a client
-    /// through the same download every launch.
-    bad: Vec<String>,
-}
-
 /// How many bad entries to remember. Older ones fall off: the list exists to
 /// break a loop, not to keep history.
 const BAD_REMEMBERED: usize = 8;
@@ -349,117 +345,13 @@ const BAD_REMEMBERED: usize = 8;
 /// Two failed boots in a row demote a bundle (LLP 1026 D11).
 const FAILURES_ALLOWED: u64 = 2;
 
-impl Record {
-    fn fresh(embedded: &Embedded) -> Record {
-        Record {
-            selected: None,
-            pending: None,
-            last_good: None,
-            failures: 0,
-            compatibility_id: embedded.compatibility_id.clone(),
-            channel: embedded.channel.clone(),
-            seq: embedded.seq,
-            digest: embedded.entry_digest.clone(),
-            bad: Vec::new(),
-        }
-    }
-
-    fn to_json(&self) -> String {
-        let quoted = |v: &Option<String>| match v {
-            Some(s) => serde_json::Value::String(s.clone()),
-            None => serde_json::Value::Null,
-        };
-        let value = serde_json::json!({
-            "codec": crate::STORE_CODEC,
-            "selected": quoted(&self.selected),
-            "pending": quoted(&self.pending),
-            "lastGood": quoted(&self.last_good),
-            "failures": self.failures,
-            "stream": { "channel": self.channel, "compatibilityId": self.compatibility_id, "seq": self.seq, "digest": self.digest },
-            "bad": self.bad,
-        });
-        format!("{value}\n")
-    }
-}
-
-/// What was on disk where the record lives.
-enum RecordFile {
-    /// No record, or one that is not a record of any codec (unreadable, not
-    /// JSON, or with no integer codec): start fresh.
-    Fresh,
-    /// An older codec from this pre-1.0 crate. Its selections are not read;
-    /// open replaces it with this binary's clean entry-zero record.
-    Obsolete,
-    /// A record written by a binary with another store codec (LLP 1030 D9).
-    Foreign,
-    /// This codec's record.
-    Ours(Record),
-}
-
-const MAX_RECORD_BYTES: u64 = 1024 * 1024;
-
-fn read_record(path: &Path) -> RecordFile {
-    let Ok(raw) = read_bounded(path, MAX_RECORD_BYTES) else {
-        return RecordFile::Fresh;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return RecordFile::Fresh;
-    };
-    let Some(object) = value.as_object() else {
-        return RecordFile::Fresh;
-    };
-    // Only an integer codec above ours is another binary's (LLP 1030 D9). A
-    // record with no such codec is damaged, not foreign: freezing on it would
-    // stop this updater for good.
-    match object.get("codec").and_then(|v| v.as_u64()) {
-        Some(codec) if codec == crate::STORE_CODEC => {}
-        Some(codec) if codec < crate::STORE_CODEC => return RecordFile::Obsolete,
-        Some(_) => return RecordFile::Foreign,
-        None => return RecordFile::Fresh,
-    }
-    let stream = object.get("stream").and_then(|v| v.as_object());
-    RecordFile::Ours(Record {
-        selected: object
-            .get("selected")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        pending: object
-            .get("pending")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        last_good: object
-            .get("lastGood")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        failures: object.get("failures").and_then(|v| v.as_u64()).unwrap_or(0),
-        compatibility_id: stream
-            .and_then(|s| s.get("compatibilityId"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        channel: stream
-            .and_then(|s| s.get("channel"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        seq: stream
-            .and_then(|s| s.get("seq"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        digest: stream
-            .and_then(|s| s.get("digest"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        bad: object
-            .get("bad")
-            .and_then(|v| v.as_array())
-            .map(|list| {
-                list.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    })
+/// Result of [`Store::download`]: the authenticated head and whether the
+/// download verified or wrote the entry on disk (false when the snapshot
+/// already admitted the head as current).
+#[derive(Debug)]
+pub(crate) struct Downloaded {
+    pub(crate) envelope: Envelope,
+    pub(crate) wrote: bool,
 }
 
 impl Store {
@@ -472,10 +364,13 @@ impl Store {
     /// a record from another cohort is reset to this one's;
     /// a record from another store codec freezes the store (LLP 1030 D9) and
     /// nothing here writes.
+    /// When another process owns the store, this one opens as a reader: it
+    /// settles the same selection in memory, holds the entry it selects so
+    /// the owner's collection keeps it, and writes nothing — no sweep,
+    /// collection, boot mark, check or activation.
     /// Windows durable storage is not qualified: opening refuses before any
     /// filesystem access or mutation (LLP 1026 D11a).
     pub fn open(dir: &Path, embedded: Embedded) -> Result<Store, String> {
-        disk::require_durable_store()?;
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         // Lock before reading, recovering or sweeping anything. An atomic rename
         // alone cannot protect the signed floor from a second stale owner.
@@ -486,18 +381,16 @@ impl Store {
             .write(true)
             .open(dir.join("owner.lock"))
             .map_err(|e| format!("cannot open update store lock {}: {e}", dir.display()))?;
-        owner.try_lock().map_err(|e| {
-            format!(
-                "update store {} is unavailable (exclusive owner): {e}",
-                dir.display()
-            )
-        })?;
+        let reader = !disk::try_lock(&owner, true)
+            .map_err(|e| format!("cannot lock update store {}: {e}", dir.display()))?;
         let entries = dir.join("entries");
         std::fs::create_dir_all(&entries)
             .map_err(|e| format!("cannot make {}: {e}", entries.display()))?;
         let record = Record::fresh(&embedded);
         let mut store = Store {
             _owner: std::sync::Arc::new(owner),
+            reader,
+            _running_lock: None,
             dir: dir.to_path_buf(),
             running_seq: embedded.seq,
             embedded,
@@ -508,11 +401,15 @@ impl Store {
             view: None,
             sunset: None,
             launch_refusal: None,
+            launch_note: None,
+            refused: None,
         };
         let mut rewrite = false;
         match read_record(&store.record_path()) {
             RecordFile::Foreign => {
                 store.frozen = true;
+                store.launch_note =
+                    Some("store record uses a newer codec; booted entry zero".into());
                 store.record = Record::fresh(&store.embedded);
                 return Ok(store);
             }
@@ -525,18 +422,22 @@ impl Store {
             }
             RecordFile::Ours(record) => store.record = record,
         }
-        // A launch has no other client of this store: a stage or a record write
-        // that died left a temporary behind, and nothing points at it.
-        sweep(dir);
-        sweep(&entries);
-        sweep(store.blobs().dir());
+        // An owner's launch has no other writer of this store: a stage or a
+        // record write that died left a temporary behind, and nothing points at
+        // it. A reader's may be the owner's download in flight.
+        if !store.reader {
+            sweep(dir);
+            sweep(&entries);
+            sweep(store.blobs().dir());
+        }
         let before = store.record.clone();
         if store.record.compatibility_id != store.embedded.compatibility_id
             || store.record.channel != store.embedded.channel
         {
-            // A new binary over an old store: the old cohort's entries stay on
-            // disk (their files are still reusable by digest) but none of them
-            // is selectable here, so this cohort starts at entry zero.
+            // A new binary over an old store: none of the old cohort's entries
+            // is selectable here, so this cohort starts at entry zero. The
+            // entries go below; their files stay in `blobs/`, reusable by
+            // digest, until this cohort's first check finishes.
             store.record = Record::fresh(&store.embedded);
         }
         // The floor is the highest seq this client has admitted. A record lost
@@ -568,7 +469,7 @@ impl Store {
         if store.record.failures >= FAILURES_ALLOWED {
             if let Some(bad) = store.record.selected.take() {
                 store.record.bad.retain(|s| *s != bad);
-                store.record.bad.push(bad);
+                store.record.bad.push(bad.clone());
                 let extra = store.record.bad.len().saturating_sub(BAD_REMEMBERED);
                 store.record.bad.drain(..extra);
                 store.record.failures = 0;
@@ -582,6 +483,10 @@ impl Store {
                 store.view = store.validate(store.record.selected.clone());
                 if store.view.is_none() {
                     store.record.selected = None;
+                    store.launch_note = Some(format!(
+                        "demoted entry {} after {FAILURES_ALLOWED} failed boots; booted entry zero",
+                        &bad[..bad.len().min(12)]
+                    ));
                 }
             }
         }
@@ -603,12 +508,36 @@ impl Store {
         {
             store.record.pending = None;
         }
+        if store.reader {
+            // The owner activates what it holds; a reader runs what it read.
+            store.record.pending = None;
+            if let Some(entry) = store.record.selected.clone() {
+                // Lock, then read again: the owner may have removed the entry
+                // since the record named it.
+                match hold_entry(&store.entry_dir(&entry))
+                    .and_then(|lock| Ok((lock, store.read_view(&entry)?)))
+                {
+                    Ok((lock, view)) => {
+                        store._running_lock = Some(Arc::new(lock));
+                        store.view = Some(view);
+                    }
+                    Err(reason) => {
+                        store.launch_note = Some(format!(
+                            "reader mode dropped entry {}: {reason}",
+                            &entry[..entry.len().min(12)]
+                        ));
+                        store.record.selected = None;
+                        store.view = None;
+                    }
+                }
+            }
+        }
         store.running = store.record.selected.clone();
         store.running_seq = store.select().seq;
         if rewrite || store.record != before {
             store.write_record()?;
         }
-        store.collect();
+        store.collect_entries();
         Ok(store)
     }
 
@@ -719,31 +648,40 @@ impl Store {
     /// zero booted — the embedded bundle is the thing being recovered *to*, so
     /// counting its failures would have nothing to fall back on.
     pub fn boot_started(&mut self) -> Result<(), String> {
-        if self.frozen || self.running.is_none() {
+        if self.read_only().is_some() || self.running.is_none() {
             return Ok(());
         }
         self.record.failures += 1;
-        self.write_boot_mark()
+        self.write_boot_mark(&self.record)
     }
 
     /// First pixel: the bundle that booted is good (LLP 1026 D11). Clears the
     /// counter and makes what is **running** — not what a check has since
-    /// staged — the fallback for the next bad update.
+    /// staged — the fallback for the next bad update. A no-op when this
+    /// process refused its selected entry and booted entry zero instead, so
+    /// crash recovery keeps the failure count and previous fallback.
     pub fn boot_succeeded(&mut self, generation: &Generation) -> Result<(), String> {
-        if self.frozen || *generation != self.generation() {
+        if self.read_only().is_some() || self.refused.is_some() || *generation != self.generation()
+        {
             return Ok(());
         }
-        self.record.failures = 0;
-        self.record.last_good.clone_from(&self.running);
-        self.write_boot_mark()
+        let mut record = self.record.clone();
+        record.failures = 0;
+        record.last_good.clone_from(&self.running);
+        self.write_boot_mark(&record)?;
+        self.record = record;
+        Ok(())
     }
 
     /// The selected entry was refused before it could run and this process
     /// booted entry zero instead. The durable failure count and selection stay
     /// intact for crash recovery; only this process's running identity moves
-    /// to the embedded generation.
+    /// to the embedded generation. The entry is not staged: the next launch
+    /// retries it, and activating it here would clear its failure count.
     pub fn entry_refused(&mut self) {
-        self.running = None;
+        if let Some(running) = self.running.take() {
+            self.refused = Some(running);
+        }
         self.running_seq = self.embedded.seq;
     }
 
@@ -756,9 +694,11 @@ impl Store {
     /// negotiation, and the head's file cards resolve against it. `fetch` is
     /// the host's network — this crate opens no socket — and is called once
     /// for the head, then once for each file the store does not already
-    /// have. `embedded_asset` says what the binary itself carries: the digest
-    /// of the embedded asset by that name, or `None`; it is asked only when
-    /// the head's plan is the embedded one, so a host may hash lazily.
+    /// have. `embedded_asset` says what the binary itself carries under an
+    /// asset's name, or `None`: it decides whether entry zero is the head,
+    /// and an embedded file whose bytes are what a card declares is kept
+    /// instead of fetched. It is asked only for what those need, so a host
+    /// may hash lazily.
     ///
     /// Refused, before anything is written: a head over
     /// [`MAX_ENVELOPE_BYTES`](crate::MAX_ENVELOPE_BYTES), an `exact` major this
@@ -776,10 +716,12 @@ impl Store {
         &mut self,
         head_url: &str,
         fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-        embedded_asset: &mut dyn FnMut(&str) -> Option<String>,
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
     ) -> Result<Check, String> {
-        let envelope = self.download(head_url, fetch, embedded_asset)?;
-        self.finish_check(envelope, head_url, embedded_asset)
+        let downloaded = self
+            .download(head_url, fetch, embedded_asset)
+            .map_err(|(why, _)| why)?;
+        self.finish_check(downloaded, head_url, embedded_asset, true)
     }
 
     /// The immutable facts a download uses while its host releases the lock.
@@ -787,6 +729,8 @@ impl Store {
     pub(crate) fn check_snapshot(&self) -> Store {
         Store {
             _owner: self._owner.clone(),
+            reader: self.reader,
+            _running_lock: self._running_lock.clone(),
             dir: self.dir.clone(),
             embedded: self.embedded.clone(),
             record: self.record.clone(),
@@ -797,36 +741,72 @@ impl Store {
             view: self.view.clone(),
             sunset: self.sunset.clone(),
             launch_refusal: self.launch_refusal.clone(),
+            launch_note: self.launch_note.clone(),
+            refused: self.refused.clone(),
         }
+    }
+
+    /// Non-fatal reason this launch fell back to entry zero, if any.
+    pub fn launch_note(&self) -> Option<&str> {
+        self.launch_note.as_deref()
     }
 
     pub(crate) fn download(
         &self,
         head_url: &str,
         fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-        embedded_asset: &mut dyn FnMut(&str) -> Option<String>,
-    ) -> Result<Envelope, String> {
-        if self.frozen {
-            return Err(
-                "the update record was written by a newer binary; this one changes nothing".into(),
-            );
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
+    ) -> Result<Downloaded, (String, refusal::Refusal)> {
+        if let Some(why) = self.read_only() {
+            return Err((why.into(), refusal::Refusal::new("storage", 0)));
         }
-        let envelope = Envelope::parse(&fetch(head_url)?)?;
-        if !self.admit_check(&envelope, head_url, embedded_asset)? {
-            self.write_entry(&envelope, head_url, fetch)?;
+        let raw = fetch(head_url).map_err(|why| (why, refusal::Refusal::new("network", 0)))?;
+        let mut envelope = Envelope::parse_for(&raw, &self.embedded.verification_keys)
+            .map_err(|why| (why, refusal::Refusal::new("corrupt", 0)))?;
+        let seq = envelope.stream.seq;
+        // The signature first: an unauthenticated head names nothing to fetch.
+        self.embedded
+            .verify(&envelope)
+            .map_err(|why| (why, refusal::Refusal::new("signature", seq)))?;
+        let tag = |why: String| {
+            let r = refusal::classify(&why, seq);
+            (why, r)
+        };
+        if let Some(card) = envelope.index.as_ref().map(|index| index.card.clone()) {
+            self.blobs()
+                .obtain(&card, head_url, fetch, &mut |_| None)
+                .map_err(tag)?;
+            let bytes = read_card(&self.blobs().dir().join(&card.sha256), &card).map_err(tag)?;
+            envelope.read_index(&bytes).map_err(tag)?;
         }
-        Ok(envelope)
+        let current = self
+            .admit_check(&envelope, head_url, embedded_asset)
+            .map_err(tag)?;
+        if let Some(receipt) = &envelope.cohort_receipt {
+            self.blobs()
+                .obtain_cohort(receipt, head_url, fetch)
+                .map_err(tag)?;
+        }
+        let wrote = !current;
+        if wrote {
+            self.write_entry(&envelope, head_url, fetch, embedded_asset)
+                .map_err(tag)?;
+        }
+        Ok(Downloaded { envelope, wrote })
     }
 
     /// Recheck against the live record after downloading: activation, boot
     /// marks, and a newer accepted head must never be overwritten by a copy
-    /// of the record taken before network I/O.
+    /// of the record taken before network I/O. `collect` is false while
+    /// another download of this store is outstanding.
     pub(crate) fn finish_check(
         &mut self,
-        envelope: Envelope,
+        downloaded: Downloaded,
         head_url: &str,
-        embedded_asset: &mut dyn FnMut(&str) -> Option<String>,
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
+        collect: bool,
     ) -> Result<Check, String> {
+        let Downloaded { envelope, wrote } = downloaded;
         if self.admit_check(&envelope, head_url, embedded_asset)? {
             let witness = self.entry_dir(&envelope.digest);
             std::fs::create_dir_all(&witness)
@@ -838,15 +818,24 @@ impl Store {
             if self.record.seq != envelope.stream.seq
                 || self.record.digest.as_ref() != Some(&envelope.digest)
             {
-                self.record.seq = envelope.stream.seq;
-                self.record.digest = Some(envelope.digest.clone());
-                self.write_record()?;
+                let mut record = self.record.clone();
+                record.seq = envelope.stream.seq;
+                record.digest = Some(envelope.digest.clone());
+                self.adopt_record(record)?;
             }
             self.sunset = envelope.sunset.clone();
-            self.collect();
+            if collect {
+                self.collect();
+            }
             return Ok(Check::Current {
                 sunset: envelope.sunset,
             });
+        }
+        if !wrote {
+            return Err(format!(
+                "entry {} changed during check and was not downloaded",
+                envelope.digest
+            ));
         }
         let view = self
             .validate(Some(envelope.digest.clone()))
@@ -856,21 +845,26 @@ impl Store {
                     envelope.digest
                 )
             })?;
+        let mut record = self.record.clone();
         if self.hold {
             // `app-decides`: whole on disk and known, booted by no launch
             // until the app says so.
-            self.record.pending = Some(envelope.digest.clone());
+            record.pending = Some(envelope.digest.clone());
         } else {
-            self.record.selected = Some(envelope.digest.clone());
-            self.record.pending = None;
-            self.record.failures = 0;
+            record.selected = Some(envelope.digest.clone());
+            record.pending = None;
+            record.failures = 0;
+        }
+        record.seq = envelope.stream.seq;
+        record.digest = Some(envelope.digest.clone());
+        self.adopt_record(record)?;
+        if !self.hold {
             self.view = Some(view);
         }
-        self.record.seq = envelope.stream.seq;
-        self.record.digest = Some(envelope.digest.clone());
-        self.write_record()?;
         self.sunset = envelope.sunset.clone();
-        self.collect();
+        if collect {
+            self.collect();
+        }
         Ok(Check::Staged {
             entry: envelope.digest,
             seq: envelope.stream.seq,
@@ -882,45 +876,22 @@ impl Store {
         &self,
         envelope: &Envelope,
         head_url: &str,
-        embedded_asset: &mut dyn FnMut(&str) -> Option<String>,
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
     ) -> Result<bool, String> {
-        if self.frozen {
-            return Err(
-                "the update record was written by a newer binary; this one changes nothing".into(),
-            );
+        if let Some(why) = self.read_only() {
+            return Err(why.into());
         }
-        if envelope.app_id != self.embedded.app_id {
-            return Err(format!(
-                "the head is for {}; this binary is {}",
-                envelope.app_id, self.embedded.app_id
-            ));
-        }
-        if let Some(app) = &envelope.stream.app {
-            if *app != self.embedded.app_id {
-                return Err(format!(
-                    "the head's stream is for {app}; this binary is {}",
-                    self.embedded.app_id
-                ));
-            }
-        }
-        if envelope.stream.compatibility_id != self.embedded.compatibility_id {
-            return Err(format!(
-                "the head is for cohort {}; this binary is {}",
-                envelope.stream.compatibility_id, self.embedded.compatibility_id
-            ));
-        }
-        if envelope.stream.channel != self.embedded.channel {
-            return Err(format!(
-                "the head is for channel {}; this binary is {}",
-                envelope.stream.channel, self.embedded.channel
-            ));
-        }
+        envelope.validate_stream(
+            &self.embedded.app_id,
+            &self.embedded.channel,
+            &self.embedded.compatibility_id,
+        )?;
         self.embedded.verify(envelope)?;
         // URL admission is part of every authenticated card, including a
         // card whose bytes are already embedded or present in a whole entry.
         // Check the entire roster before Current can advance the observed
         // floor and before either whole-entry or digest reuse can return.
-        validate_card_urls(head_url, envelope)?;
+        envelope.validate_card_urls(head_url)?;
         let floor = self
             .embedded
             .seq
@@ -945,11 +916,26 @@ impl Store {
         });
         if envelope.stream.seq == floor && accepted.is_some_and(|digest| *digest != envelope.digest)
         {
-            return Err(format!("the head is seq {floor} but names another bundle; a used sequence cannot equivocate"));
+            return Err(format!(
+                "the head is seq {floor} but names another bundle; a used sequence cannot equivocate"
+            ));
         }
+        let roster = envelope.assets()?;
         let current = match &self.view {
-            _ if self.record.pending.as_deref() == Some(envelope.digest.as_str()) => true,
-            Some(view) => view.sha == envelope.digest,
+            // A staged or held entry's plan is read on activation or next
+            // launch, so a plan damaged since staging is written again, not
+            // reported current.
+            _ if self.record.pending.as_deref() == Some(envelope.digest.as_str()) => self
+                .validate(Some(envelope.digest.clone()))
+                .is_some_and(|view| {
+                    read_card(&self.entry_dir(&view.sha).join("app.plan"), &view.plan).is_ok()
+                }),
+            Some(view) if view.sha == envelope.digest => {
+                self.read_view(&view.sha).is_ok_and(|disk| {
+                    read_card(&self.entry_dir(&disk.sha).join("app.plan"), &disk.plan).is_ok()
+                })
+            }
+            Some(_) => false,
             // Entry zero is current when the head names the plan the binary
             // embeds and exactly the same complete asset roster — removal
             // and an unknown roster are both updates.
@@ -960,17 +946,16 @@ impl Store {
                         .embedded_assets
                         .as_ref()
                         .is_some_and(|assets| {
-                            assets.len() == envelope.assets.len()
-                                && envelope.assets.iter().all(|a| {
+                            assets.len() == roster.len()
+                                && roster.iter().all(|a| {
                                     assets.get(&a.name).is_some_and(|(sha, bytes)| {
                                         sha == &a.sha256 && *bytes == a.bytes
                                     })
                                 })
                         })
-                    && envelope
-                        .assets
+                    && roster
                         .iter()
-                        .all(|a| embedded_asset(&a.name).as_deref() == Some(a.sha256.as_str()))
+                        .all(|a| embedded_asset(&a.name).is_some_and(|e| e.sha256 == a.sha256))
             }
         };
         if current {
@@ -1002,13 +987,15 @@ impl Store {
     }
 
     /// The bundle waiting for this process: held pending, or selected for
-    /// the next launch and not the one this process booted (LLP 1030 D5/D7).
+    /// the next launch and neither the one this process booted nor the one it
+    /// refused at boot (LLP 1030 D5/D7).
     pub fn staged(&self) -> Option<Staged> {
         let view = match self.validate(self.record.pending.clone()) {
             Some(pending) => pending,
             None => {
                 let view = self.view.as_ref()?;
-                if self.running.as_deref() == Some(view.sha.as_str()) {
+                let sha = Some(view.sha.as_str());
+                if self.running.as_deref() == sha || self.refused.as_deref() == sha {
                     return None;
                 }
                 view.clone()
@@ -1023,20 +1010,32 @@ impl Store {
         })
     }
 
-    /// Verify and pin a staged candidate without changing the record or
-    /// running generation. Every clone shares its lazy, immutable asset bytes.
-    pub fn prepare_activation(&self) -> Result<Option<PreparedSelection>, String> {
+    /// Verify and pin a staged candidate without changing the running
+    /// generation. Every clone shares its lazy, immutable asset bytes. A
+    /// candidate whose plan does not match its card is no longer staged, so
+    /// the next check of its head writes it again.
+    pub fn prepare_activation(&mut self) -> Result<Option<PreparedSelection>, String> {
         let Some(staged) = self.staged() else {
             return Ok(None);
         };
         let view = self.read_view(&staged.entry)?;
+        let plan = match read_card(&staged.plan, &view.plan) {
+            Ok(plan) => plan,
+            Err(mut reason) => {
+                self.clear_entry_references(&staged.entry);
+                if let Err(write) = self.write_record() {
+                    reason.push_str(&format!("; could not persist the refusal: {write}"));
+                }
+                return Err(reason);
+            }
+        };
         let generation = Generation {
             entry: Some(view.sha.clone()),
             seq: view.seq,
         };
         Ok(Some(PreparedSelection {
             generation: generation.clone(),
-            plan: Arc::from(read_card(&staged.plan, &view.plan)?),
+            plan: Arc::from(plan),
             assets: AssetSet::stored(generation, staged.assets_dir, view.assets),
         }))
     }
@@ -1046,6 +1045,9 @@ impl Store {
     /// fails without overwriting that newer record. A write failure likewise
     /// changes neither the in-memory selection nor the running generation.
     pub fn commit_activation(&mut self, generation: &Generation) -> Result<(), String> {
+        if let Some(why) = self.read_only() {
+            return Err(why.into());
+        }
         let staged = self.staged().ok_or("nothing is staged")?;
         if generation.entry.as_deref() != Some(&staged.entry) || generation.seq != staged.seq {
             return Err("the staged generation changed during preparation".into());
@@ -1060,6 +1062,9 @@ impl Store {
         self.view = Some(view);
         self.running = Some(staged.entry);
         self.running_seq = staged.seq;
+        // The boot refusal was this process's earlier generation; the one it
+        // runs now is blessed by its own first pixel.
+        self.refused = None;
         Ok(())
     }
 
@@ -1094,6 +1099,8 @@ impl Store {
             // embedded generation runs, including after a boot refusal.
             sunset: self.sunset.clone(),
             entry: self.running.clone(),
+            refused_reason: "",
+            refused_seq: 0,
         }
     }
 
@@ -1111,6 +1118,17 @@ impl Store {
     /// client boots entry zero and writes nothing.
     pub fn frozen(&self) -> bool {
         self.frozen
+    }
+
+    /// Why this store writes nothing, or `None` for an owner that may.
+    fn read_only(&self) -> Option<&'static str> {
+        if self.frozen {
+            Some("the update record was written by a newer binary; this one changes nothing")
+        } else if self.reader {
+            Some("another process owns the update store; this one changes nothing")
+        } else {
+            None
+        }
     }
 
     fn record_path(&self) -> PathBuf {
@@ -1142,12 +1160,16 @@ impl Store {
                 plan_path.display()
             ));
         }
-        let envelope = self.read_envelope(sha)?;
+        let mut envelope = self.read_envelope(sha)?;
+        if let Some(index) = &envelope.index {
+            let raw = read_card(&self.entry_dir(sha).join("assets.json"), &index.card)?;
+            envelope.read_index(&raw)?;
+        }
         Ok(EntryView {
             sha: sha.to_string(),
             seq: envelope.stream.seq,
+            assets: envelope.assets()?.to_vec(),
             plan: envelope.plan,
-            assets: envelope.assets,
         })
     }
 
@@ -1162,7 +1184,7 @@ impl Store {
             ));
         }
         let raw = read_bounded(&envelope_path, crate::MAX_ENVELOPE_BYTES as u64)?;
-        let envelope = Envelope::parse(&raw)?;
+        let envelope = Envelope::parse_for(&raw, &self.embedded.verification_keys)?;
         if envelope.digest != sha
             || envelope.app_id != self.embedded.app_id
             || envelope.stream.compatibility_id != self.embedded.compatibility_id
@@ -1246,10 +1268,21 @@ impl Store {
 
     /// Write the record durably: whatever moves the floor or the selection.
     fn write_record(&self) -> Result<(), String> {
-        if self.frozen {
+        if self.read_only().is_some() {
             return Ok(());
         }
         write_atomic(&self.record_path(), self.record.to_json().as_bytes(), true)
+    }
+
+    /// Write `record` durably, then make it this store's: a failed write
+    /// leaves memory agreeing with the disk, so `status` reports nothing
+    /// staged that the next launch would not boot.
+    fn adopt_record(&mut self, record: Record) -> Result<(), String> {
+        if self.read_only().is_none() {
+            write_atomic(&self.record_path(), record.to_json().as_bytes(), true)?;
+        }
+        self.record = record;
+        Ok(())
     }
 
     /// Write a boot mark — the failure count, the last-good bundle — whole
@@ -1257,22 +1290,25 @@ impl Store {
     /// syncs cost 12–16 ms (2026-09-23, this Mac at load 74–122). A process
     /// crash keeps the write (the page cache has it); a power loss that loses
     /// the record loses only the mark, since `open` recovers the floor from
-    /// the signed entries and the accepted head stages again.
-    fn write_boot_mark(&self) -> Result<(), String> {
-        if self.frozen {
+    /// the signed entries and the accepted head stages again. `boot_succeeded`
+    /// assigns memory only after it returns, so a retry can still write it.
+    fn write_boot_mark(&self, record: &Record) -> Result<(), String> {
+        if self.read_only().is_some() {
             return Ok(());
         }
-        write_atomic(&self.record_path(), self.record.to_json().as_bytes(), false)
+        write_atomic(&self.record_path(), record.to_json().as_bytes(), false)
     }
 
-    /// Build one entry under a temporary name and rename it into place. Whole
-    /// or absent: any failure removes the temporary directory and leaves the
-    /// store exactly as it was.
+    /// Build one entry under a temporary name and install it only after every
+    /// file is downloaded, verified and synced: any failure removes the
+    /// temporary directory and leaves an existing entry and its signed floor
+    /// witness intact, and replacement refuses an entry held by a reader.
     fn write_entry(
         &self,
         envelope: &Envelope,
         head_url: &str,
         fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
     ) -> Result<(), String> {
         let target = self.entry_dir(&envelope.digest);
         if let Some(view) = self.validate(Some(envelope.digest.clone())) {
@@ -1280,40 +1316,28 @@ impl Store {
                 return Ok(()); // already here, whole: the record just selects it
             }
         }
-        let witness_only =
-            !regular_file(&target.join("app.plan")) && self.read_envelope(&envelope.digest).is_ok();
-        if target.exists() && !witness_only {
-            std::fs::remove_dir_all(&target)
-                .map_err(|e| format!("cannot clear {}: {e}", target.display()))?;
-        }
         let tmp = self.entries_dir().join(temporary_name());
-        let filled = self.fill(&tmp, envelope, head_url, fetch);
+        let filled = self.fill(&tmp, envelope, head_url, fetch, embedded_asset);
         if filled.is_err() {
             let _ = std::fs::remove_dir_all(&tmp);
         }
         filled?;
-        if witness_only {
-            // Publish the plan last: the signed floor survives while a witness
-            // becomes a selectable entry for a binary with different embedded bytes.
-            let assets = target.join("assets");
-            if assets.exists() {
-                std::fs::remove_dir_all(&assets).map_err(|e| e.to_string())?;
+        let installed = if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            let _entry_lock = lock_entry(&target).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&tmp);
+            })?;
+            if meta.file_type().is_dir() && self.read_envelope(&envelope.digest).is_ok() {
+                replace_entry_in_place(&tmp, &target)
+            } else {
+                swap_entry(&tmp, &target)
             }
-            if tmp.join("assets").exists() {
-                std::fs::rename(tmp.join("assets"), &assets).map_err(|e| e.to_string())?;
-            }
-            sync_dir(&target)?;
-            std::fs::rename(tmp.join("app.plan"), target.join("app.plan"))
-                .map_err(|e| e.to_string())?;
-            sync_dir(&target)?;
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Ok(());
-        }
-        std::fs::rename(&tmp, &target).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&tmp);
-            format!("cannot put {} in place: {e}", target.display())
-        })?;
-        sync_dir(&self.entries_dir())
+        } else {
+            std::fs::rename(&tmp, &target)
+                .map_err(|e| format!("cannot put {} in place: {e}", target.display()))
+                .and_then(|()| sync_dir(&self.entries_dir()))
+        };
+        let _ = std::fs::remove_dir_all(&tmp);
+        installed
     }
 
     fn validate_contents(&self, view: &EntryView) -> Result<(), String> {
@@ -1331,15 +1355,22 @@ impl Store {
         envelope: &Envelope,
         head_url: &str,
         fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
     ) -> Result<(), String> {
         std::fs::create_dir_all(tmp).map_err(|e| format!("cannot make {}: {e}", tmp.display()))?;
         let blobs = self.blobs();
-        self.obtain(&envelope.plan, head_url, fetch)?;
+        // Only assets are taken from the binary, never a plan.
+        blobs.obtain(&envelope.plan, head_url, fetch, &mut |_| None)?;
         blobs.place(&envelope.plan.sha256, &tmp.join("app.plan"))?;
+        if let Some(index) = &envelope.index {
+            // Read already, so its blob is here and verified.
+            blobs.place(&index.card.sha256, &tmp.join("assets.json"))?;
+        }
         let mut directories = std::collections::BTreeSet::from([tmp.to_path_buf()]);
-        for asset in &envelope.assets {
+        let base = envelope.asset_base(head_url)?;
+        for asset in envelope.assets()? {
             safe_name(&asset.name)?;
-            self.obtain(asset, head_url, fetch)?;
+            blobs.obtain(asset, &base, fetch, embedded_asset)?;
             let path = tmp.join("assets").join(&asset.name);
             blobs.place(&asset.sha256, &path)?;
             directories.extend(
@@ -1357,53 +1388,31 @@ impl Store {
         Ok(())
     }
 
-    /// One file into the blob store: kept already under its digest, else
-    /// fetched. Either way the digest and the byte count are what the head
-    /// declared, or nothing is written (LLP 1026 D11, assets by digest).
-    fn obtain(
-        &self,
-        card: &crate::envelope::FileCard,
-        head_url: &str,
-        fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-    ) -> Result<(), String> {
-        let url = resolve_url(head_url, &card.url)?;
-        let blobs = self.blobs();
-        if blobs.holds(card) {
-            return Ok(());
-        }
-        let bytes = fetch(&url)?;
-        // The closure hands back a whole body, so the declared length is
-        // checked here; a host that streams bounds the read by it as it goes.
-        if bytes.len() as u64 != card.bytes {
-            return Err(format!(
-                "{} is {} bytes; the head declared {}",
-                card.name,
-                bytes.len(),
-                card.bytes
-            ));
-        }
-        let digest = sha256_hex(&bytes);
-        if digest != card.sha256 {
-            return Err(format!(
-                "{} hashes to {digest}; the head declared {}",
-                card.name, card.sha256
-            ));
-        }
-        blobs.put(&card.sha256, &bytes)
-    }
-
     fn blobs(&self) -> Blobs {
         Blobs::at(&self.dir)
     }
 
-    /// Remove what no role keeps: every entry but the selected, pending,
-    /// last-good and running ones and the head accepted at the floor (its
-    /// signed witness), then every blob none of them names. Best effort.
-    /// It runs where no download of this store can be in flight — at open,
-    /// and as a check finishes — and never touches a temporary.
+    /// Remove what no role keeps: [`Store::collect_entries`], then every blob
+    /// none of the kept entries names. It runs as a check finishes, where the
+    /// store knows what the head names: until then a blob no entry names may
+    /// be part of a download an earlier launch did not finish, or a file
+    /// another cohort fetched that this cohort's head also names.
     fn collect(&self) {
-        if self.frozen {
-            return;
+        if let Some(digests) = self.collect_entries() {
+            self.blobs().collect(&digests);
+        }
+    }
+
+    /// Remove every entry but the selected, pending, last-good and running
+    /// ones, the head accepted at the floor (its signed witness) and one a
+    /// reader runs. Returns the digests the kept entries name, or `None`
+    /// when this store writes nothing or cannot list its entries. Best
+    /// effort. It runs where no download of this store can be in flight — at
+    /// open, and as the last outstanding check finishes — and never touches a
+    /// temporary.
+    fn collect_entries(&self) -> Option<std::collections::BTreeSet<String>> {
+        if self.read_only().is_some() {
+            return None;
         }
         let keep: std::collections::BTreeSet<&String> = [
             &self.record.selected,
@@ -1417,28 +1426,38 @@ impl Store {
         .collect();
         let mut digests = std::collections::BTreeSet::new();
         let Ok(read) = std::fs::read_dir(self.entries_dir()) else {
-            return;
+            return None;
         };
         for item in read.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
             if name.starts_with(".tmp-") {
                 continue;
             }
-            if !keep.contains(&name) {
-                let _ = std::fs::remove_dir_all(item.path());
+            if !keep.contains(&name) && remove_entry(&item.path()) {
                 continue;
             }
-            if let Ok(envelope) = read_bounded(
+            if let Ok(mut envelope) = read_bounded(
                 &item.path().join("exact.json"),
                 crate::MAX_ENVELOPE_BYTES as u64,
             )
-            .and_then(|raw| Envelope::parse(&raw))
+            .and_then(|raw| Envelope::parse_stored(&raw))
             {
-                digests.insert(envelope.plan.sha256);
-                digests.extend(envelope.assets.into_iter().map(|a| a.sha256));
+                digests.insert(envelope.plan.sha256.clone());
+                if let Some(receipt) = &envelope.cohort_receipt {
+                    self.blobs().keep_cohort(receipt, &mut digests);
+                }
+                // A witness holds no index file, and so names no asset blobs.
+                if let Some(card) = envelope.index.as_ref().map(|index| index.card.clone()) {
+                    digests.insert(card.sha256.clone());
+                    let raw = read_card(&item.path().join("assets.json"), &card);
+                    if raw.and_then(|raw| envelope.read_index(&raw)).is_ok() {
+                        let assets = envelope.assets().unwrap_or_default();
+                        digests.extend(assets.iter().map(|a| a.sha256.clone()));
+                    }
+                }
             }
         }
-        self.blobs().collect(&digests);
+        Some(digests)
     }
 }
 
@@ -1450,11 +1469,4 @@ pub fn head_url(origin: &str, channel: &str, compatibility_id: &str) -> String {
         "{}/.exact/{channel}/{compatibility_id}/exact.json",
         origin.trim_end_matches('/')
     )
-}
-
-fn validate_card_urls(head_url: &str, envelope: &Envelope) -> Result<(), String> {
-    for card in std::iter::once(&envelope.plan).chain(envelope.assets.iter()) {
-        resolve_url(head_url, &card.url)?;
-    }
-    Ok(())
 }

@@ -1,4 +1,4 @@
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// @ref LLP 1057 §10.6 — the iOS carrier's one held contact (LLP 1035.003 D1).
@@ -12,7 +12,7 @@ import UIKit
 /// makes, still on its target; the driver seeks the clock through a hold.
 struct AgentPan {
     /// The `pan` node; nil for a finger (`pressing`), which presses on its lift.
-    weak var node: NodeView?
+    var node: HeldNode?
     var pressing = false
     var pointer: HeldNode?
     /// The nodes its `pointerdown` went to, which hear its `pointerup`.
@@ -45,6 +45,7 @@ struct FingerReach {
     var action: HeldNode?
     var path: PressPath?
     var lifetime: PressPath?
+    var layoutHit: LayoutHit?
     /// With no press target: the path to the invoker the lift activates.
     var invocation: PressPath?
     /// A native control in the reached node took the touch (`controlTakesTouch`).
@@ -64,19 +65,6 @@ struct FingerReach {
         lifetime = fresh
         if path != nil, let action = action?.live(in: presenter) { path = PressPath(from: node, to: action, presenter: presenter) }
         if invocation != nil, let invoker = presenter.menus.invoker(from: node) { invocation = PressPath(from: node, to: invoker, presenter: presenter) }
-    }
-}
-
-/// A node as a contact found it: its id and incarnation, so a view the pool
-/// reuses for another node (`NodePool`) is never taken for it.
-struct HeldNode {
-    weak var node: NodeView?
-    let id: UInt32, incarnation: UInt64
-    init(_ node: NodeView) { self.node = node; id = node.id; incarnation = node.incarnation }
-    /// Still that node of `presenter`'s tree.
-    func live(in presenter: Presenter) -> NodeView? {
-        guard let node, presenter.views[id] === node, node.id == id, node.incarnation == incarnation else { return nil }
-        return node
     }
 }
 
@@ -133,9 +121,10 @@ extension Agent {
         var current: UIView? = view
         while let v = current {
             if let n = v as? NodeView, !n.disabled,
-               !n.handlers.isDisjoint(with: ["pointerdown", "pointermove", "pointerup"]) { return n }
-            // Through a sheet's or a lifted popover's authored parents, as `MountRelay`
-            current = (v as? NodeView)?.presenter?.listenerParent(of: v) ?? v.superview
+               !n.handlers.isDisjoint(with: ["pointerdown", "pointermove", "pointerup", "pointercancel"]) { return n }
+            // Through a `portal` mover's declaration, and a sheet's or a lifted popover's authored parents, as `MountRelay`
+            let presenter = (v as? NodeView)?.presenter
+            current = presenter?.declaredParent(of: v) ?? presenter?.listenerParent(of: v) ?? v.superview
         }
         return nil
     }
@@ -144,10 +133,47 @@ extension Agent {
     /// to, as `PointerRecognizer` resolves a real touch's: from the innermost
     /// enabled node hearing the pointer up, each that hears either.
     static func fingerPath(from view: UIView) -> [HeldNode] {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return (pointerNode(from: view).map(PointerRecognizer.bubbling(from:)) ?? []).map(HeldNode.init)
         #else
         return [] // tvOS touches no node (PointerIOS.swift)
+        #endif
+    }
+
+    /// The `pinch` or `pinchrelease` binding a pair of fingers about `point` (in `window`) reports to, as
+    /// `ReportingPinch` receives a real pair: the fingers start 40 points to either side, where the real pinch
+    /// puts them (`realPinch`, `touches.mjs`), and the binding is this session's innermost enabled one that
+    /// holds both, neither through a control. Nil where none hears that pair.
+    func reportingPinchBinding(about point: CGPoint, in window: UIWindow) -> NodeView? {
+        #if os(iOS)
+        let fingers = ([-40, 40] as [CGFloat]).compactMap { window.hitTest(CGPoint(x: point.x + $0, y: point.y), with: nil) }
+        guard fingers.count == 2 else { return nil }
+        return Agent.enclosing(fingers[0]).first { node in
+            node.extras?.reportingPinch != nil && presenter.views[node.id] === node && SwipeInput.allows(node)
+                && fingers.allSatisfy { $0.isDescendant(of: node) && ReportingPinch.allowsHit($0, on: node, in: presenter) }
+        }
+        #else
+        return nil // tvOS touches no node (PointerIOS.swift)
+        #endif
+    }
+
+    /// The agent's `tap … pinch <scale>` to `binding` (LLP 1057.001 §4.1, §5): the spread in eight moves, then
+    /// its one release, about `point` (a window point). Each is sent to the node as it then stands: nothing more
+    /// once it is gone or its view is another node's, and once it is disabled the release at scale 1 that a
+    /// cancelled pair ends on, as `ReportingPinch` sends it.
+    func reportRecognizedPinch(_ binding: NodeView, scale: Double, about point: CGPoint) {
+        #if os(iOS)
+        let held = HeldNode(binding)
+        for step in 1...9 {
+            guard let node = held.live(in: presenter) else { return }
+            let at = presenter.client(point), x = Double(at.x), y = Double(at.y)
+            guard SwipeInput.allows(node) else {
+                if step > 1 { presenter.pinch(node, ended: true, scale: 1, x: x, y: y, cancelled: true) }
+                return
+            }
+            // From the eighth move on, the scale itself, which `1 + (scale - 1)` rounds away when it is tiny.
+            presenter.pinch(node, ended: step == 9, scale: step < 8 ? 1 + (scale - 1) * (Double(step) / 8) : scale, x: x, y: y)
+        }
         #endif
     }
 
@@ -156,15 +182,23 @@ extension Agent {
     func nativePointer(_ node: NodeView, request: [String: Any], at point: CGPoint? = nil) -> Bool {
         let snapshot = HeldNode(node)
         let positioned = ["at", "x", "y"].contains { request[$0] != nil }
-        var point = positioned ? tapPoint(request, node: node).map { windowPoint($0) } : point
-        if point == nil, case .success(let item)? = tabItem(node) {
-            point = item.convert(CGPoint(x: item.bounds.midX, y: item.bounds.midY), to: nil)
+        // A finger lands only at a point the activation drew, given here or found
+        // below: a tab in More's list or an unrevealed swipe action has none.
+        var lands = point != nil
+        var point = point
+        if positioned || point == nil {
+            // The tap already checked coverage. Waiting for UIKit again here
+            // can deliver another event before pointerdown.
+            var frame: CGRect?
+            if let (control, segment) = presenter.segments.drawn(node) { frame = box(control, region: segment) }
+            else if case .success(let item)? = barItem(node) { frame = box(item.bar, region: item.item) }
+            else if case .success(let tab)? = tabItem(node) { frame = box(tab) }
+            lands = lands || frame != nil
+            point = tapPoint(request, node: node, drawn: frame).map(windowPoint)
         }
-        if point == nil, case .success(let item)? = barItem(node) {
-            point = item.bar.convert(CGPoint(x: item.item.midX, y: item.item.midY), to: nil)
-        }
-        let at = point ?? windowPoint(tapPoint(request, node: node) ?? .zero)
-        let path = Agent.fingerPath(from: node), held = Agent.heldPrefix(request)
+        let at = point ?? windowPoint(.zero), held = Agent.heldPrefix(request)
+        if lands { passingDown(at: at) }
+        let path = Agent.fingerPath(from: node) // after a handle's down, as `touchesBegan` resolves it
         fingerPointer(.down, path, at: at, held: held)
         fingerPointer(.up, path, at: at, held: held)
         return snapshot.live(in: presenter) != nil && !node.disabled && !node.inert && node.window != nil
@@ -187,24 +221,43 @@ extension Agent {
     /// it, the up to each still the tree's (one its down disabled hears its
     /// release too), until a handler stops it; `held`, the modifiers.
     func fingerPointer(_ kind: PointerKind, _ path: [HeldNode], at window: CGPoint, held: String = "") {
-        let name = kind == .down ? "pointerdown" : "pointerup"
+        let name = kind == .down ? "pointerdown" : kind == .cancel ? "pointercancel" : "pointerup"
         guard path.contains(where: { $0.live(in: presenter)?.handlers.contains(name) == true }) else { return }
         presenter.propagating {
             // Each resolved at its turn: a handler further in may have
             // removed a node, or the pool given its view to another.
             for snapshot in path {
-                guard let n = snapshot.live(in: presenter), n.handlers.contains(name), kind == .up || !n.disabled else { continue }
+                guard let n = snapshot.live(in: presenter), n.handlers.contains(name), kind == .up || kind == .cancel || !n.disabled else { continue }
                 presenter.pointer(n.id, kind, fingerSample(kind, n, at: window, held: held))
                 if presenter.propagationStopped { break }
             }
         }
     }
 
+    /// The `pointerdown` a finger landing at `window` (a window point) sends
+    /// each passing handle it begins in, as `passingReceive` sends a real
+    /// touch's: before the hit view's, without the modifiers, and in a
+    /// dispatch of its own, so stopping one does not stop the other. Each
+    /// handle is asked again at its turn: an earlier one's handler may have
+    /// hidden or covered it. Returns whether any heard it.
+    @discardableResult
+    func passingDown(at window: CGPoint) -> Bool {
+        var heard = false
+        #if os(iOS)
+        for snapshot in presenter.passingHandles(at: window, in: presenter.viewport.window).map(HeldNode.init) {
+            guard let handle = snapshot.live(in: presenter), handle.hearsPassingDown, handle.passingTakes(at: window) else { continue }
+            heard = true
+            presenter.propagating { presenter.pointer(handle.id, .down, fingerSample(.down, handle, at: window, held: "")) }
+        }
+        #endif
+        return heard
+    }
+
     private func fingerSample(_ kind: PointerKind, _ node: NodeView, at window: CGPoint, held: String) -> PointerSample {
         let local = node.convert(window, from: nil), box = node.contentBox(), client = presenter.client(window)
         return PointerSample(x: Double(local.x - box.minX), y: Double(local.y - box.minY),
-            buttons: kind == .up ? 0 : 1, pressure: kind == .up ? 0 : 0.5, type: "touch", id: 2,
-            clientX: Double(client.x), clientY: Double(client.y), held: held, button: kind == .move ? -1 : 0)
+            buttons: kind == .up || kind == .cancel ? 0 : 1, pressure: kind == .up || kind == .cancel ? 0 : 0.5, type: "touch", id: 2,
+            clientX: Double(client.x), clientY: Double(client.y), held: held, button: kind == .move || kind == .cancel ? -1 : 0)
     }
 
     private func panPointer(_ contact: AgentPan, _ kind: PointerKind) {
@@ -228,11 +281,12 @@ extension Agent {
         while let cur = n, !(cur is NodeView) { n = cur.superview }
         guard let node = n as? NodeView else { return FingerReach() }
         let local = node.local(p)
-        let element = node.kind == "svg" && !node.inert ? presenter.svg.target(node.id, at: local) : nil
+        let element = node.kind == "svg" && !node.inert ? presenter.svg?.target(node.id, at: local) : nil
         let run = element == nil && !node.disabled && !node.inert ? node.inlineActivationTarget(at: local) : nil
         let href = element == nil && run == nil && node.inlineActivationTarget(at: local) == nil ? node.inlineLink(at: local) : nil
         let action = element == nil ? node.activationTarget(at: p) : nil
         var reach = FingerReach(reached: HeldNode(node), element: element, run: run?.id, href: href, action: action.map(HeldNode.init))
+        reach.layoutHit = LayoutHits.touched(hit, at: p)
         reach.lifetime = PressPath(from: node, presenter: presenter, trackOpenings: false)
         reach.consumed = node.controlTakesTouch(at: p)
         // An inline run or link takes the touch first: no press crosses then.
@@ -273,13 +327,17 @@ extension Agent {
         // As `touchesEnded`: a node the events took away, gave to another
         // node (`NodePool.rebind`) or disabled ends the touch there, with no
         // activation, no press and no focus change.
-        guard reach.lifetime?.isLive(in: presenter) ?? true, reach.presentationsOpen, reach.path?.isLive(in: presenter) ?? true, reach.invocation?.isLive(in: presenter) ?? true,
+        guard reach.layoutHit?.isLive ?? true, reach.lifetime?.isLive(in: presenter) ?? true, reach.presentationsOpen, reach.path?.isLive(in: presenter) ?? true, reach.invocation?.isLive(in: presenter) ?? true,
               let node = reach.reached?.live(in: presenter), !node.disabled else { return ["pressed": NSNull()] }
-        if let run = reach.run, !node.inert, node.activateInline(run) { return ["pressed": Int(run)] }
+        if let run = reach.run, !node.inert, node.activateInline(run, at: p) { return ["pressed": Int(run)] }
         if let href = reach.href {
             if node.pressReaderAtom(href) { return ["pressed": Int(node.id)] } // an inline atom (LLP 1045.000 D7)
             presenter.session?.follow(href)
             return ["followed": href]
+        }
+        if reach.element == nil, reach.run == nil, !reach.consumed, reach.invocation == nil,
+           let row = presenter.groupedLists?.selectRadioRow(from: node, pressing: reach.action?.live(in: presenter)) {
+            return ["pressed": Int(row), "delivery": "host-activation", "native": "grouped-list"]
         }
         var f: UIView? = node
         var took = false
@@ -288,7 +346,10 @@ extension Agent {
         while let cur = f {
             if let node = cur as? NodeView, let field = (node.textArea as UIView?) ?? node.field {
                 // A pill's press, as its tap recognizer takes a finger's (FieldAtoms.swift, LLP 1045.000 D7).
-                if let area = field as? TextArea, let hit = area.atom(at: area.convert(p, from: nil)) { area.pressAtom(hit.range); return ["pressed": Int(node.id), "atom": hit.atom.kind] }
+                if let area = field as? TextArea, let hit = area.atom(at: area.convert(p, from: nil)) {
+                    guard area.pressAtom(hit.range) else { return ["pressed": NSNull()] }
+                    return ["pressed": Int(node.id), "atom": hit.atom.kind]
+                }
                 handoff = presenter.beginPress(control: field)
                 if !field.isFirstResponder { _ = field.becomeFirstResponder() }
                 took = true; break
@@ -305,7 +366,7 @@ extension Agent {
         // Nothing settled the focus, as in `focusForPress`: the text being
         // edited loses it, and any other focus stays.
         if !took, presenter.hasKeyboardEditor, !presenter.contextRetainsFocus(node) { presenter.endEditing() }
-        guard reach.lifetime?.survivesFocus(in: presenter) ?? true else { return ["pressed": NSNull()] }
+        guard reach.layoutHit?.isLive ?? true, reach.lifetime?.survivesFocus(in: presenter) ?? true else { return ["pressed": NSNull()] }
         // The press, its target checked after the focus's callbacks too.
         var pressed: Any = NSNull()
         if let element = reach.element, let node = reach.reached?.live(in: presenter), !node.disabled, !node.inert { node.activateSvg(element, held: held); pressed = Int(element) }
@@ -324,23 +385,25 @@ extension Agent {
     }
 
     /// `tap <scroller> drag <dx> <dy>` without real touches (LLP 1116.003; r5
-    /// weather, mood journal): what a finger's drag on a scroller ends with,
-    /// its content moved with the finger — up 300 points for a drag of
-    /// -300 — as far as its range allows, lifted with no fling, and its bars
-    /// as the finger leaves them (`rest`); pulled far enough past the top, its
-    /// pull to refresh started (`refreshed`). Only on a
+    /// weather, mood journal): the content follows the finger over `ms`
+    /// milliseconds — up 300 points for a drag of -300 — within its range.
+    /// The lift leaves no fling and settles the bars (`rest`). A pull far
+    /// enough past the top starts pull to refresh (`refreshed`). Only on a
     /// node that scrolls itself (a scroll container, a grouped list), where
     /// the scroll view's pan is what takes the drag; a finger there must
     /// land on it. A drag on anything else reaches whatever UIKit's
     /// arbitration gives it, which only a real touch tests: refused, naming
     /// `--touch platform`.
     func scrollDrag(_ req: [String: Any]) -> [String: Any] {
-        guard let v = view(req), let win = v.window else { return miss(req) }
+        let flat = flatBoxForRequest(req)
+        guard let v = view(req) ?? flat?.host, let win = v.window else { return miss(req) }
         guard let delta = req["scrollDrag"] as? [Double], delta.count == 2, delta.allSatisfy(\.isFinite) else { return ["error": "drag: dx and dy must be finite"] }
-        if v.scrollDormant { v.needScroll() }
+        let ms = (req["ms"] as? Double) ?? 0
+        guard ms.isFinite, ms >= 0, ms <= 2000 else { return ["error": "drag: duration must be 0–2000 ms"] }
+        if flat == nil, v.scrollDormant { v.needScroll() }
         let list = presenter.groupedLists?.scroller(for: v.id).flatMap { $0.superview === v ? $0 : nil }
-        guard let sv = list ?? v.scroll, sv.isScrollEnabled else {
-            return ["error": "drag #\(v.id) starts on nothing the agent scrolls, so it is a gesture only a real touch makes (a row's swipe actions, a slider, a pan): drive with --touch platform (LLP 1080.000 §11). Without it a drag scrolls only a scroll or list it starts on (`tap <scroll or list> drag 0 -300`), and `tap <action>` performs a row's swipe action"]
+        guard flat == nil, let sv = list ?? v.scroll, sv.isScrollEnabled else {
+            return ["error": "drag #\(flat?.id ?? v.id) starts on nothing the agent scrolls, so it is a gesture only a real touch makes (a row's swipe actions, a slider, a pan): drive with --touch platform (LLP 1080.000 §11), which a test's `tap … drag` already is. Without it a drag scrolls only a scroll or list it starts on (`tap <scroll or list> drag 0 -300`), and `tap <action>` performs a row's swipe action"]
         }
         // Where the finger goes down: the request's point in the viewport, else the middle.
         let b = box(v), vp = presenter.viewport
@@ -353,33 +416,65 @@ extension Agent {
         let o = sv.contentOffset
         // A drag ends a smooth correction, as a wheel does (LLP 1070.000 §11).
         if let owner = sv.superview as? NodeView, presenter.collections.animating.contains(owner.id) { presenter.collections.animationEnded(owner.id, dragging: true) }
-        // The content follows the finger, within the range; past it UIKit's bounce brings it back inside, here at once
-        Agent.rest(sv, at: CGPoint(x: o.x - CGFloat(delta[0]), y: o.y - CGFloat(delta[1])), x: scrollsX, y: scrollsY)
+        let held = HeldNode(v), generation = session.generation
+        // Recognized scrolling has no UIKit touch to hold its end at a bound.
+        let end = v.scrollEnd ?? ScrollEnd()
+        v.scrollEnd = end
+        end.live = true
+        end.hold()
+        let began = CACurrentMediaTime(), duration = ms / 1000
+        var cancelled = false
+        while duration > 0, delta[0] != 0 || delta[1] != 0 {
+            guard session.state != .destroyed, session.generation == generation, held.live(in: presenter) === v,
+                  v.window === win, sv.window === win, sv.isScrollEnabled, list != nil ? list?.superview === v : v.scroll === sv else {
+                cancelled = true
+                break
+            }
+            let elapsed = CACurrentMediaTime() - began
+            if elapsed >= duration { break }
+            let progress = CGFloat(elapsed / duration)
+            Agent.place(sv, at: CGPoint(x: o.x - CGFloat(delta[0]) * progress, y: o.y - CGFloat(delta[1]) * progress), x: scrollsX, y: scrollsY)
+            // Let UIKit commit frames and service observations between samples. Use elapsed time so a delayed turn
+            // does not lengthen the gesture; title snapping belongs only to the lift.
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: min(1 / 60, max(0, duration - (CACurrentMediaTime() - began)))))
+        }
+        if !cancelled {
+            Agent.rest(sv, at: CGPoint(x: o.x - CGFloat(delta[0]), y: o.y - CGFloat(delta[1])), x: scrollsX, y: scrollsY)
+        }
         let by = sv.contentOffset
         // A finger's drag shows the indicators, which fade once it lifts; an
         // offset written directly shows none.
-        if by != o { sv.flashScrollIndicators() }
+        if !cancelled, by != o { sv.flashScrollIndicators() }
         // A finger pulled far enough past the top starts the refresh
         // control as it lifts. Measured with real touches (iOS 27
         // simulator, Shelf's discover list): 200 points past the top
         // refreshes, 180 does not.
         var refreshed = false
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         let pull = CGFloat(delta[1]) - (o.y + sv.adjustedContentInset.top)
-        if scrollsY, pull >= 200, let control = sv.refreshControl, control.isEnabled, !control.isRefreshing {
+        if !cancelled, scrollsY, pull >= 200, let control = sv.refreshControl, control.isEnabled, !control.isRefreshing {
             control.beginRefreshing()
             control.sendActions(for: .valueChanged)
             refreshed = true
         }
         #endif
-        presenter.settlePump()
-        return ["tapped": Int(v.id), "at": [Agent.r2(start.x), Agent.r2(start.y)], "scrolledBy": [Agent.r2(by.x - o.x), Agent.r2(by.y - o.y)],
-                "delivery": "recognized", "native": "scroll", "refreshed": refreshed]
+        if v.incarnation == held.incarnation, v.scrollEnd === end {
+            end.live = false
+            if session.state != .destroyed, session.generation == generation, held.live(in: presenter) === v, v.scrollView === sv {
+                v.scrollMayHaveEnded(sv)
+            }
+        }
+        session.timerAdmissions.check()
+        if !cancelled { presenter.settlePump() }
+        var reply: [String: Any] = ["tapped": Int(held.id), "at": [Agent.r2(start.x), Agent.r2(start.y)], "scrolledBy": [Agent.r2(by.x - o.x), Agent.r2(by.y - o.y)],
+                                   "delivery": "recognized", "native": "scroll", "refreshed": refreshed]
+        if cancelled { reply["cancelled"] = true }
+        return reply
     }
 
     /// Leaves `sv` where a person's scroll to `want` leaves it, on the axes
-    /// `x` and `y`: as `place` does, then, under a large title, at one of the
-    /// title's two rests. A person's scroll does not stop with the content
+    /// `x` and `y`: at its authored snap, or under a large title, at one of the
+    /// title's two rests. Without a snap area, a person's scroll does not stop with the content
     /// partway under a large title: as the finger lifts, UIKit eases it to the
     /// title's open rest or its closed one, whichever is nearer (iOS 27, a
     /// 52-point title alone in its bar: 23 and 25 points in went back open, 28
@@ -389,10 +484,12 @@ extension Agent {
     /// (`HeavyLeaves.hideFar`). A bar with a search field, whose rests were
     /// not measured, is left as `place` leaves it.
     static func rest(_ sv: UIScrollView, at want: CGPoint, x: Bool, y: Bool) {
-        let target = x ? (sv.superview as? NodeView)?.snappedOffset(want, in: sv) ?? want : want
-        place(sv, at: target, x: x, y: y)
+        let node = sv.superview as? NodeView
+        let snap = node?.snapTarget(want, in: sv)
+        place(sv, at: snap ?? want, x: x, y: y)
+        if snap != nil && ScrollSnap.Kind(node?.style["scroll_snap_type"]?.string)?.y == true { return }
         // tvOS has no large titles.
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         let o = sv.contentOffset, top = -sv.adjustedContentInset.top, reach = min(sv.bounds.height, sv.window?.bounds.height ?? 0) / 2
         guard y, o.y > top + 0.5, o.y < top + reach, let c = bar(following: sv), c.navigationItem.searchController == nil,
               c.navigationController?.navigationBar.prefersLargeTitles == true, c.navigationItem.largeTitleDisplayMode != .never else { return }
@@ -454,8 +551,9 @@ extension Agent {
         let point = { (p: CGPoint) in [Agent.r2(p.x), Agent.r2(p.y)] }
         if phase == "down" {
             guard panContact == nil else { return ["error": "a contact is already down; use `tap up` or `tap cancel` first"] }
-            guard let v = view(req), let win = v.window else { return nil }
-            let b = box(v)
+            let flat = flatBoxForRequest(req)
+            guard let v = view(req) ?? flat?.host, let win = v.window else { return nil }
+            let b = flat.map { box($0.host.container, region: $0.rect) } ?? box(v)
             let at = CGPoint(x: (req["x"] as? Double) ?? b.midX, y: (req["y"] as? Double) ?? b.midY)
             guard at.x.isFinite, at.y.isFinite else { return ["error": "tap down: the point must be finite"] }
             let t = CACurrentMediaTime()
@@ -463,7 +561,8 @@ extension Agent {
             // lands (a button inside the named row), when that is in the target.
             let p = windowPoint(at), seen = win.hitTest(p, with: nil)
             let hit = seen.flatMap { $0 === v || $0.isDescendant(of: v) ? $0 : nil } ?? v
-            let reach = Agent.heldReach(from: hit, x: p.x)
+            // A passing handle the touch begins in is offered it too, from the window (PassingHandleIOS.swift).
+            let reach = presenter.passingHandles(at: p, in: win).isEmpty ? Agent.heldReach(from: hit, x: p.x) : .contested
             guard case .pan(let node) = reach else {
                 // A drag's contact (`pan`) is a pan's or none: a finger held elsewhere moves nothing.
                 if req["pan"] != nil { return nil }
@@ -472,7 +571,8 @@ extension Agent {
                             "reason": "a swipe or drag binding UIKit would offer this touch; only UIKit's arbitration could give it the contact, and no recognizer sees a recognized one (LLP 1035.003 D1)"]
                 }
                 // A finger held still: it lands only where the target is seen, as a tap's does.
-                if let why = offscreen(v, box: CGRect(origin: at, size: .zero), hit: seen) ?? seen.flatMap({ obscured(v, at: p, hit: $0) }) {
+                if let why = offscreen(v, box: CGRect(origin: at, size: .zero), hit: seen)
+                    ?? seen.flatMap({ hit in obscured(v, at: p, hit: hit) ?? flat.flatMap { flatObscured($0, at: p, hit: hit) } }) {
                     return ["error": "tap #\(v.id) down: \(why)"]
                 }
                 let touched = seen ?? v
@@ -480,8 +580,9 @@ extension Agent {
                 var contact = AgentPan(node: nil, pressing: true, pointer: Agent.pointerNode(from: touched).map(HeldNode.init), path: Agent.fingerPath(from: touched),
                                        reach: fingerReach(touched, at: p), at: at, t: t, held: Agent.heldPrefix(req))
                 panPointer(contact, .down)
-                contact.reach?.rearm(presenter)
-                if let reach = contact.reach, reach.element == nil, reach.run == nil, reach.href == nil,
+                if presenter.navigation.holdsAgentTargets { contact.reach = nil }
+                else { contact.reach?.rearm(presenter) }
+                if let reach = contact.reach, reach.layoutHit?.isLive ?? true, reach.element == nil, reach.run == nil, reach.href == nil,
                    let target = reach.action?.live(in: presenter), !target.disabled, !target.inert,
                    target.handlers.contains("press") || target.defaultLink != nil || target.isNativeButton && presenter.invocation(of: target) != nil {
                     target.pressed = true
@@ -489,28 +590,30 @@ extension Agent {
                     contact.shown = HeldNode(target)
                     let feedback = RecognizedPress(target)
                     reach.lifetime?.holdFeedback(feedback)
+                    reach.layoutHit?.feedback = feedback
                     contact.feedback = feedback
                 }
                 panContact = contact
-                return ["contact": Int(v.id), "phase": "down", "at": point(at), "delivery": "recognized"]
+                return ["contact": Int(flat?.id ?? v.id), "phase": "down", "at": point(at), "delivery": "recognized"]
             }
             presenter.onPanSample?(true, Double(at.x), Double(at.y), t)
             // A stationary contact keeps its activation even without a press listener.
-            var contact = AgentPan(node: node, pointer: Agent.pointerNode(from: hit).map(HeldNode.init), path: Agent.fingerPath(from: hit),
+            var contact = AgentPan(node: HeldNode(node), pointer: Agent.pointerNode(from: hit).map(HeldNode.init), path: Agent.fingerPath(from: hit),
                                    reach: fingerReach(hit, at: p), at: at, t: t, held: Agent.heldPrefix(req))
             MainActor.assumeIsolated { HeldState.input(at: hit) } // where the finger lands, a held node inside the pan's included
             panContact = contact
             panPointer(contact, .down)
-            panContact?.reach?.rearm(presenter)
+            if presenter.navigation.holdsAgentTargets { panContact?.reach = nil }
+            else { panContact?.reach?.rearm(presenter) }
             return ["contact": Int(node.id), "phase": "down", "at": point(at), "delivery": "recognized"]
         }
         guard var contact = panContact else { return nil }
         if contact.pressing { return fingerPhase(phase, req, &contact) }
-        guard let node = contact.node, presenter.views[node.id] === node, node.handlers.contains("pan"), SwipeInput.allows(node) else {
+        guard let node = contact.node?.live(in: presenter), node.handlers.contains("pan"), SwipeInput.allows(node) else {
             // The node went or stopped panning: the contact is over, at rest.
             panContact = nil
-            panPointer(contact, .up)
-            if contact.began, let node = contact.node, presenter.views[node.id] === node { presenter.panRelease(node.id, 0, 0) }
+            panPointer(contact, .cancel)
+            if contact.began, let node = contact.node?.live(in: presenter) { presenter.panRelease(node.id, 0, 0) }
             return ["phase": phase, "contact": false, "cancelled": true, "at": point(contact.at), "delivery": "recognized"]
         }
         let ms = max(0, (req["ms"] as? Double) ?? 0)
@@ -545,8 +648,14 @@ extension Agent {
             return ["phase": "hold", "at": point(contact.at), "delivery": "recognized"]
         case "up":
             panContact = nil
+            let moving = presenter.navigation.holdsAgentTargets
             panPointer(contact, .up)
+            if moving || presenter.navigation.holdsAgentTargets {
+                if contact.began { presenter.panRelease(node.id, 0, 0) }
+                return ["phase": "up", "cancelled": true, "at": point(contact.at), "delivery": "recognized"]
+            }
             if contact.began {
+                guard contact.node?.live(in: presenter) != nil else { return ["phase": "up", "delivery": "recognized"] }
                 // The lift is one frame after the last move, where it lands
                 // on the web and AppKit carriers too.
                 contact.t += 1.0 / 60
@@ -567,8 +676,8 @@ extension Agent {
             return ["phase": "up", "at": point(contact.at), "delivery": "recognized"]
         case "cancel":
             panContact = nil
-            panPointer(contact, .up)
-            if contact.began { presenter.panRelease(node.id, 0, 0) }
+            panPointer(contact, .cancel)
+            if contact.began, contact.node?.live(in: presenter) != nil { presenter.panRelease(node.id, 0, 0) }
             return ["phase": "cancel", "at": point(contact.at), "delivery": "recognized"]
         default:
             return nil
@@ -616,15 +725,16 @@ extension Agent {
             return ["phase": "hold", "at": point(contact.at), "delivery": "recognized"]
         case "up", "cancel":
             panContact = nil
+            let moving = presenter.navigation.holdsAgentTargets
             // Released before the press runs, as `touchesEnded` releases it;
             // the pool reuses no pressed view, so this is still the one shown.
             if let node = contact.shown?.node, !node.hasPressContact { node.pressed = false; highlight(node, false) }
-            panPointer(contact, .up)
+            panPointer(contact, phase == "up" ? .up : .cancel)
             var reply: [String: Any] = ["phase": phase, "at": point(contact.at), "delivery": "recognized"]
             // The press its lift makes, against what it reached where it went
             // down: a lift beside that presses nothing, as a touch up outside
             // a control does.
-            guard phase == "up", let reach = contact.reach,
+            guard phase == "up", !moving, !presenter.navigation.holdsAgentTargets, let reach = contact.reach,
                   let start = reach.reached?.live(in: presenter),
                   let pressing = reach.action?.live(in: presenter) ?? reach.reached?.live(in: presenter),
                   pressing.window != nil else { return reply }

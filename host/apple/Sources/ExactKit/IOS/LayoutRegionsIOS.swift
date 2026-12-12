@@ -1,4 +1,4 @@
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// The layout regions UIKit lays out beside the safe area (LLP 1123 D10),
@@ -22,7 +22,7 @@ enum LayoutRegionsIOS {
         // from iOS 26's regions, whose readable content can differ from
         // the older guide's; below iOS 26, the guides, without adaptation
         let regions: [(CGRect, (CGRect, CGRect))]
-        if #available(iOS 26.0, tvOS 26.0, *) {
+        if #available(iOS 26.0, tvOS 26.0, visionOS 26.0, *) {
             func rect(_ region: UIView.LayoutRegion) -> CGRect { local(root.bounds.inset(by: root.edgeInsets(for: region))) }
             func pair(_ region: (UIView.LayoutRegion.AdaptivityAxis?) -> UIView.LayoutRegion) -> (CGRect, (CGRect, CGRect)) {
                 (rect(region(nil)), (rect(region(.horizontal)), rect(region(.vertical))))
@@ -57,12 +57,8 @@ enum LayoutRegionsIOS {
     /// view UIKit gives a screen's margins, which a plain subview does not
     /// have (8 points, not the system minimum). `view` when it has none.
     private static func controllerView(of view: UIView) -> UIView {
-        var responder: UIResponder? = view
-        while let r = responder {
-            if let controller = r as? UIViewController, let root = controller.viewIfLoaded { return root }
-            responder = r.next
-        }
-        return view
+        guard let controller = ViewPresentation.controller(for: view, layout: true) else { return view }
+        return (controller as? any RouteSurface)?.surface ?? controller.view
     }
 }
 #endif

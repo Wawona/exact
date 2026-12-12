@@ -48,8 +48,6 @@ counters! {
     A2Eligible => "a2_eligible",
     ImagePatches => "image_slot_patches",
     TargetsAllocated => "targets_allocated",
-    TargetBlocked => "target_reuse_blocked",
-    TargetCandidatesBlocked => "target_candidates_incomplete",
     TargetsRetired => "targets_retired",
     TargetsRetained => "targets_retained",
     TargetBytes => "target_bytes",
@@ -67,6 +65,7 @@ counters! {
     ShapeMisses => "shape_cache_misses",
     MeasureHits => "measure_cache_hits",
     MeasureMisses => "measure_cache_misses",
+    QueueSubmits => "queue_submits",
 }
 
 const COUNT: usize = NAMES.len();

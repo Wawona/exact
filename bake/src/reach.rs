@@ -22,6 +22,13 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[cfg(test)]
+#[path = "reach_bluetooth_tests.rs"]
+mod bluetooth_tests;
+#[cfg(test)]
+#[path = "reach_entitlement_tests.rs"]
+mod entitlement_tests;
+
 /// Fill `compat.reach` and, for an app with device grants, the
 /// `grantPurposes` input (moving the id). Refuses a malformed device line and
 /// a purpose key the base strings table lacks, each reported.
@@ -47,31 +54,36 @@ pub(crate) fn derive(
         }
     };
     privacy_policy(app_dir, platform, &devices)?;
-    // No call transport exists yet, so a call is a test call, and App Review
-    // reads one with no real calls beside it as no intended use of the
-    // `audio` mode (2.5.4): it stays in development builds (LLP 1133.033
-    // §13 question 4).
-    if compat.embedded["trust"] == "production" && devices.iter().any(|g| g.device.name == "calls")
-    {
-        return Err("grant-device: `device.calls` stays out of production builds until exact2 has a call transport: a call is a test call until then (LLP 1133.033 §13 question 4); begin the line in app.ts with `development` (`development device.calls purpose.calls`), which a production bake leaves out".into());
+    // `device.calls-push` wakes the app on a VoIP push and requires a root
+    // `callincoming` handler from `@exact/calls` (LLP 1133.033 D12).
+    if let Some(plan) = plan {
+        if devices.iter().any(|g| g.device.name == "calls-push")
+            && !plan.module_events.iter().any(|e| {
+                plan.str(e.package) == "@exact/calls" && plan.str(e.declared) == "callincoming"
+            })
+        {
+            return Err("grant-calls-push: `device.calls-push` rings the app from a VoIP push and requires a root `callincoming` handler from `@exact/calls` (LLP 1133.033 D12)".into());
+        }
     }
-    let strings = if devices.iter().all(|g| !g.device.purpose) {
-        None
-    } else {
-        contract::strings_tables(app_dir)?
-    };
+    // The tables give a grant's purpose and are the Apple bundle's localizations (#486).
+    let read = devices.iter().any(|g| g.device.purpose) || app_dir.join("strings").is_dir();
+    let tables = read.then(|| contract::strings_tables(app_dir));
+    let strings = tables.transpose()?.flatten();
     let mut errors = Vec::new();
     // Key → locale → text, a translation lacking a key falling back to the
     // base as `t` does.
     let mut purposes: BTreeMap<&str, BTreeMap<String, String>> = BTreeMap::new();
     for grant in devices.iter().filter(|g| g.device.purpose) {
+        // A blank text is no purpose: iOS shows the prompt with nothing in it, or refuses
+        // the request (expo/exact-build#6).
         let base = strings
             .as_ref()
-            .and_then(|s| s.base_table().get(grant.purpose));
+            .and_then(|s| s.base_table().get(grant.purpose))
+            .filter(|text| !text.trim().is_empty());
         let (Some(strings), Some(base)) = (strings.as_ref(), base) else {
             let table = strings.as_ref().map_or_else(
                 || "the app has no strings/ directory".to_string(),
-                |s| format!("strings/{}.json has no \"{}\": add `\"{}\": \"…\"`, the text the person is shown when asked", s.base, grant.purpose, grant.purpose),
+                |s| format!("strings/{}.json has no \"{}\", or only a blank one: add `\"{}\": \"…\"`, the text the person is shown when asked", s.base, grant.purpose, grant.purpose),
             );
             errors.push(format!(
                 "grant-purpose: `device.{} {}` names its purpose by strings key (LLP 1060), and {table}",
@@ -83,7 +95,10 @@ pub(crate) fn derive(
             .tables
             .iter()
             .map(|(locale, table)| {
-                let text = table.get(grant.purpose).unwrap_or(base);
+                let text = table
+                    .get(grant.purpose)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or(base);
                 (locale.clone(), text.clone())
             })
             .collect();
@@ -158,6 +173,9 @@ pub(crate) fn derive(
     // entitlements the platform's signature must carry.
     let mut usage = Map::new();
     let mut entitlements = Vec::new();
+    // macOS's entitlements a provisioning profile must authorize, apart from
+    // the hardened-runtime ones any signature carries.
+    let mut profile_entitlements: Vec<&str> = Vec::new();
     // An entitlement whose value is no boolean (LLP 1133.035 D16 item 2).
     let mut values = Map::new();
     let mut flags: Vec<&str> = Vec::new();
@@ -196,21 +214,31 @@ pub(crate) fn derive(
             usage.insert((*key).into(), json!(purposes[grant.purpose]));
         }
         // The platform's signing entitlements: macOS's hardened-runtime ones,
-        // iOS's capability ones (LLP 1069.008.000 D2; push's `aps-environment`
-        // joins when LLP 1069 §5 #9 lands). `auth.*`'s associated domains are
-        // `reach.auth` (below).
+        // iOS's capability ones (LLP 1069.008.000 D2; push's `aps-environment`,
+        // LLP 1133.004 §9 P2). `auth.*`'s associated domains are `reach.auth`
+        // (below).
         match platform {
-            "macos" => entitlements.extend(grant.device.hardened),
+            "macos" => {
+                entitlements.extend(grant.device.hardened);
+                profile_entitlements.extend(grant.device.macos_profile);
+                for (name, value) in grant.device.entitlement_values {
+                    if grant.device.macos_profile.contains(name) {
+                        values.insert((*name).into(), json!(value));
+                    }
+                }
+            }
             "ios" => {
                 entitlements.extend(grant.device.ios_entitlements);
-                for (name, value) in grant.device.ios_entitlement_values {
-                    values.insert((*name).into(), json!(value));
+                for (name, value) in grant.device.entitlement_values {
+                    if grant.device.ios_entitlements.contains(name) {
+                        values.insert((*name).into(), json!(value));
+                    }
                 }
                 flags.extend(grant.device.ios_flags);
                 modes.extend(grant.device.ios_modes);
                 tasks.extend(grant.device.ios_tasks);
             }
-            "linux" => {
+            "linux" | "android" => {
                 android.extend(grant.device.android);
                 features.extend(grant.device.android_features);
                 for pair in grant.device.android_services {
@@ -225,6 +253,14 @@ pub(crate) fn derive(
                 }
             }
             _ => {}
+        }
+        if matches!(platform, "ios" | "macos") {
+            if let Some(container) = grant.container {
+                values.insert(
+                    "com.apple.developer.icloud-container-identifiers".into(),
+                    json!([container]),
+                );
+            }
         }
     }
     // A key a granted row needs beside its own, written with that row's text
@@ -275,6 +311,8 @@ pub(crate) fn derive(
     }
     entitlements.sort_unstable();
     entitlements.dedup();
+    profile_entitlements.sort_unstable();
+    profile_entitlements.dedup();
     for list in [&mut modes, &mut tasks] {
         list.sort_unstable();
         list.dedup();
@@ -309,7 +347,7 @@ pub(crate) fn derive(
         Vec::new()
     };
     let (bonjour, local_source, multicast) = local_network_reach(&ceiling);
-    if multicast && platform == "linux" {
+    if multicast && matches!(platform, "linux" | "android") {
         android.push("android.permission.CHANGE_WIFI_MULTICAST_STATE");
     }
     android.sort_unstable();
@@ -324,6 +362,7 @@ pub(crate) fn derive(
         "flags": flags,
         "android": android,
         "entitlements": entitlements,
+        "profileEntitlements": profile_entitlements,
         "helperEntitlements": helpers,
         "tvOmits": tv_omits,
         "auth": auth,
@@ -370,7 +409,7 @@ fn privacy_policy(
     devices: &[exact_runner::device::DeviceGrant<'_>],
 ) -> Result<(), String> {
     let health = devices.iter().any(|g| g.device.name.starts_with("health-"));
-    if !health || !matches!(platform, "linux" | "ios") {
+    if !health || !matches!(platform, "linux" | "android" | "ios") {
         return Ok(());
     }
     let manifest: Value = std::fs::read_to_string(app_dir.join("app.json"))
@@ -381,7 +420,7 @@ fn privacy_policy(
         return Ok(());
     }
     let why = "grant-privacy-policy: an app granting `device.health-read` or `device.health-write` names its privacy policy in app.json, `\"privacy_policy\": \"https://…\"` (LLP 1133.026 D4)";
-    if platform == "linux" {
+    if matches!(platform, "linux" | "android") {
         return Err(why.into());
     }
     if std::env::var_os("OUT_DIR").is_some() {
@@ -505,7 +544,7 @@ fn presence(app_dir: &Path, sources: &[(Option<&str>, &str); 2]) -> Vec<String> 
 /// (`grant-missing`); and in a production build the `development` word,
 /// which only a development build's bake writes and which admits loopback.
 fn local_network(sources: &[(Option<&str>, &str); 2], production: bool) -> Vec<String> {
-    use exact_runner::grants::{is_service_type, DEVELOPMENT, LOCAL_NETWORK};
+    use exact_runner::grants::{is_service_type, DEVELOPMENT, LOCAL_NETWORK, LOOPBACK};
     let mut errors = Vec::new();
     let (mut device, mut needs) = (false, None);
     for (spec, source) in sources {
@@ -524,8 +563,8 @@ fn local_network(sources: &[(Option<&str>, &str); 2], production: bool) -> Vec<S
                     needs = needs.or(Some(*line));
                     if production && words.get(2) == Some(&DEVELOPMENT) {
                         errors.push(format!(
-                            "grant-parse: {source}: `{line}`: a production build admits no loopback by this line; write `{} {LOCAL_NETWORK}`, and name a loopback origin the app serves itself on",
-                            words[0]
+                            "grant-parse: {source}: `{line}`: a production build admits no loopback by this line; write `{} {LOCAL_NETWORK}`, or `{} {LOOPBACK}` for loopback",
+                            words[0], words[0]
                         ));
                     }
                 }
@@ -608,10 +647,12 @@ fn auth(ceiling: &str, platform: &str, compat: &Compat) -> Result<Value, String>
         .filter_map(|c| c.strip_prefix("https://"))
         .filter_map(|rest| rest.split('/').next())
         .filter(|host| {
-            !matches!(
-                host.split(':').next(),
-                Some("localhost" | "127.0.0.1" | "[::1]")
-            )
+            // The host less its port; an IPv6 literal's own colons are inside `[]`.
+            let name = match host.split_once(']') {
+                Some((literal, _)) => &host[..=literal.len()],
+                None => host.split(':').next().unwrap_or(host),
+            };
+            !matches!(name, "localhost" | "127.0.0.1" | "[::1]")
         })
         .map(|host| format!("webcredentials:{host}"))
         .collect();
@@ -665,8 +706,8 @@ fn sign_in(ceiling: &str, platform: &str) -> Result<Value, String> {
     }
     let audiences = match platform {
         "web" => json!({ "apple": apple, "google": google }),
-        "android" => json!({ "google": google }),
-        _ => json!({ "apple": ["<the bundle ID>"], "google": google }),
+        "ios" | "macos" => json!({ "apple": ["<the bundle ID>"], "google": google }),
+        _ => json!({ "google": google }),
     };
     Ok(json!({ "apple": apple, "google": google, "audiences": audiences, "notes": notes }))
 }
@@ -781,25 +822,24 @@ fn family_enforcement(line: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "reach_grant_lines_tests.rs"]
+mod grant_lines_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn compat(grants: &str) -> Compat {
+    pub(super) fn compat(grants: &str) -> Compat {
         Compat {
             id: "old".into(),
             inputs: json!({"grantCeiling": grants, "javascriptGrants": grants, "rustGrants": ""}),
-            channel: String::new(),
-            origin: None,
             activate: "next-launch".into(),
             target: "t".into(),
-            embedded: Value::Null,
-            reach: Value::Null,
-            painter: None,
-            game: false,
+            ..Compat::default()
         }
     }
 
-    fn app(tables: &[(&str, &str)]) -> tempdir::Dir {
+    pub(super) fn app(tables: &[(&str, &str)]) -> tempdir::Dir {
         let dir = tempdir::Dir::new();
         std::fs::create_dir(dir.0.join("strings")).unwrap();
         for (locale, json) in tables {
@@ -808,7 +848,7 @@ mod tests {
         dir
     }
 
-    mod tempdir {
+    pub(super) mod tempdir {
         pub struct Dir(pub std::path::PathBuf);
         impl Dir {
             pub fn new() -> Dir {
@@ -845,6 +885,32 @@ mod tests {
         assert!(error.contains("no strings/ directory"), "{error}");
         let error = derive(&bare.0, "ios", None, &mut compat("device.lidar p")).unwrap_err();
         assert!(error.starts_with("grant-device: "), "{error}");
+    }
+
+    #[test]
+    fn a_blank_purpose_refuses_and_a_blank_translation_falls_back() {
+        let dir = app(&[("en", r#"{"purpose.eye": "  "}"#)]);
+        let error = derive(
+            &dir.0,
+            "ios",
+            None,
+            &mut compat("device.camera purpose.eye"),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("strings/en.json has no \"purpose.eye\", or only a blank one"),
+            "{error}"
+        );
+        let dir = app(&[
+            ("en", r#"{"purpose.eye": "Scans."}"#),
+            ("es", r#"{"purpose.eye": ""}"#),
+        ]);
+        let mut c = compat("device.camera purpose.eye");
+        derive(&dir.0, "ios", None, &mut c).unwrap();
+        assert_eq!(
+            c.reach["usage"]["NSCameraUsageDescription"],
+            json!({"en": "Scans.", "es": "Scans."})
+        );
     }
 
     #[test]
@@ -904,6 +970,8 @@ mod tests {
         assert_eq!(c.id, "old");
         assert!(c.inputs.get("grantPurposes").is_none());
         assert_eq!(c.reach["usage"], json!({}));
+        derive(&app(&[("en", "{}"), ("fr", "{}")]).0, "macos", None, &mut c).unwrap();
+        assert_eq!(c.reach["locales"], json!(["en", "fr"]));
         let mut ios = compat("device.speech-recognition p");
         let dir = app(&[("en", r#"{"p": "Transcribes."}"#)]);
         derive(&dir.0, "ios", None, &mut ios).unwrap();
@@ -939,8 +1007,9 @@ mod tests {
     }
 
     /// LLP 1133.033 D3: one line derives iOS's `audio` mode with the key the
-    /// capture reads, and Android's normal permissions with the `capture`
-    /// service named by its purpose's text.
+    /// capture reads, and Android's service permissions with the `capture`
+    /// service named by its purpose's text. Neither line derives `RECORD_AUDIO`:
+    /// the name that opens the microphone does (LLP 1133.008.000 D5).
     #[test]
     fn the_background_capture_line_derives_audio_and_the_capture_service() {
         let dir = app(&[("en", r#"{"mic": "Records.", "bg": "Recording"}"#)]);
@@ -955,8 +1024,7 @@ mod tests {
             android.reach["android"],
             json!([
                 "android.permission.FOREGROUND_SERVICE",
-                "android.permission.FOREGROUND_SERVICE_MICROPHONE",
-                "android.permission.RECORD_AUDIO"
+                "android.permission.FOREGROUND_SERVICE_MICROPHONE"
             ])
         );
         assert_eq!(
@@ -975,25 +1043,22 @@ mod tests {
     }
 
     #[test]
-    fn calls_stay_out_of_a_production_build() {
-        let dir = app(&[("en", r#"{"mic": "Records.", "calls": "Test calls."}"#)]);
+    fn calls_are_admitted_in_production_and_derive_modes() {
+        let dir = app(&[("en", r#"{"mic": "Records.", "calls": "Voice calls."}"#)]);
         let grants = "device.microphone mic\ndevice.calls calls";
-        let mut development = compat(grants);
-        derive(&dir.0, "ios", None, &mut development).unwrap();
-        assert_eq!(
-            development.reach["backgroundModes"],
-            json!(["audio", "voip"])
-        );
+        for trust in ["development", "production"] {
+            let mut ios = compat(grants);
+            ios.embedded = json!({ "trust": trust });
+            derive(&dir.0, "ios", None, &mut ios).unwrap();
+            assert_eq!(ios.reach["backgroundModes"], json!(["audio", "voip"]));
+        }
         let mut android = compat(grants);
+        android.embedded = json!({ "trust": "production" });
         derive(&dir.0, "linux", None, &mut android).unwrap();
         assert_eq!(
             android.reach["androidServices"],
-            json!({"call": {"purpose": "Test calls.", "types": ["phoneCall", "microphone"]}})
+            json!({"call": {"purpose": "Voice calls.", "types": ["phoneCall", "microphone"]}})
         );
-        let mut production = compat(grants);
-        production.embedded = json!({ "trust": "production" });
-        let refused = derive(&dir.0, "ios", None, &mut production).unwrap_err();
-        assert!(refused.contains("§13 question 4"), "{refused}");
     }
 
     #[test]
@@ -1015,6 +1080,28 @@ mod tests {
         let dir = app(&[("en", r#"{"lan": "Finds lights."}"#)]);
         assert!(
             !parsed(&dir.0, Some(lan), None, false).is_err_and(|e| e.contains("grant-development"))
+        );
+    }
+
+    #[test]
+    fn push_signs_aps_environment_on_ios_and_under_a_mac_profile() {
+        // LLP 1133.004 §9 P2: tvOS drops it, and the Mac's key travels apart
+        // from the hardened-runtime list, for a profile to authorize.
+        let dir = app(&[("en", r#"{"n": "Says when a build ends."}"#)]);
+        let derive_for = |platform: &str| {
+            let mut c = compat("device.notifications n\ndevice.push");
+            derive(&dir.0, platform, None, &mut c).unwrap();
+            c.reach
+        };
+        let ios = derive_for("ios");
+        assert_eq!(ios["entitlements"], json!(["aps-environment"]));
+        assert_eq!(ios["tvOmits"], json!(["aps-environment"]));
+        assert_eq!(ios["profileEntitlements"], json!([]));
+        let mac = derive_for("macos");
+        assert_eq!(mac["entitlements"], json!([]));
+        assert_eq!(
+            mac["profileEntitlements"],
+            json!(["com.apple.developer.aps-environment"])
         );
     }
 
@@ -1181,37 +1268,6 @@ mod tests {
     }
 
     #[test]
-    fn nfc_signs_its_formats_array_on_ios_and_leaves_tvos_out() {
-        // LLP 1133.035 D15, D16 item 2.
-        let dir = app(&[("en", r#"{"nfc": "Reads the tags on your books."}"#)]);
-        let derive_for = |platform: &str| {
-            let mut c = compat("device.nfc nfc");
-            derive(&dir.0, platform, None, &mut c).unwrap();
-            c.reach
-        };
-        let formats = "com.apple.developer.nfc.readersession.formats";
-        let ios = derive_for("ios");
-        assert_eq!(
-            ios["usage"],
-            json!({"NFCReaderUsageDescription": {"en": "Reads the tags on your books."}})
-        );
-        assert_eq!(ios["entitlements"], json!([formats]));
-        assert_eq!(ios["entitlementValues"], json!({formats: ["TAG"]}));
-        assert_eq!(
-            ios["tvOmits"],
-            json!(["NFCReaderUsageDescription", formats])
-        );
-        // Android's bake derives as `linux`.
-        assert_eq!(
-            derive_for("linux")["android"],
-            json!(["android.permission.NFC"])
-        );
-        let mac = derive_for("macos");
-        assert_eq!(mac["entitlements"], json!([]));
-        assert!(mac.get("entitlementValues").is_none());
-    }
-
-    #[test]
     fn an_auth_session_line_that_is_not_an_origin_is_refused_from_either_source() {
         let dir = app(&[]);
         let rust = parsed(
@@ -1325,6 +1381,15 @@ mod tests {
         derive(&dir.0, "ios", None, &mut fetch_only).unwrap();
         assert!(fetch_only.reach["bonjour"].is_null());
         assert_eq!(fetch_only.reach["localNetworking"], json!(true));
+        // LLP 1016 D6: `loopback` needs no `device.local-network` and derives no ATS/Bonjour keys.
+        let lb = "net.fetch loopback\nnet.websocket loopback";
+        parsed(&dir.0, Some(lb), None, false).unwrap();
+        parsed(&dir.0, Some(lb), None, true).unwrap();
+        for p in ["ios", "macos"] {
+            let mut c = compat(lb);
+            derive(&dir.0, p, None, &mut c).unwrap();
+            assert!(c.reach["bonjour"].is_null() && c.reach["localNetworking"].is_null());
+        }
     }
 
     #[test]

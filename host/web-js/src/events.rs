@@ -2,7 +2,19 @@
 //! (`piece`, called with the element and the handler) and the event
 //! families `on` takes (`binder`), each imported only where a plan binds it.
 
-use exact_plan::{EventKind, HandlersRow, Plan};
+use exact_kernel::PropId;
+use exact_plan::{BindingKind, EventKind, HandlersRow, NodesRow, Plan};
+
+/// Whether `row` carries a dynamic (non-literal) `tabindex` binding emitted
+/// through `P` rather than static attributes.
+pub(crate) fn binds_tabindex(plan: &Plan, row: &NodesRow) -> bool {
+    row.bindings.iter().any(|b| {
+        let b = plan.binding(b);
+        b.kind == BindingKind::Prop
+            && b.id == PropId::TabIndex as u16
+            && crate::style::literal(plan, plan.code(b.expr)).is_none()
+    })
+}
 
 /// A package view's declared event (LLP 1133.021 §9 item 2): a `message`
 /// handler whose one bound argument is the literal `exact:event:<name>`
@@ -25,6 +37,7 @@ pub(crate) fn declared(plan: &Plan, h: &HandlersRow) -> Option<(String, Vec<Stri
 pub(crate) fn piece(event: EventKind) -> Option<&'static str> {
     match event {
         EventKind::Swiperight => Some("onSwipe"),
+        EventKind::Swipeleft => Some("onSwipeLeft"),
         EventKind::Pan => Some("onPan"),
         EventKind::Panrelease => Some("onPanRelease"),
         EventKind::Select => Some("onSelect"),
@@ -32,6 +45,7 @@ pub(crate) fn piece(event: EventKind) -> Option<&'static str> {
         EventKind::Transformgeometry => Some("onTGeom"),
         EventKind::Transformrelease => Some("onTRelease"),
         EventKind::Reorderdrop => Some("onDrop"),
+        EventKind::Reordertargetchange => Some("onReorderTarget"),
         EventKind::Resize => Some("onResize"),
         EventKind::Intersect => Some("onIntersect"),
         _ => None,
@@ -47,25 +61,32 @@ pub(crate) fn binder(event: EventKind) -> Option<&'static str> {
         EventKind::Hover => Some("onHover"),
         EventKind::Key | EventKind::Keycapture | EventKind::Keyup => Some("onKey"),
         EventKind::Beforeinput => Some("onBeforeInput"),
+        EventKind::Compositionstart | EventKind::Compositionend => Some("onComposition"),
         EventKind::Beforeunload => Some("onUnload"),
         EventKind::Midimessage => Some("onMIDI"),
         EventKind::Submit => Some("onSubmit"),
         EventKind::Message => Some("onMessage"),
         EventKind::Scroll => Some("onScroll"),
         EventKind::Scrollend => Some("onScrollend"),
+        EventKind::Scrolldragstart | EventKind::Scrolldragend => Some("onScrollDrag"),
         EventKind::Refresh => Some("onRefresh"),
         EventKind::Dblclick => Some("onDblclick"),
-        EventKind::Pointerdown | EventKind::Pointerup | EventKind::Pointermove => Some("onPointer"),
+        EventKind::Pointerdown
+        | EventKind::Pointercancel
+        | EventKind::Pointerup
+        | EventKind::Pointermove => Some("onPointer"),
         EventKind::Contextmenu => Some("onContextmenu"),
         EventKind::Wheel => Some("onWheel"),
         EventKind::Drop => Some("onFileDrop"),
-        EventKind::Dragenter | EventKind::Dragleave => Some("onFileDrag"),
+        EventKind::Dragenter | EventKind::Dragover | EventKind::Dragleave => Some("onFileDrag"),
+        EventKind::Dragstart | EventKind::Dragend => Some("onDragSource"),
         EventKind::Atompress => Some("onAtompress"),
         EventKind::Blur | EventKind::Focus => Some("onFocus"),
         EventKind::Focusin | EventKind::Focusout => Some("onFocusWithin"),
         EventKind::Copy | EventKind::Cut | EventKind::Paste => Some("onClipboard"),
         EventKind::Selectionchange => Some("onSelectionChange"),
         EventKind::Toggle => Some("onToggle"),
+        EventKind::Load | EventKind::Error => Some("onImage"),
         // @ref LLP 1020.002 D2 — an iframe's guest (the root's `navigate`
         // is `navigateTo`, emit.rs), with its `FrameNavigation`.
         EventKind::Navigate
@@ -74,6 +95,8 @@ pub(crate) fn binder(event: EventKind) -> Option<&'static str> {
         | EventKind::Navigateerror => Some("onFrameNavigation"),
         // @ref LLP 1020.002 D7 — a capture's `FrameCapture`, always refused on the web.
         EventKind::Capture => Some("onFrameCapture"),
+        // @ref LLP 1039 D11 — the root `main` hears `keyboardgeometrychange` after D9 commits.
+        EventKind::Keyboardgeometrychange => Some("onKeyboardGeometry"),
         _ => None,
     }
 }
@@ -100,16 +123,22 @@ mod tests {
             Message,
             Scroll,
             Scrollend,
+            Scrolldragstart,
+            Scrolldragend,
             Refresh,
             Dblclick,
             Pointerdown,
             Pointerup,
+            Pointercancel,
             Pointermove,
             Contextmenu,
             Wheel,
             Drop,
             Dragenter,
+            Dragover,
             Dragleave,
+            Dragstart,
+            Dragend,
             Atompress,
             Blur,
             Focus,
@@ -123,11 +152,21 @@ mod tests {
             Navigatesuccess,
             Navigateerror,
             Capture,
+            Keyboardgeometrychange,
+            Compositionstart,
+            Compositionend,
+            Load,
+            Error,
         ] {
             assert!(binder(k).is_some(), "{k:?}");
         }
-        for k in [Load, Cancel, Play, Pause, Timeupdate] {
+        for k in [Cancel, Play, Pause, Timeupdate] {
             assert!(binder(k).is_none(), "{k:?}");
         }
+        // LLP 1094.000 D16: drag-out.js tells a draggable node its drag's start and end
+        assert_eq!(binder(Dragstart), Some("onDragSource"));
+        assert_eq!(binder(Dragend), Some("onDragSource"));
+        // LLP 1094.000 D18: the hover tells a node where a drag is, as it tells its enter and leave
+        assert_eq!(binder(Dragover), Some("onFileDrag"));
     }
 }

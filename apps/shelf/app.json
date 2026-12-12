@@ -5,6 +5,13 @@
   "id": "com.exact.shelf",
   "start_url": "/",
   "display": "standalone",
+  "icons": [{ "src": "assets/icon.png", "purpose": "any maskable" }],
+  "alternate_icons": [
+    { "name": "Paper", "icons": [{ "src": "assets/icon-paper.png", "purpose": "any maskable" }] }
+  ],
+  "preload": {
+    "discover": { "url": "https://openlibrary.org/subjects/science_fiction.json?limit=20" }
+  },
   "shortcuts": [
     {
       "name": "Add Book",
@@ -16,14 +23,15 @@
   ],
   "intents": {
     "entities": {
-      "book": { "title": "Book" }
+      "shelf": { "title": "Shelf", "search": false },
+      "book": { "title": "Book", "within": "shelf" }
     },
     "tools": {
       "logPages": {
         "title": "Log Pages",
         "parameters": {
           "id": { "title": "Book", "entity": "book" },
-          "page": { "title": "Page", "type": "integer" }
+          "page": { "title": "Page", "description": "The page you have read up to.", "type": "integer" }
         },
         "apple": { "phrases": ["Log pages in ${applicationName}"] }
       },
@@ -32,7 +40,7 @@
         "parameters": {
           "title": { "title": "Title" },
           "author": { "title": "Author" },
-          "pages": { "title": "Pages", "type": "integer" }
+          "pages": { "title": "Pages", "description": "How many pages the book has.", "type": "integer" }
         }
       }
     }
@@ -79,7 +87,7 @@
     {
       "kind": "library",
       "title": "Your Shelf",
-      "description": "Your book count and latest addition.",
+      "description": "Your book count, and your latest addition or a book you choose.",
       "families": [
         "systemSmall",
         "accessoryRectangular"
@@ -90,6 +98,49 @@
       "preview": {
         "count": 7,
         "latest": "The Dispossessed"
+      },
+      "configuration": {
+        "title": "Your Shelf",
+        "description": "Choose a book to keep in view.",
+        "parameters": [
+          { "name": "book", "title": "Book", "type": "entity", "entity": "book" }
+        ]
+      }
+    },
+    {
+      "kind": "progress",
+      "title": "Reading Progress",
+      "description": "How far you are in a book from one of your shelves.",
+      "families": ["systemSmall"],
+      "component": "ProgressWidget",
+      "props": "ProgressWidgetProps",
+      "refresh": "widgetProgress",
+      "preview": { "title": "Piranesi", "percent": 44 },
+      "configuration": {
+        "title": "Reading Progress",
+        "description": "Choose a shelf, then a book on it.",
+        "parameters": [
+          { "name": "shelf", "type": "entity", "title": "Shelf", "entity": "shelf" },
+          { "name": "book", "type": "entity", "title": "Book", "entity": "book" }
+        ]
+      }
+    },
+    {
+      "kind": "cover",
+      "title": "Book",
+      "description": "The title and author of a book from one of your shelves.",
+      "families": ["systemSmall"],
+      "component": "CoverWidget",
+      "props": "CoverWidgetProps",
+      "refresh": "widgetCover",
+      "preview": { "title": "Piranesi", "author": "Susanna Clarke" },
+      "configuration": {
+        "title": "Book",
+        "description": "Choose a shelf, then a book on it.",
+        "parameters": [
+          { "name": "shelf", "type": "entity", "title": "Shelf", "entity": "shelf" },
+          { "name": "book", "type": "entity", "title": "Book", "entity": "book" }
+        ]
       }
     }
   ]

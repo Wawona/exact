@@ -9,7 +9,7 @@
 
 use crate::bytes::Writer;
 use crate::generated::{Opcode, Operand, Stdlib};
-use crate::{DerivesId, MutationsId, ResourcesId, SlotsId, StrId, TypesId};
+use crate::{DerivesId, FnsId, MutationsId, ResourcesId, SlotsId, StrId, TypesId};
 
 /// A forward-jump label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +154,11 @@ impl Asm {
         self.op(Opcode::Call, &[Arg::Enum(f as u8)])
     }
 
+    /// Call a shared `fns` row with locals window starting at `base`.
+    pub fn call_fn(&mut self, id: FnsId, base: u16) -> &mut Self {
+        self.op(Opcode::CallFn, &[Arg::Idx(id.0), Arg::U16(base)])
+    }
+
     /// Pop into a slot.
     pub fn store_slot(&mut self, s: SlotsId) -> &mut Self {
         self.op(Opcode::StoreSlot, &[Arg::Idx(s.0)])
@@ -206,6 +211,12 @@ impl Asm {
     /// current arguments failed (LLP 1109 D3).
     pub fn failure_resource(&mut self, r: ResourcesId) -> &mut Self {
         self.op(Opcode::FailureResource, &[Arg::Idx(r.0)])
+    }
+
+    /// Push whether a resource shows an answer to its current call arguments
+    /// (LLP 1161.001 D1).
+    pub fn current_resource(&mut self, r: ResourcesId) -> &mut Self {
+        self.op(Opcode::CurrentResource, &[Arg::Idx(r.0)])
     }
 
     /// Pop into the locals stack.

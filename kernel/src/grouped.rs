@@ -13,21 +13,50 @@ use crate::generated::{
 };
 use crate::id::ViewId;
 use crate::kernel::{Kernel, NodeRef};
-use crate::style::{ColorValue, Env};
+use crate::style::ColorValue;
+
+/// Box styles a standard cell cannot preserve (LLP 1084 D7, LLP 1115 D1).
+/// A row's minimum height remains UIKit's; a column's alignment is authored.
+/// Lowering uses the same rule before adding the subtitle sheet.
+pub fn authored_row_box(written: StyleMask, column: bool) -> bool {
+    [
+        StyleId::Height,
+        StyleId::BackgroundColor,
+        StyleId::BorderRadiusTopLeft,
+        StyleId::BorderRadiusTopRight,
+        StyleId::BorderRadiusBottomLeft,
+        StyleId::BorderRadiusBottomRight,
+    ]
+    .iter()
+    .any(|&id| written.has(id))
+        || column && (written.has(StyleId::AlignItems) || written.has(StyleId::JustifyContent))
+}
+
+/// A nested subtitle column's minimum height also needs its own views.
+pub fn authored_subtitle_box(written: StyleMask) -> bool {
+    authored_row_box(written, true) || written.has(StyleId::MinHeight)
+}
 
 mod separator;
+#[cfg(test)]
+mod tests;
 pub use separator::GroupedSeparator;
 
 /// A grouped list as a host draws it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupedList {
-    /// `listStyle`: `inset-grouped`, `grouped` or `plain`.
+    /// `listStyle`: `inset-grouped`, `grouped`, `plain` or `sidebar`.
     pub style: String,
     /// Its sections, in order.
     pub sections: Vec<GroupedSection>,
     /// The space under the last section, when the author set its
     /// `margin-bottom` (as `GroupedSection::space_above`).
     pub space_below: Option<f32>,
+    /// Whether a row asks for motion as a column's row would: a layout
+    /// transition that takes time (its moves) or an exit animation (its
+    /// removals). A host animates the list's changes only then, as a UIKit
+    /// list applies a snapshot at once unless its code asks.
+    pub animates: bool,
 }
 
 /// A section: its texts and its rows.
@@ -35,8 +64,19 @@ pub struct GroupedList {
 pub struct GroupedSection {
     /// The `section` node.
     pub view: ViewId,
-    /// Its `header`'s text.
+    /// Its `header`'s text: a custom header's texts, joined by a space, as
+    /// its name.
     pub header: Option<String>,
+    /// Its `header`'s node when the header is custom, anything shown but
+    /// one text: the host carries its views, as it does a custom row's.
+    pub header_view: Option<ViewId>,
+    /// Whether a custom header holds a control, a button or a link: each
+    /// part then stays its own element, where a header of texts and images
+    /// is one heading named by `header`.
+    pub header_parts: bool,
+    /// Whether its `header` stays at the list's top while its rows scroll under it: its author's
+    /// `position: sticky`, as a pinned section header does on a host whose list pins them.
+    pub header_sticky: bool,
     /// Its `footer`'s text.
     pub footer: Option<String>,
     /// How its header's text is set where its author said so.
@@ -48,6 +88,8 @@ pub struct GroupedSection {
     /// Whether its rows sit on a card: false when the section's group has a
     /// transparent background (`section background-color="transparent"`).
     pub card: bool,
+    /// The group holding the rows, whose style defines the card.
+    pub card_view: ViewId,
     /// The space above it, in points, when the author wrote a margin at
     /// that boundary (its `margin-top`, or the previous section's
     /// `margin-bottom`): the web's, the two margins collapsed. `None` keeps
@@ -76,8 +118,8 @@ pub enum Accessory {
     Detail(ViewId),
 }
 
-/// A row. A custom row carries nothing but its node, its press and its
-/// state: the host shows its views as they are.
+/// A row. A custom row keeps its views, with a radio's selection target or
+/// platform accessories when only Markdown prevents standard text content.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupedRow {
     /// The row's node.
@@ -87,9 +129,11 @@ pub struct GroupedRow {
     /// The leading symbol's Apple name ("" for an icon token with none).
     pub symbol: Option<String>,
     /// The leading symbol's icon token form (after `symbol:`) when it has
-    /// no Apple name but a template path, which the host draws as the
-    /// cell's template image (LLP 1121 D10, stage 9 A2); `None` otherwise.
+    /// no Apple name but an SVG source: a template path or a raster asset
+    /// in the Apple catalog (LLP 1121 D10); `None` otherwise.
     pub icon: Option<String>,
+    /// Whether the leading icon retains its file's colours.
+    pub icon_multicolor: bool,
     /// The title.
     pub title: Option<String>,
     /// The second text: a value beside the title, or a subtitle under it.
@@ -98,6 +142,9 @@ pub struct GroupedRow {
     pub subtitle: bool,
     /// The trailing accessory.
     pub accessory: Accessory,
+    /// The authored view replaced by the platform accessory. A custom row
+    /// has one only when Markdown alone prevents standard text content.
+    pub accessory_view: Option<ViewId>,
     /// Whether the row is a button, so a tap presses it.
     pub pressable: bool,
     /// Whether it is an action cell: a `button` (no `href`) of a title, a
@@ -242,14 +289,14 @@ fn apple_symbol(node: &NodeRef<'_>) -> Option<String> {
         .then(|| name.to_owned())
 }
 
-/// The icon token form `role` is when it has no SF Symbol and a template
-/// path: the host draws that path where Apple has no symbol (stage 9 A2).
+/// An SVG icon with no SF Symbol: Apple draws its template path or its
+/// build-time raster asset.
 fn drawn_icon(role: &str) -> Option<&str> {
     let icon = crate::Icon::parse(role)?;
-    (icon.sf.is_empty() && !icon.path.is_empty()).then_some(role)
+    (icon.sf.is_empty() && (!icon.path.is_empty() || !icon.svg.is_empty())).then_some(role)
 }
 
-/// The icon token form a symbol image draws by its path (`drawn_icon`).
+/// The icon token form a symbol image draws (`drawn_icon`).
 fn icon_of(node: &NodeRef<'_>) -> Option<String> {
     let role = node
         .props
@@ -281,19 +328,61 @@ pub(crate) fn text_of(node: &NodeRef<'_>) -> Option<String> {
 impl GroupedRow {
     /// A standard cell's title and second text, and how each is set: the
     /// second a subtitle under the title, else a value beside it.
-    fn texts(&mut self, title: &NodeRef<'_>, second: Option<&NodeRef<'_>>, subtitle: bool) {
+    /// Neither is set when either text is Markdown: the cell's strings are
+    /// plain, so the row keeps its views, which draw the Markdown (LLP 1045 D3).
+    /// Returns whether Markdown alone prevents standard text content.
+    fn texts(&mut self, title: &NodeRef<'_>, second: Option<&NodeRef<'_>>, subtitle: bool) -> bool {
+        let markdown = |n: &NodeRef<'_>| {
+            crate::text::Markup::from_prop(n.props.str(PropId::Markup))
+                == crate::text::Markup::Markdown
+        };
+        if markdown(title) || second.is_some_and(markdown) {
+            return text_of(title).is_some();
+        }
         self.title = text_of(title);
         self.title_look = TextLook::of(title);
         self.secondary = second.and_then(text_of);
         self.secondary_look = second.map(TextLook::of).unwrap_or_default();
         self.subtitle = subtitle;
+        false
     }
 }
 
 impl Kernel {
+    /// The card receiving a grouped section's shadow paint. The section
+    /// retains its own hover and focus predicates (LLP 1084 D7, LLP 1121 D8).
+    pub fn grouped_section_card(&self, view: ViewId) -> Option<ViewId> {
+        let section = self.node(view)?;
+        self.node(section.parent?)?.props.str(PropId::ListStyle)?;
+        section.children().into_iter().find(|id| {
+            self.node(*id).is_some_and(|n| {
+                !matches!(n.props.str(PropId::SemanticTag), Some("header" | "footer"))
+            })
+        })
+    }
+
+    /// The section whose host-state shadow this card paints, if it is a card.
+    pub fn grouped_card_section(&self, view: ViewId) -> Option<ViewId> {
+        let section = self.node(view)?.parent?;
+        (self.grouped_section_card(section) == Some(view)).then_some(section)
+    }
+
     /// The grouped list `view` is, as it now stands; `None` for a node
-    /// without `listStyle`.
+    /// without `listStyle`. No text or image in it has a press of its own
+    /// ([`Kernel::grouped_list_with`]).
     pub fn grouped_list(&self, view: ViewId) -> Option<GroupedList> {
+        self.grouped_list_with(view, &|_| false)
+    }
+
+    /// [`Kernel::grouped_list`] for a host that knows its handlers: `acts`
+    /// says whether a node has a `press` of its own, which the plan holds
+    /// and the tree does not. A text or an image with one is its own
+    /// element in its row.
+    pub fn grouped_list_with(
+        &self,
+        view: ViewId,
+        acts: &dyn Fn(ViewId) -> bool,
+    ) -> Option<GroupedList> {
         let list = self.node(view)?;
         let style = list.props.str(PropId::ListStyle)?.to_owned();
         // What `display: none` hides on the web is no section or row here.
@@ -309,7 +398,10 @@ impl Kernel {
                 .iter()
                 .find_map(|t| text_of(t).map(|text| (text, TextLook::of(t))))
         };
-        let shown = nodes(&list);
+        // A bar on the list's scrollport is no section: it stays in place over them (LLP 1123 D12)
+        let shown: Vec<NodeRef<'_>> = (nodes(&list).into_iter())
+            .filter(|s| !self.arena().on_scrollport(s.key.index))
+            .collect();
         let sections = shown
             .iter()
             .map(|section| {
@@ -321,36 +413,115 @@ impl Kernel {
                 for part in nodes(section) {
                     match part.props.str(PropId::SemanticTag) {
                         Some("header") => {
-                            (out.header, out.header_look) = label(&part)
-                                .map_or((None, TextLook::default()), |(t, l)| (Some(t), l))
+                            out.header_sticky = crate::style::top_layer::wrote_sticky(part.style);
+                            let parts = nodes(&part);
+                            let custom = !parts.is_empty()
+                                && !matches!(&parts[..], [t] if t.node_type == NodeType::Text);
+                            if custom {
+                                let mut said = Vec::new();
+                                out.header_parts = self.said_texts(&part, acts, &mut said);
+                                out.header = (!said.is_empty()).then(|| said.join(" "));
+                                out.header_view = Some(part.id);
+                            } else {
+                                (out.header, out.header_look) = label(&part)
+                                    .map_or((None, TextLook::default()), |(t, l)| (Some(t), l))
+                            }
                         }
                         Some("footer") => {
                             (out.footer, out.footer_look) = label(&part)
                                 .map_or((None, TextLook::default()), |(t, l)| (Some(t), l))
                         }
                         _ => {
+                            out.card_view = part.id;
                             out.card = part.style.background_color.is_none_or(|c| {
                                 c.resolve(false).a() != 0 || c.resolve(true).a() != 0
                             });
-                            out.rows = nodes(&part).iter().map(|r| self.grouped_row(r)).collect()
+                            out.rows = nodes(&part)
+                                .iter()
+                                .map(|r| self.grouped_row(r, acts))
+                                .collect()
                         }
                     }
                 }
                 out
             })
             .collect::<Vec<GroupedSection>>();
+        let animates = sections.iter().flat_map(|s| &s.rows).any(|r| {
+            self.node(r.view).is_some_and(|n| {
+                let rare = &n.style.rare;
+                !rare.exit_animation.0.is_empty()
+                    || rare.layout_transition.0.iter().any(|t| {
+                        t.duration > 0.0
+                            || matches!(t.timing, exact_motion::TimingFunction::Spring(_))
+                    })
+            })
+        });
         let mut list = GroupedList {
             style,
             sections,
             space_below: None,
+            animates,
         };
         // A section's percentage margin is of the list's content box
         let basis = crate::svg::scene::content_box(self, &self.node(view)?).2;
-        authored_space(&mut list, &shown, self.arena().env(), basis);
+        authored_space(&mut list, &shown, self.arena(), basis);
         Some(list)
     }
 
-    fn grouped_row(&self, row: &NodeRef<'_>) -> GroupedRow {
+    /// The texts shown under `node`, in order, for a custom header's name:
+    /// none under a `display: none` or `aria-hidden` box. Returns whether a
+    /// part shown there is a control or has a press or a link of its own.
+    fn said_texts(
+        &self,
+        node: &NodeRef<'_>,
+        acts: &dyn Fn(ViewId) -> bool,
+        out: &mut Vec<String>,
+    ) -> bool {
+        let mut parts = false;
+        for child in node.children().into_iter().filter_map(|id| self.node(id)) {
+            if child.style.display == Display::None
+                || child.props.bool(PropId::AccessibilityElementsHidden) == Some(true)
+            {
+                continue;
+            }
+            parts |= child.node_type == NodeType::Pressable
+                || ControlKind::of(child.node_type, child.props).is_some()
+                || child.props.link().is_some()
+                || acts(child.id);
+            match text_of(&child) {
+                Some(text) => out.push(text.trim().to_owned()),
+                None => parts |= self.said_texts(&child, acts, out),
+            }
+        }
+        parts
+    }
+
+    /// The control a grouped list's row shows as its switch
+    /// (`Accessory::Toggle`), for a host that paints the row: the row and
+    /// its switch are one accessibility element there, as the platform's
+    /// list item with a trailing switch is. `None` for any other node.
+    /// `acts` is [`Kernel::grouped_list_with`]'s.
+    pub fn grouped_toggle(&self, row: ViewId, acts: &dyn Fn(ViewId) -> bool) -> Option<ViewId> {
+        let node = self.node(row)?;
+        let group = self.node(node.parent?)?;
+        if matches!(
+            group.props.str(PropId::SemanticTag),
+            Some("header" | "footer")
+        ) {
+            return None;
+        }
+        let section = self.node(group.parent?)?;
+        self.node(section.parent?)?.props.str(PropId::ListStyle)?;
+        match self.grouped_row(&node, acts) {
+            GroupedRow {
+                accessory: Accessory::Toggle(control),
+                ..
+            } => Some(control),
+            _ => None,
+        }
+    }
+
+    fn grouped_row(&self, row: &NodeRef<'_>, acts: &dyn Fn(ViewId) -> bool) -> GroupedRow {
         let mut out = GroupedRow {
             view: row.id,
             pressable: row.node_type == NodeType::Pressable,
@@ -373,6 +544,60 @@ impl Kernel {
                 .collect()
         };
         let parts = shown(row);
+        // The compiler's alignment box carries the views. The same live text
+        // as a standard cell decides whether the cell speaks for those views.
+        if row.props.bool(PropId::GroupedPlainLabel) == Some(true) {
+            out.custom = true;
+            if let [content] = parts.as_slice() {
+                let mut labels = shown(content)
+                    .into_iter()
+                    .filter(|part| part.node_type == NodeType::Text);
+                out.title = labels.next().as_ref().and_then(text_of);
+                if out.title.is_some() {
+                    out.secondary = labels.next().as_ref().and_then(text_of);
+                }
+            }
+            return out;
+        }
+        // A text with inline runs, a link or a press of its own is more
+        // than a cell's one label or switch can stand for: the runs keep
+        // their styles, and each action stays its own element. So does an
+        // image with a press of its own: the cell's symbol or accessory
+        // would stand in for it and press nothing. Only what is shown
+        // counts: a `display: none` text, run or image changes no row.
+        fn stands_alone(
+            kernel: &Kernel,
+            node: &NodeRef<'_>,
+            acts: &dyn Fn(ViewId) -> bool,
+        ) -> bool {
+            if node.style.display == Display::None {
+                return false;
+            }
+            let mut children = (node.children().into_iter()).filter_map(|id| kernel.node(id));
+            if node.node_type == NodeType::Text {
+                return children.any(|run| run.style.display != Display::None)
+                    || node.props.link().is_some()
+                    || acts(node.id);
+            }
+            if node.node_type == NodeType::Image {
+                return acts(node.id);
+            }
+            children.any(|child| stands_alone(kernel, &child, acts))
+        }
+        out.custom = parts.iter().any(|part| stands_alone(self, part, acts));
+        let mut markdown = false;
+        // UIKit's content configuration draws none of the row's box: a row
+        // with an authored edge keeps its views, a column's too (LLP 1084 D7).
+        let w = &row.style.written;
+        let edged = out.authored_edge
+            || [
+                (StyleId::BorderWidthTop, StyleId::BorderStyleTop),
+                (StyleId::BorderWidthRight, StyleId::BorderStyleRight),
+                (StyleId::BorderWidthBottom, StyleId::BorderStyleBottom),
+                (StyleId::BorderWidthLeft, StyleId::BorderStyleLeft),
+            ]
+            .iter()
+            .any(|&(width, line)| w.has(width) || w.has(line));
         // A row that lays out as a column (a `column`, LLP 1116 D2) stacks
         // its parts: one or two texts are the subtitle cell's lines, and
         // anything else is its own layout.
@@ -382,11 +607,14 @@ impl Kernel {
                 FlexDirection::Column | FlexDirection::ColumnReverse
             )
         {
-            if (1..=2).contains(&parts.len()) && parts.iter().all(|p| p.node_type == NodeType::Text)
+            if (1..=2).contains(&parts.len())
+                && parts.iter().all(|p| p.node_type == NodeType::Text)
+                && !authored_row_box(row.style.written, true)
+                && !edged
             {
-                out.texts(&parts[0], parts.get(1), true);
+                markdown = out.texts(&parts[0], parts.get(1), true);
             }
-            if out.title.is_none() {
+            if out.custom || markdown || out.title.is_none() {
                 return GroupedRow {
                     custom: true,
                     ..out
@@ -408,6 +636,15 @@ impl Kernel {
                 Some(ControlKind::Radio)
             )
             .then(|| Accessory::Radio(n.id, n.props.bool(PropId::Checked) == Some(true)))
+        };
+        // An accessory its author hid (`visibility`, its own or inherited),
+        // or a detail button whose symbol is, is not the platform's to
+        // show: its row keeps every part as written (LLP 1084 D7).
+        let unseen = |n: &NodeRef<'_>| {
+            let hidden = |n: &NodeRef<'_>| {
+                n.computed_row(StyleId::Visibility, |s| s.visibility) != crate::Visibility::Visible
+            };
+            hidden(n) || shown(n).iter().any(hidden)
         };
         // The trailing accessory, then the leading symbol, then the texts.
         if let Some((last, before)) = rest.split_last() {
@@ -432,12 +669,16 @@ impl Kernel {
             };
             if let Some(found) = found {
                 out.accessory = found;
+                out.accessory_view = Some(last.id);
+                out.custom |= unseen(last);
                 rest = before;
             }
         }
         if let (Accessory::None, Some((first, after))) = (out.accessory, rest.split_first()) {
             if let Some(found) = radio(first) {
                 out.accessory = found;
+                out.accessory_view = Some(first.id);
+                out.custom |= unseen(first);
                 rest = after;
             }
         }
@@ -445,15 +686,21 @@ impl Kernel {
             if let Some(symbol) = apple_symbol(first) {
                 out.symbol = Some(symbol);
                 out.icon = icon_of(first);
+                let mut rows = StyleMask::EMPTY;
+                rows.set(StyleId::SymbolRendering);
+                out.icon_multicolor = first.computed_style(rows).symbol_rendering
+                    == crate::generated::SymbolRendering::Multicolor;
                 rest = after;
             }
         }
         match rest {
-            [title] if title.node_type == NodeType::Text => out.texts(title, None, false),
+            [title] if title.node_type == NodeType::Text => {
+                markdown = out.texts(title, None, false);
+            }
             [title, value]
                 if title.node_type == NodeType::Text && value.node_type == NodeType::Text =>
             {
-                out.texts(title, Some(value), false)
+                markdown = out.texts(title, Some(value), false);
             }
             // A `column`, as Contract's sheet styles one; a `row` or a box
             // of texts is the row's own layout.
@@ -465,31 +712,20 @@ impl Kernel {
                 let lines = shown(stack);
                 if lines.iter().all(|l| l.node_type == NodeType::Text)
                     && (1..=2).contains(&lines.len())
+                    && !authored_subtitle_box(stack.style.written)
                 {
-                    out.texts(&lines[0], lines.get(1), true);
+                    markdown = out.texts(&lines[0], lines.get(1), true);
                 } else {
                     out.custom = true;
                 }
             }
             _ => out.custom = true,
         }
-        if out.title.is_none() {
+        if out.title.is_none() && !markdown {
             out.custom = true;
         }
-        // UIKit's content configuration draws none of the row's box: a row
-        // whose author wrote an edge of it, or its background image, is its
-        // own views, carried, as every other host draws it (LLP 1084 D7).
-        let w = &row.style.written;
-        if out.authored_edge
-            || [
-                (StyleId::BorderWidthTop, StyleId::BorderStyleTop),
-                (StyleId::BorderWidthRight, StyleId::BorderStyleRight),
-                (StyleId::BorderWidthBottom, StyleId::BorderStyleBottom),
-                (StyleId::BorderWidthLeft, StyleId::BorderStyleLeft),
-            ]
-            .iter()
-            .any(|&(width, line)| w.has(width) || w.has(line))
-        {
+        // An authored box keeps its views too (LLP 1084 D7).
+        if edged || authored_row_box(row.style.written, false) {
             out.custom = true;
         }
         // A row that says whether it is selected (`aria-selected`, true or
@@ -504,9 +740,11 @@ impl Kernel {
             && out.accessory == Accessory::None
             && out.secondary.is_none()
             && !out.subtitle
-            && !out.custom;
+            && !out.custom
+            && !markdown;
         if out.custom {
-            // A custom row is its views, accessory and all.
+            // A custom row draws its own controls. Keep a radio's target
+            // so selecting the cell still checks it.
             out = GroupedRow {
                 view: out.view,
                 custom: true,
@@ -515,9 +753,15 @@ impl Kernel {
                 disabled: out.disabled,
                 authored_edge: out.authored_edge,
                 next_authored_top: out.next_authored_top,
+                accessory: match out.accessory {
+                    radio @ Accessory::Radio(..) => radio,
+                    _ => Accessory::None,
+                },
                 ..GroupedRow::default()
             };
         }
+        // Markdown needs carried text, but does not change the row's accessory.
+        out.custom |= markdown;
         out
     }
 }
@@ -538,6 +782,8 @@ pub struct GroupedMargins {
     pub card: [f32; 2],
     /// The cell's left and right layout margins.
     pub cell: [f32; 2],
+    /// The cell border box width when measured directly by the host.
+    pub width: Option<f32>,
 }
 
 /// The margins of the list `slot` holds the rows of, when it is a section's
@@ -568,28 +814,76 @@ fn inset_inside(arena: &NodeArena, scroll: u32) -> bool {
             == crate::style::Dimension::Points(sheet("-exact-grouped-swipe-margin"))
 }
 
-/// The platform's margins in a box's engine style: a group spans its card,
-/// and a row's unsaid inset at each end moves by what the platform's cell
-/// margin has over the sheet's stand-in, on the box the sheet wrote it on: a
-/// row's left and right paddings (after a leading symbol too), the row
-/// spanning its card; a `delete=` row's content's, its swipe spanning the
-/// card. A native button row is the platform's control: its left margin
-/// and its widest (the card less its insets) move, and it keeps its own
-/// padding. An end the author wrote stays the author's.
-pub(crate) fn apply_margins(arena: &NodeArena, slot: u32, s: &mut taffy::style::Style) {
-    use taffy::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
-    use taffy::util::MaybeResolve;
+/// The host's physical card insets, applied after unsaid sheet sides mirror.
+pub(crate) fn apply_card_margins(arena: &NodeArena, slot: u32, s: &mut taffy::style::Style) {
+    use taffy::style::LengthPercentageAuto as Lpa;
     if !arena.has_grouped_margins() {
         return;
     }
     if let Some(m) = group_margins(arena, slot) {
         s.margin.left = Lpa::length(m.card[0]);
         s.margin.right = Lpa::length(m.card[1]);
+        if let Some(width) = m.width {
+            s.size.width = taffy::style::Dimension::length(width);
+        }
+    }
+}
+
+/// The platform's cell margins in a box's engine style: a row's unsaid inset
+/// at each end moves by what the cell margin has over the sheet's stand-in,
+/// on the box the sheet wrote it on: a row's left and right paddings (after a
+/// leading symbol too), the row spanning its card; a `delete=` row's content's,
+/// its swipe spanning the card. A native button row is the platform's control:
+/// its left margin and its widest (the card less its insets) move, and it keeps
+/// its own padding. An end the author wrote stays the author's.
+pub(crate) fn apply_margins(arena: &NodeArena, slot: u32, s: &mut taffy::style::Style) {
+    use taffy::style::{LengthPercentage as Lp, LengthPercentageAuto as Lpa};
+    use taffy::util::MaybeResolve;
+    if !arena.has_grouped_margins() || group_margins(arena, slot).is_some() {
         return;
     }
     let Some(parent) = arena.parent(slot) else {
         return;
     };
+    // A header's or footer's unsaid insets are the card's and the cell's
+    // together, where UIKit starts and ends its own header's text: a custom
+    // header's content stands there, carried into UIKit's header. A side
+    // whose inset its author wrote stands in by the card's (the sheet's
+    // stand-in, from lowering), so the inset is from the card's edge, as
+    // UIKit's header view spans the card: that margin is the card's here.
+    if is_label(arena, slot) {
+        let Some(m) = arena.parent(parent).and_then(|l| arena.grouped_margins(l)) else {
+            return;
+        };
+        let written = &arena.style(slot).written;
+        if let Some(width) = m.width {
+            s.size.width = taffy::style::Dimension::length(width);
+            s.margin.left = Lpa::length(0.0);
+            s.margin.right = Lpa::length(0.0);
+            if !written.has(StyleId::PaddingLeft) {
+                s.padding.left = Lp::length(m.cell[0]);
+            }
+            if !written.has(StyleId::PaddingRight) {
+                s.padding.right = Lp::length(m.cell[1]);
+            }
+            return;
+        }
+        if written.has(StyleId::PaddingLeft) {
+            if !written.has(StyleId::MarginLeft) && s.margin.left != Lpa::length(0.0) {
+                s.margin.left = Lpa::length(m.card[0]);
+            }
+        } else {
+            s.padding.left = Lp::length(m.card[0] + m.cell[0]);
+        }
+        if written.has(StyleId::PaddingRight) {
+            if !written.has(StyleId::MarginRight) && s.margin.right != Lpa::length(0.0) {
+                s.margin.right = Lpa::length(m.card[1]);
+            }
+        } else {
+            s.padding.right = Lp::length(m.card[1] + m.cell[1]);
+        }
+        return;
+    }
     let (m, content) = match group_margins(arena, parent) {
         Some(_) if inset_inside(arena, slot) => return,
         Some(m) => (m, false),
@@ -625,8 +919,8 @@ pub(crate) fn apply_margins(arena: &NodeArena, slot: u32, s: &mut taffy::style::
         // Its widest, the card less its insets, moves with its inset.
         if let crate::style::Dimension::Calc(percent, points) = arena.style(slot).max_width {
             if !written.has(StyleId::MaxWidth) {
-                s.max_size.width =
-                    crate::style::Dimension::Calc(percent, points - by).floor_lpa(arena.env());
+                s.max_size.width = crate::style::Dimension::Calc(percent, points - by)
+                    .floor_taffy(&arena.env_of(slot));
             }
         }
     } else if !content && !control && !written.has(StyleId::PaddingLeft) {
@@ -747,19 +1041,21 @@ fn collapse(a: f32, b: f32) -> f32 {
 /// margins that meet there collapsed, as block margins do (§6.4). A margin
 /// is the author's when its row says so (LLP 1115.000 D2), whatever its
 /// number; the sheet's (LLP 1084 §2) stands in for the platform's gap.
-fn authored_space(list: &mut GroupedList, shown: &[NodeRef<'_>], env: &Env, basis: f32) {
+fn authored_space(list: &mut GroupedList, shown: &[NodeRef<'_>], arena: &NodeArena, basis: f32) {
     use crate::style::Dimension;
     let mut below: Option<(f32, bool)> = None;
     for (section, node) in list.sections.iter_mut().zip(shown) {
-        let points = |d: Dimension| d.at_basis(env, basis);
-        let top = points(node.style.margin_top);
+        // Each section's margins are its own lengths (LLP 1123 D9)
+        let env = arena.env_of(node.key.index);
+        let points = |d: Dimension| d.at_basis(&env, basis);
+        let top = points(node.style.margin_top.clone());
         let authored = node.style.written.has(StyleId::MarginTop);
         section.space_above = match below {
             Some((bottom, mine)) if mine || authored => Some(collapse(top, bottom)),
             None if authored => Some(top),
             _ => None,
         };
-        let bottom = points(node.style.margin_bottom);
+        let bottom = points(node.style.margin_bottom.clone());
         below = Some((bottom, node.style.written.has(StyleId::MarginBottom)));
     }
     list.space_below = below.and_then(|(bottom, mine)| mine.then_some(bottom));

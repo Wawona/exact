@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 @testable import ExactGroupedLists
 
 /// The number pads' bar (LLP 1116.003 D7): the decimal pad has no minus key
@@ -31,7 +32,7 @@ final class PadBarIOSTests: XCTestCase {
     }
     private func waitFor(_ what: String, file: StaticString = #filePath, line: UInt = #line, _ ready: () -> Bool) {
         func done() -> Bool {
-            guard let p = session?.presenter, !p.navigation.inTransition, !p.modals.inTransition else { return false }
+            guard let p = session?.presenter, !p.navigationHost.inTransition, !p.modalHost.inTransition else { return false }
             return ready()
         }
         let deadline = Date().addingTimeInterval(10)
@@ -96,6 +97,46 @@ final class PadBarIOSTests: XCTestCase {
         XCTAssertEqual(keys(node), ["padDone"])
     }
 
+    /// ± is a person's edit: a `beforeinput` handler can cancel it, `maxlength`
+    /// bounds it, and an admitted flip is one `input` with its edit's type.
+    func testThePlusMinusKeyIsAdmittedAsAnEdit() throws {
+        let (p, node, window) = field(["inputMode": "numeric", "min": "-1", "maxlength": "1", "value": "1"],
+                                      handlers: ["input", "beforeinput"])
+        defer { window.isHidden = true; p.fieldSelections.onBeforeInput = nil }
+        let field = try XCTUnwrap(node.field)
+        XCTAssertEqual(keys(node), ["toggleSign", "padDone"])
+        var heard: [String] = [], asked: [FieldInput] = [], prevent = false
+        p.onInput = { [unowned node] _, value in
+            heard.append(value)
+            node.applyProps(set: ["value": value], clear: [])
+        }
+        p.fieldSelections.onBeforeInput = { _, _, _, edit in
+            asked.append(edit)
+            p.defaultPrevented = prevent
+        }
+        node.toggleSign()
+        XCTAssertEqual(field.text, "1", "the sign would exceed maxlength")
+        XCTAssertEqual(heard, [])
+        XCTAssertEqual(asked.count, 0, "an edit maxlength refuses is not offered to beforeinput")
+        node.applyProps(set: ["value": "-1"], clear: [])
+        prevent = true
+        node.toggleSign()
+        XCTAssertEqual(field.text, "-1", "beforeinput prevented the flip")
+        XCTAssertEqual(asked.last?.inputType, "deleteContent")
+        XCTAssertEqual(asked.last?.cancelable, true)
+        XCTAssertEqual(heard, [])
+        prevent = false
+        node.toggleSign()
+        XCTAssertEqual(field.text, "1", "removing the sign shortens the field")
+        XCTAssertEqual(heard, ["1"], "one input")
+        node.applyProps(set: [:], clear: ["maxlength"])
+        node.toggleSign()
+        XCTAssertEqual(field.text, "-1")
+        XCTAssertEqual(asked.last?.inputType, "insertText")
+        XCTAssertEqual(asked.last?.data, "-")
+        XCTAssertEqual(heard, ["1", "-1"])
+    }
+
     /// LLP 1116.019 D5: `type="number"` takes the number pad when it holds only whole numbers (`step` unsaid,
     /// HTML's 1, or whole, from a whole or unsaid `min`), and the decimal pad when it may hold a fraction.
     func testANumberFieldOfWholeNumbersGetsTheNumberPad() throws {
@@ -141,14 +182,14 @@ final class PadBarIOSTests: XCTestCase {
         view.layoutIfNeeded()
         let p = session.presenter
         waitFor("the initial route and its controls are laid out") {
-            p.navigation.primaryNavigation?.view.window != nil && p.views.values.contains {
+            p.navigationHost.primaryNavigation?.view.window != nil && p.views.values.contains {
                 $0.props["testId"] == "swap" && $0.window != nil && $0.convert($0.bounds, to: nil).maxY > self.keys
             }
         }
         func node(_ id: String) throws -> NodeView { try XCTUnwrap(p.views.values.first { $0.props["testId"] == id && $0.window != nil }, "no \(id)") }
         func box(_ v: UIView) -> CGRect { v.convert(v.bounds, to: nil) }
         let from = try node("from-value"), swap = try node("swap")
-        let list = try XCTUnwrap(p.navigation.shownScroll(try node("content")))
+        let list = try XCTUnwrap(p.navigationHost.shownScroll(try node("content")))
         let canvas = try XCTUnwrap(view.backgroundColor)
         XCTAssertGreaterThan(box(swap).maxY, keys, "the fixture's Swap button starts where the keys will be")
 
@@ -167,7 +208,7 @@ final class PadBarIOSTests: XCTestCase {
         // the keys come up, the bar counted in their frame.
         from.textFieldDidBeginEditing(try XCTUnwrap(from.field))
         setKeyboard(p, top: keys)
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         waitFor("content draws under the accessory while its fields clear it") {
             abs(route.node.bounds.height - self.keys) < 0.5
@@ -204,6 +245,56 @@ final class PadBarIOSTests: XCTestCase {
         }
         XCTAssertEqual(view.backgroundColor?.resolvedColor(with: view.traitCollection), canvas.resolvedColor(with: view.traitCollection))
         XCTAssertEqual(try node("content").pageBand.bottom, 0, "the accessory inset leaves with the keyboard")
+    }
+
+    private var keysFrame: CGRect?
+
+    /// LLP 1123 D13 under the owner layout: under `resizes-content` the edge list is laid out above the system keys and
+    /// drawn under them to the window's bottom, its content inset clearing the keys and their bar, as a hand-built
+    /// `UITableViewController` keeps its table whole under the keys; the focused field stays above them.
+    func testUnderTheOwnerLayoutTheListReachesUnderTheKeysAndItsContentClearsThem() throws {
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "the system keyboard needs the hosted app's window scene")
+        }
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_PAD_BAR_PLAN"], "build.mjs --test --ios compiles the pad-bar fixture")
+        ExactGroupedLists.install()
+        let session = ExactApp.shared.makeSession(label: "pad-bar-owner", ownerLayout: true)
+        self.session = session
+        let view = ExactView(session: session), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        sessionWindow = window
+        view.frame = host.view.bounds
+        host.view.addSubview(view)
+        XCTAssertNil(session.boot(plan: try Data(contentsOf: URL(fileURLWithPath: path)), size: view.bounds.size).error)
+        view.layoutIfNeeded()
+        let p = session.presenter
+        func named(_ id: String) -> NodeView? { p.views.values.first { $0.props["testId"] == id && $0.window != nil } }
+        func box(_ v: UIView) -> CGRect { v.convert(v.bounds, to: nil) }
+        waitFor("the list and its field are shown") {
+            named("from-value")?.field != nil && named("content").flatMap { p.navigationHost.shownScroll($0) }?.window != nil
+        }
+        let from = try XCTUnwrap(named("from-value")), field = try XCTUnwrap(from.field)
+        let list = try XCTUnwrap(p.navigationHost.shownScroll(try XCTUnwrap(named("content"))))
+        keysFrame = nil
+        let token = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] note in
+            self?.keysFrame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        XCTAssertTrue(field.becomeFirstResponder())
+        waitFor("the list reaches under the keys and its content clears them") {
+            guard let top = self.keysFrame?.minY else { return false }
+            return abs(box(list).maxY - window.bounds.maxY) < 0.5
+                && abs(list.adjustedContentInset.bottom - (window.bounds.maxY - top)) < 0.5
+                && box(from).maxY <= top + 0.5
+        }
+        let top = try XCTUnwrap(keysFrame, "the system keyboard showed").minY
+        XCTAssertEqual(box(list).maxY, window.bounds.maxY, accuracy: 0.5, "the edge list draws under the keys to the window's bottom")
+        XCTAssertEqual(list.adjustedContentInset.bottom, window.bounds.maxY - top, accuracy: 0.5, "its content clears the keys and their bar")
+        XCTAssertLessThanOrEqual(box(from).maxY, top + 0.5, "the focused field above the keys: \(box(from))")
+        field.resignFirstResponder()
     }
 
     func testAOneTimeCodeGetsNoBarAndABarTakesTheFieldsTint() throws {

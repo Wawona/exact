@@ -62,16 +62,26 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("cy", "css SVG 2", AttrTarget::Styles(&[StyleId::Cy])),
     ("r", "css SVG 2", AttrTarget::Styles(&[StyleId::R])),
     // style rows, by their CSS property names
+    ("list-style-type", "css CSS Lists 3", AttrTarget::Styles(&[StyleId::ListStyleType])),
+    ("list-style", "css CSS Lists 3", AttrTarget::Styles(&[StyleId::ListStyleType])),
     ("white-space", "css CSS Text 3", AttrTarget::Styles(&[StyleId::WhiteSpace])),
     ("text-wrap-style", "css CSS Text 4", AttrTarget::Styles(&[StyleId::TextWrapStyle])),
     ("text-wrap", "css CSS Text 4", AttrTarget::Styles(&[StyleId::TextWrapStyle])),
     // @ref LLP 1104 D3 — `::placeholder`'s `color`, the part block's
     // declaration (contract_syntax::PLACEHOLDER_COLOR); never written as one name.
     ("::placeholder color", "css CSS Pseudo-Elements 4", AttrTarget::Styles(&[StyleId::PlaceholderColor])),
+    // @ref LLP 1035.001 D11 — `::backdrop`'s `background-color`, the part
+    // block's declaration (contract_syntax::BACKDROP_COLOR).
+    ("::backdrop background-color", "css CSS Position 4", AttrTarget::Styles(&[StyleId::BackdropColor])),
+    // @ref LLP 1013.001 D1 — a route's entrance and exit, each part's one
+    // declaration, the `animation` shorthand (route_parts.rs).
+    ("::view-transition-new animation", "css CSS View Transitions 1", AttrTarget::Styles(&[StyleId::ViewTransitionNew])),
+    ("::view-transition-old animation", "css CSS View Transitions 1", AttrTarget::Styles(&[StyleId::ViewTransitionOld])),
     ("overflow-wrap", "css CSS Text 3", AttrTarget::Styles(&[StyleId::OverflowWrap])),
     ("field-sizing", "css CSS Form Control Styling 1", AttrTarget::Styles(&[StyleId::FieldSizing])),
     ("scroll-snap-type", "css CSS Scroll Snap 1", AttrTarget::Styles(&[StyleId::ScrollSnapType])),
     ("scrollbar-width", "css CSS Scrollbars 1", AttrTarget::Styles(&[StyleId::ScrollbarWidth])),
+    ("app-region", "css Chromium", AttrTarget::Styles(&[StyleId::AppRegion])),
     ("touch-action", "css Compat Standard", AttrTarget::Styles(&[StyleId::TouchAction])),
     ("clip-path", "css CSS Masking 1", AttrTarget::Styles(&[StyleId::ClipPath])),
     // @ref LLP 1043.000 §3 D1
@@ -79,11 +89,13 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("shape-outside", "css CSS Shapes 1", AttrTarget::Styles(&[StyleId::ShapeOutside])),
     ("shape-margin", "css CSS Shapes 1", AttrTarget::Styles(&[StyleId::ShapeMargin])),
     ("scroll-snap-align", "css CSS Scroll Snap 1", AttrTarget::Styles(&[StyleId::ScrollSnapAlign])),
+    ("scroll-snap-stop", "css CSS Scroll Snap 1", AttrTarget::Styles(&[StyleId::ScrollSnapStop])),
     ("line-clamp", "css CSS Overflow 4", AttrTarget::Styles(&[StyleId::LineClamp])),
     ("text-overflow", "css CSS Overflow 3", AttrTarget::Styles(&[StyleId::TextOverflow])),
     // @ref LLP 1053 §0 G4 — `normal` and `tabular-nums`; others refused by name.
     ("font-variant-numeric", "css CSS Fonts 4", AttrTarget::Styles(&[StyleId::FontVariantNumeric])),
     ("font-variant-ligatures", "css CSS Fonts 4", AttrTarget::Styles(&[StyleId::FontVariantLigatures])),
+    ("font-feature-settings", "css CSS Fonts 4", AttrTarget::Styles(&[StyleId::FontFeatureSettings])),
     ("column-width", "css CSS Multi-column Layout 1", AttrTarget::Styles(&[StyleId::ColumnWidth])),
     ("column-fill", "css CSS Multi-column Layout 1", AttrTarget::Styles(&[StyleId::ColumnFill])),
     ("column-rule-style", "css CSS Multi-column Layout 1", AttrTarget::Styles(&[StyleId::ColumnRuleStyle])),
@@ -93,12 +105,17 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("break-before", "css CSS Fragmentation 3", AttrTarget::Styles(&[StyleId::BreakBefore])),
     ("break-after", "css CSS Fragmentation 3", AttrTarget::Styles(&[StyleId::BreakAfter])),
     ("break-inside", "css CSS Fragmentation 3", AttrTarget::Styles(&[StyleId::BreakInside])),
+    ("box-decoration-break", "css CSS Fragmentation 3", AttrTarget::Styles(&[StyleId::BoxDecorationBreak])),
     ("resize", "css CSS UI 4", AttrTarget::Styles(&[StyleId::Resize])),
     ("user-select", "css CSS UI 4", AttrTarget::Styles(&[StyleId::UserSelect])),
     // @ref LLP 1021 §5 — on a popover, its implicit anchor the invoker.
     ("position-try-fallbacks", "css CSS Anchor Positioning 1", AttrTarget::Styles(&[StyleId::PositionTryFallbacks])),
     ("position-area", "css CSS Anchor Positioning 1", AttrTarget::Styles(&[StyleId::PositionArea])),
     ("text-decoration-line", "css CSS Text Decoration 3", AttrTarget::Styles(&[StyleId::TextDecorationLine])),
+    ("text-decoration-style", "css CSS Text Decoration 3", AttrTarget::Styles(&[StyleId::TextDecorationStyle])),
+    ("text-decoration-color", "css CSS Text Decoration 3", AttrTarget::Styles(&[StyleId::TextDecorationColor])),
+    ("text-decoration-thickness", "css CSS Text Decoration 4", AttrTarget::Styles(&[StyleId::TextDecorationThickness])),
+    ("text-underline-offset", "css CSS Text Decoration 4", AttrTarget::Styles(&[StyleId::TextUnderlineOffset])),
     // @ref LLP 1064 D5
     ("text-transform", "css CSS Text 3", AttrTarget::Styles(&[StyleId::TextTransform])),
     ("font-size", "css CSS Fonts 4", AttrTarget::Styles(&[StyleId::FontSize])),
@@ -215,6 +232,12 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("-exact-animation-trigger", "exact LLP 1055", AttrTarget::Styles(&[StyleId::AnimationTrigger])),
     // @ref LLP 1057.003 D4 — CSS `timeline-scope`.
     ("timeline-scope", "css CSS Scroll Animations 1", AttrTarget::Styles(&[StyleId::TimelineScope])),
+    // @ref LLP 1057.003 D5 — scroll and view progress timelines.
+    ("scroll-timeline-name", "css CSS Scroll Animations 1", AttrTarget::Styles(&[StyleId::ScrollTimelineName])),
+    ("scroll-timeline-axis", "css CSS Scroll Animations 1", AttrTarget::Styles(&[StyleId::ScrollTimelineAxis])),
+    ("view-timeline-name", "css CSS Scroll Animations 1", AttrTarget::Styles(&[StyleId::ViewTimelineName])),
+    ("view-timeline-axis", "css CSS Scroll Animations 1", AttrTarget::Styles(&[StyleId::ViewTimelineAxis])),
+    ("view-timeline-inset", "css CSS Scroll Animations 1", AttrTarget::Styles(&[StyleId::ViewTimelineInset])),
     ("display", "css CSS Display 3", AttrTarget::Styles(&[StyleId::Display])),
     ("grid-auto-flow", "css CSS Grid 2", AttrTarget::Styles(&[StyleId::GridAutoFlow])),
     ("grid-template-columns", "css CSS Grid 2", AttrTarget::Styles(&[StyleId::GridTemplateColumns])),
@@ -225,6 +248,8 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("align-content", "css CSS Box Alignment 3", AttrTarget::Styles(&[StyleId::AlignContent])),
     ("align-self", "css CSS Box Alignment 3", AttrTarget::Styles(&[StyleId::AlignSelf])),
     ("box-sizing", "css CSS Sizing 3", AttrTarget::Styles(&[StyleId::BoxSizing])),
+    ("image-rendering", "css CSS Images 3", AttrTarget::Styles(&[StyleId::ImageRendering])),
+    ("object-position", "css CSS Images 3", AttrTarget::Styles(&[StyleId::ObjectPosition])),
     ("object-fit", "css CSS Images 3", AttrTarget::Styles(&[StyleId::ObjectFit])),
     ("justify-content", "css CSS Box Alignment 3", AttrTarget::Styles(&[StyleId::JustifyContent])),
     ("justify-items", "css CSS Box Alignment 3", AttrTarget::Styles(&[StyleId::JustifyItems])),
@@ -252,6 +277,58 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("scroll-margin-right", "css CSS Scroll Snap 1", AttrTarget::Styles(&[StyleId::ScrollMarginRight])),
     ("scroll-margin-bottom", "css CSS Scroll Snap 1", AttrTarget::Styles(&[StyleId::ScrollMarginBottom])),
     ("scroll-margin-left", "css CSS Scroll Snap 1", AttrTarget::Styles(&[StyleId::ScrollMarginLeft])),
+    // Host-owned pointer reach past the border box, beside LLP 1061's press
+    // feel (Charlie, 2026-11-10; issues/20261021-scroll-drag-events-and-hit-slop.md).
+    // A scroll container's one child zoomed by a pinch (LLP 1057.001.000
+    // D1): `@viewport`'s `min-zoom` and `max-zoom`, on an element.
+    ("-exact-min-zoom", "exact LLP 1057.001.000 D1", AttrTarget::Styles(&[StyleId::MinZoom])),
+    ("-exact-max-zoom", "exact LLP 1057.001.000 D1", AttrTarget::Styles(&[StyleId::MaxZoom])),
+    ("-exact-hit-slop", "exact LLP 1061", AttrTarget::Styles(&[ StyleId::HitSlopTop, StyleId::HitSlopRight, StyleId::HitSlopBottom, StyleId::HitSlopLeft, ])),
+    ("-exact-hit-slop-top", "exact LLP 1061", AttrTarget::Styles(&[StyleId::HitSlopTop])),
+    ("-exact-hit-slop-right", "exact LLP 1061", AttrTarget::Styles(&[StyleId::HitSlopRight])),
+    ("-exact-hit-slop-bottom", "exact LLP 1061", AttrTarget::Styles(&[StyleId::HitSlopBottom])),
+    ("-exact-hit-slop-left", "exact LLP 1061", AttrTarget::Styles(&[StyleId::HitSlopLeft])),
+    // A content owner's clearance of its chrome, per edge (LLP 1123 D4), and
+    // the safe area where a box is, as an author sets it (D9).
+    ("-exact-safe-area", "exact LLP 1123 D4", AttrTarget::Styles(&[StyleId::SafeArea])),
+    // What a box takes, and what it adds to the unsafe area inside it (LLP 1123 D4, D11).
+    ("-exact-safe-area-ignore", "exact LLP 1123 D4", AttrTarget::Shorthand),
+    ("-exact-safe-area-bar", "exact LLP 1123 D12", AttrTarget::Shorthand),
+    ("-exact-additional-safe-area", "exact LLP 1123 D11", AttrTarget::Styles(&[ StyleId::AdditionalSafeAreaTop, StyleId::AdditionalSafeAreaRight, StyleId::AdditionalSafeAreaBottom, StyleId::AdditionalSafeAreaLeft, ])),
+    ("-exact-safe-area-padding", "exact LLP 1123 D11", AttrTarget::Styles(&[ StyleId::SafeAreaPaddingTop, StyleId::SafeAreaPaddingRight, StyleId::SafeAreaPaddingBottom, StyleId::SafeAreaPaddingLeft, ])),
+    // Where a box paints and takes touches past a safe edge, and what it mirrors into the band
+    // (LLP 1123 D13); a scroller's insets, indicators and edge effects (D14).
+    ("-exact-safe-area-reach", "exact LLP 1123 D13", AttrTarget::Shorthand),
+    ("-exact-safe-area-extend", "exact LLP 1123 D13", AttrTarget::Shorthand),
+    ("-exact-safe-area-extend-bounds", "exact LLP 1123 D13", AttrTarget::Styles(&[ StyleId::SafeAreaExtendBoundsTop, StyleId::SafeAreaExtendBoundsRight, StyleId::SafeAreaExtendBoundsBottom, StyleId::SafeAreaExtendBoundsLeft, ])),
+    ("-exact-scroll-content-inset", "exact LLP 1123 D14", AttrTarget::Styles(&[ StyleId::ScrollContentInsetTop, StyleId::ScrollContentInsetRight, StyleId::ScrollContentInsetBottom, StyleId::ScrollContentInsetLeft, ])),
+    ("-exact-scroll-inset-adjustment", "exact LLP 1123 D14", AttrTarget::Styles(&[StyleId::ScrollInsetAdjustment])),
+    ("-exact-list-insets-reference", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListInsetsReference])),
+    ("-exact-list-section-insets-reference", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListSectionInsetsReference])),
+    ("-exact-list-supplementary-insets-reference", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListSupplementaryInsetsReference])),
+    ("-exact-list-cell-margins", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListCellMarginsTop, StyleId::ListCellMarginsRight, StyleId::ListCellMarginsBottom, StyleId::ListCellMarginsLeft])),
+    ("-exact-list-background-insets", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListBackgroundInsetsTop, StyleId::ListBackgroundInsetsRight, StyleId::ListBackgroundInsetsBottom, StyleId::ListBackgroundInsetsLeft])),
+    ("-exact-list-insets-content-to-safe-area", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListInsetsContentToSafeArea])),
+    ("-exact-list-cell-margins-follow-readable-width", "exact LLP 1123 D15", AttrTarget::Styles(&[StyleId::ListCellMarginsFollowReadableWidth])),
+    ("-exact-keyboard-dismiss-padding", "exact LLP 1123 D7", AttrTarget::Styles(&[StyleId::KeyboardDismissPadding])),
+    ("-exact-safe-area-track", "exact LLP 1123 D9", AttrTarget::Styles(&[StyleId::SafeAreaTrack])),
+    ("-exact-safe-area-aspect-fit", "exact LLP 1123 D16", AttrTarget::Styles(&[StyleId::SafeAreaAspectFit])),
+    ("-exact-scroll-vertical-indicator-insets", "exact LLP 1123 D14", AttrTarget::Styles(&[ StyleId::ScrollVerticalIndicatorInsetsTop, StyleId::ScrollVerticalIndicatorInsetsRight, StyleId::ScrollVerticalIndicatorInsetsBottom, StyleId::ScrollVerticalIndicatorInsetsLeft, ])),
+    ("-exact-scroll-horizontal-indicator-insets", "exact LLP 1123 D14", AttrTarget::Styles(&[ StyleId::ScrollHorizontalIndicatorInsetsTop, StyleId::ScrollHorizontalIndicatorInsetsRight, StyleId::ScrollHorizontalIndicatorInsetsBottom, StyleId::ScrollHorizontalIndicatorInsetsLeft, ])),
+    ("-exact-scroll-indicator-adjustment", "exact LLP 1123 D14", AttrTarget::Styles(&[StyleId::ScrollIndicatorAdjustment])),
+    ("-exact-scroll-edge-effect-style", "exact LLP 1123 D14", AttrTarget::Shorthand),
+    ("-exact-scroll-edge-effect-hidden", "exact LLP 1123 D14", AttrTarget::Styles(&[StyleId::ScrollEdgeEffectHidden])),
+    // A box's margins as a UIView's (LLP 1123 D8): its own, physical or directional
+    // (top, leading, bottom, trailing), and how its safe area and superview raise them.
+    ("-exact-layout-margins", "exact LLP 1123 D8", AttrTarget::Styles(&[ StyleId::LayoutMarginTop, StyleId::LayoutMarginRight, StyleId::LayoutMarginBottom, StyleId::LayoutMarginLeft, ])),
+    ("-exact-directional-layout-margins", "exact LLP 1123 D8", AttrTarget::Styles(&[ StyleId::LayoutMarginTop, StyleId::LayoutMarginLeading, StyleId::LayoutMarginBottom, StyleId::LayoutMarginTrailing, ])),
+    ("-exact-preserves-superview-layout-margins", "exact LLP 1123 D8", AttrTarget::Styles(&[StyleId::LayoutMarginsPreserved])),
+    ("-exact-insets-layout-margins-from-safe-area", "exact LLP 1123 D8", AttrTarget::Styles(&[StyleId::LayoutMarginsFromSafeArea])),
+    ("-exact-respects-system-minimum-layout-margins", "exact LLP 1123 D8", AttrTarget::Styles(&[StyleId::LayoutMarginsMinimum])),
+    ("--exact-safe-area-inset-top", "exact LLP 1123 D9", AttrTarget::Styles(&[StyleId::LocalInsetTop])),
+    ("--exact-safe-area-inset-right", "exact LLP 1123 D9", AttrTarget::Styles(&[StyleId::LocalInsetRight])),
+    ("--exact-safe-area-inset-bottom", "exact LLP 1123 D9", AttrTarget::Styles(&[StyleId::LocalInsetBottom])),
+    ("--exact-safe-area-inset-left", "exact LLP 1123 D9", AttrTarget::Styles(&[StyleId::LocalInsetLeft])),
     ("z-index", "css CSS 2", AttrTarget::Styles(&[StyleId::ZIndex])),
     ("order", "css CSS Display 3", AttrTarget::Styles(&[StyleId::Order])),
     ("transition", "css CSS Transitions 1", AttrTarget::Styles(&[StyleId::Transition])),
@@ -282,12 +359,18 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("-exact-content-transition", "exact LLP 1077", AttrTarget::Styles(&[StyleId::ContentTransition])),
     ("-exact-scroll-edge-effect", "exact LLP 1077", AttrTarget::Styles(&[StyleId::ScrollEdgeEffect])),
     ("-exact-hover-effect", "exact LLP 1077", AttrTarget::Styles(&[StyleId::HoverEffect])),
+    ("-exact-lift-shape", "exact LLP 1077", AttrTarget::Styles(&[StyleId::LiftShape])),
+    ("-exact-lift-background", "exact LLP 1077", AttrTarget::Styles(&[StyleId::LiftBackground])),
+    // @ref LLP 1053.000 — the tint of a box's glass material (`UIGlassEffect.tintColor`).
+    ("-exact-glass-tint", "exact LLP 1053.000", AttrTarget::Styles(&[StyleId::GlassTint])),
     ("-exact-smart-invert", "exact LLP 1077", AttrTarget::Styles(&[StyleId::SmartInvert])),
     // @ref LLP 1116.001 D1.4 — a text shrinks to fit its line, down to half.
     ("-exact-fit", "exact LLP 1116.001 D1.4", AttrTarget::Styles(&[StyleId::Fit])),
     ("dynamic-range-limit", "css CSS Color HDR 1", AttrTarget::Styles(&[StyleId::DynamicRangeLimit])),
     // @ref LLP 1034 §8 — a subtree's colour scheme.
     ("color-scheme", "css CSS Color Adjustment 1", AttrTarget::Styles(&[StyleId::ColorScheme])),
+    // Issue #152: authored release velocity enters LLP 1002’s spring input.
+    ("-exact-translate-velocity", "exact LLP 1002", AttrTarget::Styles(&[StyleId::TranslateVelocity])),
     // @ref LLP 1061 D1 — host-owned press feedback; not a motion target.
     ("-exact-press-scale", "exact LLP 1061", AttrTarget::Styles(&[StyleId::PressScale])),
     // @ref LLP 1061 D7 — the author's pressed paint, host-owned as the scale is.
@@ -308,7 +391,7 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("animation-play-state", "css CSS Animations 1", AttrTarget::Styles(&[StyleId::Animation])),
     // Shorthands projected through `shorthands` (LLP 1093 for the columns:
     // the longhands with keywords a row does not hold project there too).
-    ("text-decoration", "css CSS Text Decoration 3", AttrTarget::Shorthand),
+    ("text-decoration", "css CSS Text Decoration 4", AttrTarget::Shorthand),
     ("border", "css CSS Backgrounds 3", AttrTarget::Shorthand),
     ("border-top", "css CSS Backgrounds 3", AttrTarget::Shorthand),
     ("border-right", "css CSS Backgrounds 3", AttrTarget::Shorthand),
@@ -328,6 +411,8 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     // @ref LLP 1011.002 D3 — a keyword, or a length (`baseline-shift`).
     ("vertical-align", "css CSS Inline Layout 3", AttrTarget::Shorthand),
     ("text-box", "css CSS Inline Layout 3", AttrTarget::Shorthand),
+    ("scroll-timeline", "css CSS Scroll Animations 1", AttrTarget::Shorthand),
+    ("view-timeline", "css CSS Scroll Animations 1", AttrTarget::Shorthand),
 ];
 
 /// Why a literal `n` written as `name` is no value of the press family's
@@ -404,8 +489,14 @@ fn applies(i: usize, rows: &[StyleId]) -> bool {
             StyleId::AnimationTimeline,
             StyleId::TimelineScope,
             StyleId::DragTimeline,
+            StyleId::ScrollTimelineName,
+            StyleId::ViewTimelineName,
         ]),
-        _ => any(&[StyleId::Transition, StyleId::LayoutTransition]),
+        _ => any(&[
+            StyleId::Transition,
+            StyleId::PressTransition,
+            StyleId::LayoutTransition,
+        ]),
     }
 }
 

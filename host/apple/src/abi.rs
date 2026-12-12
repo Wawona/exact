@@ -6,7 +6,7 @@
 //! address; each call returns the output length, read via `exact_out()`.
 //! Measurement, line boxes and the font catalog call host functions ([`crate::measure`]).
 //!
-//! Every export takes a runtime handle (LLP 1031 D2): `exact_create` returns
+//! Session exports take a runtime handle (LLP 1031 D2): `exact_create` returns
 //! a never-reused `u32` from the thread-local [`Registry`], never a pointer.
 //! Invalid/destroyed handles are refused; `exact_destroy` frees the session.
 //! Calls stay on their runtime's creating thread: ExactKit's owner thread on Apple (LLP 1072 T1).
@@ -39,6 +39,7 @@ pub struct Bridge<D: DataSource> {
     control_text: Option<crate::control_text::ControlTextFn>,
     field_chrome: Option<crate::control_text::FieldChromeFn>,
     button_measure: Option<crate::control_text::ButtonMeasureFn>,
+    segmented_measure: Option<crate::control_text::SegmentedMeasureFn>,
     measure_revision: Option<Rc<std::cell::Cell<u64>>>,
     fonts_ctx: *mut c_void,
     inline_geometry: Option<Rc<dyn exact_runner::geometry::InlineGeometry>>,
@@ -53,14 +54,23 @@ pub struct Bridge<D: DataSource> {
     /// Requests whose continuation a source held at dispatch (LLP 1027.002
     /// D3): released after a later commit, by token.
     parked: std::collections::BTreeMap<u64, exact_runner::RequestOut>,
+    /// The session's wake, which an archive with no executor calls itself.
+    wake: Option<(crate::executor::WakeFn, *mut c_void)>,
+    no_io_waker: Option<without_io::NoIoWaker>,
     launch: Option<String>,
     /// Whether motion an author's commit begins waits for the first presented
     /// frame (LLP 1003.001 D7): every host booted here takes it.
     start_on_frame: bool,
     /// The session's app module (LLP 1067.000 Q6): installed into each
     /// activated source's native slot, so it outlives activations.
-    app_module: Option<exact_runner::NativeHandler>,
+    app_module: crate::app_module::Later,
     app_call: Option<exact_runner::NativeCall>,
+    binding_observer: Option<exact_runner::Announce>,
+    binding_target: Option<(usize, usize)>,
+    /// The extensions the app's module binds (`bind_extensions`), as given.
+    bound: Option<String>,
+    /// `data_ready` was called: the presenter has prepared the app's module.
+    data_ready_called: bool,
     /// The pan contact's velocity samples (LLP 1057 §10.6; `crate::pan_velocity`).
     pub(crate) pan: crate::pan_velocity::PanVelocity,
     /// Canvas draws in a turn of their own (LLP 1072 §8.5), in each host booted.
@@ -73,12 +83,19 @@ pub struct Bridge<D: DataSource> {
     /// The date and place last told before a boot (`set_launch_time`,
     /// `set_launch_place`): a runner booted later reads them from its first settle.
     launch_facts: exact_runner::time::Launch,
+    restore_window: Vec<(String, Vec<u8>)>,
     /// A share claimed before the boot, and whether its files move from an inbox (`share_land`).
     cold_share: Option<(exact_runner::share_in::Claimed, bool)>,
     /// The host's live clock while it owns time, kept for every boot (`set_live_clock`)
     live_clock: Option<LiveClockFn>,
     wait_kinds: u8,
     native_timers: bool,
+    /// Whether retiring list rows are rebound to new items, for every boot (`set_row_reuse`).
+    row_reuse: bool,
+    binary_wire: bool,
+    /// Decoded static embedded plan cached across `plan_launch_viewport_flags`
+    /// and the immediately following `boot_bytes` (consumed once at boot).
+    pub(super) decoded_static_plan: Option<(usize, usize, exact_plan::Plan)>,
     input: Vec<u8>,
     output: Vec<u8>,
 }
@@ -108,25 +125,36 @@ impl<D: DataSource> Bridge<D> {
             control_text: None,
             field_chrome: None,
             button_measure: None,
+            segmented_measure: None,
             measure_revision: None,
             fonts_ctx: std::ptr::null_mut(),
             inline_geometry: None,
             compat: None,
             delivery: None,
             parked: std::collections::BTreeMap::new(),
+            wake: None,
+            no_io_waker: None,
             launch: None,
             start_on_frame: false,
-            app_module: None,
+            app_module: crate::app_module::Later::new(),
             app_call: None,
+            binding_observer: None,
+            binding_target: None,
+            bound: None,
+            data_ready_called: false,
             pan: crate::pan_velocity::PanVelocity::new(),
             canvas_deferred: false,
             preferences: exact_runner::Preferences::NONE,
             launch_layout: crate::host::LaunchLayout::NONE,
             launch_facts: exact_runner::time::Launch::NONE,
+            restore_window: Vec::new(),
             cold_share: None,
             live_clock: None,
             wait_kinds: 0,
             native_timers: false,
+            row_reuse: false,
+            binary_wire: false,
+            decoded_static_plan: None,
             input: Vec::new(),
             output: Vec::new(),
         }
@@ -151,12 +179,18 @@ impl<D: DataSource> Bridge<D> {
             .map_or(0, |location| self.emit(location))
     }
 
-    /// A pre-boot location; a live session receives dispatch kind 14 instead.
+    /// A pre-boot location; a live session receives dispatch kind 14 or 72 instead.
+    /// A leading NUL marks an internal launch (`start_url`, named window); any
+    /// other pre-boot location is an external entry (LLP 1038 D8).
     pub fn set_launch_location(&mut self, len: usize) {
         if self.host.is_none() && self.launch.is_none() {
-            self.launch = Some(
-                String::from_utf8_lossy(&self.input[..len.min(self.input.len())]).into_owned(),
-            );
+            let raw = String::from_utf8_lossy(&self.input[..len.min(self.input.len())]);
+            let (loc, external) = match raw.strip_prefix('\0') {
+                Some(s) => (s.to_owned(), false),
+                None => (raw.into_owned(), true),
+            };
+            self.launch = Some(loc);
+            self.launch_facts.external_launch = external;
         }
     }
 
@@ -193,13 +227,6 @@ impl<D: DataSource> Bridge<D> {
         &self.output[..len.min(self.output.len())]
     }
 
-    /// Copy the immutable binary bake receipt to the output buffer.
-    pub fn baked_compat(&mut self, compat: &str) -> u32 {
-        self.output.clear();
-        self.output.extend_from_slice(compat.as_bytes());
-        self.output.len() as u32
-    }
-
     /// This binary's `compat.json` (LLP 1030 D3a), for the delivery facts
     /// every subsequent boot hands the runner before its first frame. The
     /// `host!` macro passes the app's `COMPAT` const; nothing crosses the C ABI for it.
@@ -221,8 +248,9 @@ impl<D: DataSource> Bridge<D> {
     }
 
     fn refusal(&self, reason: &str) -> String {
+        let _json = crate::batch::bind_binary_wire(false);
         self.host.as_ref().map_or_else(
-            || crate::batch::Batch::new().finish(None, false, 0., Some(reason)),
+            || crate::batch::Batch::new_json().finish(None, false, 0., Some(reason)),
             |host| host.refused(Some(reason.into())),
         )
     }
@@ -232,6 +260,27 @@ impl<D: DataSource> Bridge<D> {
     }
 
     fn emit(&mut self, mut s: String) -> u32 {
+        self.emit_work(&mut s);
+        self.output = (s == crate::batch::BIN_MARKER)
+            .then(crate::batch::take_binary_wire)
+            .flatten()
+            .unwrap_or_else(|| s.into_bytes());
+        self.output.len() as u32
+    }
+
+    fn emit_wrapped(&mut self, mut reply: crate::batch::WrappedBatch) -> u32 {
+        self.emit_work(&mut reply.batch);
+        self.output = reply.finish().into_bytes();
+        self.output.len() as u32
+    }
+
+    fn emit_work(&mut self, s: &mut String) {
+        // Inspection replies have no batch to carry presenter work. Leave it
+        // on the runner for the next call that returns one (LLP 1008 §4).
+        if s != crate::batch::BIN_MARKER && !s.starts_with("{\"ops\":[") {
+            return;
+        }
+        let _mode = crate::batch::bind_wire_mode_only(s == crate::batch::BIN_MARKER);
         // Whatever the last call asked the host to run goes to the executor
         // with the batch (LLP 1016 D2); the presenter never sees a request.
         // A continuation is dispatched here, on this thread, after the
@@ -241,15 +290,22 @@ impl<D: DataSource> Bridge<D> {
             host,
             executor,
             parked,
+            wake,
+            links,
             ..
         } = self;
+        // A widget's entry starts its own executor when the archive links
+        // I/O (`entry_timeline`): only an archive without I/O refuses.
+        if let (Some(h), None) = (host.as_mut(), links.io) {
+            Self::emit_without_io(h, *wake, s);
+        }
         if let (Some(h), Some(x)) = (host.as_mut(), executor.as_deref()) {
             if !h.runner_mut().intersect_due().is_empty() {
                 x.notify();
             }
             // An app's aborted fetches first (any method), then what the runner let go.
             x.cancel(&h.runner_mut().take_explicit_aborts());
-            x.forget(&|ticket| h.runner().holds(ticket));
+            x.forget(&|ticket| h.runner().holds(ticket), h.runner().page().frozen);
             // Of the uploads it let go, which had begun to go out (LLP 1016.000 D10).
             let started = x.let_go_started(&|ticket| h.runner().holds(ticket));
             h.runner_mut().uploads_started(&started);
@@ -259,7 +315,6 @@ impl<D: DataSource> Bridge<D> {
                     x.notify();
                 }
             }
-            let admitted = h.grants();
             let mut presenter = crate::batch::Batch::new();
             Self::auth_forgotten(h, &mut presenter);
             for r in h.take_requests() {
@@ -273,22 +328,10 @@ impl<D: DataSource> Bridge<D> {
                     Self::run_dispatch(h, x, parked, r, exact_runner::Dispatch::Missing);
                     continue;
                 }
-                if r.request.url == "exact-activity:" {
-                    if let Ok(request) = std::str::from_utf8(&r.request.body) {
-                        presenter.activity(r.ticket, request);
-                    }
+                if Self::presenter_work(h, &mut presenter, &r) {
                     continue;
                 }
-                if r.request.is_auth() {
-                    Self::auth_arm(h, x, &mut presenter, &r);
-                    continue;
-                }
-                if let Some(surface) = r.request.surface.as_deref() {
-                    let oversized = matches!(surface, SurfaceRequest::Restore { bytes, .. } if bytes.len() > MAX_HOST_WORK_BYTES);
-                    let refusal = oversized
-                        .then(|| "surface restore exceeds 16 MiB".to_string())
-                        .or_else(|| r.request.check_surface_grant(&admitted).err());
-                    presenter.surface_work(&r, refusal.as_deref());
+                if Self::host_request_arm(h, x, &mut presenter, &r) {
                     continue;
                 }
                 let dispatch = match r.request.continuation {
@@ -305,16 +348,21 @@ impl<D: DataSource> Bridge<D> {
                     Self::run_dispatch(h, x, parked, r, dispatch);
                 }
             }
-            // An abort made in this batch's turns is answered at the next pump: wake it.
-            if h.runner_mut().collected_aborts() {
+            // A request the runner let go (newer arguments, a refresh, a
+            // target answered now) is never released; one it keeps for its
+            // effects is.
+            parked.retain(|_, r| h.runner().holds(r.ticket));
+            // An abort made in this batch's turns, or a request the host
+            // refused at once (a capture with canvases unlinked), is answered
+            // at the next pump: wake it.
+            if h.runner_mut().collected_aborts() || h.has_request_refusals(x.ordered_idle()) {
                 x.notify();
             }
-            presenter.presences(h.runner_mut().take_presence_asks());
-            h.runner_mut().publish_sockets(|batch| x.socket(batch)); // LLP 1016.000 D7
-            presenter.prepend_to(&mut s);
+            presenter.presences(h.runner_mut().take_presence_asks_json());
+            h.runner_mut()
+                .publish_sockets(|batch| x.socket(batch), |t, k, m| x.fail_socket(t, k, m)); // LLP 1016.000 D7
+            presenter.prepend_to(s);
         }
-        self.output = s.into_bytes();
-        self.output.len() as u32
     }
 
     fn run_dispatch(
@@ -354,6 +402,13 @@ impl<D: DataSource> Bridge<D> {
         })
     }
 
+    /// The presenter owns this capture's pixels, before asynchronous encoding.
+    pub fn canvas_snapshotted(&mut self, ticket: u64) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.canvas_snapshotted(ticket))
+    }
+
     /// A surface operation completed on the presenter thread.
     pub fn fulfill_surface(&mut self, ticket: u64, kind: u32, len: usize, now_ms: f64) -> u32 {
         let body = self.input[..len.min(self.input.len())].to_vec();
@@ -362,6 +417,11 @@ impl<D: DataSource> Bridge<D> {
                 Outcome::Surface(SurfaceOutcome::Captured(body))
             }
             7 if body.is_empty() => Outcome::Surface(SurfaceOutcome::Restored),
+            8 if self.host.as_ref().is_some_and(|h| h.turn.canvas.is_some()) => {
+                let host = self.host.as_mut().expect("booted");
+                let captured = host.turn.canvas.expect("linked").captured;
+                captured(host, ticket, &body, self.links.io.map(|io| io.write_file))
+            }
             2..=4 => Outcome::Failed {
                 kind: match kind {
                     2 => FailureKind::Refused,
@@ -385,6 +445,9 @@ impl<D: DataSource> Bridge<D> {
     /// the monospace reference measurer when none is given) under a
     /// viewport; the output is the first batch.
     pub fn boot(&mut self, plan: &[u8], data: D, hooks: Hooks, width: f32, height: f32) -> u32 {
+        if let Some(preloads) = self.links.io.and_then(|io| (io.preloads)()) {
+            preloads.select_update();
+        }
         self.boot_bytes(PlanBytes::Copied(plan), data, hooks, width, height)
     }
 
@@ -396,6 +459,7 @@ impl<D: DataSource> Bridge<D> {
         width: f32,
         height: f32,
     ) -> u32 {
+        self.decoded_static_plan = None;
         if let Some(refusal) = self.refuse_analysis() {
             return refusal;
         }
@@ -423,10 +487,14 @@ impl<D: DataSource> Bridge<D> {
             return refusal;
         }
         let Some(delivery) = self.delivery else {
-            return self.boot_bytes(PlanBytes::Static(embedded), data(), hooks, width, height);
+            let plan = self.take_static_plan(embedded);
+            return self.boot_bytes(plan, data(), hooks, width, height);
         };
         let selected = (delivery.selected_plan)();
         if let Some((entry, bytes)) = selected {
+            if let Some(preloads) = self.links.io.and_then(|io| (io.preloads)()) {
+                preloads.select_update();
+            }
             // Selection already verified the stored bytes. Count this attempt
             // even when decoding or booting that verified plan refuses it.
             (delivery.boot_started)();
@@ -440,122 +508,24 @@ impl<D: DataSource> Bridge<D> {
             match source.and_then(|source| {
                 self.boot_fresh(PlanBytes::Copied(&bytes), source, hooks, width, height)
             }) {
-                Ok(batch) => return self.emit(batch),
+                Ok(batch) => {
+                    self.decoded_static_plan = None;
+                    return self.emit(batch);
+                }
                 Err(e) => (delivery.entry_refused)(&entry, &e),
             }
         }
-        self.boot_bytes(PlanBytes::Static(embedded), data(), hooks, width, height)
+        let plan = self.take_static_plan(embedded);
+        self.boot_bytes(plan, data(), hooks, width, height)
     }
 
-    fn boot_fresh(
-        &mut self,
-        plan: PlanBytes<'_>,
-        mut data: D,
-        hooks: Hooks,
-        width: f32,
-        height: f32,
-    ) -> Result<String, String> {
-        data.set_document_owner(self.document_owner);
-        if let Some(compat) = self.compat {
-            exact_runner::delivery::refuse_analysis(compat).map_err(str::to_string)?;
-        }
-        let measurer: Box<dyn TextMeasurer> = match hooks.measure {
-            Some(f) => Box::new(
-                CallbackMeasurer::of(f, &hooks)
-                    .with_field_chrome(self.field_chrome)
-                    .with_button_measure(self.button_measure)
-                    .with_measure_revision(
-                        self.measure_revision
-                            .get_or_insert_with(|| Rc::new(std::cell::Cell::new(0)))
-                            .clone(),
-                    ),
-            ),
-            None => Box::new(MonospaceMeasurer::default()),
-        };
-        // The app's bindings, once (LLP 1016 D6; LLP 1018 D6): the secrets it
-        // kept are read into a snapshot before the runner boots, so the first
-        // frame is a returning user's; the executor thread takes the same
-        // bindings for its requests. Build beside any running host: the dev
-        // menu may use this fresh-state path to reload the baked plan.
-        // A fresh named drive empties leftover secrets before that read.
-        // An archive that links no I/O binds nothing (LLP 1047.001).
-        let crate::store::Endowed {
-            bindings,
-            snapshot,
-            secrets,
-            unbound,
-            presence,
-        } = match self.links.io {
-            Some(io) => (io.endow)(data.grants(), data.app_id(), true),
-            None => crate::store::Endowed::none(),
-        };
-        let fonts = self.fonts;
-        let fonts_ctx = self.fonts_ctx;
-        let control_text = self.control_text;
-        let native_timers = self.native_timers;
-        let wall = self.live_clock;
-        let ctx = hooks.ctx;
-        let launch = self.launch();
-        match exact_runner::time::launching_with(launch, || {
-            Host::boot_stored_after_decode(
-                plan,
-                data,
-                measurer,
-                self.launch_layout,
-                self.boot_viewport(width, height),
-                None,
-                snapshot,
-                secrets,
-                self.compat,
-                self.delivery,
-                None,
-                self.launch.as_deref().unwrap_or("/"),
-                self.start_on_frame,
-                self.region,
-                self.links.clone(),
-                fonts.map(|callback| (callback, fonts_ctx)),
-                move |runner| {
-                    if native_timers {
-                        runner.use_native_timers(true);
-                        runner.set_live_clock(wall.map(preferences::sampler));
-                    }
-                    if let Some(callback) = fonts {
-                        let stacks = runner.runtime_font_stacks();
-                        install_fonts(runner.plan(), &stacks, callback, fonts_ctx);
-                    }
-                    control_text::prepare(runner, control_text, ctx)
-                },
-            )
-        }) {
-            Ok((mut host, batch)) => {
-                if let Some(why) = unbound {
-                    host.log(&format!("{why}; every request is refused"));
-                }
-                if let Some((backend, keystore)) = presence {
-                    host.runner_mut().install_presence(backend, keystore);
-                }
-                host.commit_boot();
-                let executor = self.links.io.map(|io| {
-                    (io.start)(
-                        bindings,
-                        &host.grants(),
-                        hooks.wake.map(|w| (w, hooks.wake_ctx)),
-                    )
-                });
-                if let Some(executor) = &executor {
-                    if let Some(roots) = host.app_roots() {
-                        executor.set_app_roots(roots);
-                    }
-                    host.listen_io(&**executor, self.document_owner);
-                }
-                self.presenter_hooks(&mut host, &hooks);
-                self.executor = executor;
-                let batch = Host::ending(self.host.replace(host), batch);
-                self.parked.clear();
-                Ok(batch)
+    fn take_static_plan(&mut self, embedded: &'static [u8]) -> PlanBytes<'static> {
+        if let Some((ptr, n, plan)) = self.decoded_static_plan.take() {
+            if ptr == embedded.as_ptr() as usize && n == embedded.len() {
+                return PlanBytes::Decoded(plan);
             }
-            Err(e) => Err(format!("{e:?}")),
         }
+        PlanBytes::Static(embedded)
     }
 
     /// What the update store has to say, into this runtime's runner (LLP
@@ -567,22 +537,6 @@ impl<D: DataSource> Bridge<D> {
             .as_mut()
             .map_or_else(not_booted, |h| h.sync_delivery());
         self.emit(out)
-    }
-
-    /// The session's app module (LLP 1067.000): `later(ctx, body, len,
-    /// reply)` takes each long native call on the executor's thread and
-    /// answers it once ([`crate::app_module::reply`]); `call` answers a
-    /// `native.call` before it returns ([`crate::app_module::answer`]).
-    /// `None` removes each.
-    pub fn set_app_module(
-        &mut self,
-        later: Option<crate::app_module::LaterFn>,
-        call: Option<crate::app_module::CallFn>,
-        ctx: *mut c_void,
-    ) {
-        self.app_module = later.map(|later| crate::app_module::handler(later, ctx));
-        self.app_call = call.map(|call| crate::app_module::caller(call, ctx));
-        self.adopt_app_module();
     }
 
     /// The app module announced `topic` (LLP 1016.002): the live source's
@@ -598,10 +552,19 @@ impl<D: DataSource> Bridge<D> {
         }
     }
 
+    /// Another session of the app announced `topic` after a durable write
+    /// (LLP 1030.004 D2): this session's watching answers are asked again.
+    /// The write was not this session's, so it reports no storage change.
+    pub fn peer_changed(&mut self, topic: &str) {
+        if let Some(host) = &mut self.host {
+            host.native_slot().changed(topic);
+        }
+    }
+
     fn adopt_app_module(&self) {
         if let Some(host) = &self.host {
             let slot = host.native_slot();
-            slot.host(self.app_module.clone());
+            slot.host(self.app_module.handler());
             slot.host_call(self.app_call.clone());
         }
     }
@@ -617,14 +580,19 @@ impl<D: DataSource> Bridge<D> {
         self.host.as_mut().expect("checked").prepare_data();
     }
 
-    /// The presenter has painted this session; deferred logic can now load.
+    /// The presenter has painted this session and prepared its app module
+    /// (`prepareAppModule` precedes every activation): a hold on the modules
+    /// ends, whatever the activation then answers, and deferred logic can load.
     pub fn data_ready(&mut self) -> u32 {
         if self.host.is_none() {
             return self.emit(not_booted());
         }
+        self.data_ready_called = true;
         self.painted = true;
         self.adopt_app_module();
-        let out = self.host.as_mut().expect("checked").activate_data();
+        let host = self.host.as_mut().expect("checked");
+        host.runner_mut().release_modules();
+        let out = host.activate_data();
         self.emit(out)
     }
 
@@ -665,8 +633,11 @@ impl<D: DataSource> Bridge<D> {
         if let Some(refusal) = self.refuse_analysis() {
             return refusal;
         }
+        if let Some(preloads) = self.links.io.and_then(|io| (io.preloads)()) {
+            preloads.select_update();
+        }
         self.discard_plan();
-        if !let_go && self.host.as_ref().is_some_and(|h| h.runner().has_pending()) {
+        if !let_go && self.replacement_blocked() {
             return self.refuse_pending();
         }
         let [plan_len, receipt_len, module_len] = lengths;
@@ -699,7 +670,16 @@ impl<D: DataSource> Bridge<D> {
         let mut validated = None;
         if self.painted {
             match data.preload() {
-                Ok(false) => return self.emit("{\"ops\":[],\"pending\":true}".into()),
+                Ok(false) => {
+                    // The session's own wake, which a session without an
+                    // executor has too: nothing else asks again once the
+                    // image has loaded (LLP 1029.000.002 D9).
+                    if let Some(wake) = hooks.wake {
+                        let ctx = hooks.wake_ctx as usize;
+                        data.when_preloaded(Box::new(move || wake(ctx as *mut c_void)));
+                    }
+                    return self.emit("{\"ops\":[],\"pending\":true}".into());
+                }
                 Err(error) => {
                     return self.refuse_preparation(&format!("candidate preload: {error:?}"))
                 }
@@ -718,6 +698,7 @@ impl<D: DataSource> Bridge<D> {
             // Validate carried-state answers and layout, without endowing real
             // storage or releasing candidate effects. A refusal keeps the live
             // host. The accepted validation runner is disposable, too.
+            let carried = self.host.as_ref().map(Host::carry).unwrap_or_default();
             let length = self.prepare_plan_with_delivery(
                 plan_len,
                 validation,
@@ -729,20 +710,23 @@ impl<D: DataSource> Bridge<D> {
             if self.prepared.is_none() {
                 return length;
             }
-            let mut carried = self.prepared.as_ref().unwrap().host.carry();
-            // Only validated answers cross this boundary. Store effects belong
-            // to the committed session, never to the disposable validation pass.
-            if let Some(live) = &self.host {
-                carried.store = live.carry().store;
-            }
-            validated = Some(carried);
+            let answers = self.prepared.as_ref().unwrap().host.carry();
+            validated = Some(carried.with_validated_answers(answers));
             self.discard_plan();
         }
         // The real candidate remains deferred through all-session acceptance.
         // After commit, its paint receipt configures storage before activation
         // and data_ready refreshes its baked/kept external-reading resources.
         let length = self.prepare_plan_carried(
-            plan_len, data, hooks, width, height, delivery, validated, None,
+            plan_len,
+            data,
+            hooks,
+            width,
+            height,
+            delivery,
+            validated,
+            None,
+            TreeBase::Live,
         );
         if let Some(prepared) = &mut self.prepared {
             prepared.module = true;
@@ -764,19 +748,6 @@ impl<D: DataSource> Bridge<D> {
         self.prepare_plan_with_delivery(len, data, hooks, width, height, None)
     }
 
-    /// Prepare with candidate delivery facts, without publishing them globally.
-    pub fn prepare_plan_with_delivery(
-        &mut self,
-        len: usize,
-        data: D,
-        hooks: Hooks,
-        width: f32,
-        height: f32,
-        delivery: Option<exact_runner::Delivery>,
-    ) -> u32 {
-        self.prepare_plan_carried(len, data, hooks, width, height, delivery, None, None)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_plan_carried(
         &mut self,
@@ -788,9 +759,14 @@ impl<D: DataSource> Bridge<D> {
         delivery: Option<exact_runner::Delivery>,
         carried: Option<exact_runner::Carried>,
         entry: Option<&str>,
+        base: TreeBase,
     ) -> u32 {
         if let Some(refusal) = self.refuse_analysis() {
             return refusal;
+        }
+        // A candidate can change the request a binary preload's name denotes (LLP 1162.000 D2).
+        if let Some(preloads) = self.links.io.and_then(|io| (io.preloads)()) {
+            preloads.select_update();
         }
         self.prepared = None;
         data.set_document_owner(self.document_owner);
@@ -798,25 +774,22 @@ impl<D: DataSource> Bridge<D> {
         // Build the candidate beside the live host. A decode, app-identity,
         // or runner refusal must not turn a reload into an empty window.
         let carried = carried.or_else(|| self.host.as_ref().map(Host::carry));
-        let measurer: Box<dyn TextMeasurer> = match hooks.measure {
-            Some(f) => Box::new(
-                CallbackMeasurer::of(f, &hooks)
-                    .with_field_chrome(self.field_chrome)
-                    .with_button_measure(self.button_measure)
-                    .with_measure_revision(
-                        self.measure_revision
-                            .get_or_insert_with(|| Rc::new(std::cell::Cell::new(0)))
-                            .clone(),
-                    ),
-            ),
-            None => Box::new(MonospaceMeasurer::default()),
-        };
+        let measurer = self.measurer(&hooks);
         // A reload carries the running store (`Carried::store`). A fresh
         // session takes the granted platform snapshot before its first query,
         // just like boot_fresh; neither path releases effects until commit.
+        if let Err(reason) = crate::watch_sync::startup(data.grants(), data.app_id()) {
+            return self.refuse(&reason);
+        }
+        let launch_store = self.links.io.and_then(|io| (io.preloads)()).map(|launch| {
+            launch.watch_store(&|| {
+                carried.is_some() && self.host.as_ref().is_some_and(Host::launch_store_pending)
+            })
+        });
         let crate::store::Endowed {
             bindings,
             snapshot,
+            unread_kept,
             secrets,
             unbound,
             presence,
@@ -824,6 +797,13 @@ impl<D: DataSource> Bridge<D> {
             Some(io) => (io.endow)(data.grants(), data.app_id(), carried.is_none()),
             None => crate::store::Endowed::none(),
         };
+        if let Some(why) = unbound.as_deref().filter(|w| w.starts_with("stored: ")) {
+            return self.prepare_error(&format!("boot: {why}"));
+        }
+        let mut snapshot = snapshot;
+        if carried.as_ref().is_none_or(|c| c.fresh_state) {
+            self.seed_window_state(&mut snapshot);
+        }
         let fonts = self.fonts;
         let fonts_ctx = self.fonts_ctx;
         let control_text = self.control_text;
@@ -832,11 +812,11 @@ impl<D: DataSource> Bridge<D> {
         let ctx = hooks.ctx;
         let launch = self.launch();
         match exact_runner::time::launching_with(launch, || {
-            Host::boot_stored_after_decode(
+            Host::boot_stored_after_decode_mode(
                 PlanBytes::input(&plan, entry),
                 data,
                 measurer,
-                self.launch_layout,
+                self.launch_layout.clone(),
                 self.boot_viewport(width, height),
                 carried.as_ref(),
                 snapshot,
@@ -847,6 +827,12 @@ impl<D: DataSource> Bridge<D> {
                 self.launch.as_deref().unwrap_or("/"),
                 self.start_on_frame,
                 self.region,
+                None,
+                self.host.as_ref().filter(|_| {
+                    cfg!(target_os = "macos")
+                        && base == TreeBase::Live
+                        && carried.as_ref().is_some_and(|c| !c.fresh_state)
+                }),
                 self.links.clone(),
                 fonts.map(|callback| (callback, fonts_ctx)),
                 move |runner| {
@@ -863,21 +849,26 @@ impl<D: DataSource> Bridge<D> {
             )
         }) {
             Ok((mut host, batch)) => {
+                host.launch_store = launch_store;
                 if let Some(why) = unbound {
                     host.log(&format!("{why}; every request is refused"));
                 }
-                if let Some((backend, keystore)) = presence {
-                    host.runner_mut().install_presence(backend, keystore);
-                }
-                self.output = batch.as_bytes().to_vec();
+                host.runner_mut().forget_unread_kept(&unread_kept);
+                let binary = (batch == crate::batch::BIN_MARKER)
+                    .then(crate::batch::take_binary_wire)
+                    .flatten();
+                self.output = binary.clone().unwrap_or_else(|| batch.as_bytes().to_vec());
                 self.prepared = Some(PreparedHost {
                     host,
                     batch,
+                    binary,
                     bindings,
+                    presence,
                     hooks,
                     module: false,
                     let_go: false,
                     carried_from: self.host.as_ref().map(Host::carry),
+                    geometry: self.launch_layout.geometry.clone(),
                 });
                 self.output.len() as u32
             }
@@ -891,57 +882,9 @@ impl<D: DataSource> Bridge<D> {
         self.prepare_error(reason)
     }
 
-    /// Requests in flight hold a module replacement back; `requests` says ask
-    /// again, and a dev generation lets them go (`let_go`) after its window (LLP 1007 §6).
-    fn refuse_pending(&mut self) -> u32 {
-        self.prepared = None;
-        let refusal = self
-            .refusal("Rust/module replacement waits for pending requests; retry after they settle");
-        self.output = format!("{{\"requests\":true,{}", &refusal[1..]).into_bytes();
-        self.output.len() as u32
-    }
-
     fn prepare_error(&mut self, reason: &str) -> u32 {
         self.output = self.refusal(reason).into_bytes();
         self.output.len() as u32
-    }
-
-    /// Commit the already-accepted candidate, without decoding or laying it
-    /// out again. The app calls this only after every session prepared.
-    pub fn commit_plan(&mut self) -> u32 {
-        if let Some(refusal) = self.preparation_refusal() {
-            return refusal;
-        }
-        let Some(mut candidate) = self.prepared.take() else {
-            return self.prepare_error("no prepared plan");
-        };
-        candidate.host.commit_boot();
-        // The old executor lets go of everything, then says which uploads had
-        // begun to go out; the rest never left (LLP 1016.000 D10).
-        if let Some(old) = self.executor.as_deref() {
-            old.forget(&|_| false);
-            let started = old.let_go_started(&|_| false);
-            candidate.host.runner_mut().uploads_started(&started);
-        }
-        let executor = self.links.io.map(|io| {
-            (io.start)(
-                candidate.bindings,
-                &candidate.host.grants(),
-                candidate.hooks.wake.map(|w| (w, candidate.hooks.wake_ctx)),
-            )
-        });
-        if let Some(executor) = &executor {
-            if let Some(roots) = candidate.host.app_roots() {
-                executor.set_app_roots(roots);
-            }
-            candidate.host.listen_io(&**executor, self.document_owner);
-        }
-        self.presenter_hooks(&mut candidate.host, &candidate.hooks);
-        self.executor = executor;
-        let batch = Host::ending(self.host.replace(candidate.host), candidate.batch);
-        self.adopt_app_module();
-        self.parked.clear();
-        self.emit(batch)
     }
 
     /// Drop an uncommitted candidate and retain the live host and executor.
@@ -961,15 +904,17 @@ impl<D: DataSource> Bridge<D> {
     /// 8 = load, 9 = message (the payload — a change's text, a key's chord
     /// (`Event::key`), or a guest message — is the input buffer's first `len`
     /// bytes, UTF-8).
-    /// Kinds 43/44 are `keyup`/`keycapture`; 46/47 are `focusin`/`focusout` (#283).
-    /// Kind 14 is navigate: one UTF-8 location at the navigation root (LLP 1038 D8).
-    /// Kind 23 is a text field's `input`; 24 and 25 a checkbox's `change`
-    /// and `input`, the payload `true` or `false` (LLP 1069.001 D4); 40 and
-    /// 41 a text field's `input` and `change` with its selection, 42 its
-    /// `select` (`start,end,direction,text`; x2apps codeedit #2).
+    /// Event kinds and payloads are declared in `include/exact.h`.
     pub fn dispatch(&mut self, view: u32, kind: u32, len: usize, now_ms: f64) -> u32 {
+        let (kind, act) = Event::unmark_kind(kind);
         let payload =
             String::from_utf8_lossy(&self.input[..len.min(self.input.len())]).into_owned();
+        if kind == 64 {
+            let out = self.host.as_mut().map_or_else(not_booted, |h| {
+                h.look_motion(view, payload.parse::<u8>().unwrap_or(0) & 3, now_ms)
+            });
+            return self.emit(out);
+        }
         let event = match kind {
             // A press, with the modifiers held as a chord prefix (gallery F20).
             0 => {
@@ -1020,15 +965,19 @@ impl<D: DataSource> Bridge<D> {
             // replacement input (48), a key's down (6), up (43) and capture (44) with its code and repeat
             // toggle (50), focusin (46) and focusout (47) with their targets, scrollend (51),
             // a file drag's enter (55) and leave (56), a paste with files (57), an iframe's record (58), an atom's press (59),
-            // the history swipe the Mac tracks (60) (`Event::of_host_kind`).
-            6 | 10 | 13 | 19 | 20 | 21 | 28..=38 | 40..=44 | 46..=48 | 50..=60 => {
+            // the history swipe the Mac tracks (60), swipeleft (61), a scroll
+            // drag's start (62) and release (63), pointercancel (65), swipe (66),
+            // pinch (67) and pinchrelease (68), a drag source's start (69)
+            // and end (70), a drag's `dragover` (71), and `keyboardgeometrychange` (73) (`Event::of_host_kind`).
+            6 | 10 | 13 | 19 | 20 | 21 | 28..=38 | 40..=44 | 46..=48 | 50..=63 | 65..=71 | 73 => {
                 match Event::of_host_kind(kind, &payload) {
                     Ok(event) => event,
                     Err(error) => return self.refuse(error),
                 }
             }
-            // @ref LLP 1038 D8 — the next ABI kind after scroll.
+            // @ref LLP 1038 D8 — the next ABI kind after scroll; 72 is external entry.
             14 => Event::Navigate(payload),
+            72 => return self.dispatch_external_navigate(view, payload, act, now_ms),
             15 => {
                 let Some(event) = Event::height_release_payload(&payload) else {
                     let out = self.host.as_ref().map_or_else(not_booted, |h| {
@@ -1061,28 +1010,30 @@ impl<D: DataSource> Bridge<D> {
                 };
                 event
             }
+            Event::ACT_END_KIND if act && len == 0 => Event::ActEnd,
             _ => return self.refuse(&format!("unknown event kind {kind}")),
         };
         let out = match self.host.as_mut() {
-            Some(h) => h.dispatch_at(view, event, now_ms),
+            Some(h) => h.dispatch_at(view, event.acted(act), now_ms),
             None => not_booted(),
         };
         self.emit(out)
     }
 
-    /// Consume the exact120-byte paired transform packet from the owned input buffer.
+    /// Consume the exact 128-byte paired transform packet from the owned input buffer.
     pub fn transform_motion(&mut self, len: usize) -> u32 {
+        let _json = crate::batch::bind_binary_wire(false);
         let out = match self.host.as_mut() {
-            Some(host) if len == 120 && self.input.len() >= len => {
+            Some(host) if len == 128 && self.input.len() >= len => {
                 host.transform_motion(&self.input[..len])
             }
-            Some(host) => format!(
-                "{{\"accepted\":false,\"batch\":{}}}",
-                host.hold_refusal("malformed transform length")
+            Some(host) => crate::batch::WrappedBatch::new(
+                "\"accepted\":false",
+                host.hold_refusal("malformed transform length"),
             ),
-            None => format!("{{\"accepted\":false,\"batch\":{}}}", not_booted()),
+            None => crate::batch::WrappedBatch::new("\"accepted\":false", not_booted()),
         };
-        self.emit(out)
+        self.emit_wrapped(out)
     }
 
     /// Start a generic property hold (0 translate, 1 scale, 2 rotate, 3 opacity).
@@ -1112,18 +1063,17 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
     /// Move only a live header/target/token triple.
-    pub fn height_drag_update(&mut self, token: u64, height: f64, now_ms: f64) -> u32 {
-        let out = self
-            .host
-            .as_mut()
-            .map_or_else(not_booted, |h| h.height_drag_update(token, height, now_ms));
+    pub fn height_drag_update(&mut self, token: u64, height: f64, now_ms: f64, at_ms: f64) -> u32 {
+        let out = self.host.as_mut().map_or_else(not_booted, |h| {
+            h.height_drag_update(token, height, now_ms, at_ms)
+        });
         self.emit(out)
     }
     /// Apply the final sample and typed release action while held.
     /// At the engine's measured velocity (LLP 1057.001 §3).
-    pub fn height_drag_release(&mut self, token: u64, height: f64, now_ms: f64) -> u32 {
+    pub fn height_drag_release(&mut self, token: u64, height: f64, now_ms: f64, at_ms: f64) -> u32 {
         let out = self.host.as_mut().map_or_else(not_booted, |h| {
-            h.dispatch_height_measured(token, height, now_ms)
+            h.dispatch_height_measured(token, height, now_ms, at_ms)
         });
         self.emit(out)
     }
@@ -1166,19 +1116,20 @@ impl<D: DataSource> Bridge<D> {
         self.host.as_ref().is_some_and(|h| h.has_hold(token))
     }
 
-    /// Update presentation using a runtime-owned opaque handle.
-    pub fn hold_update(&mut self, token: u64, x: f64, y: f64, now_ms: f64) -> u32 {
+    /// Update presentation using a runtime-owned opaque handle, the value
+    /// sampled at `at_ms` on the input's own timeline.
+    pub fn hold_update(&mut self, token: u64, x: f64, y: f64, now_ms: f64, at_ms: f64) -> u32 {
         let out = self.host.as_mut().map_or_else(not_booted, |h| {
-            h.hold_update(token, exact_motion::Value::new(x, y), now_ms)
+            h.hold_update_at(token, exact_motion::Value::new(x, y), now_ms, at_ms)
         });
         self.emit(out)
     }
 
     /// Release (or cancel) a live hold after its authored action.
-    /// `cancel`: 0 releases at `vx, vy`, 1 cancels, 2 releases at the
-    /// engine's measured velocity (LLP 1057.001 §3).
-    pub fn hold_end(&mut self, token: u64, cancel: u32, vx: f64, vy: f64, now_ms: f64) -> u32 {
-        let end = match cancel {
+    /// `mode`: 0 releases at `vx, vy`, 1 cancels, 2 releases at the
+    /// engine's measured velocity (LLP 1057.001 §3), read `at`.
+    pub fn hold_end(&mut self, token: u64, mode: u32, vx: f64, vy: f64, now: f64, at: f64) -> u32 {
+        let end = match mode {
             0 => exact_motion::HoldEnd::Release {
                 velocity: exact_motion::Value::new(vx, vy),
             },
@@ -1186,7 +1137,7 @@ impl<D: DataSource> Bridge<D> {
                 let out = self
                     .host
                     .as_mut()
-                    .map_or_else(not_booted, |h| h.hold_end_measured(token, now_ms));
+                    .map_or_else(not_booted, |h| h.hold_end_measured(token, now, at));
                 return self.emit(out);
             }
             _ => exact_motion::HoldEnd::Cancel,
@@ -1194,16 +1145,16 @@ impl<D: DataSource> Bridge<D> {
         let out = self
             .host
             .as_mut()
-            .map_or_else(not_booted, |h| h.hold_end(token, end, now_ms));
+            .map_or_else(not_booted, |h| h.hold_end(token, end, now));
         self.emit(out)
     }
 
-    /// Move the clock: `mode` 0 fires every timer due (the wall clock), 1
-    /// stops after a timer that sends (the agent's jump), 2 lands only the
-    /// `then`s already armed, the clock unmoved (an agent's input's end).
+    /// Move the clock: `mode` 0 fires due timers, 1 stops after a request,
+    /// 2 lands armed `then`s, 3 lands them only if earliest due, 4 enters
+    /// close/quit drain and lands due queue turns and required `then`s.
     pub fn advance(&mut self, now_ms: f64, mode: u32) -> u32 {
         let out = self.host.as_mut().map_or_else(not_booted, |h| match mode {
-            2 | 3 => h.land_then(mode == 3),
+            2..=4 => h.land_then(mode),
             1 => h.advance_until_request(now_ms),
             _ => h.advance(now_ms),
         });
@@ -1230,21 +1181,6 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
 
-    /// A name alone clears a surface; name NUL JSON publishes it, even if empty.
-    pub fn surface_record(&mut self, len: usize) -> u32 {
-        let Ok(text) = std::str::from_utf8(&self.input[..len.min(self.input.len())]) else {
-            return self.refuse("surface record: invalid UTF-8");
-        };
-        let (name, json) = text
-            .split_once('\0')
-            .map_or((text, None), |(name, json)| (name, Some(json)));
-        let out = self
-            .host
-            .as_mut()
-            .map_or_else(not_booted, |host| host.surface_record(name, json));
-        self.emit(out)
-    }
-
     /// The viewport changed.
     pub fn resize(&mut self, width: f32, height: f32) -> u32 {
         let observed = self.live_clock.map(|clock| clock());
@@ -1259,15 +1195,13 @@ impl<D: DataSource> Bridge<D> {
     }
 
     /// A placement root's margins and its width's authorship (LLP 1126.001
-    /// WP10): a measurement, written to the output as it is, with no batch
-    /// around it (`emit` prepends the presenter's pending ops to a batch).
+    /// WP10): a measurement with no batch or presenter work.
     pub fn placement_box(&mut self, view: u32) -> u32 {
         let out = self
             .host
             .as_mut()
             .map_or_else(not_booted, |h| h.placement_box(view));
-        self.output = out.into_bytes();
-        self.output.len() as u32
+        self.emit(out)
     }
 
     /// The page's facts changed or became known (LLP 1069.000 D2): bit 0
@@ -1278,6 +1212,20 @@ impl<D: DataSource> Bridge<D> {
             .host
             .as_mut()
             .map_or_else(not_booted, |h| h.set_page(page));
+        self.emit(out)
+    }
+
+    /// `prefer presented`: 0 false, 1 true, else the host's own.
+    pub fn prefer_presented(&mut self, value: u32) -> u32 {
+        let preferred = match value {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        let out = self
+            .host
+            .as_mut()
+            .map_or_else(not_booted, |h| h.prefer_presented(preferred));
         self.emit(out)
     }
 
@@ -1337,7 +1285,9 @@ impl<D: DataSource> Bridge<D> {
             self.refusal("intrinsics: truncated record")
         } else {
             let sizes: Vec<_> = bytes
-                .chunks_exact(12)
+                .as_chunks::<12>()
+                .0
+                .iter()
                 .map(|r| {
                     let word = |i: usize| [r[i], r[i + 1], r[i + 2], r[i + 3]];
                     let (w, h) = (f32::from_le_bytes(word(4)), f32::from_le_bytes(word(8)));
@@ -1352,12 +1302,16 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
 
-    /// The display for Canvas 2D (LLP 1056 D4): its scale and memory, for
-    /// every session; a booted host redraws its canvases at the new scale.
+    /// The display for Canvas 2D (LLP 1056 D4): this session's scale, which
+    /// its later boots keep, and the device's memory, for every session; a
+    /// booted host redraws its canvases at the new scale.
     pub fn canvas_display(&mut self, scale: f64, memory: f64) -> u32 {
-        crate::host::canvas2d::set_display(scale, memory);
+        crate::host::canvas2d::set_memory(memory);
+        if let Some(scale) = crate::host::canvas2d::usable_scale(scale) {
+            self.launch_layout.canvas_scale = Some(scale);
+        }
         let out = match self.host.as_mut() {
-            Some(h) => h.canvas_display(),
+            Some(h) => h.canvas_display(scale),
             None => "{\"ops\":[],\"timers\":false,\"motion\":false}".to_string(),
         };
         self.emit(out)
@@ -1412,13 +1366,26 @@ impl<D: DataSource> Bridge<D> {
     /// An agent request (the input buffer's first `len` bytes, JSON); the
     /// output is the reply, not a batch.
     pub fn agent(&mut self, len: usize) -> u32 {
+        if let Some(host) = self.host.as_mut() {
+            host.runner_mut().take_fault_logs();
+        }
         let request =
             String::from_utf8_lossy(&self.input[..len.min(self.input.len())]).into_owned();
         // `tap @t` / `type @t` answer a held device request (LLP 1069.007
         // D4) before any view is looked up.
         let out = match self.host.as_mut() {
-            Some(h) => h.answer_hold(&request).unwrap_or_else(|| h.agent(&request)),
-            None => exact_runner::agent::error("not booted"),
+            Some(h)
+                if exact_runner::json::field_str(&request, "op").as_deref() == Some("actions")
+                    && exact_runner::json::field_bool(&request, "drain") =>
+            {
+                h.take_ended_actions()
+            }
+            Some(h) => match h.agent_batch(&request) {
+                Some(Ok(batch)) => batch,
+                Some(Err(e)) => return self.refuse(&e),
+                None => h.answer_hold(&request).unwrap_or_else(|| h.agent(&request)),
+            },
+            None => exact_runner::json::error("not booted"),
         };
         // An answered auth hold is delivered by the next pump (LLP 1069.006 D7).
         if out.contains("\"capability\":\"auth\"") {
@@ -1441,13 +1408,17 @@ fn escape(s: &str) -> String {
 /// A thread-local bridge cell, for the exports.
 pub type Cell<D> = RefCell<Bridge<D>>;
 
+mod answers;
 mod boot;
+mod canvas_performance;
 use boot::PreparedHost;
+pub(crate) use boot::TreeBase;
 mod colors;
 mod preparation;
 mod pump;
 mod registry;
 mod snapshot;
+mod without_io;
 #[cfg(test)]
 use registry::REFUSAL;
 pub use registry::{refusal_ptr, with_entry, with_runtime, Entry, Registry};
@@ -1462,6 +1433,9 @@ mod preferences;
 pub(crate) mod segments;
 
 #[cfg(test)]
+mod page_tests;
+
+#[cfg(test)]
 #[path = "abi_tests.rs"]
 mod tests;
 
@@ -1472,6 +1446,22 @@ mod executor_order_tests;
 #[cfg(test)]
 #[path = "collection_tests.rs"]
 mod collection_tests;
+
+#[cfg(test)]
+#[path = "abi/canvas_scale_tests.rs"]
+mod canvas_scale_tests;
+
+#[cfg(test)]
+#[path = "abi/canvas_image_tests.rs"]
+mod canvas_image_tests;
+
+#[cfg(test)]
+#[path = "abi/launch_layout_tests.rs"]
+mod launch_layout_tests;
+
+#[cfg(test)]
+#[path = "activation_timer_tests.rs"]
+mod activation_timer_tests;
 
 #[path = "abi_collections.rs"]
 mod collections;

@@ -2,128 +2,21 @@
 
 use super::{DataSource, Runner, RunnerError};
 use exact_kernel::{CommitReceipt, NodeKey, ViewId};
-use exact_plan::{ActionsId, Code, EventKind, HandlersId, NodesId, Opcode, TypeKind, Value};
-use std::fmt::Write as _;
-use std::rc::Rc;
+use exact_plan::{Code, EventKind, NodesId, Opcode, Value};
 
+mod binding;
+mod drag_leave;
 mod focus;
 pub(super) mod frame_navigation;
 mod keyboard;
+mod picture_in_picture;
+pub(super) use drag_leave::DragLeave;
+pub(super) use picture_in_picture::FloatingVideo;
 mod view_event;
+use binding::{binding_step, BindingScalar, BINDING_STRING};
+pub use binding::{ActionBinding, ActionBindingError, ActionBindingRefusal};
 pub use keyboard::KeyboardEvent;
-
-const BINDING_ARGS: usize = 8;
-const BINDING_STRING: usize = 1024;
-const BINDING_STRING_TOTAL: usize = 4096;
-
-/// A bounded retained Press/Swiperight binding. Contains no frame, tree, plan,
-/// resource or History owner. A fresh Runner (including reload) invalidates it.
-#[derive(Debug, Clone)]
-pub struct ActionBinding {
-    origin: Rc<()>,
-    key: NodeKey,
-    node: NodesId,
-    handler: HandlersId,
-    event: EventKind,
-    action: ActionsId,
-    args: Vec<BindingScalar>,
-}
-
-impl ActionBinding {
-    /// Retained scalar UTF-8 payload bytes, for aggregate host picture budgets.
-    /// Walks at most eight scalars without allocation or exposing their values;
-    /// excludes scalar metadata, allocator overhead and the transient capture.
-    pub fn retained_utf8_bytes(&self) -> usize {
-        self.args
-            .iter()
-            .map(|arg| match arg {
-                BindingScalar::String(value) => value.len(),
-                _ => 0,
-            })
-            .sum()
-    }
-}
-
-/// Refusal before an action, clock or host effect. Generic dispatch is unaffected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActionBindingRefusal {
-    /// No matching live node/handler, a different Runner, or changed arguments.
-    Stale,
-    /// The event, expression or action needs context outside this narrow grammar.
-    Unsupported,
-    /// A finite capture or code bound was exceeded.
-    Limit,
-    /// An earlier failed update invalidated this Runner.
-    Poisoned,
-}
-
-/// Retained qualification can refuse without dispatch; a qualified ordinary
-/// action can still fail with the same Runner error as generic dispatch.
-#[derive(Debug)]
-pub enum ActionBindingError {
-    /// No action was dispatched.
-    Refused(ActionBindingRefusal),
-    /// The qualified action used ordinary Runner dispatch and failed there.
-    Dispatch(RunnerError),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BindingScalar {
-    Unit,
-    Bool(bool),
-    Number(u64),
-    String(String),
-}
-
-impl BindingScalar {
-    fn capture(value: &Value, string_bytes: &mut usize) -> Result<Self, ActionBindingRefusal> {
-        Ok(match value {
-            Value::Unit => Self::Unit,
-            Value::Bool(b) => Self::Bool(*b),
-            Value::Number(n) if n.is_finite() => Self::Number(n.to_bits()),
-            v @ exact_plan::str_value!() => return Self::string(v.text(), string_bytes),
-            _ => return Err(ActionBindingRefusal::Unsupported),
-        })
-    }
-
-    fn string(s: &str, string_bytes: &mut usize) -> Result<Self, ActionBindingRefusal> {
-        // Both limits precede the copy; never retain the parent Record.
-        let total = string_bytes
-            .checked_add(s.len())
-            .ok_or(ActionBindingRefusal::Limit)?;
-        if s.len() > BINDING_STRING || total > BINDING_STRING_TOTAL {
-            return Err(ActionBindingRefusal::Limit);
-        }
-        *string_bytes = total;
-        Ok(Self::String(s.to_string()))
-    }
-
-    fn kind(&self) -> TypeKind {
-        match self {
-            Self::Unit => TypeKind::Unit,
-            Self::Bool(_) => TypeKind::Bool,
-            Self::Number(_) => TypeKind::Number,
-            Self::String(_) => TypeKind::String,
-        }
-    }
-}
-
-/// The next instruction of a retained binding's code, through the one
-/// decoder; running out or malformed code is outside the grammar.
-fn binding_step(
-    code: &mut impl Iterator<Item = Result<crate::vm::Instruction, crate::vm::Trap>>,
-) -> Result<crate::vm::Instruction, ActionBindingRefusal> {
-    code.next()
-        .and_then(Result::ok)
-        .ok_or(ActionBindingRefusal::Unsupported)
-}
-
-fn scalar_kind(kind: TypeKind) -> bool {
-    matches!(
-        kind,
-        TypeKind::Unit | TypeKind::Bool | TypeKind::Number | TypeKind::String
-    )
-}
+pub(in crate::runner) use view_event::absent_is_none;
 
 /// What an `input` or `change` event carries, typed by its control (LLP
 /// 1069.001 D4): a text field's text, or whether a checkbox is checked.
@@ -179,6 +72,8 @@ impl From<bool> for ControlValue {
 /// A host event aimed at a view.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// This grouped list became or ceased to be the active reorder destination.
+    ReorderTargetChange(bool),
     /// Certified physical drop or explicitly synthesized List reorder request.
     ReorderDrop {
         /// Exact source string key (including the empty string).
@@ -204,7 +99,7 @@ pub enum Event {
     /// `cancel`, LLP 1069.002 D2). A node without a `cancel` handler takes
     /// it as nothing.
     Cancel,
-    /// A dialog closed, after its focus was restored.
+    /// A dialog closed after restoring focus, or a guest document lost its message channel.
     Close,
     /// A popover changed visibility; HTML coalesces these on the host's event loop.
     Toggle {
@@ -216,8 +111,14 @@ pub enum Event {
     /// A scroll finished (DOM's `scrollend`): the person's, its momentum
     /// included, or an animated one.
     Scrollend,
+    /// A drag of a scroller began (UIKit's `scrollViewWillBeginDragging`).
+    Scrolldragstart,
+    /// That drag let go: its velocity and, where known, where it will rest.
+    Scrolldragend(super::host_kinds::ScrollDrag),
     /// The platform's history swipe, as the host tracks it.
     Historyswipe(super::host_kinds::HistorySwipe),
+    /// The software keyboard's resting overlap changed, in logical points (LLP 1039 D11).
+    KeyboardGeometryChange(f64),
     /// A text field's selection changed (HTML's `select`, x2apps codeedit
     /// #2): its text, and the selection its `InputEvent` reports.
     FieldSelect(String, super::FieldSelection),
@@ -299,9 +200,21 @@ pub enum Event {
     /// its own descendants hears it); its `files` are empty, as the DOM's are
     /// until the drop.
     Dragenter(super::DropEvent),
-    /// That drag left the view's box or was cancelled (DOM's `dragleave`,
-    /// likewise); a drop sends none, as the DOM's does.
+    /// That drag is over the view's box at a new point (DOM's `dragover`,
+    /// LLP 1094.000 D18): at most once a display frame, the latest, its
+    /// `drop_effect` the host's answer for the view there. It decides
+    /// nothing.
+    Dragover(super::DropEvent),
+    /// That drag left the view's box or was cancelled. On both web targets,
+    /// a claimed drop sends this event to every other entered view still
+    /// on the page. The taker hears it only if delivery fails while it is
+    /// still on the page. A delivered drop ends the taker's visit.
     Dragleave(super::DropEvent),
+    /// A drag of the view itself began (DOM's `dragstart`, LLP 1094.000 D16),
+    /// as the platform began it; no data, which is the view's own props.
+    Dragstart(super::DropEvent),
+    /// That drag ended (DOM's `dragend`), its `drop_effect` the outcome.
+    Dragend(super::DropEvent),
     /// A press on an inline atom (LLP 1045.000 D7).
     Atompress(super::AtomEvent),
     /// A double click, or the platform’s double tap.
@@ -309,14 +222,20 @@ pub enum Event {
     /// A touch or primary button went down on the view (DOM's
     /// `pointerdown`), before any gesture is recognized (LLP 1005 §3).
     Pointerdown(super::PointerEvent),
-    /// That touch or button came up, or the platform cancelled it (DOM's
-    /// `pointerup`; a `pointercancel` is delivered as one).
+    /// That touch or button came up (DOM's `pointerup`).
     Pointerup(super::PointerEvent),
+    /// The held contact was cancelled.
+    Pointercancel(super::PointerEvent),
     /// The pointer moved over the view, or while held after going down on
     /// it: at most one a frame (LLP 1056 §3 stage 3, as built).
     Pointermove(super::PointerEvent),
     /// A platform-recognized right swipe.
     Swiperight,
+    /// Its mirror, a left swipe (Charlie, 2026-11-10).
+    Swipeleft,
+    /// The platform's discrete swipe in the node's `swipe-flick` direction (LLP
+    /// 1057.001 §8).
+    Swipe,
     /// A pull past the top of a scroll container asked for fresh content
     /// (UIKit's `UIRefreshControl`); the app answers through `refreshing`.
     Refresh,
@@ -341,6 +260,10 @@ pub enum Event {
     /// where it measures one (UIKit), `exact_motion::VelocityTracker`'s
     /// elsewhere; a cancelled contact releases at (0, 0) (LLP 1057 §10.6).
     PanRelease(f64, f64),
+    /// Cumulative touch scale and focal point in viewport coordinates.
+    Pinch(f64, f64, f64),
+    /// The final two-contact sample, with scale 1 on cancellation.
+    PinchRelease(f64, f64, f64),
     /// A standard media event. Numeric payloads are seconds.
     Media(EventKind, String),
     /// DOM's `copy`, `cut` or `paste` at the focused view (spreadsheet F4,
@@ -407,6 +330,15 @@ pub enum Event {
         /// Finite signed scale units per second, measured by the engine (LLP 1057.001 §3).
         vscale: f64,
     },
+    /// A person's act the host marked where only a person can begin it (LLP
+    /// 1123 D6): the event it carries, whose commit and the work that commit
+    /// starts keep that act's lineage. [`Runner::dispatch`] takes it apart.
+    Act(Box<Event>),
+    /// A person's act the host marked has ended, its own work landed: the
+    /// session's budget of geometry corrections renews (LLP 1123 D6). It
+    /// reaches no handler and commits nothing, so only [`Runner::dispatch_at`]
+    /// and its kin take it.
+    ActEnd,
 }
 
 /// A scroll event's position and the scroller's extents, in CSS pixels: the
@@ -416,7 +348,7 @@ pub enum Event {
 /// at its end, `scrollHeight - scrollTop - clientHeight` as on the web).
 /// A native host's `scrollWidth`/`scrollHeight` is its client size plus its
 /// scroll range, so the difference is the range it clamps to.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollEvent {
     /// The offset from the start, along x (`scrollLeft`).
     pub left: f64,
@@ -430,6 +362,23 @@ pub struct ScrollEvent {
     pub client_width: f64,
     /// The scrollport's height (`clientHeight`).
     pub client_height: f64,
+    /// A zoomable container's zoom (`scrollZoom`, LLP 1057.001.000 D2); 1
+    /// on any other scroller.
+    pub zoom: f64,
+}
+
+impl Default for ScrollEvent {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            width: 0.0,
+            height: 0.0,
+            client_width: 0.0,
+            client_height: 0.0,
+            zoom: 1.0,
+        }
+    }
 }
 
 impl ScrollEvent {
@@ -446,6 +395,7 @@ impl ScrollEvent {
             Value::Number(self.client_height),
             key,
             Value::Number(offset),
+            Value::Number(self.zoom),
         ])
     }
 }
@@ -465,47 +415,46 @@ pub struct KeyModifiers {
     pub meta: bool,
 }
 
-impl KeyModifiers {
-    /// The modifiers a host writes as a chord prefix with no key —
-    /// `Shift+Meta`, `Control+`, or nothing — as [`KeyModifiers::split`]
-    /// names them; `None` for any other word.
-    pub fn held(prefix: &str) -> Option<Self> {
-        let mut held = Self::default();
-        for name in prefix.split('+').filter(|n| !n.is_empty()) {
-            *match name {
-                "Shift" => &mut held.shift,
-                "Control" => &mut held.ctrl,
-                "Alt" => &mut held.alt,
-                "Meta" => &mut held.meta,
-                _ => return None,
-            } = true;
-        }
-        Some(held)
-    }
-
-    /// A key as a host writes it, split: the modifiers named before it with
-    /// any of `Shift+`, `Control+`, `Alt+` and `Meta+`, and the key's name —
-    /// the chord syntax of `aria-keyshortcuts` and Playwright
-    /// (`"Shift+Enter"`, `"Meta+s"`, `"+"`, `"Shift++"`). A bare name holds
-    /// no modifier.
-    pub fn split(chord: &str) -> (Self, &str) {
-        let mut held = Self::default();
-        let mut rest = chord;
-        while let Some((name, key)) = rest.split_once('+').filter(|(_, key)| !key.is_empty()) {
-            *match name {
-                "Shift" => &mut held.shift,
-                "Control" => &mut held.ctrl,
-                "Alt" => &mut held.alt,
-                "Meta" => &mut held.meta,
-                _ => break,
-            } = true;
-            rest = key;
-        }
-        (held, rest)
-    }
-}
-
 impl Event {
+    /// The bit of a host's event kind that marks a person's act the host
+    /// identified where only a person can begin it (LLP 1123 D6).
+    pub const ACT_KIND: u32 = 0x8000_0000;
+
+    /// The host event kind of [`Event::ActEnd`], whatever the host's other kinds.
+    pub const ACT_END_KIND: u32 = 0x7FFF_FFFF;
+
+    /// A host's event kind without [`Event::ACT_KIND`], and whether it had it.
+    pub fn unmark_kind(kind: u32) -> (u32, bool) {
+        (kind & !Self::ACT_KIND, kind & Self::ACT_KIND != 0)
+    }
+
+    /// The event a host decoded, inside any [`Event::Act`]: what a host's
+    /// checks and records read, so a person's act passes them as the same
+    /// event unmarked does.
+    pub fn bare(&self) -> &Event {
+        match self {
+            Event::Act(event) => event.bare(),
+            event => event,
+        }
+    }
+
+    /// This event without its [`Event::Act`] wrappers, and whether it had one.
+    pub fn unacted(self) -> (Event, bool) {
+        let (mut event, mut act) = (self, false);
+        while let Event::Act(inner) = event {
+            (event, act) = (*inner, true);
+        }
+        (event, act)
+    }
+
+    /// This event, as a person's act when `act` holds ([`Event::Act`]).
+    pub fn acted(self, act: bool) -> Event {
+        match (act, self) {
+            (true, event) if event != Event::ActEnd => Event::Act(Box::new(event)),
+            (_, event) => event,
+        }
+    }
+
     /// Decode a DOM focus event's target id and optional related id. The
     /// byte length keeps arbitrary UTF-8 ids, including newlines, unambiguous.
     pub fn focus_payload(entering: bool, payload: &str) -> Option<Self> {
@@ -556,9 +505,10 @@ impl Event {
     /// `key`'s and `keyup`'s `KeyboardEvent`, `press`'s `MouseEvent`, the pointer's and
     /// `contextmenu`'s `PointerEvent`, `scroll`'s `ScrollEvent`, the
     /// clipboard's `ClipboardEvent`, `wheel`'s `WheelEvent` and the
-    /// `DragEvent` of `drop`, `dragenter` and `dragleave`.
+    /// `DragEvent` of `drop`, `dragenter`, `dragleave`, `dragstart` and
+    /// `dragend`.
     pub fn record(&self) -> Option<Value> {
-        match self {
+        match self.bare() {
             Event::Toggle { old_open, new_open } => Some(Value::record(vec![
                 Value::str(if *old_open { "open" } else { "closed" }),
                 Value::str(if *new_open { "open" } else { "closed" }),
@@ -566,8 +516,9 @@ impl Event {
             Event::Key(k) | Event::Keycapture(k) | Event::Keyup(k) => Some(k.value()),
             Event::Pointerdown(p)
             | Event::Pointerup(p)
-            | Event::Pointermove(p)
-            | Event::ContextmenuAt(p) => Some(p.value()),
+            | Event::Pointercancel(p)
+            | Event::Pointermove(p) => Some(p.value()),
+            Event::ContextmenuAt(p) => Some(p.value_with_primary(false)),
             // A menu asked for with no point (a keyboard's menu key): the
             // record DOM gives one, at the node's origin, no button held.
             Event::Contextmenu => Some(
@@ -582,13 +533,23 @@ impl Event {
                     client_x: 0.0,
                     client_y: 0.0,
                     held: KeyModifiers::default(),
+                    is_primary: false,
                 }
                 .value(),
             ),
             Event::Wheel(w) => Some(w.value()),
             Event::Historyswipe(s) => Some(s.value()),
+            Event::KeyboardGeometryChange(height) => {
+                Some(Value::record(vec![Value::Number(*height)]))
+            }
+            Event::Scrolldragend(d) => Some(d.value()),
             Event::MidiMessage(m) => Some(m.value()),
-            Event::Drop(d) | Event::Dragenter(d) | Event::Dragleave(d) => Some(d.value()),
+            Event::Drop(d)
+            | Event::Dragenter(d)
+            | Event::Dragover(d)
+            | Event::Dragleave(d)
+            | Event::Dragstart(d)
+            | Event::Dragend(d) => Some(d.value()),
             Event::FrameNavigation(_, n) => Some(n.value()),
             Event::FrameRecord(_, v) => Some((**v).clone()),
             Event::Atompress(a) => Some(a.value()),
@@ -676,10 +637,28 @@ impl Event {
         (vx.is_finite() && vy.is_finite()).then_some(Self::PanRelease(vx, vy))
     }
 
-    fn invalid_payload(&self) -> Option<&'static str> {
+    pub(super) fn invalid_payload(&self) -> Option<&'static str> {
         match *self {
+            Self::Media(kind @ (EventKind::Play | EventKind::Pause), ref how)
+                if !matches!(how.as_str(), "" | "remote") =>
+            {
+                Some(kind.name())
+            }
+            Self::Pinch(scale, x, y)
+                if !(scale.is_finite() && scale > 0. && pixel(x) && pixel(y)) =>
+            {
+                Some("pinch")
+            }
+            Self::PinchRelease(scale, x, y)
+                if !(scale.is_finite() && scale > 0. && pixel(x) && pixel(y)) =>
+            {
+                Some("pinchrelease")
+            }
             Self::Pan(x, y) if !pixel(x) || !pixel(y) => Some("pan"),
             Self::PanRelease(vx, vy) if !vx.is_finite() || !vy.is_finite() => Some("panrelease"),
+            Self::KeyboardGeometryChange(height) if !height.is_finite() || height < 0.0 => {
+                Some("keyboardgeometrychange")
+            }
             Self::HeightRelease { height, velocity } if !valid_height_release(height, velocity) => {
                 Some("heightrelease")
             }
@@ -735,27 +714,9 @@ impl Event {
         );
         valid_height_release(height, velocity).then_some(Self::HeightRelease { height, velocity })
     }
-
-    /// Decode the scroll event: `left,top,scrollWidth,scrollHeight,
-    /// clientWidth,clientHeight`, finite CSS pixels, the extents not negative.
-    pub fn scroll_payload(payload: &str) -> Option<Self> {
-        let [left, top, width, height, client_width, client_height] = tuple::<6>(payload)?;
-        ([left, top].iter().all(|v| v.is_finite())
-            && [width, height, client_width, client_height]
-                .iter()
-                .all(|v| v.is_finite() && *v >= 0.0))
-        .then_some(Self::Scroll(ScrollEvent {
-            left,
-            top,
-            width,
-            height,
-            client_width,
-            client_height,
-        }))
-    }
 }
 
-fn tuple<const N: usize>(payload: &str) -> Option<[f64; N]> {
+pub(super) fn tuple<const N: usize>(payload: &str) -> Option<[f64; N]> {
     let mut parts = payload.split(',');
     let mut values = [0.0; N];
     for value in &mut values {
@@ -773,330 +734,80 @@ fn valid_height_release(height: f64, velocity: f64) -> bool {
 }
 
 impl<D: DataSource> Runner<D> {
-    /// Capture a retained Press/Swiperight target at its painted publication.
-    /// Admits only scalar literal/direct field projections and closed root-store
-    /// actions. Tree lookup retains its existing mounted-tree traversal cost;
-    /// accepted captures own at most eight scalars and 4096 UTF-8 string bytes.
-    pub fn capture_action_binding(
-        &self,
-        key: NodeKey,
-        event: EventKind,
-    ) -> Result<ActionBinding, ActionBindingRefusal> {
-        use ActionBindingRefusal::{Limit, Poisoned, Stale, Unsupported};
-        if self.poisoned {
-            return Err(Poisoned);
-        }
-        if !matches!(event, EventKind::Press | EventKind::Swiperight) {
-            return Err(Unsupported);
-        }
-        let view = self.kernel.node_by_key(key).ok_or(Stale)?.id;
-        let (node, frames) = self.find(view).ok_or(Stale)?;
-        if frames.len() > 32 {
-            return Err(Limit);
-        }
-        let handler = self
-            .plan
-            .node(node)
-            .handlers
-            .iter()
-            .find(|h| self.plan.handler(*h).event == event)
-            .ok_or(Stale)?;
-        let row = self.plan.handler(handler);
-        if row.args.len as usize > BINDING_ARGS {
-            return Err(Limit);
-        }
-        let mut string_bytes = 0;
-        let mut args = Vec::with_capacity(row.args.len as usize);
-        for arg in row.args.iter() {
-            args.push(self.binding_projection(
-                self.plan.arg(arg).expr,
-                &frames,
-                &mut string_bytes,
-            )?);
-        }
-        self.binding_action(row.action, &args)?;
-        Ok(ActionBinding {
-            origin: self.action_binding_origin.clone(),
-            key,
-            node,
-            handler,
-            event,
-            action: row.action,
-            args,
-        })
-    }
-
-    /// Revalidate BEFORE the host advances time or performs an action. This is
-    /// not a host clock/geometry/eligibility certificate. Dispatch checks again,
-    /// so intervening host work cannot turn a stale binding into a current one.
-    pub fn validate_action_binding(
-        &self,
-        binding: &ActionBinding,
-        event: EventKind,
-    ) -> Result<(), ActionBindingRefusal> {
-        if !Rc::ptr_eq(&binding.origin, &self.action_binding_origin) || binding.event != event {
-            return Err(ActionBindingRefusal::Stale);
-        }
-        let current = self.capture_action_binding(binding.key, event)?;
-        if current.node != binding.node
-            || current.handler != binding.handler
-            || current.action != binding.action
-            || current.args != binding.args
-        {
-            return Err(ActionBindingRefusal::Stale);
-        }
-        Ok(())
-    }
-
-    /// Deliver a qualified retained event through ordinary dispatch. Refusals
-    /// do not journal an action or touch state/effects/time. Hosts still own
-    /// presented coordinates, live eligibility, and pre-clock qualification.
-    pub fn dispatch_bound(
-        &mut self,
-        binding: &ActionBinding,
-        event: Event,
-    ) -> Result<CommitReceipt, ActionBindingError> {
-        let kind = match event {
-            Event::Press => EventKind::Press,
-            Event::Swiperight => EventKind::Swiperight,
-            _ => {
-                return Err(ActionBindingError::Refused(
-                    ActionBindingRefusal::Unsupported,
-                ))
-            }
-        };
-        self.validate_action_binding(binding, kind)
-            .map_err(ActionBindingError::Refused)?;
-        let view = self
-            .kernel
-            .node_by_key(binding.key)
-            .ok_or(ActionBindingError::Refused(ActionBindingRefusal::Stale))?
-            .id;
-        self.dispatch(view, event)
-            .map_err(ActionBindingError::Dispatch)
-    }
-
-    fn binding_projection(
-        &self,
-        code: Code,
-        frames: &[super::Frame],
-        string_bytes: &mut usize,
-    ) -> Result<BindingScalar, ActionBindingRefusal> {
-        use ActionBindingRefusal::{Limit, Unsupported};
-        if code.len > 128 {
-            return Err(Limit);
-        }
-        let mut r = crate::vm::instructions(self.plan.code(code)).peekable();
-        let first = binding_step(&mut r)?;
-        let op = first.op;
-        let mut value = match op {
-            Opcode::Number => Value::Number(first.number),
-            Opcode::Bool => Value::Bool(first.args[0] != 0),
-            Opcode::Unit => Value::Unit,
-            Opcode::Str => {
-                let id = exact_plan::StrId(first.args[0] as u32);
-                if binding_step(&mut r)?.op != Opcode::Return || r.peek().is_some() {
-                    return Err(Unsupported);
-                }
-                return BindingScalar::string(self.plan.str(id), string_bytes);
-            }
-            Opcode::LoadSlot => {
-                let id = first.args[0] as u32;
-                let row = self.plan.slots.get(id as usize).ok_or(Unsupported)?;
-                match self.plan.owner_region(row) {
-                    Some(owner) => super::Frame::row_of(frames, owner.0)
-                        .and_then(|slots| slots.borrow().get(&id).cloned())
-                        .ok_or(Unsupported)?,
-                    None => self.slots.get(id as usize).cloned().ok_or(Unsupported)?,
-                }
-            }
-            Opcode::LoadItem | Opcode::LoadBound => {
-                let depth = first.args[0] as usize;
-                let frame = frames
-                    .len()
-                    .checked_sub(depth + 1)
-                    .and_then(|i| frames.get(i))
-                    .ok_or(Unsupported)?;
-                (if op == Opcode::LoadItem {
-                    &frame.item
-                } else {
-                    &frame.bound
-                })
-                .clone()
-                .ok_or(Unsupported)?
-            }
-            _ => return Err(Unsupported),
-        };
-        let mut fields = 0;
-        loop {
-            let step = binding_step(&mut r)?;
-            match step.op {
-                Opcode::Return if r.peek().is_none() => {
-                    return BindingScalar::capture(&value, string_bytes)
-                }
-                Opcode::Field => {
-                    fields += 1;
-                    if fields > 8 {
-                        return Err(Limit);
-                    }
-                    let index = step.args[0] as usize;
-                    let Value::Record(record) = &value else {
-                        return Err(Unsupported);
-                    };
-                    value = record.get(index).cloned().ok_or(Unsupported)?;
-                }
-                _ => return Err(Unsupported),
-            }
-        }
-    }
-
-    fn binding_action(
-        &self,
-        id: ActionsId,
-        args: &[BindingScalar],
-    ) -> Result<(), ActionBindingRefusal> {
-        use ActionBindingRefusal::{Limit, Unsupported};
-        let action = self.plan.action(id);
-        if action.body.len > 1024
-            || action.params.len as usize > BINDING_ARGS
-            || action.writes.len > 8
-        {
-            return Err(Limit);
-        }
-        if action.params.len as usize != args.len() {
-            return Err(Unsupported);
-        }
-        for (param, arg) in action.params.iter().zip(args) {
-            if self.plan.type_(self.plan.param(param).ty).kind != arg.kind() {
-                return Err(Unsupported);
-            }
-        }
-        let writes: Vec<_> = action
-            .writes
-            .iter()
-            .map(|w| self.plan.write(w).slot)
-            .collect();
-        for id in &writes {
-            let slot = self.plan.slot(*id);
-            if slot.owner.is_some() || !scalar_kind(self.plan.type_(slot.ty).kind) {
-                return Err(Unsupported);
-            }
-        }
-        let mut r = crate::vm::instructions(self.plan.code(action.body)).peekable();
-        let mut stack = Vec::with_capacity(BINDING_ARGS);
-        let (mut instructions, mut stores, mut literal_bytes) = (0, 0, 0usize);
-        while r.peek().is_some() {
-            instructions += 1;
-            if instructions > 128 {
-                return Err(Limit);
-            }
-            let step = binding_step(&mut r)?;
-            let kind = match step.op {
-                Opcode::Number => {
-                    if !step.number.is_finite() {
-                        return Err(Unsupported);
-                    }
-                    Some(TypeKind::Number)
-                }
-                Opcode::Bool => Some(TypeKind::Bool),
-                Opcode::Unit => Some(TypeKind::Unit),
-                Opcode::Str => {
-                    let s = self.plan.str(exact_plan::StrId(step.args[0] as u32));
-                    literal_bytes += s.len();
-                    if s.len() > BINDING_STRING || literal_bytes > BINDING_STRING_TOTAL {
-                        return Err(Limit);
-                    }
-                    Some(TypeKind::String)
-                }
-                Opcode::LoadParam => {
-                    Some(args.get(step.args[0] as usize).ok_or(Unsupported)?.kind())
-                }
-                Opcode::StoreSlot => {
-                    let id = exact_plan::SlotsId(step.args[0] as u32);
-                    stores += 1;
-                    if stores > 8 {
-                        return Err(Limit);
-                    }
-                    if !writes.contains(&id) {
-                        return Err(Unsupported);
-                    }
-                    let kind = self.plan.type_(self.plan.slot(id).ty).kind;
-                    if stack.pop() != Some(kind) {
-                        return Err(Unsupported);
-                    }
-                    None
-                }
-                Opcode::Return if r.peek().is_none() && stack.len() <= 1 => return Ok(()),
-                _ => return Err(Unsupported),
-            };
-            if let Some(kind) = kind {
-                if stack.len() == BINDING_ARGS {
-                    return Err(Limit);
-                }
-                stack.push(kind);
-            }
-        }
-        Err(Unsupported)
-    }
-
-    /// Runner-only collection events use the same action transaction and journal
-    /// as host events. They have no payload; their bound arguments are evaluated
-    /// in the list's scope when the edge dispatches (LLP 1054.000.006).
-    pub(super) fn dispatch_edge(
-        &mut self,
-        view: ViewId,
-        kind: EventKind,
-    ) -> Result<(CommitReceipt, bool), RunnerError> {
-        let name = match kind {
-            EventKind::Reachstart => "reachstart",
-            EventKind::Reachend => "reachend",
-            _ => unreachable!("collection edge"),
-        };
-        let mut what = format!("{name} view {view}");
-        let was_poisoned = self.poisoned;
-        let mut changed = false;
-        let result = (|| {
-            let (node, frames) = self.find(view).ok_or(RunnerError::UnknownView(view))?;
-            let handler = self
-                .plan
-                .node(node)
-                .handlers
-                .iter()
-                .map(|h| self.plan.handler(h))
-                .find(|h| h.event == kind)
-                .cloned()
-                .ok_or(RunnerError::NoHandler { view, event: name })?;
-            let action = handler.action;
-            let _ = write!(what, " ({})", self.plan.str(self.plan.action(action).name));
-            let mut args = Vec::new();
-            for a in handler.args.iter() {
-                let code = self.plan.arg(a).expr;
-                args.push(self.eval(code, &[], &frames)?);
-            }
-            let before = super::collection::EdgeState::capture(self, &frames);
-            let receipt = self.run_action(action, args, &frames)?;
-            changed = before.changed(self);
-            Ok(receipt)
-        })();
-        self.log_outcome(&what, &result, was_poisoned);
-        result.map(|receipt| (receipt, changed))
-    }
     /// Deliver a host event to `view`: find its handler, evaluate the curried
     /// arguments in the instance's scope now, run the action, update.
     pub fn dispatch(&mut self, view: ViewId, event: Event) -> Result<CommitReceipt, RunnerError> {
-        // A world's message runs as the origin its mark carries (`world_origin.rs`).
-        if let Event::Message(text) = &event {
-            if let Some((origin, text)) = super::world_origin::unmark(text) {
-                let event = Event::Message(text.to_owned());
-                return self.as_origin(origin, |r| r.arrived(|r| r.dispatch_event(view, event)));
-            }
+        // A person's act the host marked runs with that act's lineage (LLP
+        // 1123 D6), the authority the same as any input's.
+        let (event, act) = event.unacted();
+        // An act's end is ordered behind the act's own input, and commits nothing: only the
+        // timed dispatch carries it ([`Runner::dispatch_at`]).
+        if event == Event::ActEnd {
+            return Err(RunnerError::NoHandler {
+                view,
+                event: "actend",
+            });
         }
-        self.arrived(|r| r.dispatch_event(view, event))
+        // A world's message carries the origins posted into it
+        // (`world_origin.rs`), which only lower what it runs as. A tool's or
+        // a press's work keeps D4a's command rules (LLP 1133.023 D7a); the
+        // mark cannot tell a press from another action.
+        let mut marked = None;
+        let event = match event {
+            Event::Message(text) => match super::world_origin::unmark(&text) {
+                Some((causes, rest)) => {
+                    marked = Some(super::provenance::Cause::marked(causes));
+                    Event::Message(rest.to_owned())
+                }
+                None => Event::Message(text),
+            },
+            event => event,
+        };
+        // A remote Play or Pause the host carried out for the element (LLP
+        // 1133.023 D7a; no host reports one yet). A `play` or `pause`
+        // carries nothing else (`invalid_payload`).
+        if matches!(&event, Event::Media(EventKind::Play | EventKind::Pause, how) if how == "remote")
+        {
+            let cause = super::provenance::Cause::remote_control();
+            return self.as_cause(cause, |r| r.arrived(|r| r.dispatch_event(view, event)));
+        }
+        // The person's act in the app's own UI is an `app` cause. What the
+        // host observes of the page and a package view's message are the
+        // person's while the page shows (`as_shown`).
+        let package = matches!(event, Event::Message(_))
+            && (self.kernel.node(view)).is_some_and(|n| {
+                n.props
+                    .str(exact_kernel::PropId::NativeViewModuleName)
+                    .is_some()
+            });
+        let channel_closed = matches!(event, Event::Close)
+            && self
+                .kernel
+                .node(view)
+                .is_some_and(|n| n.node_type == exact_kernel::NodeType::WebView);
+        let shown = !(observed(&event) || package || channel_closed) || !self.page.hidden;
+        let dispatched = |r: &mut Self| match marked {
+            Some(marked) => {
+                let cause = r.join_causes(r.cause(), marked);
+                r.as_cause(cause, |r| r.arrived(|r| r.dispatch_event(view, event)))
+            }
+            None => r.arrived(|r| {
+                r.note_input(&event);
+                r.dispatch_event(view, event)
+            }),
+        };
+        match act && shown {
+            true => self.as_cause(super::provenance::Cause::person_act(), |r| {
+                r.in_act(dispatched)
+            }),
+            false => self.as_shown(shown, dispatched),
+        }
     }
 
     fn dispatch_event(&mut self, view: ViewId, event: Event) -> Result<CommitReceipt, RunnerError> {
         let name = match &event {
             Event::ReorderDrop { .. } => "reorderdrop",
+            Event::ReorderTargetChange(_) => "reordertargetchange",
             Event::Press | Event::PressWith(_) => "press",
             Event::Input(_) => "input",
             Event::Change(_) => "change",
@@ -1104,7 +815,10 @@ impl<D: DataSource> Runner<D> {
             Event::Close => "close",
             Event::Toggle { .. } => "toggle",
             Event::Scrollend => "scrollend",
+            Event::Scrolldragstart => "scrolldragstart",
+            Event::Scrolldragend(_) => "scrolldragend",
             Event::Historyswipe(_) => "historyswipe",
+            Event::KeyboardGeometryChange(_) => "keyboardgeometrychange",
             Event::Select { .. } | Event::FieldSelect(..) => "select",
             Event::Hover(true) => "hover in",
             Event::Hover(false) => "hover out",
@@ -1118,13 +832,19 @@ impl<D: DataSource> Runner<D> {
             Event::Submit => "submit",
             Event::Load => "load",
             Event::Message(_) => "message",
+            // (taken apart by `dispatch`, so never here)
+            Event::Act(_) => "act",
+            Event::ActEnd => "actend",
             Event::Contextmenu | Event::ContextmenuAt(_) => "contextmenu",
             Event::Beforeunload => "beforeunload",
             Event::MidiMessage(_) => "midimessage",
             Event::Wheel(_) => "wheel",
             Event::Drop(_) => "drop",
             Event::Dragenter(_) => "dragenter",
+            Event::Dragover(_) => "dragover",
             Event::Dragleave(_) => "dragleave",
+            Event::Dragstart(_) => "dragstart",
+            Event::Dragend(_) => "dragend",
             Event::FrameNavigation(kind, _) | Event::FrameRecord(kind, _) => {
                 frame_navigation::name(*kind)
             }
@@ -1132,12 +852,17 @@ impl<D: DataSource> Runner<D> {
             Event::Dblclick => "dblclick",
             Event::Pointerdown(_) => "pointerdown",
             Event::Pointerup(_) => "pointerup",
+            Event::Pointercancel(_) => "pointercancel",
             Event::Pointermove(_) => "pointermove",
             Event::Swiperight => "swiperight",
+            Event::Swipeleft => "swipeleft",
+            Event::Swipe => "swipe",
             Event::Refresh => "refresh",
             Event::Scroll(_) => "scroll",
             Event::Resize(_) => "resize",
             Event::Intersect { .. } => "intersect",
+            Event::Pinch(..) => "pinch",
+            Event::PinchRelease(..) => "pinchrelease",
             Event::Pan(_, _) => "pan",
             Event::PanRelease(_, _) => "panrelease",
             Event::Media(kind, _) | Event::Clipboard(kind, ..) => kind.name(),
@@ -1157,7 +882,14 @@ impl<D: DataSource> Runner<D> {
             .then(|| self.detached_focus_target(view))
             .flatten();
         let commands = self.commands.len();
-        let result = self.dispatch_inner(view, event, &mut what);
+        // A control's `change` straight after its own `input` reports what
+        // the control shows (`control_payload`).
+        let reports = self.own_input.take() == Some(view) && matches!(event, Event::Change(_));
+        let input = matches!(event, Event::Input(_));
+        let result = self.dispatch_inner(view, event, &mut what, reports);
+        if input && result.is_ok() {
+            self.own_input = Some(view);
+        }
         if let Some(path) = path {
             self.finish_blur_focus(view, path);
         }
@@ -1184,28 +916,35 @@ impl<D: DataSource> Runner<D> {
         view: ViewId,
         event: Event,
         what: &mut String,
+        reports: bool,
     ) -> Result<CommitReceipt, RunnerError> {
         if let Some(event) = event.invalid_payload() {
             return Err(RunnerError::InvalidEvent { event });
         }
         let (node, frames) = self
-            .find(view)
-            .or_else(|| {
-                matches!(event, Event::Focusout { .. })
-                    .then(|| self.take_detached_focus(view))
-                    .flatten()
-            })
+            .event_target(view, &event)
             .ok_or(RunnerError::UnknownView(view))?;
         // Events without a listener do nothing: a picker's `cancel` (LLP
-        // 1069.010 D3), a dialog's `close` (LLP 1021), a scroll's end, a swipe.
+        // 1069.010 D3), a dialog's `close` (LLP 1021), a scroll's end or drag, a swipe.
         if matches!(
             event,
-            Event::Cancel | Event::Close | Event::Scrollend | Event::Historyswipe(_)
+            Event::Media(EventKind::Enterpictureinpicture, _)
+                | Event::Cancel
+                | Event::Close
+                | Event::Scrollend
+                | Event::Scrolldragstart
+                | Event::Scrolldragend(_)
+                | Event::Historyswipe(_)
+                | Event::KeyboardGeometryChange(_)
         ) {
             let kind = match event {
+                Event::Media(kind, _) => kind,
                 Event::Close => EventKind::Close,
                 Event::Scrollend => EventKind::Scrollend,
+                Event::Scrolldragstart => EventKind::Scrolldragstart,
+                Event::Scrolldragend(_) => EventKind::Scrolldragend,
                 Event::Historyswipe(_) => EventKind::Historyswipe,
+                Event::KeyboardGeometryChange(_) => EventKind::Keyboardgeometrychange,
                 _ => EventKind::Cancel,
             };
             let has_handler = self
@@ -1222,8 +961,8 @@ impl<D: DataSource> Runner<D> {
         // @ref LLP 1069.001 D4, LLP 1069.002 D3 — each control's payload is
         // its own kind's, held to HTML's rules (`control.rs`).
         let control = match &event {
-            Event::Input(value) => Some(self.control_payload(view, "input", value)?),
-            Event::Change(value) => Some(self.control_payload(view, "change", value)?),
+            Event::Input(value) => Some(self.control_payload(view, "input", value, false)?),
+            Event::Change(value) => Some(self.control_payload(view, "change", value, reports)?),
             _ => None,
         };
         // The `InputEvent` (x2apps codeedit #2): the target as the event
@@ -1259,6 +998,9 @@ impl<D: DataSource> Runner<D> {
             _ => (None, None),
         };
         let (kind, payload, name) = match &event {
+            Event::Act(_) | Event::ActEnd => {
+                return Err(RunnerError::NoHandler { view, event: "act" })
+            }
             Event::ReorderDrop { .. } => (EventKind::Reorderdrop, None, "reorderdrop"),
             Event::FieldSelect(..) => (EventKind::Select, record.clone(), "select"),
             Event::FieldSelectionChange(..) => {
@@ -1272,7 +1014,14 @@ impl<D: DataSource> Runner<D> {
             Event::Close => (EventKind::Close, None, "close"),
             Event::Toggle { .. } => (EventKind::Toggle, None, "toggle"),
             Event::Scrollend => (EventKind::Scrollend, None, "scrollend"),
+            Event::Scrolldragstart => (EventKind::Scrolldragstart, None, "scrolldragstart"),
+            Event::Scrolldragend(_) => (EventKind::Scrolldragend, None, "scrolldragend"),
             Event::Historyswipe(_) => (EventKind::Historyswipe, None, "historyswipe"),
+            Event::KeyboardGeometryChange(_) => (
+                EventKind::Keyboardgeometrychange,
+                None,
+                "keyboardgeometrychange",
+            ),
             Event::Select {
                 formats,
                 mixed,
@@ -1289,6 +1038,11 @@ impl<D: DataSource> Runner<D> {
                     Value::str(atom),
                 ])),
                 "select",
+            ),
+            Event::ReorderTargetChange(on) => (
+                EventKind::Reordertargetchange,
+                Some(Value::Bool(*on)),
+                "reordertargetchange",
             ),
             Event::Hover(over) => (EventKind::Hover, Some(Value::Bool(*over)), "hover"),
             Event::Focus => (EventKind::Focus, None, "focus"),
@@ -1313,7 +1067,10 @@ impl<D: DataSource> Runner<D> {
             Event::Wheel(_) => (EventKind::Wheel, None, "wheel"),
             Event::Drop(_) => (EventKind::Drop, None, "drop"),
             Event::Dragenter(_) => (EventKind::Dragenter, None, "dragenter"),
+            Event::Dragover(_) => (EventKind::Dragover, None, "dragover"),
             Event::Dragleave(_) => (EventKind::Dragleave, None, "dragleave"),
+            Event::Dragstart(_) => (EventKind::Dragstart, None, "dragstart"),
+            Event::Dragend(_) => (EventKind::Dragend, None, "dragend"),
             Event::FrameNavigation(kind, _) | Event::FrameRecord(kind, _) => {
                 (*kind, None, frame_navigation::name(*kind))
             }
@@ -1321,8 +1078,11 @@ impl<D: DataSource> Runner<D> {
             Event::Dblclick => (EventKind::Dblclick, None, "dblclick"),
             Event::Pointerdown(_) => (EventKind::Pointerdown, None, "pointerdown"),
             Event::Pointerup(_) => (EventKind::Pointerup, None, "pointerup"),
+            Event::Pointercancel(_) => (EventKind::Pointercancel, None, "pointercancel"),
             Event::Pointermove(_) => (EventKind::Pointermove, None, "pointermove"),
             Event::Swiperight => (EventKind::Swiperight, None, "swiperight"),
+            Event::Swipeleft => (EventKind::Swipeleft, None, "swipeleft"),
+            Event::Swipe => (EventKind::Swipe, None, "swipe"),
             Event::Refresh => (EventKind::Refresh, None, "refresh"),
             Event::Scroll(_) => (EventKind::Scroll, None, "scroll"),
             Event::Resize(_) => (EventKind::Resize, None, "resize"),
@@ -1342,6 +1102,8 @@ impl<D: DataSource> Runner<D> {
             ),
             Event::Clipboard(kind, ..) => (*kind, None, kind.name()),
             Event::SelectionChange { .. } => (EventKind::Selectionchange, None, "selectionchange"),
+            Event::Pinch(..) => (EventKind::Pinch, None, "pinch"),
+            Event::PinchRelease(..) => (EventKind::Pinchrelease, None, "pinchrelease"),
             Event::Pan(_, _) => (EventKind::Pan, None, "pan"),
             Event::PanRelease(_, _) => (EventKind::Panrelease, None, "panrelease"),
             Event::HeightRelease { .. } => (EventKind::Heightrelease, None, "heightrelease"),
@@ -1357,7 +1119,7 @@ impl<D: DataSource> Runner<D> {
         };
         // A package view's declared event (`view_event.rs`).
         if let Event::Message(text) = &event {
-            if let Some(done) = self.view_event(node, text, &frames, what) {
+            if let Some(done) = self.view_event(view, node, text, &frames, what) {
                 return done;
             }
         }
@@ -1370,9 +1132,9 @@ impl<D: DataSource> Runner<D> {
             .cloned()
             .ok_or(RunnerError::NoHandler { view, event: name })?;
         let mut args = Vec::new();
-        for a in handler.args.iter() {
+        for (k, a) in handler.args.iter().enumerate() {
             let code = self.plan.arg(a).expr;
-            let value = match self.eval(code, &[], &frames) {
+            let value = match self.eval_argument(code, &frames, (view, node, name, k)) {
                 Ok(value) => value,
                 Err(error) => {
                     let name = self.plan.action(handler.action).name;
@@ -1405,23 +1167,33 @@ impl<D: DataSource> Runner<D> {
             Event::Scroll(s)
                 if self.plan.action(handler.action).params.len as usize > args.len() + 2 =>
             {
-                let anchor = self.links.lists.and_then(|lists| {
-                    self.tree.as_ref().and_then(|tree| {
-                        (lists.scroll_anchor)(
-                            tree,
-                            &self.kernel,
-                            view,
-                            s.left,
-                            s.top,
-                            s.client_width,
-                            s.client_height,
-                        )
+                let anchor = if scroll_action_reads_anchor(
+                    &self.plan,
+                    handler.action,
+                    (args.len() + 2) as u16,
+                ) {
+                    self.links.lists.and_then(|lists| {
+                        self.tree.as_ref().and_then(|tree| {
+                            (lists.scroll_anchor)(
+                                tree,
+                                &self.kernel,
+                                view,
+                                s.left,
+                                s.top,
+                                s.client_width,
+                                s.client_height,
+                            )
+                        })
                     })
-                });
+                } else {
+                    None
+                };
                 Some(s.value(anchor))
             }
             _ => event.record(),
         };
+        let composing =
+            matches!(&event, Event::Input(ControlValue::Edit(_, _, edit)) if edit.is_composing);
         match event {
             Event::ReorderDrop { item, before } => {
                 args.push(Value::str(&item));
@@ -1436,6 +1208,9 @@ impl<D: DataSource> Runner<D> {
             | Event::Pan(left, top)
             | Event::PanRelease(left, top) => {
                 args.extend([Value::Number(left), Value::Number(top)])
+            }
+            Event::Pinch(s, x, y) | Event::PinchRelease(s, x, y) => {
+                args.extend([s, x, y].map(Value::Number))
             }
             Event::HeightRelease { height, velocity } => {
                 args.extend([Value::Number(height), Value::Number(velocity)]);
@@ -1462,13 +1237,130 @@ impl<D: DataSource> Runner<D> {
         }
         if let Some(record) = record {
             if self.plan.action(handler.action).params.len as usize > args.len() {
-                args.push(record);
+                args.push(match (self.plan.event_record_prefix(&handler), record) {
+                    (Some(len), Value::Record(fields)) if fields.len() > len => {
+                        Value::record(fields[..len].to_vec())
+                    }
+                    (_, record) => record,
+                });
             }
         }
         super::lines::ran(what, self.plan.str(self.plan.action(handler.action).name));
+        if self.plan.action(handler.action).writes.len != 0
+            && (kind == EventKind::Input || kind == EventKind::Change && self.valued_control(view))
+        {
+            return self.run_input(view, node, &handler, args, &frames, composing);
+        }
         self.traced_action("handler", handler.action, args, &frames)
     }
 }
 
 #[cfg(test)]
 mod retained_binding_tests;
+
+mod projection;
+
+/// Returns false only when every `LoadParam(param_index)` in `action`'s
+/// bytecode is immediately followed by `Field(idx)` for a non-anchor field
+/// (fields 6 and 7 are `firstVisibleKey` and `firstVisibleOffset` in `ScrollEvent::value`).
+fn scroll_action_reads_anchor(
+    plan: &exact_plan::Plan,
+    action: exact_plan::ActionsId,
+    param_index: u16,
+) -> bool {
+    let code = plan.read_code(plan.code(plan.action(action).body)).0;
+    let mut iter = crate::vm::instructions(code).peekable();
+    while let Some(step) = iter.next() {
+        let Ok(step) = step else { return true };
+        if step.op == Opcode::LoadParam && step.args[0] == u64::from(param_index) {
+            match iter.peek() {
+                Some(Ok(next))
+                    if next.op == Opcode::Field && next.args[0] != 6 && next.args[0] != 7 => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+/// Whether `event` is the host's observation of the page rather than the
+/// person's act: a load, a resize, an intersection, a media element's
+/// progress, a frame's navigation, a geometry's report or a MIDI message.
+fn observed(event: &Event) -> bool {
+    match event {
+        // A media session's action is the person's, on the platform's controls.
+        Event::Media(kind, _) => !super::media_session::ACTIONS.contains(kind),
+        Event::Load
+        | Event::Resize(..)
+        | Event::Intersect { .. }
+        | Event::Beforeunload
+        | Event::MidiMessage(..)
+        | Event::FrameNavigation(..)
+        | Event::FrameRecord(..)
+        | Event::TransformGeometry { .. }
+        | Event::KeyboardGeometryChange(_) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod scroll_anchor_and_idle_action_tests {
+    use super::*;
+    use exact_kernel::Kernel;
+
+    #[test]
+    fn scroll_action_reads_anchor_distinguishes_non_anchor_and_anchor_reads() {
+        let no_anchor = contract::compile(
+            r#"component App
+  state nearTop = false
+  action onScroll(x: number, y: number, e: ScrollEvent)
+    if y < e.clientHeight * 2
+      nearTop = true
+  view
+    column overflow="auto" scroll=onScroll
+      text "a"
+"#,
+        )
+        .unwrap();
+        let a0 = exact_plan::ActionsId(0);
+        assert!(!scroll_action_reads_anchor(&no_anchor, a0, 2));
+
+        let with_anchor = contract::compile(
+            r#"component App
+  state last = ""
+  action onScroll(x: number, y: number, e: ScrollEvent)
+    if e.firstVisibleKey != none
+      last = "hit"
+  view
+    column overflow="auto" scroll=onScroll
+      text "a"
+"#,
+        )
+        .unwrap();
+        assert!(scroll_action_reads_anchor(&with_anchor, a0, 2));
+    }
+
+    #[test]
+    fn idle_action_fast_path_skips_commit_and_non_idle_still_updates() {
+        let plan = contract::compile(
+            r#"component App
+  state count = 0
+  action noop(n: number)
+    if n > 10
+      count = n
+  view
+    column
+      text `${count}`
+"#,
+        )
+        .unwrap();
+        let mut r =
+            Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+        let epoch0 = r.kernel().epoch();
+        let receipt = r.act("noop", vec![Value::Number(1.0)]).unwrap();
+        assert_eq!(receipt.epoch, epoch0);
+        assert!(receipt.created.is_empty() && receipt.touched.is_empty());
+        let receipt2 = r.act("noop", vec![Value::Number(42.0)]).unwrap();
+        assert!(receipt2.epoch > epoch0);
+    }
+}

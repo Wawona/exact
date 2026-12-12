@@ -1,4 +1,24 @@
 use serde_json::json;
+
+/// Removes its directory when dropped, so a failing test leaves nothing behind.
+struct TempDir(std::path::PathBuf);
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn source() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/crate.gltf")).unwrap()
 }
@@ -40,11 +60,11 @@ fn unsupported_outlined_materials_name_the_model_and_mesh() {
     );
 }
 fn bake(value: serde_json::Value) -> Result<exact_game::asset::Model, String> {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = TempDir(std::env::temp_dir().join(format!(
         "exact-bake-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
-    ));
+    )));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("fixture.gltf");
     std::fs::write(&path, value.to_string()).unwrap();
@@ -55,14 +75,83 @@ fn bake(value: serde_json::Value) -> Result<exact_game::asset::Model, String> {
 #[test]
 fn unsupported_features_refuse_by_name() {
     let mut v = source();
-    v["extensionsUsed"] = json!(["KHR_materials_unlit"]);
-    assert!(bake(v).unwrap_err().contains("KHR_materials_unlit"));
+    v["extensionsUsed"] = json!(["KHR_materials_transmission"]);
+    assert!(bake(v).unwrap_err().contains("KHR_materials_transmission"));
     let mut v = source();
     v["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
     assert!(bake(v).unwrap_err().contains("morph targets"));
     let mut v = source();
     v["accessors"][0]["sparse"] = json!({"count":1,"indices":{"bufferView":3,"componentType":5123},"values":{"bufferView":0}});
     assert!(bake(v).unwrap_err().contains("sparse accessor"));
+}
+/// KHR_materials_unlit keeps the base colour, its texture and alpha, and
+/// ignores every other property: no emission, and no other texture is baked.
+#[test]
+fn an_unlit_material_bakes_its_base_colour_alone() {
+    let mut v = source();
+    v["extensionsUsed"] = json!(["KHR_materials_unlit"]);
+    v["materials"][0]["emissiveFactor"] = json!([0.2, 0.3, 0.4]);
+    v["materials"][0]["emissiveTexture"] =
+        v["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"].clone();
+    v["materials"][0]["alphaMode"] = json!("BLEND");
+    let lit = bake(v.clone()).unwrap();
+    assert!(!lit.materials[0].unlit && lit.materials[0].emissive_texture.is_some());
+    v["materials"][0]["extensions"] = json!({"KHR_materials_unlit":{}});
+    let m = bake(v).unwrap();
+    let material = &m.materials[0];
+    assert!(material.unlit);
+    assert_eq!(material.emissive, [0.; 3]);
+    assert_eq!(material.alpha_mode, exact_game::asset::AlphaMode::Blend);
+    assert_eq!(material.base_color_texture, Some(0));
+    assert_eq!(material.emissive_texture, None);
+    assert_eq!(m.textures.len(), 1);
+}
+/// KHR_materials_clearcoat and KHR_materials_sheen bake their factors; a
+/// layer's texture is refused by name, never dropped.
+#[test]
+fn clearcoat_and_sheen_bake_their_factors_and_refuse_their_textures() {
+    let mut v = source();
+    v["extensionsUsed"] = json!(["KHR_materials_clearcoat", "KHR_materials_sheen"]);
+    v["materials"][0]["extensions"] = json!({
+        "KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.05},
+        "KHR_materials_sheen": {"sheenColorFactor": [0.5, 0.25, 0.125], "sheenRoughnessFactor": 0.75}
+    });
+    let m = bake(v.clone()).unwrap();
+    let material = &m.materials[0];
+    assert_eq!(
+        (material.clearcoat, material.clearcoat_roughness),
+        (1.0, 0.05)
+    );
+    assert_eq!(material.sheen_color, [0.5, 0.25, 0.125]);
+    assert_eq!(material.sheen_roughness, 0.75);
+    // Present without factors: the extensions' defaults, which are no layer.
+    let mut bare = v.clone();
+    bare["materials"][0]["extensions"] =
+        json!({"KHR_materials_clearcoat": {}, "KHR_materials_sheen": {}});
+    let material = &bake(bare).unwrap().materials[0];
+    assert_eq!((material.clearcoat, material.sheen_color), (0.0, [0.0; 3]));
+    let texture = json!({"index": 0});
+    for (extension, key) in [
+        ("KHR_materials_clearcoat", "clearcoatTexture"),
+        ("KHR_materials_clearcoat", "clearcoatRoughnessTexture"),
+        ("KHR_materials_clearcoat", "clearcoatNormalTexture"),
+        ("KHR_materials_sheen", "sheenColorTexture"),
+        ("KHR_materials_sheen", "sheenRoughnessTexture"),
+    ] {
+        let mut textured = v.clone();
+        textured["materials"][0]["extensions"][extension][key] = texture.clone();
+        let error = bake(textured).unwrap_err();
+        assert!(
+            error.contains("fixture.gltf") && error.contains(extension) && error.contains(key),
+            "{error}"
+        );
+    }
+    for extension in ["KHR_materials_clearcoat", "KHR_materials_sheen"] {
+        let mut required = v.clone();
+        required["extensionsRequired"] = json!([extension]);
+        let error = bake(required).unwrap_err();
+        assert!(error.contains(extension), "{error}");
+    }
 }
 #[test]
 fn permitted_extensions_are_baked_per_texture() {
@@ -121,7 +210,7 @@ fn cubic_tracks_preserve_gltf_neighbour_tangents_through_bake() {
         .into_iter()
         .flat_map(|x| [x, 0., 0.])
         .collect();
-    let dir = std::env::temp_dir().join(format!("exact-cubic-{}", std::process::id()));
+    let dir = TempDir(std::env::temp_dir().join(format!("exact-cubic-{}", std::process::id())));
     std::fs::create_dir_all(&dir).unwrap();
     let bytes: Vec<u8> = times
         .iter()
@@ -217,4 +306,119 @@ fn posable_extras_preserve_rotated_and_mirrored_rest_nodes_but_refuse_shear_and_
     v["nodes"][0]["matrix"] =
         json!([1., 0., 0., 0., 0.5, 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]);
     assert!(bake(v).unwrap_err().contains("shear"));
+}
+
+#[test]
+fn optimized_meshopt_quantized_glb_bakes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/meshopt/optimized.glb");
+    let model = exact_game_bake::model(path).unwrap();
+    assert_eq!(model.meshes.len(), 1);
+    assert_eq!(model.meshes[0].indices.len(), 36);
+    for (&actual, expected) in model.bounds.iter().zip([-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]) {
+        assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
+    }
+    assert!(model.meshes[0]
+        .normals
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .all(|n| { (n.iter().map(|x| x * x).sum::<f32>() - 1.).abs() < 0.001 }));
+}
+
+#[test]
+fn meshopt_external_buffers_quantization_only_and_named_refusals() {
+    let glb =
+        gltf::Gltf::from_slice_without_validation(include_bytes!("fixtures/meshopt/optimized.glb"))
+            .unwrap();
+    let mut source = serde_json::to_value(glb.document.as_json()).unwrap();
+    let dir = TempDir(std::env::temp_dir().join(format!("exact-meshopt-{}", std::process::id())));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("packed.bin"), glb.blob.unwrap()).unwrap();
+    source["buffers"][0]["uri"] = json!("packed.bin");
+    let path = dir.join("fixture.gltf");
+    let bake = |value: &serde_json::Value| {
+        std::fs::write(&path, value.to_string()).unwrap();
+        exact_game_bake::model(&path)
+    };
+    let compressed = bake(&source).unwrap();
+    let mut failures = Vec::new();
+    for (field, value) in [
+        ("mode", json!("UNKNOWN")),
+        ("filter", json!("UNKNOWN")),
+        ("byteOffset", json!(99999)),
+        ("byteLength", json!(1)),
+        ("byteStride", json!(3)),
+        ("count", json!(1)),
+        ("buffer", json!(99)),
+    ] {
+        let mut bad = source.clone();
+        bad["bufferViews"][0]["extensions"]["EXT_meshopt_compression"][field] = value;
+        let error = bake(&bad).unwrap_err();
+        if !error.contains("EXT_meshopt_compression: bufferView 0:") {
+            failures.push(error);
+        }
+    }
+    let mut uncovered = source.clone();
+    uncovered["bufferViews"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("extensions");
+    let error = bake(&uncovered).unwrap_err();
+    assert!(
+        error.contains("bufferView 0 has no decoded data or complete fallback"),
+        "{error}"
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+
+    // Remove compression, retaining quantized accessors and all transforms.
+    let cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../packages/model-viewer/meshopt/tests/fixtures/buffers.json"
+    ))
+    .unwrap();
+    let mut decoded = vec![];
+    for (i, view) in source["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let name = format!("optimized-view-{i}");
+        let case = cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        let bytes: Vec<u8> = case["expected"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+            .collect();
+        view["buffer"] = json!(0);
+        view["byteOffset"] = json!(decoded.len());
+        view.as_object_mut().unwrap().remove("extensions");
+        decoded.extend(bytes);
+    }
+    std::fs::write(dir.join("decoded.bin"), &decoded).unwrap();
+    source["buffers"] = json!([{"byteLength":decoded.len(),"uri":"decoded.bin"}]);
+    source["extensionsUsed"] = json!(["KHR_mesh_quantization"]);
+    source["extensionsRequired"] = json!(["KHR_mesh_quantization"]);
+    let quantized = bake(&source).unwrap();
+    assert_eq!(
+        exact_game::bin::to_vec(&quantized),
+        exact_game::bin::to_vec(&compressed)
+    );
+    // A malformed offset must fail before an accessor reader slices the buffer.
+    let position = source["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    source["accessors"][position]["byteOffset"] = json!(99999);
+    assert!(bake(&source)
+        .unwrap_err()
+        .contains("accessor exceeds its bufferView"));
 }

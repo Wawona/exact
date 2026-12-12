@@ -1,5 +1,5 @@
 //! The app's native-module roster (LLP 1024 D1): the tags its module
-//! artifact serves, declared in `app.json` as `"modules": ["tag", …]`, and
+//! artifact serves, declared in `app.json` under `modules`, and
 //! the views its packages serve (`package_views`). A module tag neither
 //! names is `bake-unknown-module`, so a typo
 //! is a named diagnostic in the dev loop and in every build, never an empty
@@ -17,26 +17,177 @@ use std::path::Path;
 
 mod packages;
 mod slot;
+pub mod widgets;
+pub(crate) use packages::implementation_imports;
 pub use packages::{bound, plan_packages, rust_packages, write_desktop_packages, Bound};
 pub use slot::{native_slot, NativeSelection, NativeSlot};
 
-/// The roster in `manifest`, each name checked against the tag grammar.
-pub fn roster(manifest: &Manifest) -> Result<Vec<String>, String> {
+/// The app's native view declarations, in manifest order (the compatibility input).
+pub struct ModuleRoster<'a>(Vec<(&'a str, Option<Vec<&'a str>>)>);
+
+impl<'a> ModuleRoster<'a> {
+    /// Tags whose factories this host must supply.
+    pub fn tags_on(&self, platform: &str) -> Vec<&'a str> {
+        self.0
+            .iter()
+            .filter(|(_, hosts)| hosts.as_ref().is_none_or(|h| h.contains(&platform)))
+            .map(|(tag, _)| *tag)
+            .collect()
+    }
+
+    fn hosts(&self, tag: &str) -> Option<&[&str]> {
+        self.0.iter().find(|(t, _)| *t == tag)?.1.as_deref()
+    }
+}
+
+/// Read both manifest spellings at the boundary, before checking any host.
+pub fn roster(manifest: &Manifest) -> Result<ModuleRoster<'_>, String> {
+    let mut rows = Vec::new();
     let Some(value) = manifest.json.get("modules") else {
-        return Ok(Vec::new());
+        return Ok(ModuleRoster(rows));
     };
-    let names = value
+    let items = value
         .as_array()
         .ok_or("app.json `modules` is a list of custom-element tags")?;
-    names
-        .iter()
-        .map(|name| match name.as_str() {
-            Some(tag) if contract_lower::is_module_tag(tag) => Ok(tag.to_owned()),
-            _ => Err(format!(
-                "app.json `modules`: {name} is not a lowercase custom-element name (LLP 1024 D1)"
-            )),
-        })
-        .collect()
+    for (i, item) in items.iter().enumerate() {
+        let error = |why: &str| format!("app.json modules[{i}] {item}: {why}");
+        let tag = item
+            .as_str()
+            .or_else(|| item.get("tag")?.as_str())
+            .filter(|tag| contract_lower::is_module_tag(tag))
+            .ok_or_else(|| error("expected a lowercase custom-element name (LLP 1024 D1)"))?;
+        if let Some(key) = item
+            .as_object()
+            .and_then(|o| o.keys().find(|k| *k != "tag" && *k != "hosts"))
+        {
+            return Err(error(&format!("unknown key `{key}`")));
+        }
+        if rows.iter().any(|(t, _)| *t == tag) {
+            return Err(error(&format!("duplicate tag `{tag}`")));
+        }
+        let hosts = item
+            .get("hosts")
+            .map(|l| crate::manifest::host_list(l, &HATCH_PLATFORMS, true, false, &error("hosts")))
+            .transpose()?;
+        rows.push((tag, hosts));
+    }
+    Ok(ModuleRoster(rows))
+}
+
+const OTHER_PLATFORM: u16 = 1 << HATCH_PLATFORMS.len();
+const HATCH_HOSTS: u16 = OTHER_PLATFORM - 1;
+const ALL_PLATFORMS: u16 = HATCH_HOSTS | OTHER_PLATFORM;
+
+// The sets of hosts on which the condition can be true and false. For an
+// unknown expression both answers remain possible, including in an else arm.
+fn platform_test(expr: &contract_syntax::Expr, pages: &[&str]) -> (u16, u16) {
+    use contract_syntax::{BinOp, Expr, UnOp};
+    match expr {
+        Expr::Bool(true, _) => (ALL_PLATFORMS, 0),
+        Expr::Bool(false, _) => (0, ALL_PLATFORMS),
+        Expr::Unary(UnOp::Not, value, _) => {
+            let (yes, no) = platform_test(value, pages);
+            (no, yes)
+        }
+        Expr::Binary(op @ (BinOp::And | BinOp::Or), a, b, _) => {
+            let (ay, an) = platform_test(a, pages);
+            let (by, bn) = platform_test(b, pages);
+            if *op == BinOp::And {
+                (ay & by, an | bn)
+            } else {
+                (ay | by, an & bn)
+            }
+        }
+        Expr::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b, _) => {
+            let (base, field, host) = match (a.as_ref(), b.as_ref()) {
+                (Expr::Member(base, field, _), Expr::Str(host, _))
+                | (Expr::Str(host, _), Expr::Member(base, field, _)) => (base, field, host),
+                _ => return (ALL_PLATFORMS, ALL_PLATFORMS),
+            };
+            let bit = exact_plan::Plan::hatch_platform_bit(host);
+            if bit == 0
+                || field != "platform"
+                || !matches!(&**base, Expr::Ident(name, _) if pages.contains(&name.as_str()))
+            {
+                return (ALL_PLATFORMS, ALL_PLATFORMS);
+            }
+            if *op == BinOp::Eq {
+                (bit, ALL_PLATFORMS ^ bit)
+            } else {
+                (ALL_PLATFORMS ^ bit, bit)
+            }
+        }
+        _ => (ALL_PLATFORMS, ALL_PLATFORMS),
+    }
+}
+
+fn check_platforms(
+    file: &File,
+    roster: &ModuleRoster,
+    targets: u16,
+    errors: &mut Vec<CompileError>,
+) {
+    use contract_syntax::Node;
+    for c in &file.components {
+        let pages: Vec<_> = c
+            .resources
+            .iter()
+            .filter(|r| {
+                r.source == "exactPage"
+                    && r.placeholder.is_none()
+                    && r.gate.is_none()
+                    && r.each.is_none()
+            })
+            .map(|r| r.name.as_str())
+            .collect();
+        let nodes = Node::walk_with(&c.view, (targets, pages), |node, (reach, pages)| {
+            let (yes, no) = match node {
+                Node::When { cond, .. } => platform_test(cond, pages),
+                _ => (ALL_PLATFORMS, ALL_PLATFORMS),
+            };
+            let children = node.scoped_child_lists();
+            std::array::from_fn(|arm| {
+                let (children, binds) = children[arm];
+                let mask = reach & [yes, no][arm];
+                (!children.is_empty() && mask != 0).then(|| {
+                    let visible = pages
+                        .iter()
+                        .copied()
+                        .filter(|p| !binds.contains(p))
+                        .collect();
+                    (mask, visible)
+                })
+            })
+        });
+        for (node, (reach, pages)) in nodes {
+            let Node::Element { tag, span, .. } = node else {
+                continue;
+            };
+            let Some(hosts) = roster.hosts(tag) else {
+                continue;
+            };
+            let allowed = hosts
+                .iter()
+                .fold(0, |mask, h| mask | exact_plan::Plan::hatch_platform_bit(h));
+            if reach & !allowed != 0 {
+                let page = pages.first().copied().unwrap_or("hostPage");
+                let guard = hosts
+                    .iter()
+                    .map(|h| format!(r#"{page}.platform == "{h}""#))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                let message = format!("`{tag}` is served on {}. Put `if {guard}` at this use with {page} bound to exactPage().", hosts.join(", "));
+                errors.push(CompileError {
+                    pass: "bake",
+                    id: "bake-module-host".into(),
+                    message,
+                    span: *span,
+                    file: None,
+                    related: Box::new([]),
+                });
+            }
+        }
+    }
 }
 
 /// The `data-*` words in `manifest`, each checked against HTML's spelling
@@ -53,8 +204,7 @@ pub fn hatch_words(manifest: &Manifest) -> Result<Vec<String>, String> {
 }
 
 /// The platforms a hatch word may name (LLP 1075.003.000.001 §5).
-pub const HATCH_PLATFORMS: [&str; 7] =
-    ["ios", "tvos", "macos", "web", "linux", "windows", "android"];
+pub use contract_syntax::MODULE_PLATFORMS as HATCH_PLATFORMS;
 
 /// The words `platform`'s module handles (LLP 1075.003.000.001 §4.3, §5),
 /// sorted: every word of a plain list, and of the object form the words
@@ -104,27 +254,88 @@ pub fn rust_hatch_entry(
     manifest: &Manifest,
     target: &str,
 ) -> Result<(String, &'static str), String> {
-    let platform = if target.contains("android") {
+    let hatches = watched_rust_hatches(app_root, manifest, hatch_platform(target))?;
+    Ok(match hatches {
+        Some(text) => (
+            text,
+            "run_with_hatches::<AppData, hatches::ExactHatches>(PLAN, COMPAT, HatchKey::WORDS)",
+        ),
+        None => (String::new(), "run::<AppData>(PLAN, COMPAT)"),
+    })
+}
+
+/// What the Linux and Windows crates `exact new` generates include beside
+/// their plan (`scripts/app-shells.mjs`): `hatches.rs`, which defines
+/// `exact_hatches()`, the app's Rust hatches for the host's `Composed`, as
+/// [`rust_hatch_entry`] gives an authored crate's; `None` when the app has
+/// no hatch files.
+pub fn write_desktop_hatches(
+    platform: &str,
+    app_root: &Path,
+    target: &str,
+    out: &Path,
+) -> Result<(), String> {
+    if !matches!(platform, "linux" | "windows") || android_payload() {
+        return Ok(());
+    }
+    // Absolute, since `include!` resolves a relative path against OUT_DIR.
+    let app_root =
+        std::fs::canonicalize(app_root).map_err(|e| format!("{}: {e}", app_root.display()))?;
+    let manifest = Manifest::read(&app_root)?;
+    let install = "Option<::exact_painted::hatches::Install>";
+    let text = match watched_rust_hatches(&app_root, &manifest, hatch_platform(target))? {
+        Some(rust) => format!(
+            "{rust}fn exact_hatches() -> {install} {{\n    Some(::exact_painted::hatches::install::<hatches::ExactHatches>(HatchKey::WORDS))\n}}\n"
+        ),
+        None => format!("fn exact_hatches() -> {install} {{\n    None\n}}\n"),
+    };
+    let path = out.join("hatches.rs");
+    if std::fs::read(&path).ok().as_deref() == Some(text.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The platform whose hatch words a painting host's build for `target`
+/// handles.
+fn hatch_platform(target: &str) -> &'static str {
+    if target.contains("android") {
         "android"
     } else if target.contains("windows") {
         "windows"
     } else {
         "linux"
-    };
-    Ok(match rust_hatches(app_root, manifest, platform)? {
-        Some(text) => (
-            text,
-            "run_with_hatches::<AppData, hatches::ExactHatches>(PLAN, COMPAT, HatchKey::WORDS)",
-        ),
-        None => {
-            // A first hatch file is a new one under `modules`: build again then.
-            let modules = app_root.join("modules");
-            if modules.is_dir() {
-                println!("cargo:rerun-if-changed={}", modules.display());
-            }
-            (String::new(), "run::<AppData>(PLAN, COMPAT)")
-        }
-    })
+    }
+}
+
+/// [`rust_hatches`], and when the app has none, a watch on `modules`, so
+/// that a first hatch file builds again.
+fn watched_rust_hatches(
+    app_root: &Path,
+    manifest: &Manifest,
+    platform: &str,
+) -> Result<Option<String>, String> {
+    let text = rust_hatches(app_root, manifest, platform)?;
+    let modules = app_root.join("modules");
+    if text.is_none() && modules.is_dir() {
+        println!("cargo:rerun-if-changed={}", modules.display());
+    }
+    Ok(text)
+}
+
+/// Whether this Android bake writes data for the APK's separate image.
+pub fn android_payload() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android")
+        && std::env::var_os("EXACT_BAKED").is_some()
+        && std::env::var_os("EXACT_RUST_BAKE").is_some()
+}
+
+// The separately run bake must leave Cargo's source inputs alone when only the data changed.
+fn android_source(path: &Path, text: &str) -> Result<(), String> {
+    if std::fs::read(path).ok().as_deref() != Some(text.as_bytes()) {
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// What an app's Android crate (the Canvas host's library) writes beside
@@ -133,48 +344,79 @@ pub fn rust_hatch_entry(
 /// Rust hatches, `modules/android/*.rs` or `modules/linux/*.rs`, with the
 /// reader's Kotlin ones told beside them; the reader's alone when the app
 /// has no Rust ones; none when it gives `android` no word); and what
-/// [`android_reach`] writes.
+/// [`android_reach`] writes, the widgets' `widgets.rs` ([`widgets`]), and
+/// `launch.rs`, the launch modules called once before boot, and `baked.rs`,
+/// the Canvas host's plan and compatibility accessors.
 pub fn android_entry(
     app_root: &Path,
     manifest: &Manifest,
     plan: &exact_plan::Plan,
     out_dir: &Path,
 ) -> Result<(), String> {
-    let install = "Option<::exact_linux::hatches::Install>";
-    let text = match rust_hatches(app_root, manifest, "android")? {
+    let install = "Option<::exact_painted::hatches::Install>";
+    android_source(
+        &out_dir.join("launch.rs"),
+        &crate::logic::painted_launch_parts(app_root, manifest, "android")?,
+    )?;
+    let (plan_bytes, compat_text) = if android_payload() {
+        (
+            r#"::exact_painted::android_baked!("exact_app_plan")"#,
+            r#"std::str::from_utf8(::exact_painted::android_baked!("exact_compat_json")).expect("baked compat.json is UTF-8")"#,
+        )
+    } else {
+        (
+            r#"include_bytes!(concat!(env!("OUT_DIR"), "/app.plan"))"#,
+            r#"include_str!(concat!(env!("OUT_DIR"), "/compat.json"))"#,
+        )
+    };
+    let admit_agent = std::fs::read_to_string(out_dir.join("compat.json"))
+        .ok()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+        .is_none_or(|c| c["embedded"]["trust"].as_str() != Some("production"));
+    android_source(
+        &out_dir.join("baked.rs"),
+        &format!(
+            "fn exact_plan() -> &'static [u8] {{ {plan_bytes} }}\nfn exact_compat() -> &'static str {{ {compat_text} }}\nconst ADMIT_AGENT: bool = {admit_agent};\n"
+        ),
+    )?;
+    let text = match watched_rust_hatches(app_root, manifest, "android")? {
         Some(rust) => format!(
-            "{rust}fn exact_hatches() -> {install} {{\n    Some(::exact_linux::hatches::install_with_reader::<hatches::ExactHatches>(HatchKey::WORDS))\n}}\n"
+            "{rust}fn exact_hatches() -> {install} {{\n    Some(::exact_painted::hatches::install_with_reader::<hatches::ExactHatches>(HatchKey::WORDS))\n}}\n"
         ),
         None => {
-            let modules = app_root.join("modules");
-            if modules.is_dir() {
-                println!("cargo:rerun-if-changed={}", modules.display());
-            }
             let words = hatches_on(manifest, "android")?;
             if words.is_empty() {
                 format!("fn exact_hatches() -> {install} {{\n    None\n}}\n")
             } else {
                 format!(
-                    "fn exact_hatches() -> {install} {{\n    Some(::exact_linux::hatches::install_with_reader::<()>(&{words:?}))\n}}\n"
+                    "fn exact_hatches() -> {install} {{\n    Some(::exact_painted::hatches::install_with_reader::<()>(&{words:?}))\n}}\n"
                 )
             }
         }
     };
-    std::fs::write(out_dir.join("hatches.rs"), text).map_err(|e| e.to_string())?;
+    android_source(&out_dir.join("hatches.rs"), &text)?;
+    widgets::write(app_root, manifest, out_dir)?;
     android_reach(app_root, plan, out_dir)
 }
 
 /// What the APK's build reads beside an Android plan, from an app's
-/// Android crate or a game's bake: `uses.txt`, the plan's capabilities by
-/// name, one a line (a plan with a date or time control links Compose
-/// Material 3), and `permissions.txt`, the Android permissions its grant
-/// lines and module names derive beyond the compatibility id's reach.
+/// Android crate or a game's bake: `uses.txt`, [`android_uses`] one a line,
+/// `permissions.txt`, the Android permissions its grant lines and module
+/// names derive, and `transfers.rs`, the imported transfer package's JNI entry.
 pub fn android_reach(
     app_root: &Path,
     plan: &exact_plan::Plan,
     out_dir: &Path,
 ) -> Result<(), String> {
-    let uses: Vec<&str> = exact_runner::uses(plan).iter().map(|c| c.name()).collect();
+    let transfer = if plan.package_extensions().get("background-transfer")
+        == Some(&"@exact/background-transfer")
+    {
+        "exact_painted::android_transfer_jni!(exact_compat());\n"
+    } else {
+        ""
+    };
+    android_source(&out_dir.join("transfers.rs"), transfer)?;
+    let uses = android_uses(plan);
     std::fs::write(out_dir.join("uses.txt"), uses.join("\n")).map_err(|e| e.to_string())?;
     // The grant ceiling of the compatibility id the build script wrote
     // beside it, when it wrote one.
@@ -182,23 +424,71 @@ pub fn android_reach(
     let ceiling = compat
         .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
         .and_then(|c| c["inputs"]["grantCeiling"].as_str().map(str::to_owned));
-    let text = app_text(app_root);
-    let used = |name: &str| names(&text, name);
-    let mut permissions: Vec<String> = android_write_permissions(plan, ceiling.as_deref(), used)
+    let permissions = android_permissions(plan, ceiling.as_deref(), &app_text(app_root));
+    std::fs::write(out_dir.join("permissions.txt"), permissions.join("\n"))
+        .map_err(|e| e.to_string())
+}
+
+/// What an APK links for `plan`, by name: the plan's capabilities (a date or
+/// time control links Compose Material 3), and `video` where the plan makes a
+/// `video` or `audio`, which links Media3's player (LLP 1042.001 D2). Only
+/// Android links anything for a media node, so it is not a capability.
+pub fn android_uses(plan: &exact_plan::Plan) -> Vec<&'static str> {
+    let mut uses: Vec<&'static str> = exact_runner::uses(plan).iter().map(|c| c.name()).collect();
+    if plan.nodes.iter().any(|node| {
+        exact_kernel::NodeType::from_wire(node.node_type) == Some(exact_kernel::NodeType::Video)
+    }) {
+        uses.push("video");
+        if exact_runner::uses::uses_picture_in_picture(plan) {
+            uses.push("videoPictureInPicture");
+        }
+    }
+    uses
+}
+
+/// The Android permissions the module names `text` (the app's source) uses
+/// derive beside the grant lines' own, each where `ceiling` (the app's
+/// grant lines, when known) grants the line it is under: a writing name's
+/// ([`android_write_permissions`]) and a name's `derives` ([`derived`]).
+pub fn android_permissions(
+    plan: &exact_plan::Plan,
+    ceiling: Option<&str>,
+    text: &str,
+) -> Vec<String> {
+    let used = |name: &str| names(text, name);
+    let mut permissions: Vec<String> = android_write_permissions(plan, ceiling, used)
         .into_iter()
         .map(str::to_owned)
         .collect();
-    for (line, permission) in derived(plan, &text, "android") {
+    for (line, permission) in derived(plan, text, "android") {
         let granted = |g: &str| {
             (line.strip_prefix("device.")).is_none_or(|n| exact_runner::device::granted(g, n))
         };
-        if ceiling.as_deref().is_none_or(granted) && !permissions.contains(&permission) {
+        if ceiling.is_none_or(granted) && !permissions.contains(&permission) {
             permissions.push(permission);
         }
     }
     permissions.sort_unstable();
-    std::fs::write(out_dir.join("permissions.txt"), permissions.join("\n"))
-        .map_err(|e| e.to_string())
+    permissions
+}
+
+/// All Android permissions required by `plan` beyond `grantCeiling`:
+/// module-name-derived permissions (`android_permissions`) together with
+/// install-time permissions declared in bound Android packages'
+/// `manifest.permissions` and `app.json` `host.android.permissions`, plus the
+/// bound implementation `exact.json` paths read.
+pub fn android_required_permissions(
+    app_root: &Path,
+    plan: &exact_plan::Plan,
+    ceiling: Option<&str>,
+) -> Result<(Vec<String>, Vec<std::path::PathBuf>), String> {
+    let mut permissions: std::collections::BTreeSet<String> =
+        android_permissions(plan, ceiling, &app_text(app_root))
+            .into_iter()
+            .collect();
+    let manifest = packages::android_manifest_permissions(app_root, plan)?;
+    permissions.extend(manifest.permissions);
+    Ok((permissions.into_iter().collect(), manifest.files))
 }
 
 /// What the app's use of its module names declares to `target`'s platform
@@ -206,9 +496,10 @@ pub fn android_reach(
 /// keys, `android` permissions), each with the grant line whose purpose a
 /// usage key takes: a name's own list where the app's source names it; per
 /// option, the permission of each value the source writes as a string
-/// literal, or of a flag it names. A computed value of such an option is
-/// refused at bake (`contract-module-literal`), so a Contract caller's
-/// values are in its text; data code's are its own literals.
+/// literal, or of a flag it names; per grant line (a `device.` key), its
+/// permission under that line wherever the name is used. A computed value of
+/// an option is refused at bake (`contract-module-literal`), so a Contract
+/// caller's values are in its text; data code's are its own literals.
 pub fn derived(plan: &exact_plan::Plan, text: &str, target: &str) -> Vec<(String, String)> {
     use serde_json::Value;
     // A package's specifier (`"@exact/pedometer"`) names no module name.
@@ -241,21 +532,32 @@ pub fn derived(plan: &exact_plan::Plan, text: &str, target: &str) -> Vec<(String
             Value::Array(own) => own.clone(),
             _ => sub["grants"].as_array().cloned().unwrap_or_default(),
         };
-        let line = (lines.first().and_then(Value::as_str))
+        let first = (lines.first().and_then(Value::as_str))
             .unwrap_or_default()
             .to_owned();
-        let mut keys: Vec<&str> = Vec::new();
+        let mut keys: Vec<(String, &str)> = Vec::new();
         match declares {
-            Value::Array(list) => keys.extend(list.iter().filter_map(Value::as_str)),
+            Value::Array(list) => keys.extend(
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|k| (first.clone(), k)),
+            ),
             Value::Object(by) => {
                 for (option, d) in by {
                     let flag = option.rsplit('.').next().unwrap_or(option);
                     match d {
-                        Value::String(k) if names(text, flag) => keys.push(k),
+                        // A grant line in place of an option: any use of the
+                        // name, under that line, since data code may compute
+                        // the options (`getUserMedia(JSON.parse(saved))`), and
+                        // the line is what admits the capability at all.
+                        Value::String(k) if option.starts_with("device.") => {
+                            keys.push((option.clone(), k))
+                        }
+                        Value::String(k) if names(text, flag) => keys.push((first.clone(), k)),
                         Value::Object(values) => keys.extend(
                             (values.iter())
                                 .filter(|(v, _)| quoted(v))
-                                .filter_map(|(_, k)| k.as_str()),
+                                .filter_map(|(_, k)| Some((first.clone(), k.as_str()?))),
                         ),
                         _ => {}
                     }
@@ -263,8 +565,8 @@ pub fn derived(plan: &exact_plan::Plan, text: &str, target: &str) -> Vec<(String
             }
             _ => {}
         }
-        for key in keys {
-            let pair = (line.clone(), key.to_owned());
+        for (line, key) in keys {
+            let pair = (line, key.to_owned());
             if !out.contains(&pair) {
                 out.push(pair);
             }
@@ -315,9 +617,10 @@ pub fn android_write_permissions(
     out
 }
 
-/// The app's source that can call a module name: its `.contract` and
-/// TypeScript files, and its data crate's Rust, where the generated binding
-/// names it in snake case.
+/// The app's source that can call a module name: every `.contract` file in
+/// its tree, its Rust, where the generated binding names it in snake case,
+/// and the scripts its data module imports. A script nothing imports, such
+/// as a stale `dist/*.js`, is not read, so it declares nothing.
 pub fn app_text(app_root: &Path) -> String {
     fn walk(dir: &Path, out: &mut String) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -328,10 +631,7 @@ pub fn app_text(app_root: &Path) -> String {
                 if !(name.starts_with('.') || name == "node_modules" || name == "target") {
                     walk(&path, out);
                 }
-            } else if [".contract", ".ts", ".rs"]
-                .iter()
-                .any(|e| name.ends_with(e))
-            {
+            } else if name.ends_with(".contract") || name.ends_with(".rs") {
                 out.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
                 out.push('\n');
             }
@@ -339,6 +639,7 @@ pub fn app_text(app_root: &Path) -> String {
     }
     let mut out = String::new();
     walk(app_root, &mut out);
+    out.push_str(&crate::sources::data::script_text(app_root));
     out
 }
 
@@ -388,6 +689,12 @@ pub fn rust_hatches(
     let directory = if rust(&own) {
         own
     } else {
+        // Watched, so that the platform's first Rust file replaces Linux's.
+        let parent = app_root.join("modules");
+        let watch = [&own, &parent].into_iter().find(|d| d.is_dir());
+        if let Some(watch) = watch.filter(|_| platform != "linux") {
+            println!("cargo:rerun-if-changed={}", watch.display());
+        }
         app_root.join("modules/linux")
     };
     let mut files: Vec<_> = std::fs::read_dir(&directory)
@@ -405,16 +712,21 @@ pub fn rust_hatches(
     let variant = |word: &str| {
         let name: String = word
             .split('-')
-            .map(|part| part[..1].to_ascii_uppercase() + &part[1..])
+            .enumerate()
+            .map(|(i, part)| match part.as_bytes().first() {
+                None => "_".to_owned(),
+                Some(c) if i > 0 && c.is_ascii_digit() => format!("_{part}"),
+                _ => part[..1].to_ascii_uppercase() + &part[1..],
+            })
             .collect();
         match name.as_str() {
-            "Self" => "Self_".to_owned(),
+            "Self" => "_Self".to_owned(),
             _ => name,
         }
     };
     let list = |each: &dyn Fn(&String) -> String| words.iter().map(each).collect::<String>();
     let mut text = String::from(
-        "/// One of the app's `hatch` words this platform handles (app.json `hatches`).\n#[allow(dead_code)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum HatchKey {\n",
+        "/// One of the app's `hatch` words this platform handles (app.json `hatches`).\n#[allow(dead_code, non_camel_case_types)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum HatchKey {\n",
     );
     text += &list(&|w| format!("    /// `hatch=\"{w}\"`.\n    {},\n", variant(w)));
     text += "}\n#[allow(dead_code)]\nimpl HatchKey {\n    /// The words this platform's hatches were built to handle.\n    pub const WORDS: &'static [&'static str] = &[";
@@ -450,27 +762,14 @@ fn hatch_table(manifest: &Manifest) -> Result<Vec<HatchRow>, String> {
         .map(|(word, on)| {
             if !contract_lower::dataset::is_word(word) {
                 return Err(format!(
-                    "app.json `hatches`: \"{word}\" is not a word: lowercase words of letters and digits joined by `-` (LLP 1075.003 Q2)"
+                    "app.json `hatches`: \"{word}\" is not a word: a lowercase letter followed by lowercase letters, digits or `-` (LLP 1075.003 Q2)"
                 ));
             }
-            let listed = on.as_array().ok_or_else(|| {
-                format!("app.json `hatches`: `{word}` names its platforms as a list, as [\"ios\", \"web\"]")
-            })?;
-            let mut platforms = Vec::new();
-            for p in listed {
-                match p.as_str() {
-                    Some(p) if platforms.iter().any(|had| had == p) => {
-                        return Err(format!("app.json `hatches`: `{word}` lists `{p}` twice"))
-                    }
-                    Some(p) if HATCH_PLATFORMS.contains(&p) => platforms.push(p.to_owned()),
-                    _ => {
-                        return Err(format!(
-                            "app.json `hatches`: `{word}` names {p}, which is not a platform ({})",
-                            HATCH_PLATFORMS.join(", ")
-                        ))
-                    }
-                }
-            }
+            let label = format!("app.json `hatches`: `{word}`");
+            let platforms = crate::manifest::host_list(on, &HATCH_PLATFORMS, false, true, &label)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             Ok((word.clone(), Some(platforms)))
         })
         .collect()
@@ -529,7 +828,7 @@ fn words(manifest: &Manifest, kind: &Words) -> Result<Vec<String>, String> {
                 "app.json `{key}`: `{w}` is written by the web host on its own elements (LLP 1075.003 §3.3)"
             )),
             _ => Err(format!(
-                "app.json `{key}`: {word} is not a word: lowercase words of letters and digits joined by `-` (LLP 1075.003 Q2)"
+                "app.json `{key}`: {word} is not a word: a lowercase letter followed by lowercase letters, digits or `-` (LLP 1075.003 Q2)"
             )),
         })
         .collect()
@@ -537,17 +836,26 @@ fn words(manifest: &Manifest, kind: &Words) -> Result<Vec<String>, String> {
 
 /// Every module tag, `data-` word and `hatch` word in `file` against what the
 /// app at `app_root` declares; the package views the file places, for the
-/// plan's `views` table.
-pub(super) fn check(file: &File, app_root: &Path) -> Result<Vec<PackageView>, Vec<CompileError>> {
-    let (views, mut errors) = match check_modules(file, app_root) {
+/// plan's `views` table. Lowering uses the authored data names directly, so
+/// undeclared words do not block access to the package view declarations.
+pub(super) fn check(
+    file: &File,
+    app_root: &Path,
+    profile: contract_lower::Profile,
+    sources: &crate::sources::Sources,
+    undeclared: &mut Vec<CompileError>,
+) -> Result<Vec<PackageView>, Vec<CompileError>> {
+    let (views, mut errors) = match check_modules(file, app_root, profile) {
         Ok(views) => (views, Vec::new()),
         Err(errors) => (Vec::new(), errors),
     };
-    errors.extend(check_words(
-        contract_lower::data_words(file),
-        app_root,
-        &Words::DATA,
-    ));
+    for error in check_words(contract_lower::data_words(file), app_root, &Words::DATA) {
+        if error.id == Words::DATA.refusal {
+            undeclared.push(sources.resolve(error));
+        } else {
+            errors.push(error);
+        }
+    }
     errors.extend(check_words(
         contract_lower::hatch_words(file),
         app_root,
@@ -556,7 +864,19 @@ pub(super) fn check(file: &File, app_root: &Path) -> Result<Vec<PackageView>, Ve
     if errors.is_empty() {
         Ok(views)
     } else {
-        Err(errors)
+        Err(errors
+            .into_iter()
+            .map(|error| sources.resolve(error))
+            .collect())
+    }
+}
+
+fn stale_manifest_hint(app_root: &Path) -> &'static str {
+    if Manifest::generated_stale(app_root) {
+        "; .shells/app.json is stale, generated from an earlier app.json: \
+         `bun exact.mjs shells` regenerates it, as the web and test builds do"
+    } else {
+        ""
     }
 }
 
@@ -601,12 +921,7 @@ fn check_words(used: Vec<(String, Span)>, app_root: &Path, kind: &Words) -> Vec<
             } else {
                 format!("the app's words are {}", declared.join(", "))
             };
-            let stale = if Manifest::generated_stale(app_root) {
-                "; .shells/app.json is stale, generated from an earlier app.json: \
-                 `bun exact.mjs shells` regenerates it, as the web and test builds do"
-            } else {
-                ""
-            };
+            let stale = stale_manifest_hint(app_root);
             refusal(
                 kind.refusal,
                 format!(
@@ -621,11 +936,12 @@ fn check_words(used: Vec<(String, Span)>, app_root: &Path, kind: &Words) -> Vec<
 
 /// Each module tag `file` places against the app's roster and the views its
 /// packages serve (`crate::package_views`); the package views it places.
-fn check_modules(file: &File, app_root: &Path) -> Result<Vec<PackageView>, Vec<CompileError>> {
+fn check_modules(
+    file: &File,
+    app_root: &Path,
+    profile: contract_lower::Profile,
+) -> Result<Vec<PackageView>, Vec<CompileError>> {
     let used = contract_lower::module_tags(file);
-    if used.is_empty() {
-        return Ok(Vec::new());
-    }
     let refusal = |id: &str, message: String, span: Span| CompileError {
         pass: "bake",
         id: id.into(),
@@ -634,12 +950,19 @@ fn check_modules(file: &File, app_root: &Path) -> Result<Vec<PackageView>, Vec<C
         file: None,
         related: Box::new([]),
     };
-    let roster = Manifest::read(app_root)
-        .and_then(|m| roster(&m))
-        .map_err(|message| vec![refusal("app-manifest", message, Span::default())])?;
+    let manifest =
+        Manifest::read(app_root).map_err(|m| vec![refusal("app-manifest", m, Span::default())])?;
+    let roster =
+        roster(&manifest).map_err(|m| vec![refusal("app-manifest", m, Span::default())])?;
+    if used.is_empty() {
+        return Ok(Vec::new());
+    }
     let packages = crate::package_views::declared(app_root)
-        .map_err(|message| vec![refusal("bake-view-twice", message, Span::default())])?;
-    if let Some(view) = packages.values().find(|v| roster.contains(&v.tag)) {
+        .map_err(|e| vec![refusal(e.id, e.message, Span::default())])?;
+    if let Some(view) = packages
+        .values()
+        .find(|v| roster.0.iter().any(|(tag, _)| *tag == v.tag))
+    {
         return Err(vec![refusal(
             "bake-view-twice",
             format!(
@@ -649,11 +972,11 @@ fn check_modules(file: &File, app_root: &Path) -> Result<Vec<PackageView>, Vec<C
             used.iter().find(|(t, _)| *t == view.tag).map_or_else(Span::default, |u| u.1),
         )]);
     }
-    let known: Vec<&str> = (roster.iter().map(String::as_str))
+    let known: Vec<&str> = (roster.0.iter().map(|(tag, _)| *tag))
         .chain(packages.keys().map(String::as_str))
         .collect();
     let mut placed = Vec::new();
-    let errors: Vec<CompileError> = used
+    let mut errors: Vec<CompileError> = used
         .into_iter()
         .filter(|(tag, _)| {
             if let Some(view) = packages.get(tag) {
@@ -673,15 +996,30 @@ fn check_modules(file: &File, app_root: &Path) -> Result<Vec<PackageView>, Vec<C
                 format!("the app's modules and its packages' views are {}", known.join(", "))
             };
             let add = crate::package_views::standard_with(&tag)
-                .map(|m| format!("; exact2's `{m}` module serves it: `exact add {m}` adds it to the app's package.json"))
+                .map(|m| format!("; exact2's `{m}` module serves it: `bun exact.mjs add {m}` adds it to the app's package.json"))
                 .unwrap_or_default();
+            let stale = stale_manifest_hint(app_root);
             refusal(
                 "bake-unknown-module",
-                format!("`{tag}` is not a native module of this app: {listed}{hint}{add}"),
+                format!("`{tag}` is not a native module of this app: {listed}{hint}{add}{stale}"),
                 span,
             )
         })
         .collect();
+    if roster.0.iter().any(|(_, hosts)| hosts.is_some()) {
+        let other = match profile {
+            contract_lower::Profile::Terminal | contract_lower::Profile::Watch => true,
+            contract_lower::Profile::Web | contract_lower::Profile::WebJs => {
+                app_root.join("terminal.contract").is_file() || manifest.json.get("watch").is_some()
+            }
+        };
+        check_platforms(
+            file,
+            &roster,
+            if other { ALL_PLATFORMS } else { HATCH_HOSTS },
+            &mut errors,
+        );
+    }
     if errors.is_empty() {
         Ok(placed)
     } else {

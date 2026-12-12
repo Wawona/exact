@@ -227,6 +227,19 @@ fn main() {
 
     let schema: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&schema_path).unwrap()).unwrap();
+    let placement = schema["props"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "toolbarPlacement")
+        .unwrap();
+    let words: Vec<_> = placement["_literalWords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    writeln!(out, "/// The authored words of the string prop `toolbarPlacement`.\npub const TOOLBAR_PLACEMENTS: &[&str] = &{words:?};").unwrap();
     let enums = &schema["enums"];
     let mut defaults = Vec::new();
     for row in schema["styles"].as_array().expect("schema.json: `styles`") {
@@ -250,6 +263,42 @@ fn main() {
     writeln!(
         out,
         "pub const STYLE_DEFAULTS: &[(&str, &str)] = &{defaults:?};"
+    )
+    .unwrap();
+
+    // @ref LLP 1159.000 D2 — a row's `hosts` column, `painted` written out
+    // as the hosts that draw with exact-painted's paint walk.
+    let mut hosts = Vec::new();
+    for row in schema["styles"].as_array().expect("schema.json: `styles`") {
+        let field = row["field"]
+            .as_str()
+            .expect("schema.json: a style's `field`");
+        for entry in row["hosts"].as_array().into_iter().flatten() {
+            let text = |key: &str| entry[key].as_str().unwrap_or("").to_owned();
+            let named = text("host");
+            let each: &[&str] = match named.as_str() {
+                "painted" => &["linux", "windows", "android"],
+                one => &[one],
+            };
+            for host in each {
+                hosts.push((
+                    field.to_owned(),
+                    (*host).to_owned(),
+                    text("on"),
+                    text("fidelity") == "none",
+                    text("why"),
+                ));
+            }
+        }
+    }
+    writeln!(
+        out,
+        "/// A style row a native host does not draw as written: the row's field, the host, `box` or `svg` where the entry is limited to one (else empty), whether it is not drawn at all, and why."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "pub const STYLE_HOSTS: &[(&str, &str, &str, bool, &str)] = &{hosts:?};"
     )
     .unwrap();
 

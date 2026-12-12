@@ -16,9 +16,11 @@
 use crate::compute::common::sizing_keyword::resolve_absolute_sizing_keywords;
 use crate::compute::ratio::{floors_height, Ratio};
 use crate::geometry::{AbsoluteAxis, Line, Point, Rect, Size};
-use crate::style::{AvailableSpace, BoxSizing, CoreStyle, Dimension, Direction, Overflow};
+use crate::style::{AvailableSpace, BoxSizing, CalcHandle, CoreStyle, Dimension, Direction, Overflow};
 #[cfg(feature = "content_size")]
-use crate::compute::common::scrollable_overflow::compute_scrollable_overflow_contribution;
+use crate::compute::common::scrollable_overflow::{
+    compute_scrollable_overflow_contribution, ScrollableOverflowContainer,
+};
 use crate::tree::{
     Layout, LayoutOutput, LayoutPartialTree, LayoutPartialTreeExt, NodeId, SizingMode, StaticAlignment, StaticPosition,
 };
@@ -76,16 +78,28 @@ struct Placed {
     output: LayoutOutput,
 }
 
+/// A containing block and the native clearance applied to its physical edges.
+pub(crate) struct AbsoluteArea {
+    /// The containing block's used dimensions.
+    pub(crate) size: Size<f32>,
+    /// Its origin in the container's border-box coordinates.
+    pub(crate) offset: Point<f32>,
+    /// Clearance already included in each edge's position.
+    pub(crate) clearance: Rect<f32>,
+}
+
 /// EXACT PATCH 20 (LLP 1074 T1): a container's pass over the absolutely
 /// positioned boxes it is the containing block of. Its own children are
 /// given by its algorithm, each with its [`StaticPosition`]; the descendants
 /// whose parents are `Static` come from the tree
 /// ([`LayoutPartialTree::hoisted_absolute`]).
 pub(crate) struct AbsolutePass {
-    /// The container's padding box less its scrollbar gutter: the containing block.
+    /// The container's padding box less its scrollbar gutter, before native clearance.
     pub(crate) area_size: Size<f32>,
     /// That box's origin in the container's border-box coordinates.
     pub(crate) area_offset: Point<f32>,
+    /// EXACT PATCH 75: native chrome clears this part of the padding box.
+    pub(crate) clearance: Rect<f32>,
     /// The container's direction.
     pub(crate) direction: Direction,
     /// How the boxes are measured.
@@ -93,9 +107,25 @@ pub(crate) struct AbsolutePass {
     /// Whether the container scrolls, for the overflow its boxes add.
     #[cfg(feature = "content_size")]
     pub(crate) is_scroll_container: bool,
+    /// The container's scroll-origin reversal in each physical axis.
+    #[cfg(feature = "content_size")]
+    pub(crate) reversed: Point<bool>,
 }
 
 impl AbsolutePass {
+    /// The containing block inside native chrome (LLP 1123 D3).
+    pub(crate) fn inner_area(&self) -> AbsoluteArea {
+        let (size, offset) = if self.clearance == Rect::ZERO {
+            (self.area_size, self.area_offset)
+        } else {
+            (
+                (self.area_size - self.clearance.sum_axes()).map(|n| f32_max(n, 0.0)),
+                Point { x: self.area_offset.x + self.clearance.left, y: self.area_offset.y + self.clearance.top },
+            )
+        };
+        AbsoluteArea { size, offset, clearance: self.clearance }
+    }
+
     /// Sizes, lays out and places one box, and returns what it adds to the
     /// container's scrollable overflow. `area` is the box's containing block
     /// where that is not the whole padding box (a grid area). `origin` is the
@@ -105,17 +135,54 @@ impl AbsolutePass {
         tree: &mut impl LayoutPartialTree,
         node: NodeId,
         position: StaticPosition,
-        area: Option<(Size<f32>, Point<f32>)>,
+        area: Option<AbsoluteArea>,
         origin: Point<f32>,
     ) -> Rect<f32> {
-        let (area_size, area_offset) = area.unwrap_or((self.area_size, self.area_offset));
+        self.place_box(tree, node, position, area, origin).1
+    }
+
+    pub(crate) fn place_root(
+        &self,
+        tree: &mut impl LayoutPartialTree,
+        node: NodeId,
+        position: StaticPosition,
+    ) -> (Point<f32>, Size<f32>) {
+        self.place_box(tree, node, position, None, Point::ZERO).0
+    }
+
+    fn place_box(
+        &self,
+        tree: &mut impl LayoutPartialTree,
+        node: NodeId,
+        position: StaticPosition,
+        area: Option<AbsoluteArea>,
+        origin: Point<f32>,
+    ) -> ((Point<f32>, Size<f32>), Rect<f32>) {
+        let AbsoluteArea { size: area_size, offset: area_offset, clearance } = area.unwrap_or_else(|| self.inner_area());
         let style = tree.get_core_container_style(node);
-        let Some(absolute) = AbsoluteBox::of(&style, area_size, |val, basis| tree.calc(val, basis)) else {
-            return Rect::ZERO;
+        // EXACT PATCH 81: a bar's parent places it in its slot, and adds its overflow there
+        if style.is_bar() {
+            return ((Point::ZERO, Size::ZERO), Rect::ZERO);
+        }
+        let Some(mut absolute) = AbsoluteBox::of(&style, area_size, |val, basis| tree.calc(val, basis)) else {
+            return ((Point::ZERO, Size::ZERO), Rect::ZERO);
         };
+        // Credit only clearance already applied to this edge. An explicit
+        // grid line keeps the authored inset even inside a covered container.
+        let credit = style.inset_credit();
+        for (inset, clearance, bit) in [
+            (&mut absolute.inset.top, clearance.top, 1),
+            (&mut absolute.inset.right, clearance.right, 2),
+            (&mut absolute.inset.bottom, clearance.bottom, 4),
+            (&mut absolute.inset.left, clearance.left, 8),
+        ] {
+            if credit & bit != 0 && clearance > 0.0 {
+                *inset = inset.map(|n| f32_max(n - clearance, 0.0));
+            }
+        }
         drop(style);
         #[cfg(feature = "content_size")]
-        let (overflow, contain) = (absolute.overflow, absolute.contain);
+        let (overflow, contain, border) = (absolute.overflow, absolute.contain, absolute.border);
         #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
         // CSS 2.1 §10.3.7: the inset is the static position before the box is sized, so the
         // space runs from the static edge to the containing block's far edge; for a centred
@@ -145,26 +212,29 @@ impl AbsolutePass {
         );
 
         #[cfg(feature = "content_size")]
-        {
-            // Measured from the scroll origin (the inline-start edge: the right side in RTL).
-            let from_area =
+        let overflow = {
+            let location =
                 Point { x: placed.location.x - self.area_offset.x, y: placed.location.y - self.area_offset.y };
-            let location = if self.direction.is_rtl() {
-                Point { x: self.area_size.width - from_area.x - placed.size.width, y: from_area.y }
-            } else {
-                from_area
+            let overflow_container = ScrollableOverflowContainer {
+                parent_is_scroll_container: self.is_scroll_container,
+                parent_size: self.area_size,
+                reversed: self.reversed,
+                padding: Rect::ZERO,
             };
             compute_scrollable_overflow_contribution(
                 location,
                 placed.size,
-                placed.output.scrollable_overflow_rect,
+                placed.output.scrollable_overflow_rect.rect(),
+                border,
                 overflow,
                 contain,
-                self.is_scroll_container,
+                &overflow_container,
+                None,
             )
-        }
+        };
         #[cfg(not(feature = "content_size"))]
-        Rect::ZERO
+        let overflow = Rect::ZERO;
+        ((placed.location, placed.size), overflow)
     }
 
     /// Places the descendants `node` contains that are not its children.
@@ -177,6 +247,16 @@ impl AbsolutePass {
         }
         overflow
     }
+
+    /// Places `position: fixed` descendants hoisted to the layout root `node`
+    /// (LLP 1083.001). Viewport-fixed boxes never add to scrollable overflow.
+    pub(crate) fn place_hoisted_fixed(&self, tree: &mut impl LayoutPartialTree, node: NodeId) {
+        for index in 0..tree.hoisted_fixed_count(node) {
+            if let Some((child, position, origin)) = tree.hoisted_fixed(node, index) {
+                let _ = self.place(tree, child, position, None, origin);
+            }
+        }
+    }
 }
 
 impl AbsoluteBox {
@@ -185,7 +265,7 @@ impl AbsoluteBox {
     fn of(
         style: &impl CoreStyle,
         area_size: Size<f32>,
-        calc: impl Fn(*const (), f32) -> f32 + Copy,
+        calc: impl Fn(CalcHandle, f32) -> f32 + Copy,
     ) -> Option<Self> {
         if style.box_generation_mode() == BoxGenerationMode::None {
             return None;
@@ -196,7 +276,11 @@ impl AbsoluteBox {
         let box_sizing_adjustment =
             if style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
         let inset = style.inset();
-        let min_size = style.min_size().maybe_resolve(area_size, calc).maybe_add(box_sizing_adjustment);
+        let min_size = crate::compute::content_min(
+            style.min_size().maybe_resolve(area_size, calc).maybe_add(box_sizing_adjustment),
+            &style,
+            padding_border_sum,
+        );
         Some(Self {
             margin: style.margin().map(|margin| margin.resolve_to_option(area_size.width, calc)),
             padding,
@@ -265,6 +349,17 @@ impl AbsoluteBox {
                 .then_some(inset_space.height),
         };
         let parent_size = area_size.map(Some);
+        // EXACT PATCH 78: keyword bounds, which resolve to none as lengths; `fit-content`
+        // against the space the insets and margins leave.
+        let (keyword_min, keyword_max) = super::sizing_keyword::keyword_bounds(
+            tree,
+            node,
+            parent_size,
+            self.size,
+            AvailableSpace::Definite(inset_space.width),
+        );
+        self.min_size = self.min_size.or(keyword_min);
+        self.max_size = self.max_size.or(keyword_max);
 
         if let Some(min) = crate::compute::ratio::minimum_ratio_width(tree, node, parent_size, None) {
             self.min_size.width = Some(min).maybe_max(self.min_size.width);
@@ -428,7 +523,10 @@ fn solve_axis(
     let non_auto = Line { start: margin.start.unwrap_or(0.0), end: margin.end.unwrap_or(0.0) };
     match (inset.start, inset.end) {
         (Some(start), Some(end)) => {
-            let free_space = area - start - end - size - non_auto.start - non_auto.end;
+            // EXACT PATCH 86: an inset-modified containing block is never negative: the
+            // inset that gives way is reduced to bring it to zero (CSS Position 3 §4.1),
+            // so the auto margins share only what the box itself leaves of it.
+            let free_space = (area - start - end).max(0.0) - size - non_auto.start - non_auto.end;
             let margin = match (margin.start, margin.end) {
                 (None, None) if inline && free_space < 0.0 => {
                     if rtl {

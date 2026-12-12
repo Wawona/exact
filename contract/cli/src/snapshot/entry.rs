@@ -1,17 +1,15 @@
 //! Compile an entry's reachable component tree with typed, replaceable data. No request, timer or handler enters this plan.
 
-use super::{check, referenced_styles, refusal, visit_nodes};
+use super::{check, referenced_styles, refusal};
 use crate::{
-    manifest::{Activity, WatchEntry, Widget, WATCH_KIND},
+    manifest::{Activity, Configuration, WatchEntry, Widget, WATCH_KIND},
+    modules::same,
     CompileError, Manifest,
 };
-use contract_syntax::{Attr, Binding, Expr, File, Node, Span, TypeExpr};
+use contract_syntax::{Attr, Binding, Expr, File, Node, ShapeDecl, Span, TypeExpr};
 use exact_plan::Plan;
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 /// A compiled entry and the manifest that supplies its placeholder and refresh.
 #[derive(Debug, Clone)]
@@ -40,6 +38,7 @@ pub(super) struct RenderEntry<'a> {
     pub(super) preview: &'a Value,
     pub(super) families: &'a [String],
     pub(super) refresh: Option<&'a str>,
+    pub(super) configuration: Option<&'a Configuration>,
 }
 
 /// Compile every entry without changing or compiling the running app's plan.
@@ -66,12 +65,16 @@ pub fn compile_entries(
     let path = app.join("app.contract");
     let src = crate::read_source(&path)?;
     let (file, sources) = crate::sources::load(&path, &src, app)?;
+    let apply_header = |plan: &mut Plan| {
+        crate::reach::apply_manifest_header(manifest, plan)
+            .map_err(|(_, m)| vec![refusal("snapshot-manifest", m, Span::default())])
+    };
     let mut entries = BTreeMap::new();
     let mut errors = Vec::new();
     for widget in widgets {
         match compile_widget(file.clone(), &widget, Some(app)) {
             Ok(mut plan) => {
-                plan.app_id.clone_from(&manifest.id);
+                apply_header(&mut plan)?;
                 entries.insert(
                     widget.kind.clone(),
                     Entry {
@@ -86,7 +89,7 @@ pub fn compile_entries(
     for activity in activities {
         match super::activities::compile_file(file.clone(), &activity, Some(app)) {
             Ok(mut plan) => {
-                plan.app_id.clone_from(&manifest.id);
+                apply_header(&mut plan)?;
                 entries.insert(
                     activity.kind.clone(),
                     Entry {
@@ -99,9 +102,19 @@ pub fn compile_entries(
         }
     }
     if let Some(watch) = watch {
-        match crate::compile_watch(app, &watch) {
+        match crate::compile_watch(app, &watch).and_then(|plan| {
+            if app.join("app.ts").is_file() {
+                watch_reaches_no_typescript(&plan, &watch)?;
+            }
+            Ok(plan)
+        }) {
             Ok(mut plan) => {
-                plan.app_id.clone_from(&manifest.id);
+                if watch.sync.selected() {
+                    let phone = crate::compile_path(&path).map_err(|e| vec![e])?;
+                    crate::watch_sync::plans(&watch.sync, &phone, &plan)
+                        .map_err(|m| refusal("watch-sync", m, Span::default()))?;
+                }
+                apply_header(&mut plan)?;
                 entries.insert(
                     WATCH_KIND.to_owned(),
                     Entry {
@@ -116,8 +129,44 @@ pub fn compile_entries(
     if errors.is_empty() {
         Ok(entries)
     } else {
-        Err(errors)
+        Err(CompileError::distinct(errors, usize::MAX))
     }
+}
+
+/// The app sources a watch plan calls: its resources' and its commands', less
+/// the reserved `exact…` sources and the others the runner answers.
+pub fn watch_app_sources(plan: &Plan) -> Vec<String> {
+    let mut names: Vec<String> = plan
+        .sources
+        .iter()
+        .map(|row| plan.str(row.name))
+        .chain(plan.mutations.iter().map(|row| plan.str(row.name)))
+        .filter(|name| !name.starts_with("exact") && !exact_plan::runner_owned_source(name))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// In an app with `app.ts`, every app source is TypeScript's, and TypeScript
+/// runs nowhere on the watch (LLP 1126.001 §5 Q3), so a watch plan may call
+/// none of them (LLP 1126.002 D4).
+fn watch_reaches_no_typescript(plan: &Plan, watch: &WatchEntry) -> Result<(), Vec<CompileError>> {
+    let reached = watch_app_sources(plan);
+    if reached.is_empty() {
+        return Ok(());
+    }
+    Err(vec![refusal(
+        "watch-typescript",
+        format!(
+            "{}: `{}` calls {}, which app.ts answers, and TypeScript does not run on Apple Watch (LLP 1126.001 §5 Q3); answer the watch from the runner's sources (`exactTime()`, …) and its own state, or move these sources to a Rust data crate",
+            watch.source,
+            watch.component,
+            reached.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+        ),
+        Span::default(),
+    )])
 }
 
 /// Write compiled entries beside the app plan, replacing the prior entry tree.
@@ -132,7 +181,7 @@ pub fn write_entries(entries: &BTreeMap<String, Entry>, out: &Path) -> Result<()
             .values()
             .filter_map(|e| match &e.declaration {
                 Declaration::Widget(w) => Some(
-                    serde_json::json!({"kind":w.kind, "families":w.families, "watchFamilies":w.watch_families, "requiresSecrets":w.requires_secrets, "preview":w.preview}),
+                    serde_json::json!({"kind":w.kind, "families":w.families, "watchFamilies":w.watch_families, "requiresSecrets":w.requires_secrets, "preview":w.preview, "configuration":w.configuration.as_ref().map(Configuration::json)}),
                 ),
                 Declaration::Activity(_) | Declaration::Watch(_) => None,
             })
@@ -160,34 +209,226 @@ fn viewport_shape(shape: &TypeExpr, file: &File, at: Span) -> Result<(), Vec<Com
     let fail = |m: String| vec![refusal("snapshot-viewport", m, at)];
     let TypeExpr::Named(name, _) = shape else {
         return Err(fail(format!(
-            "`{}` takes a shape of the viewport's fields (`width`, `height`, …), not `{shape:?}`",
-            super::VIEWPORT_SLOT
+            "`{}` takes a shape of the viewport's fields (`width`, `height`, …), not `{}`",
+            super::VIEWPORT_SLOT,
+            crate::modules::written(shape)
         )));
     };
     let Some(declared) = file.shapes.iter().find(|s| &s.name == name) else {
         return Err(fail(format!("`{}`: declare shape `{name}` with the viewport's fields it reads (`width: number`, `height: number`)", super::VIEWPORT_SLOT)));
     };
     for field in &declared.fields {
+        if field.name == "segments" {
+            viewport_segments(&field.ty, file, at)?;
+            continue;
+        }
         let expected = match field.name.as_str() {
-            "width" | "height" | "horizontalViewportSegments" | "verticalViewportSegments" => {
-                "number"
-            }
+            "width"
+            | "height"
+            | "safeAreaTop"
+            | "safeAreaRight"
+            | "safeAreaBottom"
+            | "safeAreaLeft"
+            | "horizontalViewportSegments"
+            | "verticalViewportSegments"
+            | "orientationAngle"
+            | "keyboardHeight" => "number",
             "prefersReducedMotion" | "prefersReducedTransparency" | "accessibilityTextSize" => {
                 "bool"
             }
+            "devicePixelRatio" => "option<number>",
             other if exact_runner::viewport::FIELDS.contains(&other) => "string",
             _ => {
                 return Err(fail(format!("`{}`: `{name}` has a field `{}` the viewport fact does not supply; its fields are {}", super::VIEWPORT_SLOT, field.name, exact_runner::viewport::FIELDS.join(", "))));
             }
         };
-        let written = match &field.ty {
-            TypeExpr::Named(n, _) => n.as_str(),
-            _ => "",
+        let fits = match &field.ty {
+            TypeExpr::Named(n, _) => n == expected,
+            TypeExpr::Option(inner, _) if expected == "option<number>" => {
+                matches!(inner.as_ref(), TypeExpr::Named(n, _) if n == "number")
+            }
+            _ => false,
         };
-        if written != expected {
+        if !fits {
             return Err(fail(format!("`{}`: `{name}.{}` is `{expected}` in the viewport fact; declare it `{}: {expected}`", super::VIEWPORT_SLOT, field.name, field.name)));
         }
     }
+    Ok(())
+}
+
+fn viewport_segments(ty: &TypeExpr, file: &File, at: Span) -> Result<(), Vec<CompileError>> {
+    let fail = |message| vec![refusal("snapshot-viewport", message, at)];
+    let record = match ty {
+        TypeExpr::List(inner, _) => match inner.as_ref() {
+            TypeExpr::Named(name, _) => file.shapes.iter().find(|shape| &shape.name == name),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(record) = record else {
+        return Err(fail("`snapshot_viewport.segments` needs a list of declared rectangle records; declare `segments: Segment[]` and `shape Segment` with numeric `x`, `y`, `width` and `height` fields".into()));
+    };
+    for field in &record.fields {
+        if !["x", "y", "width", "height"].contains(&field.name.as_str()) {
+            return Err(fail(format!("`snapshot_viewport.segments`: `{}` has a field `{}` the viewport fact does not supply; use only `x`, `y`, `width` and `height`", record.name, field.name)));
+        }
+        if !matches!(&field.ty, TypeExpr::Named(name, _) if name == "number") {
+            return Err(fail(format!("`snapshot_viewport.segments`: `{}.{}` is `number` in the viewport fact; declare it `{}: number`", record.name, field.name, field.name)));
+        }
+    }
+    Ok(())
+}
+
+/// Why the configuration shape `declared` cannot carry `parameters`: it has
+/// one field per parameter, each one `field_fits` allows.
+pub(super) fn fields_refusal(
+    declared: &ShapeDecl,
+    parameters: &[crate::Parameter],
+) -> Option<String> {
+    let slot = super::CONFIGURATION_SLOT;
+    let name = &declared.name;
+    if declared.fields.len() != parameters.len() {
+        return Some(format!(
+            "`{slot}`: `{name}` must have exactly the configuration's parameters as fields: {}",
+            names(parameters)
+        ));
+    }
+    for parameter in parameters {
+        let Some(field) = declared.fields.iter().find(|f| f.name == parameter.name) else {
+            return Some(format!("`{slot}`: `{name}` has no field `{}`; its fields must be the configuration's parameters: {}", parameter.name, names(parameters)));
+        };
+        if field_fits(parameter, &field.ty) {
+            continue;
+        }
+        return Some(match &parameter.choices {
+            crate::Choices::Fixed { values, .. } => {
+                let values = values
+                    .iter()
+                    .map(|(v, _)| format!("\"{v}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("`{slot}`: declare `{name}.{}` as `string` or `enum<{values}>`, the parameter's values", parameter.name)
+            }
+            crate::Choices::Entity { kind, .. } => format!("`{slot}`: declare `{name}.{}` as `option<string>`: the id of the `{kind}` entry the person chose, and `none` until they choose", parameter.name),
+        });
+    }
+    None
+}
+
+fn names(parameters: &[crate::Parameter]) -> String {
+    parameters
+        .iter()
+        .map(|p| format!("`{}`", p.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether a configuration shape's field of type `ty` carries `parameter`'s
+/// value: a `string` or an enum of exactly its values, or for an entity row
+/// an `option<string>`, the chosen entry's id.
+fn field_fits(parameter: &crate::Parameter, ty: &TypeExpr) -> bool {
+    match &parameter.choices {
+        crate::Choices::Fixed { values, .. } => match ty {
+            TypeExpr::Named(n, _) => n == "string",
+            TypeExpr::Enum(written, _) => {
+                written.len() == values.len() && values.iter().all(|(v, _)| written.contains(v))
+            }
+            _ => false,
+        },
+        crate::Choices::Entity { .. } => matches!(ty, TypeExpr::Option(inner, _)
+            if matches!(inner.as_ref(), TypeExpr::Named(n, _) if n == "string")),
+    }
+}
+
+/// A component that injects `snapshot_configuration` reads the widget's
+/// configuration: the wrapper holds it in a slot of that name, initially each
+/// parameter's default, which the host replaces with the person's choices. The
+/// inject and the manifest's `configuration` come together, and the shape has
+/// one field per parameter: a `string` or an enum of exactly its values, or
+/// for an entity parameter an `option<string>`, the chosen entry's id.
+fn configuration(
+    file: &File,
+    widget: &RenderEntry<'_>,
+    wrapper: &mut contract_syntax::Component,
+) -> Result<(), Vec<CompileError>> {
+    let slot = super::CONFIGURATION_SLOT;
+    let fail = |m: String, at: Span| vec![refusal("snapshot-configuration", m, at)];
+    let mut injected: Option<(TypeExpr, Span)> = None;
+    for c in &file.components {
+        for inject in c.injects.iter().filter(|p| p.name == slot) {
+            let Some(ty) = &inject.ty else {
+                return Err(fail(format!("`{slot}` needs its shape: `inject` with `{slot}: <shape>`, one field per configuration parameter"), inject.span));
+            };
+            match &injected {
+                Some((first, _)) if !same(first, ty) => {
+                    return Err(fail(format!("`{slot}` is declared with another shape in `{}`; every component reads the configuration through one shape", c.name), inject.span));
+                }
+                Some(_) => {}
+                None => injected = Some((ty.clone(), inject.span)),
+            }
+        }
+    }
+    let ((ty, at), configuration) = match (injected, widget.configuration) {
+        (None, None) => return Ok(()),
+        (Some((_, at)), None) => {
+            return Err(fail(
+                if widget.refresh.is_some() {
+                    format!("entry {}: `{slot}` reads a configuration the widget does not declare; add `configuration` to its app.json entry or remove the inject", widget.kind)
+                } else {
+                    format!("entry {}: a Live Activity has no configuration; remove the `{slot}` inject", widget.kind)
+                },
+                at,
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(fail(format!("entry {}: its `configuration` is read by no component; inject `{slot}: <shape>` in `{}` (or one it uses) or remove the configuration", widget.kind, widget.component), Span::default()))
+        }
+        (Some(found), Some(configuration)) => (found, configuration),
+    };
+    let parameters = configuration.parameters.as_slice();
+    let shape = match &ty {
+        TypeExpr::Named(name, _) => file.shapes.iter().find(|s| &s.name == name),
+        _ => None,
+    };
+    let Some(declared) = shape else {
+        return Err(fail(
+            format!(
+                "`{slot}` takes a shape declared with one field per configuration parameter: {}",
+                names(parameters)
+            ),
+            at,
+        ));
+    };
+    if let Some(refused) = fields_refusal(declared, parameters) {
+        return Err(fail(refused, at));
+    }
+    let mut args = Vec::new();
+    for parameter in parameters {
+        let initial = match &parameter.choices {
+            crate::Choices::Fixed { default, .. } => Expr::Str(default.clone(), at),
+            crate::Choices::Entity { .. } => Expr::None(at),
+        };
+        args.push(Expr::NamedArg(
+            parameter.name.clone(),
+            Box::new(initial),
+            at,
+        ));
+    }
+    // The shape's field order, which the record constructor follows.
+    args.sort_by_key(|arg| match arg {
+        Expr::NamedArg(field, _, _) => declared.fields.iter().position(|f| &f.name == field),
+        _ => None,
+    });
+    wrapper.states.push(Binding {
+        name: slot.into(),
+        expr: Expr::Call(declared.name.clone(), args, at),
+        span: at,
+    });
+    wrapper.provides.push(Binding {
+        name: slot.into(),
+        expr: Expr::Ident(slot.into(), at),
+        span: at,
+    });
     Ok(())
 }
 
@@ -218,6 +459,7 @@ fn compile_widget(
             preview: &widget.preview,
             families: &admission_families,
             refresh: Some(&widget.refresh),
+            configuration: widget.configuration.as_ref(),
         },
         app,
     )
@@ -229,18 +471,18 @@ pub(super) fn compile_file(
     app: Option<&Path>,
 ) -> Result<Plan, Vec<CompileError>> {
     let fail = |m: String| refusal("snapshot-entry", m, Span::default());
-    let root = file
+    let index = file
         .components
         .iter()
-        .find(|c| c.name == widget.component)
+        .position(|c| c.name == widget.component)
         .ok_or_else(|| {
             fail(format!(
                 "entry {}: {}; name its component in app.contract",
                 widget.kind,
                 file.unknown_component_message(widget.component)
             ))
-        })?
-        .clone();
+        })?;
+    let root = file.components[index].clone();
     let shape = file
         .shapes
         .iter()
@@ -256,7 +498,7 @@ pub(super) fn compile_file(
             !root
                 .props
                 .iter()
-                .any(|p| p.name == f.name && p.ty.as_ref().is_some_and(|ty| same_type(ty, &f.ty)))
+                .any(|p| p.name == f.name && p.ty.as_ref().is_some_and(|ty| same(ty, &f.ty)))
         })
     {
         return Err(vec![fail(format!("entry {}: `{}` props must match every field and type of `{}`; edit the component props or manifest shape", widget.kind, root.name, widget.props))]);
@@ -274,23 +516,7 @@ pub(super) fn compile_file(
         0,
     )
     .map_err(|m| fail(format!("entry {} preview: {m}", widget.kind)))?;
-    let mut reached = HashSet::from([root.name.clone()]);
-    loop {
-        let before = reached.len();
-        for c in &file.components {
-            if reached.contains(&c.name) {
-                visit_nodes(&c.view, &mut |n| {
-                    if let Node::Use { name, .. } = n {
-                        reached.insert(name.clone());
-                    }
-                });
-            }
-        }
-        if reached.len() == before {
-            break;
-        }
-    }
-    file.components.retain(|c| reached.contains(&c.name));
+    file.retain_component_tree(index);
     let routes = file.routes.take();
     file.tests.clear();
     file.launch.clear();
@@ -303,6 +529,42 @@ pub(super) fn compile_file(
     if let Err(refused) = check(&file, &styles) {
         errors.extend(refused);
     }
+    let mut families = Vec::new();
+    let mut font_attrs = |attrs: &[Attr]| {
+        for a in attrs.iter().filter(|a| a.name == "font-family") {
+            literal_fonts(&a.value, &mut families);
+        }
+    };
+    for c in &file.components {
+        Node::walk(&c.view).for_each(|n| {
+            if let Node::Element { attrs, .. } = n {
+                font_attrs(attrs);
+            }
+        });
+    }
+    for s in file.styles.iter().filter(|s| styles.contains(&s.name)) {
+        font_attrs(&s.attrs);
+    }
+    // The system decodes and draws the entry in its own process, which has
+    // only installed fonts: a bundled face fails the render on iOS and Android.
+    // The refusal is at the use, since the app's own pages may keep the font.
+    for (family, span) in families {
+        let bundled = file
+            .fonts
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&family));
+        if let Some(font) = bundled {
+            errors.push(refusal(
+                "snapshot-font-bundled",
+                format!(
+                    "the system draws a widget or Live Activity in a process without the app's fonts; replace `{}` with an installed or generic family such as `system-ui`",
+                    font.name
+                ),
+                span,
+            ));
+        }
+    }
+    file.fonts.clear();
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -351,23 +613,6 @@ pub(super) fn compile_file(
             routes
         });
     }
-    let mut fonts = HashSet::new();
-    let mut font_attrs = |attrs: &[Attr]| {
-        for a in attrs.iter().filter(|a| a.name == "font-family") {
-            literal_fonts(&a.value, &mut fonts);
-        }
-    };
-    for c in &file.components {
-        visit_nodes(&c.view, &mut |n| {
-            if let Node::Element { attrs, .. } = n {
-                font_attrs(attrs);
-            }
-        });
-    }
-    for s in &file.styles {
-        font_attrs(&s.attrs);
-    }
-    file.fonts.retain(|f| fonts.contains(&f.name));
     let mut wrapper = contract_syntax::parse("component Snapshot\n  view\n    view\n")
         .expect("wrapper")
         .components
@@ -386,7 +631,7 @@ pub(super) fn compile_file(
             .map(|p| Attr {
                 name: p.name.clone(),
                 value: Expr::Member(
-                    Box::new(Expr::Ident(slot_name.into(), span)),
+                    Arc::new(Expr::Ident(slot_name.into(), span)),
                     p.name.clone(),
                     span,
                 ),
@@ -415,7 +660,7 @@ pub(super) fn compile_file(
                 )]);
             };
             match &viewport {
-                Some((first, _)) if !same_type(first, ty) => {
+                Some((first, _)) if !same(first, ty) => {
                     return Err(vec![refusal("snapshot-viewport", format!("`{}` is declared with another shape in `{}`; every component reads the family's size through one shape", super::VIEWPORT_SLOT, c.name), inject.span)]);
                 }
                 Some(_) => {}
@@ -433,6 +678,9 @@ pub(super) fn compile_file(
             shape,
             placeholder: None,
             each: None,
+            transient: false,
+            keep: false,
+            gate: None,
             span: at,
         });
         wrapper.provides.push(Binding {
@@ -441,6 +689,7 @@ pub(super) fn compile_file(
             span: at,
         });
     }
+    configuration(&file, widget, &mut wrapper)?;
     file.components.insert(0, wrapper);
     super::paragraphs::check(&file, widget.families)?;
     let strings = match app {
@@ -456,6 +705,60 @@ pub(super) fn compile_file(
         .expect("props slot")
         .ty;
     let mut plan = plan;
+    let mut configuration_ty = None;
+    if let Some(configuration) = widget.configuration {
+        // LLP 1126: the boot slot keeps the fixed vocabulary even when the inject
+        // reads strings. Its first enum member is the current fallback for a saved choice.
+        // An entity field holds any entry's id, so it has no vocabulary.
+        let slot = plan
+            .slots
+            .iter()
+            .position(|s| plan.str(s.name) == super::CONFIGURATION_SLOT)
+            .unwrap();
+        let fields = plan
+            .type_(plan.slots[slot].ty)
+            .fields
+            .iter()
+            .map(|id| plan.str(plan.field(id).name).to_owned())
+            .collect::<Vec<_>>();
+        let mut builder = exact_plan::builder::PlanBuilder::from_plan(plan);
+        let fields = fields
+            .iter()
+            .map(|name| {
+                let parameter = configuration
+                    .parameters
+                    .iter()
+                    .find(|p| &p.name == name)
+                    .unwrap();
+                let ty = match &parameter.choices {
+                    crate::Choices::Fixed { values, default } => {
+                        let mut ordered = vec![default.clone()];
+                        ordered.extend(
+                            values
+                                .iter()
+                                .map(|(v, _)| v)
+                                .filter(|v| *v != default)
+                                .cloned(),
+                        );
+                        builder.string_enum(&ordered)
+                    }
+                    crate::Choices::Entity { .. } => {
+                        let id = builder.primitive(exact_plan::TypeKind::String);
+                        builder.option(id)
+                    }
+                };
+                (name.as_str(), ty)
+            })
+            .collect::<Vec<_>>();
+        // Unnamed, so the declarations of two widgets with different
+        // configurations cannot print one shape under a shared name.
+        let ty = builder.record("", &fields);
+        plan = builder
+            .finish()
+            .map_err(|e| vec![fail(format!("invalid configuration: {e:?}"))])?;
+        plan.slots[slot].ty = ty;
+        configuration_ty = Some(ty);
+    }
     if let Some(refresh) = widget.refresh {
         let mut builder = exact_plan::builder::PlanBuilder::from_plan(plan);
         let number = builder.primitive(exact_plan::TypeKind::Number);
@@ -464,7 +767,9 @@ pub(super) fn compile_file(
             &[("date", number), ("props", props)],
         );
         let timeline = builder.list(entry);
-        let refresh = builder.source(refresh, &[number], timeline);
+        // A configured widget's refresh also receives its placement's choices.
+        let params: Vec<_> = [number].into_iter().chain(configuration_ty).collect();
+        let refresh = builder.source(refresh, &params, timeline);
         plan = builder
             .finish()
             .map_err(|e| vec![fail(format!("invalid refresh signature: {e:?}"))])?;
@@ -480,22 +785,17 @@ pub(super) fn compile_file(
     Ok(plan)
 }
 
-fn same_type(a: &TypeExpr, b: &TypeExpr) -> bool {
-    match (a, b) {
-        (TypeExpr::Named(a, _), TypeExpr::Named(b, _)) => a == b,
-        (TypeExpr::Enum(a, _), TypeExpr::Enum(b, _)) => a == b,
-        (TypeExpr::List(a, _), TypeExpr::List(b, _))
-        | (TypeExpr::Option(a, _), TypeExpr::Option(b, _)) => same_type(a, b),
-        _ => false,
-    }
-}
-
 fn preview(v: &Value, ty: &TypeExpr, file: &File, depth: usize) -> Result<Expr, String> {
     if depth > 64 {
         return Err("props nest more than 64 levels".into());
     }
     let span = ty.span();
-    let bad = || format!("{v} does not match {ty:?}; supply preview props of the declared shape");
+    let bad = || {
+        format!(
+            "{v} does not match {}; supply preview props of the declared shape",
+            crate::modules::written(ty)
+        )
+    };
     Ok(match ty {
         TypeExpr::Named(name, _) => match name.as_str() {
             "number" => Expr::Number(v.as_f64().ok_or_else(bad)?, span),
@@ -507,10 +807,7 @@ fn preview(v: &Value, ty: &TypeExpr, file: &File, depth: usize) -> Result<Expr, 
                     .iter()
                     .find(|s| s.name == *name)
                     .ok_or_else(bad)?;
-                let object = v
-                    .as_object()
-                    .filter(|o| o.len() == shape.fields.len())
-                    .ok_or_else(bad)?;
+                let object = v.as_object().ok_or_else(bad)?;
                 let args = shape
                     .fields
                     .iter()
@@ -520,11 +817,17 @@ fn preview(v: &Value, ty: &TypeExpr, file: &File, depth: usize) -> Result<Expr, 
                             .ok_or_else(|| format!("missing `{}`; add it to preview", f.name))?;
                         Ok(Expr::NamedArg(
                             f.name.clone(),
-                            Box::new(preview(value, &f.ty, file, depth + 1)?),
+                            Box::new(
+                                preview(value, &f.ty, file, depth + 1)
+                                    .map_err(|message| format!("`{}`: {message}", f.name))?,
+                            ),
                             span,
                         ))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
+                if object.len() != shape.fields.len() {
+                    return Err(bad());
+                }
                 Expr::Call(name.clone(), args, span)
             }
         },
@@ -559,12 +862,12 @@ fn preview(v: &Value, ty: &TypeExpr, file: &File, depth: usize) -> Result<Expr, 
     })
 }
 
-fn literal_fonts(e: &Expr, fonts: &mut HashSet<String>) {
+fn literal_fonts(e: &Expr, fonts: &mut Vec<(String, Span)>) {
     match e {
-        Expr::Str(stack, _) => fonts.extend(
+        Expr::Str(stack, span) => fonts.extend(
             stack
                 .split(',')
-                .map(|n| n.trim().trim_matches(['"', '\'']).to_string()),
+                .map(|n| (n.trim().trim_matches(['"', '\'']).to_string(), *span)),
         ),
         Expr::Ternary(_, yes, no, _) => {
             literal_fonts(yes, fonts);
@@ -576,5 +879,134 @@ fn literal_fonts(e: &Expr, fonts: &mut HashSet<String>) {
         }
         Expr::Let { body, .. } => literal_fonts(body, fonts),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn viewport(fields: &str, shapes: &str) -> Result<exact_plan::Plan, Vec<crate::CompileError>> {
+        let src = crate::snapshot::tests::source(
+            "    text title",
+            &format!("shape Viewport\n{fields}\n{shapes}"),
+            "  inject\n    snapshot_viewport: Viewport\n",
+        );
+        crate::snapshot::compile(&src, &crate::snapshot::tests::widget())
+    }
+
+    #[test]
+    fn snapshot_pixel_ratio_is_optional_numeric() {
+        let mut failures = Vec::new();
+        for ty in [
+            "option<number>",
+            "number",
+            "string",
+            "option<string>",
+            "number[]",
+        ] {
+            let result = viewport(&format!("  devicePixelRatio: {ty}"), "").map(|_| ());
+            let correct = if ty == "option<number>" {
+                result.is_ok()
+            } else {
+                result.as_ref().is_err_and(|errors| {
+                    errors.iter().any(|e| {
+                        e.id == "snapshot-viewport"
+                            && e.message
+                                .contains("declare it `devicePixelRatio: option<number>`")
+                    })
+                })
+            };
+            if !correct {
+                failures.push(format!("{ty}: {result:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn snapshot_segments_have_numeric_rectangle_fields() {
+        let mut failures = Vec::new();
+        for (ty, fields, repair) in [
+            (
+                "Segment[]",
+                "  x: number\n  y: number\n  width: number\n  height: number",
+                "",
+            ),
+            ("Segment[]", "  height: number\n  x: number", ""),
+            ("string", "  width: number", "segments: Segment[]"),
+            ("Segment", "  width: number", "segments: Segment[]"),
+            ("number[]", "  width: number", "segments: Segment[]"),
+            (
+                "option<Segment[]>",
+                "  width: number",
+                "segments: Segment[]",
+            ),
+            ("Segment[][]", "  width: number", "segments: Segment[]"),
+            ("Missing[]", "  width: number", "segments: Segment[]"),
+            ("Segment[]", "  x: string", "declare it `x: number`"),
+            (
+                "Segment[]",
+                "  width: option<number>",
+                "declare it `width: number`",
+            ),
+            (
+                "Segment[]",
+                "  left: number",
+                "use only `x`, `y`, `width` and `height`",
+            ),
+        ] {
+            let result = viewport(
+                &format!("  segments: {ty}"),
+                &format!("shape Segment\n{fields}"),
+            )
+            .map(|_| ());
+            let correct = if repair.is_empty() {
+                result.is_ok()
+            } else {
+                result.as_ref().is_err_and(|errors| {
+                    errors
+                        .iter()
+                        .any(|e| e.id == "snapshot-viewport" && e.message.contains(repair))
+                })
+            };
+            if !correct {
+                failures.push(format!("{ty} with {fields}: {result:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn snapshot_safe_area_fields_are_numbers() {
+        let mut failures = Vec::new();
+        for field in [
+            "safeAreaTop",
+            "safeAreaRight",
+            "safeAreaBottom",
+            "safeAreaLeft",
+        ] {
+            for ty in ["number", "string"] {
+                let src = crate::snapshot::tests::source(
+                    &format!("    text snapshot_viewport.{field}.toString()"),
+                    &format!("shape Viewport\n  {field}: {ty}"),
+                    "  inject\n    snapshot_viewport: Viewport\n",
+                );
+                let result = crate::snapshot::compile(&src, &crate::snapshot::tests::widget());
+                if ty == "number" {
+                    if let Err(errors) = result {
+                        failures.push(format!("{field}: number was refused: {errors:?}"));
+                    }
+                } else if !result.is_err_and(|errors| {
+                    errors.iter().any(|error| {
+                        error.id == "snapshot-viewport"
+                            && error
+                                .message
+                                .contains(&format!("declare it `{field}: number`"))
+                    })
+                }) {
+                    failures.push(format!("{field}: string needs a numeric repair"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

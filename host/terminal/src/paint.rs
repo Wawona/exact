@@ -6,17 +6,18 @@
 //! Open dialogs and popovers paint last, over a faint backdrop.
 
 use crate::grid::{CellRect, Grid, Rgb, Style};
-use crate::measure::{columns, wrap};
+use crate::measure::{columns, wrap, Glyph, Line};
 use exact_kernel::style::cells::{COLUMN, ROW};
 use exact_kernel::{
-    Color, ColorValue, Dimension, Display, Kernel, NodeRef, NodeType, Overflow, PropId,
-    TextDecorationLine, TextOverflow, ViewId, Visibility,
+    BorderStyle, Color, ColorValue, Dimension, Display, Kernel, NodeRef, NodeType, Overflow,
+    PropId, TextDecorationLine, TextOverflow, ViewId, Visibility,
 };
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 mod grouped;
+mod marker;
 
 /// A painted frame: the grid, and the boxes a press can hit, in paint order.
 pub struct Painted {
@@ -59,8 +60,8 @@ pub struct Scene<'a> {
     pub images: &'a crate::image::Images,
     /// Centre a dialog with no insets in the grid (full screen).
     pub center: bool,
-    /// The kernel's environment: its border rule among it.
-    pub env: exact_kernel::Env,
+    /// Border-box origins of invoker popovers sized in their selected regions.
+    pub origins: &'a HashMap<ViewId, (f32, f32)>,
     /// Whether a node has a `press` of its own (a `box press=`, a card):
     /// a press can hit it as it hits a control (whether that press runs is
     /// the host's: a disabled or inert box swallows it).
@@ -81,9 +82,36 @@ pub fn paint(scene: &Scene<'_>, roots: &[ViewId], cols: usize, rows: usize, top:
     };
     let clip = out.grid.bounds();
     let dy = top as f32 * ROW;
+    let mut fixed = Vec::new();
+    let mut markers = marker::Markers::default();
     for &root in roots {
         if let Some(n) = scene.kernel.node(root) {
-            node(scene, &mut out, n, clip, 0.0, dy, false);
+            node(
+                scene,
+                &mut out,
+                &mut markers,
+                n,
+                clip,
+                0.0,
+                dy,
+                false,
+                Some(&mut fixed),
+            );
+        }
+    }
+    for id in fixed {
+        if let Some(n) = scene.kernel.node(id) {
+            node(
+                scene,
+                &mut out,
+                &mut markers,
+                n,
+                clip,
+                0.0,
+                0.0,
+                false,
+                None,
+            );
         }
     }
     for &layer in &scene.layers {
@@ -97,17 +125,16 @@ pub fn paint(scene: &Scene<'_>, roots: &[ViewId], cols: usize, rows: usize, top:
         if let Some(n) = scene.kernel.node(layer) {
             let f = n.frame;
             out.layer = Some(cells(f.x - dx, f.y - ldy, f.width, f.height));
-            node(scene, &mut out, n, clip, dx, ldy, true);
+            node(scene, &mut out, &mut markers, n, clip, dx, ldy, true, None);
         }
     }
     out.grid.limit_colors(scene.colors);
     out
 }
 
-/// Where an open layer paints: where it was laid out, or centred in the
-/// grid when it names no inset (as the Mac host centres a dialog). A
-/// popover laid out in the viewport's block (stage 14 B) is placed by its
-/// insets in the grid, which stays put as the document scrolls.
+/// Where an open layer paints: its selected position-area, its viewport
+/// insets, or centred in the grid when it has neither. Inline layers sit
+/// at the bottom of the live region.
 pub(crate) fn placement(
     scene: &Scene<'_>,
     layer: ViewId,
@@ -128,9 +155,17 @@ pub(crate) fn placement(
         let gy = (rows as f32 - h).max(0.0);
         return (0.0, f.y - gy * ROW);
     }
-    let auto = [s.top, s.right, s.bottom, s.left]
-        .iter()
-        .all(|d| *d == Dimension::Auto);
+    if let Some(&(x, y)) = scene.origins.get(&layer) {
+        return (f.x - x, f.y - y);
+    }
+    let auto = [
+        s.top.clone(),
+        s.right.clone(),
+        s.bottom.clone(),
+        s.left.clone(),
+    ]
+    .iter()
+    .all(|d| *d == Dimension::Auto);
     if !auto {
         // In the viewport's block: by its insets in the grid.
         let grid = (cols as f32 * COLUMN, rows as f32 * ROW);
@@ -169,36 +204,63 @@ fn is_layer(n: &NodeRef<'_>) -> bool {
     n.props.str(PropId::SemanticTag) == Some("dialog") || n.props.contains(PropId::Popover)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn node(
     scene: &Scene<'_>,
     out: &mut Painted,
+    markers: &mut marker::Markers,
     n: NodeRef<'_>,
     clip: CellRect,
     dx: f32,
     dy: f32,
     layer: bool,
+    mut fixed: Option<&mut Vec<ViewId>>,
 ) {
     let kernel = scene.kernel;
     let id = n.id;
-    if n.style.display == Display::None || n.is_inline_run() || n.node_type == NodeType::Head {
+    if clip.w <= 0
+        || clip.h <= 0
+        || n.style.display == Display::None
+        || n.is_inline_run()
+        || n.node_type == NodeType::Head
+    {
         return;
     }
     // A dialog or popover paints only as an open layer, after everything.
     if is_layer(&n) && !layer {
         return;
     }
+    // Viewport-fixed boxes paint unclipped at viewport origin after scrolled roots (LLP 1083.001).
+    if let Some(deferred) = fixed.as_deref_mut() {
+        if n.layout_position() == exact_kernel::PositionType::Fixed
+            && n.fixed_containing_block() == Some(exact_kernel::FixedContainingBlock::Viewport)
+        {
+            deferred.push(id);
+            return;
+        }
+    }
     let f = n.frame;
     let rect = cells(f.x - dx, f.y - dy, f.width, f.height);
-    // A box wholly above or below the rows asked for shows nothing, nor do
-    // its flow children: a long transcript paints only the rows in view.
-    if rect.h > 0 && (rect.y + rect.h <= clip.y || rect.y >= clip.y + clip.h) {
+    let native_button =
+        n.node_type == NodeType::Control && n.props.str(PropId::Type) == Some("button");
+    let scrolls = matches!(n.node_type, NodeType::ScrollView | NodeType::List)
+        || matches!(n.style.overflow_y, Overflow::Scroll | Overflow::Auto);
+    let clips_x = scrolls || n.style.overflow_x.computed(n.style.overflow_y) != Overflow::Visible;
+    let clips_y = scrolls || n.style.overflow_y.computed(n.style.overflow_x) != Overflow::Visible;
+    // An unclipped container's descendants can reach outside its own rows.
+    // Text and native buttons paint their inline children within their box.
+    if rect.h > 0
+        && (rect.y + rect.h <= clip.y || rect.y >= clip.y + clip.h)
+        && (clips_y
+            || n.node_type == NodeType::Text
+            || native_button
+            || n.child_nodes().next().is_none())
+    {
         return;
     }
     let visible =
         n.computed_row(exact_kernel::StyleId::Visibility, |s| s.visibility) == Visibility::Visible;
     let current = n.text_color();
-    let native_button =
-        n.node_type == NodeType::Control && n.props.str(PropId::Type) == Some("button");
     let native_field =
         n.node_type == NodeType::TextInput && n.style.appearance != exact_kernel::Appearance::None;
     if visible {
@@ -208,7 +270,7 @@ fn node(
             } else {
                 Rgb(228, 228, 228)
             };
-            out.grid.fill(rect, clip, fill);
+            out.grid.fill(rect, clip, Some(fill));
         }
         if let Some(bg) = n
             .style
@@ -216,24 +278,20 @@ fn node(
             .map(|c| c.resolve(scene.dark))
             .and_then(rgb)
         {
-            out.grid.fill(rect, clip, bg);
+            out.grid.fill(rect, clip, Some(bg));
+        } else if layer && !n.style.mask.has(exact_kernel::StyleId::BackgroundColor) {
+            // An open layer the author gave no background is the
+            // platform's opaque surface (the web's `dialog` is `Canvas`):
+            // the terminal's own ground, not the page beneath.
+            out.grid.fill(rect, clip, None);
         }
         border(scene, out, &n, rect, clip, current);
         grouped::separator(scene, out, &n, clip, dx, dy);
+        markers.draw(scene, &mut out.grid, &n, rect, clip, dy);
     }
-    let [bt, br, bb, bl] = n.style.border_widths_in(&scene.env);
-    let (pl, pt, pr, pb) = kernel.resolved_padding(n.key).unwrap_or_default();
-    let content = n.field_content_rect().map_or_else(
-        || {
-            cells(
-                f.x - dx + bl + pl,
-                f.y - dy + bt + pt,
-                f.width - bl - br - pl - pr,
-                f.height - bt - bb - pt - pb,
-            )
-        },
-        |c| cells(f.x - dx + c.x, f.y - dy + c.y, c.width, c.height),
-    );
+    let [bt, br, bb, bl] = n.style.border_widths_in(&kernel.env_of(n.id));
+    let (pl, _, pr, _) = kernel.resolved_padding(n.key).unwrap_or_default();
+    let content = content_cells(kernel, &n, dx, dy);
     let seen = rect.intersect(clip);
     if visible && seen.w > 0 && seen.h > 0 {
         out.shown.push(id);
@@ -260,19 +318,21 @@ fn node(
             _ => {}
         }
     }
-    let scrolls = matches!(n.node_type, NodeType::ScrollView | NodeType::List)
-        || matches!(n.style.overflow_y, Overflow::Scroll | Overflow::Auto);
-    let clips = scrolls
-        || n.style.overflow_x != Overflow::Visible
-        || n.style.overflow_y != Overflow::Visible;
     let inner = cells(
         f.x - dx + bl,
         f.y - dy + bt,
         f.width - bl - br,
         f.height - bt - bb,
     );
-    let child_clip = if clips { clip.intersect(inner) } else { clip };
+    let clipped = clip.intersect(inner);
+    let child_clip = CellRect {
+        x: if clips_x { clipped.x } else { clip.x },
+        y: if clips_y { clipped.y } else { clip.y },
+        w: if clips_x { clipped.w } else { clip.w },
+        h: if clips_y { clipped.h } else { clip.h },
+    };
     let mut child_dy = dy;
+    let mut indicator = None;
     if scrolls {
         let reach = (n.content.1 - (f.height - bt - bb)).max(0.0);
         let offset = scene
@@ -283,39 +343,76 @@ fn node(
             .clamp(0.0, reach);
         child_dy += offset;
         out.scrollers.push((id, inner.intersect(clip), reach));
-        // A one-column indicator at the inner right edge (LLP 1101 §4).
         if reach > 0.0 && n.style.scrollbar_width != exact_kernel::ScrollbarWidth::None {
-            let track = inner.h.max(1);
-            let thumb = ((track as f32) * (f.height / (f.height + reach)))
-                .ceil()
-                .max(1.0) as i32;
-            let top = ((track - thumb) as f32 * (offset / reach)).round() as i32;
-            let x = inner.x + inner.w - 1;
-            for i in 0..track {
-                let on = i >= top && i < top + thumb;
-                let style = Style {
-                    faint: !on,
-                    ..Style::default()
-                };
-                out.grid.put(
-                    x,
-                    inner.y + i,
-                    if on { "┃" } else { "│" },
-                    1,
-                    style,
-                    child_clip,
-                );
-            }
+            indicator = Some((f.height / (f.height + reach), offset / reach));
         }
     }
     if n.node_type != NodeType::Text && !native_button {
         for child in n.child_nodes() {
-            node(scene, out, child, child_clip, dx, child_dy, false);
+            node(
+                scene,
+                out,
+                markers,
+                child,
+                child_clip,
+                dx,
+                child_dy,
+                false,
+                fixed.as_deref_mut(),
+            );
+        }
+    }
+    // A one-column indicator at the inner right edge (LLP 1101 §4), over
+    // the rows: layout reserves no column for it.
+    if let Some((shown, scrolled)) = indicator {
+        let track = inner.h.max(1);
+        let thumb = ((track as f32) * shown).ceil().max(1.0) as i32;
+        let top = ((track - thumb) as f32 * scrolled).round() as i32;
+        let x = inner.x + inner.w - 1;
+        for i in 0..track {
+            let on = i >= top && i < top + thumb;
+            let style = Style {
+                faint: !on,
+                ..Style::default()
+            };
+            out.grid.put(
+                x,
+                inner.y + i,
+                if on { "┃" } else { "│" },
+                1,
+                style,
+                child_clip,
+            );
         }
     }
     if visible && scene.focus == Some(id) && n.node_type != NodeType::TextInput && !native_button {
         out.grid.reverse(rect, clip);
     }
+}
+
+/// A node's content box in cells, less the offsets above it: inside its
+/// borders and padding, or a field's own text rectangle. A textarea's
+/// lines are this wide for the painter and for the arrow keys alike.
+pub(crate) fn content_cells(kernel: &Kernel, n: &NodeRef<'_>, dx: f32, dy: f32) -> CellRect {
+    let f = n.frame;
+    if let Some(c) = n.field_content_rect() {
+        return cells(f.x - dx + c.x, f.y - dy + c.y, c.width, c.height);
+    }
+    // A box's lengths in its own environment (LLP 1123 D9)
+    let [bt, br, bb, bl] = n.style.border_widths_in(&kernel.env_of(n.id));
+    let (pl, pt, pr, pb) = kernel.resolved_padding(n.key).unwrap_or_default();
+    cells(
+        f.x - dx + bl + pl,
+        f.y - dy + bt + pt,
+        f.width - bl - br - pl - pr,
+        f.height - bt - bb - pt - pb,
+    )
+}
+
+/// Whether a textarea's cluster of `cols` at `col` starts a new visual
+/// line in `width` columns: one that does not fit, unless the line is empty.
+pub(crate) fn wraps_before(col: usize, cols: usize, width: usize) -> bool {
+    col > 0 && col + cols > width
 }
 
 /// A determinate `progress` (LLP 1116 D8).
@@ -347,7 +444,7 @@ fn progress_bar(
 fn button(scene: &Scene<'_>, out: &mut Painted, n: &NodeRef<'_>, rect: CellRect, clip: CellRect) {
     let face = scene.kernel.press_face(n.id).unwrap_or_default();
     let rows = scene.kernel.button_face_style(n.id).expect("button");
-    let lines = crate::measure::button_lines(
+    let mut lines = crate::measure::button_lines(
         &face,
         &rows,
         exact_kernel::AxisOffer::Definite(rect.w as f32 * COLUMN),
@@ -373,7 +470,10 @@ fn button(scene: &Scene<'_>, out: &mut Painted, n: &NodeRef<'_>, rect: CellRect,
         h: rect.h,
     });
     let top = rect.y + (rect.h - lines.len() as i32).max(0) / 2;
-    for (row, line) in lines.iter().enumerate() {
+    for (row, line) in lines.iter_mut().enumerate() {
+        if line.clamped {
+            ellipsize(line, width);
+        }
         let slack = width.saturating_sub(line.cols()) as i32;
         let mut x = rect.x
             + 1
@@ -404,7 +504,8 @@ fn border(
     clip: CellRect,
     current: ColorValue,
 ) {
-    let widths = n.style.border_widths_in(&scene.env);
+    let env = scene.kernel.env_of(n.id);
+    let widths = n.style.border_widths_in(&env);
     if widths.iter().all(|w| *w <= 0.0) || r.w < 1 || r.h < 1 {
         return;
     }
@@ -422,20 +523,40 @@ fn border(
     .iter()
     .zip(widths)
     .any(|(w, on)| on > 0.0 && *w >= 5.0);
-    let env = scene.kernel.env();
     let round = !heavy
         && [
-            s.border_radius_top_left,
-            s.border_radius_top_right,
-            s.border_radius_bottom_right,
-            s.border_radius_bottom_left,
+            s.border_radius_top_left.clone(),
+            s.border_radius_top_right.clone(),
+            s.border_radius_bottom_right.clone(),
+            s.border_radius_bottom_left.clone(),
         ]
         .iter()
         .any(|d| matches!(d.resolve(&env), Dimension::Points(p) if p > 0.0));
-    let (h, v) = if heavy {
-        ("━", "┃")
-    } else {
-        ("─", "│")
+    // Each side its own line (LLP 1101 §4): light `─│`, dashed `┄┆`,
+    // dotted `┈┊`, each in its heavy form for a heavy border. The corners
+    // have no dashed or dotted forms, so they stay solid.
+    let styles = [
+        s.border_style_top,
+        s.border_style_right,
+        s.border_style_bottom,
+        s.border_style_left,
+    ];
+    let line = |i: usize| {
+        let across = matches!(i, 0 | 2);
+        match (styles[i], heavy, across) {
+            (BorderStyle::Dashed, false, true) => "┄",
+            (BorderStyle::Dashed, false, false) => "┆",
+            (BorderStyle::Dashed, true, true) => "┅",
+            (BorderStyle::Dashed, true, false) => "┇",
+            (BorderStyle::Dotted, false, true) => "┈",
+            (BorderStyle::Dotted, false, false) => "┊",
+            (BorderStyle::Dotted, true, true) => "┉",
+            (BorderStyle::Dotted, true, false) => "┋",
+            (_, false, true) => "─",
+            (_, false, false) => "│",
+            (_, true, true) => "━",
+            (_, true, false) => "┃",
+        }
     };
     let (tl, tr, br, bl) = match (heavy, round) {
         (true, _) => ("┏", "┓", "┛", "┗"),
@@ -450,18 +571,18 @@ fn border(
     };
     for x in r.x..=x1 {
         if top {
-            out.grid.put(x, r.y, h, 1, style(0), clip);
+            out.grid.put(x, r.y, line(0), 1, style(0), clip);
         }
         if bottom {
-            out.grid.put(x, y1, h, 1, style(2), clip);
+            out.grid.put(x, y1, line(2), 1, style(2), clip);
         }
     }
     for y in r.y..=y1 {
         if left {
-            out.grid.put(r.x, y, v, 1, style(3), clip);
+            out.grid.put(r.x, y, line(3), 1, style(3), clip);
         }
         if right {
-            out.grid.put(x1, y, v, 1, style(1), clip);
+            out.grid.put(x1, y, line(1), 1, style(1), clip);
         }
     }
     if top && left {
@@ -562,7 +683,17 @@ fn run_paints(
             out.push(RunPaint { id: node.id, style });
             return;
         }
-        for child in node.child_nodes().filter(|n| n.node_type == NodeType::Text) {
+        for child in node.child_nodes() {
+            // An image in the text is a run that draws no cell (LLP 1011.002).
+            // Its paint is its paragraph's, so an ellipsis that falls to its
+            // run reaches the paragraph.
+            if child.inline_box().is_some() {
+                out.push(RunPaint { id: node.id, style });
+                continue;
+            }
+            if child.node_type != NodeType::Text || !child.is_shown_run() {
+                continue;
+            }
             let mut next = style;
             if child.style.mask.has(exact_kernel::StyleId::TextColor) {
                 next.fg = rgb(child.style.text_color.resolve(scene.dark));
@@ -596,7 +727,8 @@ fn run_paints(
         &mut out,
     );
     // Text and its inline Text descendants have one canonical run per
-    // text prop, including empty text. Both walks stop at an own text prop.
+    // text prop, including empty text, and one per image the paragraph
+    // displays. Both walks stop at an own text prop.
     debug_assert_eq!(out.len(), runs.len());
     for (paint, run) in out.iter_mut().zip(runs) {
         paint.style.bold = run.style.font_weight >= 600;
@@ -649,6 +781,22 @@ impl TextPaint<'_> {
     }
 }
 
+fn ellipsize(line: &mut Line, width: usize) {
+    if width == 0 {
+        return;
+    }
+    let mut cols = line.cols();
+    while cols > width - 1 {
+        cols -= line.glyphs.pop().unwrap().cols;
+    }
+    let run = line.glyphs.last().map_or(0, |g| g.run);
+    line.glyphs.push(Glyph {
+        text: "…".into(),
+        cols: 1,
+        run,
+    });
+}
+
 fn text(
     scene: &Scene<'_>,
     out: &mut Painted,
@@ -677,6 +825,7 @@ fn text(
         reach: None,
     };
     if paragraph.white_space == exact_kernel::WhiteSpace::Pre
+        && paragraph.line_clamp == 0
         && !matches!(
             paragraph.text_align,
             exact_kernel::TextAlign::Right | exact_kernel::TextAlign::Center
@@ -685,9 +834,6 @@ fn text(
     {
         let mut previous_row = None;
         crate::measure::visit_preserved(&runs, |row, col, text, cols, run| {
-            if paragraph.line_clamp > 0 && row >= paragraph.line_clamp as usize {
-                return;
-            }
             let y = content.y + row as i32;
             if y >= inner.y && y < inner.y + inner.h {
                 if previous_row != Some(y) {
@@ -704,16 +850,8 @@ fn text(
             if y < inner.y || y >= inner.y + inner.h {
                 continue;
             }
-            if ellipsis && line.cols() > width && width > 0 {
-                while line.cols() > width - 1 {
-                    line.glyphs.pop();
-                }
-                let run = line.glyphs.last().map_or(0, |g| g.run);
-                line.glyphs.push(crate::measure::Glyph {
-                    text: "…".into(),
-                    cols: 1,
-                    run,
-                });
+            if line.clamped || (ellipsis && line.cols() > width) {
+                ellipsize(line, width);
             }
             let slack = width.saturating_sub(line.cols()) as i32;
             let mut x = content.x
@@ -767,8 +905,20 @@ fn image(scene: &Scene<'_>, out: &mut Painted, n: &NodeRef<'_>, content: CellRec
                 faint: true,
                 ..Style::default()
             };
-            for (x, g) in (content.x..).zip(format!("[{alt}]").graphemes(true)) {
-                out.grid.put(x, content.y, g, 1, style, inner);
+            // App text under the painter's one policy (LLP 1101 D7): a
+            // control is a visible replacement, never written as itself, and a
+            // wide cluster takes two cells. On one line, a break is a space.
+            let mut x = content.x;
+            for g in format!("[{alt}]").graphemes(true) {
+                let (text, cols) = if g.chars().all(char::is_whitespace) {
+                    (" ", 1)
+                } else if g.chars().any(char::is_control) {
+                    ("\u{fffd}", 1)
+                } else {
+                    (g, g.width().max(1))
+                };
+                out.grid.put(x, content.y, text, cols, style, inner);
+                x += cols as i32;
             }
         }
     }
@@ -785,7 +935,7 @@ fn field(
     clip: CellRect,
     current: ColorValue,
 ) {
-    let value = n.props.str(PropId::Value).unwrap_or("");
+    let value = exact_kernel::control::bound_field_value(n.props);
     let focused = scene.focus == Some(n.id);
     let multiline = n.props.str(PropId::SemanticTag) == Some("textarea");
     let mut style = base_style(scene, n, current);
@@ -795,12 +945,12 @@ fn field(
         clusters(n.props.str(PropId::Placeholder).unwrap_or(""))
     } else if n.props.str(PropId::Type) == Some("password") {
         // A password field shows a bullet per character, never the text.
-        clusters(value)
+        clusters(&value)
             .into_iter()
             .map(|_| ("•".to_string(), 1))
             .collect()
     } else {
-        clusters(value)
+        clusters(&value)
     };
     let inner = clip.intersect(content);
     let width = content.w.max(1) as usize;
@@ -825,7 +975,10 @@ fn field(
             }
             continue;
         }
-        if multiline && col + cols > width {
+        if *cols == 0 {
+            continue;
+        }
+        if multiline && wraps_before(col, *cols, width) {
             row += 1;
             col = 0;
         }
@@ -862,7 +1015,7 @@ fn field(
     }
 }
 
-fn clusters(s: &str) -> Vec<(String, usize)> {
+pub(crate) fn clusters(s: &str) -> Vec<(String, usize)> {
     s.graphemes(true)
         .map(|g| {
             if g == "\n" || g == "\r\n" {
@@ -870,7 +1023,8 @@ fn clusters(s: &str) -> Vec<(String, usize)> {
             } else if g.chars().any(char::is_control) {
                 ("\u{fffd}".to_string(), 1)
             } else {
-                (g.to_string(), g.width().max(1))
+                // A zero-width cluster takes no column, as text's does.
+                (g.to_string(), g.width())
             }
         })
         .collect()

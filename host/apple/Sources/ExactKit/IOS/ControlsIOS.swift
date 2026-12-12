@@ -1,148 +1,42 @@
-// @ref LLP 1069.001 D5 — `input type="checkbox"` is projected onto UIKit as
-// a tablist is onto a segmented control: `switch` is a `UISwitch`; a plain
-// checkbox is the platform's checklist mark (LLP 1116 D2: iOS has no square
-// checkbox, and Safari's read as a web form), an empty circle that fills
-// with a checkmark in `accent-color`, as Reminders and Notes draw one. On
-// tvOS, where it stands in for a switch too, it is Safari's rounded square.
-// Contract owns the value: the control flips at once, reports, and shows the
-// committed `checked` after the action (D4). `appearance: none` draws
-// nothing native. VoiceOver reads it as UIKit reads a toggle (LLP 1115.000
-// D13.3).
+// Native controls on UIKit: a native button (LLP 1069.011), and what every
+// control kind shares: the registry, faces, parking and measuring. The other
+// kinds (LLP 1069.001: switches, checkboxes, radios, ranges, selects, dates,
+// progress) are `ControlLink`'s, reached through `family`.
 #if os(iOS) || os(tvOS)
 import UIKit
 
-/// The checklist mark: an SF Symbol circle scaled with the body text, filled
-/// and checked when on (tvOS: a 16×16 rounded square). A radio is drawn on
-/// it, with its own symbols (`ExactRadio`, RadioIOS.swift). VoiceOver reads
-/// a checkbox as it reads UIKit's own toggles (`updateAccessibility`).
-class ExactCheckbox: UIControl {
-    var isOn = false { didSet { if isOn != oldValue { setNeedsDisplay(); updateAccessibility() } } }
-    var ariaUnavailable = false { didSet { if ariaUnavailable != oldValue { updateAccessibility() } } }
-    var accent: UIColor? { didSet { setNeedsDisplay() } }
-    override var isEnabled: Bool { didSet { setNeedsDisplay(); updateAccessibility() } }
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isOpaque = false
-        backgroundColor = .clear
-        contentMode = .redraw
-        isAccessibilityElement = true
-        addTarget(self, action: #selector(activated), for: .touchUpInside)
-        updateAccessibility()
-    }
-    required init?(coder: NSCoder) { nil }
-    #if os(tvOS)
-    override var intrinsicContentSize: CGSize { CGSize(width: 16, height: 16) }
-    #else
-    /// The mark's side: UIKit's 22-point circle at the default text size,
-    /// scaled with the body style by `UIFontMetrics` to 44 at most, about
-    /// where UIKit's own list checkmark stops (48 by 43 at the largest
-    /// size). At the body font's `.large` symbol scale it had grown to 80
-    /// points there and outweighed its row (LLP 1116.019 D1).
-    var side: CGFloat {
-        min(44, ceil(UIFontMetrics(forTextStyle: .body).scaledValue(for: 22, compatibleWith: traitCollection)))
-    }
-    /// The mark's symbol, drawn fitted to `side`; on, its checkmark white
-    /// over the accent.
-    func mark(on: Bool, tint: UIColor) -> UIImage? {
-        let size = UIImage.SymbolConfiguration(pointSize: side)
-        guard on else { return UIImage(systemName: "circle", withConfiguration: size)?.withTintColor(tint, renderingMode: .alwaysOriginal) }
-        return UIImage(systemName: "checkmark.circle.fill", withConfiguration: size.applying(UIImage.SymbolConfiguration(paletteColors: [.white, tint])))
-    }
-    override var intrinsicContentSize: CGSize { CGSize(width: side, height: side) }
-    /// A finger's target is 44 points each way at least (Apple's minimum),
-    /// whatever the mark's size: the touch reaches past the mark's box,
-    /// which stays the mark's for layout (LLP 1115.000 D13.2). Where two
-    /// marks' margins meet (radios side by side), the nearer mark has it.
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        if bounds.contains(point) { return true }
-        guard bounds.insetBy(dx: min(0, (bounds.width - 44) / 2), dy: min(0, (bounds.height - 44) / 2)).contains(point) else { return false }
-        let mine = hypot(point.x - bounds.midX, point.y - bounds.midY)
-        let marks = superview?.superview?.subviews.flatMap { $0.subviews.compactMap { $0 as? ExactCheckbox } } ?? []
-        return !marks.contains { other in
-            guard other !== self, !other.isHidden else { return false }
-            let there = convert(point, to: other)
-            return hypot(there.x - other.bounds.midX, there.y - other.bounds.midY) < mine
-        }
-    }
-    #endif
-    @objc func activated() {
-        isOn.toggle()
-        sendActions(for: .valueChanged)
-    }
-    /// A toggle, as UIKit has one (LLP 1115.000 D13.3): the `toggleButton`
-    /// trait and UIKit's own value, "1" on and "0" off, which is what a
-    /// `UISwitch` reports and what VoiceOver speaks in the reader's language.
-    /// It had been Safari's English words, "checked" and "unchecked", read
-    /// out as written in every language.
-    func updateAccessibility() {
-        accessibilityTraits = isEnabled && !ariaUnavailable ? [.button, .toggleButton] : [.button, .toggleButton, .notEnabled]
-        accessibilityValue = isOn ? "1" : "0"
-    }
-    /// Drawn again when its tint changes, which it draws in
-    override func tintColorDidChange() { super.tintColorDidChange(); setNeedsDisplay() }
-    override func draw(_ rect: CGRect) {
-        let side = min(bounds.width, bounds.height)
-        let alpha: CGFloat = isEnabled ? 1 : 0.4
-        // At its own alpha (a share of the tint's), dimmed while disabled
-        let resolved = (accent ?? tintColor ?? .systemBlue).resolvedColor(with: traitCollection)
-        let fill = resolved.withAlphaComponent(resolved.cgColor.alpha * alpha)
-        #if os(tvOS)
-        let box = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
-        if isOn {
-            fill.setFill()
-            UIBezierPath(roundedRect: box, cornerRadius: side * 0.25).fill()
-            let check = UIBezierPath()
-            check.move(to: CGPoint(x: box.minX + side * 0.25, y: box.minY + side * 0.52))
-            check.addLine(to: CGPoint(x: box.minX + side * 0.43, y: box.minY + side * 0.7))
-            check.addLine(to: CGPoint(x: box.minX + side * 0.76, y: box.minY + side * 0.32))
-            check.lineWidth = max(1.5, side * 0.12)
-            check.lineCapStyle = .round
-            check.lineJoinStyle = .round
-            UIColor.white.withAlphaComponent(alpha).setStroke()
-            check.stroke()
-        } else {
-            // tvOS has no systemBackground; the ring shows what is behind it.
-            let ring = UIBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), cornerRadius: side * 0.25)
-            ring.lineWidth = 1
-            UIColor.systemGray.withAlphaComponent(alpha).setStroke()
-            ring.stroke()
-        }
-        #else
-        // The ring in the tertiary label colour, the fill in the accent;
-        // dimmed while disabled. Fitted to the box when the author made it
-        // smaller than the mark.
-        let tint = isOn ? fill : (isEnabled ? UIColor.tertiaryLabel : .quaternaryLabel)
-        guard let image = mark(on: isOn, tint: tint) else { return }
-        let scale = min(side, self.side) / max(image.size.width, image.size.height)
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        image.draw(in: CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height))
-        #endif
-    }
-}
-
-final class ControlHost: NSObject {
-    unowned let presenter: Presenter
-    var controls: [UInt32: UIControl] = [:]
+package final class ControlHost: NSObject {
+    package unowned let presenter: Presenter
+    package var controls: [UInt32: UIControl] = [:]
     /// Which control each node shows (`ControlKinds`), to remake it when that changes.
-    var kinds: [UInt32: String] = [:]
+    package var kinds: [UInt32: String] = [:]
     /// The size last reported per control, so each is published once.
     private var reported: [UInt32: CGSize] = [:]
+    /// Sizes measured and not yet reported (`reportMeasured`).
+    private var measured: [(UInt32, CGSize?)] = []
     /// A select's menu as last built, so a batch that leaves it alone does not rebuild it.
-    var menus: [UInt32: SelectMenu] = [:]
+    package var menus: [UInt32: SelectMenu] = [:]
     /// A range's last reported value while it moves, so each is sent once.
-    var lastRange: [UInt32: String] = [:]
+    package var lastRange: [UInt32: String] = [:]
     /// A range's bound value last written into it: written again only when
     /// it changes (LLP 1069.001 D4, amended 2026-10-04).
-    var appliedRange: [UInt32: String] = [:]
+    package var appliedRange: [UInt32: String] = [:]
+    /// Value controls whose `value` a batch wrote and that have not shown it (`valueWritten`).
+    package var writtenValues: Set<UInt32> = []
+    /// The value control whose own event is being sent, and whether a batch
+    /// wrote its `value` meanwhile (`deliver`).
+    package var delivering: (id: UInt32, wrote: Bool)?
     /// A radio's group from the kernel (`exact_radio_group`; x2apps survey #2).
     var radioGroup: ((UInt32) -> RadioGroup)?
+    /// A painted group's keys from the kernel (`exact_role_keys`; LLP 1166.000 D2).
+    var roleKeys: ((_ view: UInt32, _ key: String?, _ focused: UInt32?) -> RoleKeys?)?
     /// A select's choice the bound value has not caught up with yet.
-    var picked: [UInt32: String] = [:]
+    package var picked: [UInt32: String] = [:]
     /// Each `progress`'s activity indicator (ProgressIOS.swift): a view,
     /// not a control, so beside `controls`.
-    var spinners: [UInt32: UIActivityIndicatorView] = [:]
+    package var spinners: [UInt32: UIActivityIndicatorView] = [:]
     /// Each determinate `progress`'s bar (LLP 1116 D8), beside them.
-    var bars: [UInt32: UIProgressView] = [:]
+    package var bars: [UInt32: UIProgressView] = [:]
     /// Each native button's face as the runner last gave it: what its
     /// control shows, and what `NodeView.face` tells every other reader (a
     /// tab bar or navigation bar item, a menu row, an accessibility label).
@@ -153,6 +47,25 @@ final class ControlHost: NSObject {
     /// other batch keeps it, so a commit that changes no button waits on
     /// the owner thread for none.
     private var faces: [UInt32: ButtonFace] = [:]
+    private var decodedFaces: [Data: ButtonFace] = [:]
+    private var selectMenus: [UInt32: SelectMenu] = [:], radioGroups: [UInt32: RadioGroup] = [:]
+    func took(_ reads: [UInt32: ControlRead]) {
+        for (id, read) in reads {
+            if let face = read.face {
+                if let cached = decodedFaces[face] {
+                    faces[id] = cached
+                } else {
+                    let parsed = ButtonFace(json: face)
+                    if decodedFaces.count >= 128 { decodedFaces.removeAll(keepingCapacity: true) }
+                    decodedFaces[face] = parsed
+                    faces[id] = parsed
+                }
+            }
+            if let select = read.select { selectMenus[id] = SelectMenu(json: select) }
+            if let radio = read.radio { radioGroups[id] = RadioGroup(json: radio) }
+        }
+    }
+    package func selectMenu(_ id: UInt32) -> SelectMenu { selectMenus[id] ?? presenter.selectOptions?(id) ?? SelectMenu() }
     func face(_ id: UInt32) -> ButtonFace {
         if let face = faces[id] { return face }
         let face = presenter.buttonFace?(id) ?? ButtonFace()
@@ -161,6 +74,28 @@ final class ControlHost: NSObject {
     }
 
     init(_ presenter: Presenter) { self.presenter = presenter }
+
+    /// The kinds other than a native button.
+    lazy var family: any ControlKinding = ControlLink.make?(self) ?? NoControlKinds()
+
+    #if os(iOS)
+    /// A readout's item has another tint in its bar, or the readout left its item: its spinners take
+    /// their tint and colour again (`syncProgress`). After the batch being applied, whose views that
+    /// pass reads, and not in a reset, which has emptied `spinners` while the old tree's nodes are
+    /// still indexed.
+    package func barReadoutChanged() {
+        presenter.afterBatch { [weak self] in
+            guard let self, !presenter.resetting else { return }
+            family.syncProgress()
+        }
+    }
+    #endif
+
+    private func dropControl(_ id: UInt32) {
+        guard let old = controls.removeValue(forKey: id) else { return }
+        old.removeFromSuperview()
+        if old is NativeButtonIOS { presenter.menus.kept.syncOwed = true }
+    }
 
     /// The control the node shows, made (or remade, when its kind changes).
     private func control(for node: NodeView) -> UIControl {
@@ -172,36 +107,26 @@ final class ControlHost: NSObject {
             kept.tag = Int(node.id)
             controls[node.id] = kept
             kinds[node.id] = kind
-            #if os(iOS)
+            #if os(iOS) || os(visionOS)
             presenter.menus.adoptNativeMenu(kept, of: node.id)
             #endif
+            presenter.menus.kept.syncOwed = true
             return kept
         }
-        controls.removeValue(forKey: node.id)?.removeFromSuperview()
+        dropControl(node.id)
         menus.removeValue(forKey: node.id)
         appliedRange.removeValue(forKey: node.id)
+        writtenValues.remove(node.id)
         let made: UIControl
-        switch kind {
-        #if os(tvOS)
-        // tvOS has no UISwitch; a checkbox stands in.
-        case "switch": made = ExactCheckbox(frame: .zero)
-        #else
-        case "switch": made = UISwitch()
-        #endif
-        case "checkbox": made = ExactCheckbox(frame: .zero)
-        case "radio": made = ExactRadio(frame: .zero) // x2apps survey #2
-        case "button": made = makeNativeButton(node) // LLP 1069.011
-        default: made = makeValueControl(kind, node.id)
-        }
+        if kind == "button" { made = makeNativeButton(node); presenter.menus.kept.syncOwed = true } // LLP 1069.011
+        else { made = family.make(kind, for: node) }
         made.tag = Int(node.id)
         // Its natural size follows text size, weight and scale, which no batch says.
         MainActor.assumeIsolated {
-            made.registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self, UITraitDisplayScale.self, UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { [weak self] (_: UIControl, _: UITraitCollection) in
-                self?.presenter.requestProjectionSync()
+            made.registerForTraitChanges([UITraitPreferredContentSizeCategory.self, UITraitLegibilityWeight.self, UITraitDisplayScale.self, UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { [weak presenter = self.presenter] (_: UIControl, _: UITraitCollection) in
+                presenter?.requestProjectionSync()
             }
         }
-        if kind == "switch" || kind == "checkbox" { made.addTarget(self, action: #selector(changed(_:)), for: .valueChanged) }
-        if kind == "radio" { made.addTarget(self, action: #selector(radioTapped(_:)), for: .touchUpInside) }
         controls[node.id] = made
         kinds[node.id] = kind
         return made
@@ -222,7 +147,7 @@ final class ControlHost: NSObject {
             return controls[node.id] == nil && !node.subviews.contains { $0 is UIControl }
         }
         guard b.owner === node, b.superview === node, !b.isGlass, !b.isTracking, !b.isHighlighted else { return false }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return b.menuAtRest
         #else
         return true
@@ -231,13 +156,14 @@ final class ControlHost: NSObject {
     /// `id`'s node parks: its button stays in it, out of every map, until the
     /// node's next id takes it back (`control(for:)`).
     func park(_ id: UInt32) {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         presenter.menus.parkNativeMenu(id)
         #endif
         controls.removeValue(forKey: id)
         reported.removeValue(forKey: id); faces.removeValue(forKey: id); kinds.removeValue(forKey: id)
-        menus.removeValue(forKey: id); lastRange.removeValue(forKey: id); appliedRange.removeValue(forKey: id)
-        picked.removeValue(forKey: id)
+        menus.removeValue(forKey: id); selectMenus.removeValue(forKey: id); radioGroups.removeValue(forKey: id)
+        lastRange.removeValue(forKey: id); appliedRange.removeValue(forKey: id)
+        picked.removeValue(forKey: id); writtenValues.remove(id)
     }
 
     /// Whether a native button's control could not show: it is in a closed
@@ -247,16 +173,33 @@ final class ControlHost: NSObject {
     /// items are made from faces too, while the host hides it: the cover
     /// leaves after the box shows again. It gets one when that changes, as
     /// a field in a closed box waits for it to show.
-    private func unshown(_ node: NodeView) -> Bool {
-        if presenter.menus.inClosedBox(node) { return true }
-        let covers = presenter.navigation.covers
-        guard covers.values.contains(.whole) else { return false }
+    private func unshown(_ node: NodeView, hiddenCovers: Set<UInt32>, checkClosedBoxes: Bool, memo: inout [ObjectIdentifier: Bool]) -> Bool {
         var at: UIView? = node
+        var path: [ObjectIdentifier] = []
+        var checkClosed = checkClosedBoxes
+        var result = false
         while let view = at {
-            if let box = view as? NodeView, covers[box.id] == .whole, box.hiddenByHost { return true }
+            let oid = ObjectIdentifier(view)
+            if view !== node, checkClosed == checkClosedBoxes, let cached = memo[oid] { result = cached; break }
+            if let box = view as? NodeView {
+                if checkClosed, let closed = presenter.menus.closedState(box) {
+                    if closed { result = true; break }
+                    checkClosed = false
+                    if hiddenCovers.isEmpty { break }
+                }
+                if !hiddenCovers.isEmpty, hiddenCovers.contains(box.id), box.hiddenByHost { result = true; break }
+            }
+            if view !== node, checkClosed == checkClosedBoxes { path.append(oid) }
             at = view.superview
         }
-        return false
+        if !path.isEmpty, checkClosed == checkClosedBoxes || result { for oid in path { memo[oid] = result } }
+        return result
+    }
+
+    private func currentHiddenCovers() -> Set<UInt32> {
+        var set: Set<UInt32> = []
+        for (id, cover) in presenter.navigation.covers where cover.hidesContent { set.insert(id) }
+        return set
     }
 
     /// The native buttons the last sync left without a control (`unshown`).
@@ -264,24 +207,34 @@ final class ControlHost: NSObject {
     /// A closed box now shows in Exact's views (the agent's top layer, a
     /// sheet, a context menu's preview): its buttons get their controls now,
     /// whether or not a batch laid it out.
-    func syncShown() {
-        if waiting.contains(where: { presenter.views[$0].map { !unshown($0) } ?? false }) { sync(contents: false) }
+    package func syncShown() {
+        guard !waiting.isEmpty else { return }
+        let hidden = currentHiddenCovers()
+        let hasClosedBoxes = !presenter.chrome.ids("popover").isEmpty || !presenter.chrome.ids("tag:dialog").isEmpty
+        var memo: [ObjectIdentifier: Bool] = [:]
+        if waiting.contains(where: { presenter.views[$0].map { !unshown($0, hiddenCovers: hidden, checkClosedBoxes: hasClosedBoxes, memo: &memo) } ?? false }) {
+            sync(contents: false)
+        }
     }
 
     /// Asks for the face of `id` again at its next read.
     func faceChanged(_ id: UInt32) { faces.removeValue(forKey: id) }
+    /// A radio's group, from the batch read or the runtime.
+    func group(_ id: UInt32) -> RadioGroup? { radioGroups[id] ?? radioGroup?(id) }
     /// Asks for every face again at its next read.
     func facesChanged() { faces.removeAll() }
 
-    /// Configures again a control whose accent follows the tint (`AccentColor`,
-    /// `Highlight`) when the tint changes: a native button's configuration draws
-    /// colours made from its value (`carriedAccent`), and a share of it is a value
-    /// control's own tint (`ownTintColor`). Not while UIKit dims the tint, which it
-    /// shows unchanged after, nor for a control still leaving after its owner went.
+    /// A native button's configuration stores colours made from the owner's tint. A value control
+    /// stores a share as its own tint. Refresh them when that tint changes, except while UIKit dims
+    /// it, or after a leaving control's owner has gone.
     func tintChanged(_ owner: NodeView) {
         guard owner.tintAdjustmentMode != .dimmed, presenter.views[owner.id] === owner,
-              owner.style["accent_color"]?.namesTint == true, let control = controls[owner.id] else { return }
-        configure(control, owner, on: nil)
+              let control = controls[owner.id] else { return }
+        let face = face(owner.id)
+        guard owner.style["accent_color"]?.namesTint == true || [face.rows.button, face.rows.title, face.rows.subtitle, face.rows.symbol]
+            .contains(where: { $0.values.contains(where: \.namesTint) }) else { return }
+        if let b = control as? NativeButtonIOS { configureNative(b, owner, accent: owner.carriedAccent) }
+        else { family.configure(control, owner, checked: nil) }
     }
 
     /// `contents`: a sync outside any batch, which reads every face again;
@@ -290,29 +243,49 @@ final class ControlHost: NSObject {
     /// ancestors, and those whose props or style it changed or that it put
     /// under another parent; a control nothing at or in changed, nor at or
     /// above touched, stands as the last sync left it (`stands`).
-    func sync(contents: Bool = true, changed: Set<UInt32>? = nil, touched: Set<UInt32> = []) {
+    package func sync(contents: Bool = true, changed: Set<UInt32>? = nil, touched: Set<UInt32> = []) {
         if contents { faces.removeAll() }
         // A face read with no control (a tab's, a menu row's) goes with its view.
         for id in faces.keys where controls[id] == nil && presenter.views[id] == nil { faces.removeValue(forKey: id) }
-        let all = ControlKinds.indexed.flatMap { presenter.carrying($0) }.filter { $0.kind == "control" }
-        let owners = all.filter { !($0.isNativeButton && unshown($0)) }
-        let live = Set(owners.map(\.id))
-        waiting = Set(all.map(\.id)).subtracting(live)
+        let hidden = currentHiddenCovers()
+        let hasClosedBoxes = !presenter.chrome.ids("popover").isEmpty || !presenter.chrome.ids("tag:dialog").isEmpty
+        let mayHaveUnshown = !hidden.isEmpty || hasClosedBoxes
+        var unshownMemo: [ObjectIdentifier: Bool] = [:]
+        var touchedMemo: [ObjectIdentifier: Bool] = [:]
+        var owners: [NodeView] = []
+        var live: Set<UInt32> = []
+        var nextWaiting: Set<UInt32> = []
+        for kind in ControlKinds.indexed {
+            for view in presenter.carrying(kind) where view.kind == "control" {
+                if mayHaveUnshown && view.isNativeButton && unshown(view, hiddenCovers: hidden, checkClosedBoxes: hasClosedBoxes, memo: &unshownMemo) {
+                    nextWaiting.insert(view.id)
+                } else {
+                    owners.append(view)
+                    live.insert(view.id)
+                }
+            }
+        }
+        waiting = nextWaiting
         // A leaving control keeps drawing until its exit ends (LLP 1069.011 D9).
-        let leaving = Set(presenter.leaving.values.flatMap { $0.members.map(\.id) })
-        for id in Array(controls.keys) where !live.contains(id) && !leaving.contains(id) {
-            controls.removeValue(forKey: id)?.removeFromSuperview()
+        let leaving: Set<UInt32> = presenter.leaving.isEmpty ? [] : Set(presenter.leaving.values.flatMap { $0.members.map(\.id) })
+        var deadControls: [UInt32] = []
+        for id in controls.keys where !live.contains(id) && !leaving.contains(id) { deadControls.append(id) }
+        for id in deadControls {
+            dropControl(id)
             reported.removeValue(forKey: id)
             faces.removeValue(forKey: id)
             kinds.removeValue(forKey: id)
             menus.removeValue(forKey: id)
+            selectMenus.removeValue(forKey: id)
+            radioGroups.removeValue(forKey: id)
             lastRange.removeValue(forKey: id)
             appliedRange.removeValue(forKey: id)
             picked.removeValue(forKey: id)
+            writtenValues.remove(id)
         }
         var sizes: [(UInt32, CGSize?)] = []
         for owner in owners {
-            if let changed, stands(owner, changed, touched) { continue }
+            if let changed, stands(owner, changed, touched, touchedMemo: &touchedMemo) { continue }
             let native = owner.style["appearance"]?.string != "none"
             let control = control(for: owner)
             if !native {
@@ -323,26 +296,26 @@ final class ControlHost: NSObject {
             let mount = owner.controlMount
             if control.superview !== mount { mount.addSubview(control) }
             if control.isHidden != owner.cssVisibilityHidden { control.isHidden = owner.cssVisibilityHidden }
-            configure(control, owner, on: owner.props["checked"].map { $0 == "true" })
-            if let c = control as? ExactCheckbox {
-                c.ariaUnavailable = owner.ariaUnavailable
-            }
+            if let b = control as? NativeButtonIOS { configureNative(b, owner, accent: owner.carriedAccent) }
+            else { family.configure(control, owner, checked: owner.props["checked"].map { $0 == "true" }) }
             if !(control is NativeButtonIOS) {
                 assign(control, \.isEnabled, !owner.disabled)
-                assign(control, \.accessibilityLabel, owner.authoredLabel)
+                assign(control, \.accessibilityLabel, owner.controlLabel)
+                // An authored label replaces UIKit's title on a pop-up button, so expose the chosen option as its value.
+                if owner.props["type"] == "select" { assign(control, \.accessibilityValue, selectValue(for: owner)) }
                 assign(control, \.accessibilityIdentifier, owner.props["testId"])
             }
             // A native button's box is its frame (below): its natural size is
             // the kernel's, from the measurement, and asked here of none.
-            var natural = control is NativeButtonIOS ? .zero : naturalSize(control, owner)
+            var natural = control is NativeButtonIOS ? .zero : family.naturalSize(control, owner)
             let box = control is NativeButtonIOS ? owner.bounds : owner.contentBox()
             #if os(iOS)
-            // A select its box holds narrower than its widest option wraps its
+            // A select its box holds narrower than its natural size wraps its
             // title and grows taller, as a pop-up button does under Auto Layout,
             // rather than running past its box (unit-converter at the largest
-            // text size, round 22). Its width stays the widest option's (D3).
+            // text size, round 22). Its intrinsic width stays unchanged.
             if owner.props["type"] == "select", let button = control as? UIButton, box.width > 0, box.width < natural.width - 0.5 {
-                natural.height = max(natural.height, selectHeight(button, width: box.width))
+                natural.height = max(natural.height, family.selectHeight(button, width: box.width))
             }
             let fillsSelect = owner.props["type"] == "select"
             #else
@@ -361,9 +334,9 @@ final class ControlHost: NSObject {
                 let width = control is UISlider ? box.width : natural.width
                 #endif
                 var x = box.midX - width / 2
-                #if os(iOS)
+                #if os(iOS) || os(visionOS)
                 if control is UIDatePicker {
-                    switch valueAlignment(owner) {
+                    switch family.valueAlignment(owner) {
                     case .left: x = box.minX
                     case .right: x = box.maxX - width
                     default: break
@@ -378,45 +351,40 @@ final class ControlHost: NSObject {
                 sizes.append((owner.id, natural))
             }
         }
-        // Published outside the batch being applied, as images' are; a
-        // control destroyed before then reports nothing.
         if !sizes.isEmpty {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let live = sizes.filter { self.controls[$0.0] != nil && self.presenter.views[$0.0] != nil }
-                if !live.isEmpty { self.presenter.onIntrinsic?(live) }
-            }
+            measured += sizes
+            DispatchQueue.main.async { [weak self] in self?.presenter.session?.reportMeasured() }
         }
-        syncProgress()
+        family.syncProgress()
     }
 
-    /// Configures `control` from its owner: its accent as UIKit's tint
-    /// (`accentUIColor`), the tint a checkbox draws in (`accentShare`), a native
-    /// button's as a value (`carriedAccent`); a nil `on` leaves a switch's or
-    /// checkbox's checked state alone.
-    private func configure(_ control: UIControl, _ owner: NodeView, on: Bool?) {
-        #if os(tvOS)
-        if let b = control as? NativeButtonIOS {
-            configureNative(b, owner, accent: owner.carriedAccent)
-        } else if let c = control as? ExactCheckbox {
-            if let on { c.isOn = on }
-            assign(c, \.accent, owner.accentShare)
-        } else {
-            configureValue(control, owner)
+    /// Sizes measured and not yet reported.
+    var owesSizes: Bool { !measured.isEmpty }
+
+    /// Lays out with the sizes measured since the last report, when the session
+    /// says (`ExactSession.reportMeasured`): once the batch being applied is,
+    /// before its frame shows, so a box under a layout transition never shows
+    /// where the default size put it (#134); else, for a sync outside a batch,
+    /// on the next turn or once the owner's earlier batches land. A control
+    /// destroyed before then reports nothing. A layout can size a control
+    /// again (a select's wrapped title): a few rounds, as it settles.
+    func reportMeasured() {
+        for _ in 0..<3 where !measured.isEmpty {
+            var latest: [UInt32: CGSize?] = [:]
+            for (id, size) in measured where controls[id] != nil && presenter.views[id] != nil { latest[id] = size }
+            measured = []
+            if !latest.isEmpty { presenter.onIntrinsic?(latest.map { ($0.key, $0.value) }) }
         }
-        #else
-        if let b = control as? NativeButtonIOS {
-            configureNative(b, owner, accent: owner.carriedAccent)
-        } else if let s = control as? UISwitch {
-            if let on, s.isOn != on { s.setOn(on, animated: s.window != nil) }
-            assign(s, \.onTintColor, owner.accentUIColor())
-        } else if let c = control as? ExactCheckbox {
-            if let on { c.isOn = on }
-            assign(c, \.accent, owner.accentShare)
-        } else {
-            configureValue(control, owner)
-        }
-        #endif
+    }
+
+    /// The chosen option's label when an authored `aria-label`/`aria-labelledby`
+    /// replaces the pop-up button's spoken title; nil otherwise so VoiceOver does
+    /// not read the choice twice.
+    func selectValue(for owner: NodeView) -> String? {
+        guard owner.controlLabel != nil, let menu = menus[owner.id] else { return nil }
+        let chosen = picked[owner.id].flatMap { value in menu.options.firstIndex { $0.value == value } } ?? menu.chosen
+        guard let chosen, menu.options.indices.contains(chosen) else { return nil }
+        return menu.options[chosen].label
     }
 
     /// Whether a batch left `owner`'s control as it was: neither the owner
@@ -425,93 +393,95 @@ final class ControlHost: NSObject {
     /// restyled or moved (an inherited disabled or a closing box), and it
     /// is mounted where it was. A live list's tick then configures its
     /// changed rows' controls, not every row's.
-    private func stands(_ owner: NodeView, _ changed: Set<UInt32>, _ touched: Set<UInt32>) -> Bool {
+    private func stands(_ owner: NodeView, _ changed: Set<UInt32>, _ touched: Set<UInt32>, touchedMemo: inout [ObjectIdentifier: Bool]) -> Bool {
         guard !changed.contains(owner.id), !touched.contains(owner.id), let control = controls[owner.id],
               control.superview === owner.controlMount,
               !(control is NativeButtonIOS) || faces[owner.id] != nil else { return false }
+        // A grouped toggle row's switch is named by the row's words (`controlLabel`).
+        if let row = owner.groupedToggleRow, ([row] + row.container.subviews.compactMap { $0 as? NodeView })
+            .contains(where: { changed.contains($0.id) || touched.contains($0.id) }) { return false }
+        if touched.isEmpty { return true }
         var at = presenter.accessibilityParent(of: owner)
+        var path: [ObjectIdentifier] = []
+        var ancestorTouched = false
         while let view = at {
-            if let node = view as? NodeView, touched.contains(node.id) { return false }
+            let oid = ObjectIdentifier(view)
+            if let cached = touchedMemo[oid] { ancestorTouched = cached; break }
+            if let node = view as? NodeView, touched.contains(node.id) { ancestorTouched = true; break }
+            path.append(oid)
             at = presenter.accessibilityParent(of: view)
         }
-        return true
+        for oid in path { touchedMemo[oid] = ancestorTouched }
+        return !ancestorTouched
     }
 
-    @objc private func changed(_ sender: UIControl) {
-        let id = UInt32(sender.tag)
-        guard let node = presenter.views[id] else { return }
-        // Read first: the press's batch syncs a bound control back to `checked`.
-        #if os(tvOS)
-        let on = (sender as? ExactCheckbox)?.isOn ?? false
-        #else
-        let on = (sender as? UISwitch)?.isOn ?? (sender as? ExactCheckbox)?.isOn ?? false
-        #endif
-        // A click on a checkbox is heard before its `input` and `change` (HTML
-        // dispatches `click`, then fires those as its activation behaviour).
-        if node.handlers.contains("press") { presenter.press(id) }
-        presenter.checked(id, on)
-        // The committed state is authoritative: an action that refused the
-        // toggle snaps the control back (D4).
-        if let committed = presenter.views[id]?.props["checked"].map({ $0 == "true" }) {
-            #if !os(tvOS)
-            if let s = sender as? UISwitch, s.isOn != committed { s.setOn(committed, animated: true) }
-            #endif
-            if let c = sender as? ExactCheckbox, c.isOn != committed { c.isOn = committed }
-        }
-    }
-
+    #if EXACT_AGENT
     /// The agent's `tap` (LLP 1069.001 D9): the control's own activation.
-    func activate(_ node: NodeView, before: (CGPoint?) -> Bool = { _ in true }) -> Bool? {
+    package func activate(_ node: NodeView, before: (CGPoint?) -> Bool = { _ in true }) -> Bool? {
         // A native button takes the ordinary tap path (LLP 1069.011 D10).
         guard let control = controls[node.id], !(control is NativeButtonIOS) else { return nil }
         guard control.window != nil, control.isEnabled, !node.inert else { return false }
         let point = control.convert(CGPoint(x: control.bounds.midX, y: control.bounds.midY), to: nil)
         guard before(point), controls[node.id] === control, control.window != nil, control.isEnabled, !node.disabled, !node.inert else { return false }
-        // A radio's tap, the host's own (x2apps survey #2).
-        if control is ExactRadio { radioTapped(control); return true }
-        #if os(tvOS)
-        if control is ExactCheckbox { control.sendActions(for: .touchUpInside) }
-        else { return openValue(control) }
-        #else
-        if let s = control as? UISwitch { s.setOn(!s.isOn, animated: false); s.sendActions(for: .valueChanged) }
-        else if control is ExactCheckbox { control.sendActions(for: .touchUpInside) }
-        else { return openValue(control) }
-        #endif
-        return true
+        return family.activate(control, node)
     }
 
     func observation(_ node: NodeView) -> [String: Any]? {
-        if let progress = progressObservation(node) { return progress }
+        if let progress = family.progressObservation(node) { return progress }
         guard let control = controls[node.id] else { return nil }
         if let b = control as? NativeButtonIOS { return nativeObservation(b) }
-        if let value = valueObservation(control) {
-            return value.merging(["size": [Agent.r2(control.bounds.width), Agent.r2(control.bounds.height)]]) { a, _ in a }
-        }
-        #if os(tvOS)
-        let on = (control as? ExactCheckbox)?.isOn ?? false
-        return ["view": "checkbox", "on": on,
-                "size": [Agent.r2(control.bounds.width), Agent.r2(control.bounds.height)]]
-        #else
-        let on = (control as? UISwitch)?.isOn ?? (control as? ExactCheckbox)?.isOn ?? false
-        return ["view": control is UISwitch ? "UISwitch" : control is ExactRadio ? "radio" : "checkbox", "on": on,
-                "size": [Agent.r2(control.bounds.width), Agent.r2(control.bounds.height)]]
-        #endif
+        return family.observation(control)
     }
+    #endif
 
     func reset() {
         for control in controls.values { control.removeFromSuperview() }
         controls.removeAll()
+        decodedFaces.removeAll()
         for spinner in spinners.values { spinner.removeFromSuperview() }
         spinners.removeAll()
         for bar in bars.values { bar.removeFromSuperview() }
         bars.removeAll()
         reported.removeAll()
+        measured.removeAll()
+        waiting.removeAll()
         kinds.removeAll()
         menus.removeAll()
+        selectMenus.removeAll()
+        radioGroups.removeAll()
         lastRange.removeAll()
         appliedRange.removeAll()
+        writtenValues.removeAll()
         picked.removeAll()
         faces.removeAll()
+    }
+}
+
+extension NodeView {
+    /// A control's accessible name: its own; but where a grouped list shows its authored nodes
+    /// (tvOS, and any list UIKit does not draw), the switch or checkbox that ends one of its rows
+    /// is the row's one element, as UIKit's list cell is on iOS (`GroupedCell.toggle`), named by
+    /// the row's label, else its own, else the row's words.
+    var controlLabel: String? {
+        guard let row = groupedToggleRow else { return authoredLabel }
+        let name = row.authoredLabel ?? authoredLabel ?? row.accessibleName
+        return name.isEmpty ? nil : name
+    }
+
+    /// The row of a grouped list (`listStyle`) whose trailing switch or checkbox this is: the
+    /// last child of a row of a section's group, as the kernel reads a toggle row
+    /// (`Kernel::grouped_toggle`).
+    var groupedToggleRow: NodeView? {
+        guard kind == "control", ["switch", "checkbox"].contains(ControlKinds.kind(props)) else { return nil }
+        func parent(_ view: UIView?) -> NodeView? {
+            var at = view?.superview
+            while let v = at { if let node = v as? NodeView { return node }; at = v.superview }
+            return nil
+        }
+        guard let row = parent(self), let group = parent(row), !["header", "footer"].contains(group.props["semanticTag"]),
+              let list = parent(parent(group)), list.kind == "list", list.props["listStyle"] != nil,
+              row.container.subviews.last(where: { $0 is NodeView }) === self else { return nil }
+        return row
     }
 }
 

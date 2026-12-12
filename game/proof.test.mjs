@@ -1,14 +1,17 @@
 import {cdpBrowser} from '../scripts/agent-launch.mjs';
-import {runFocusCommands} from '../host/web/navigation.js';
-import {captureWorld, diffWorlds, formatWorldDiff} from './proof.mjs';
+import { runFocusCommands } from '../host/web/navigation/focus.js';
+import { hostFixtureFile } from '../host/web/tests/glue-fixture.mjs';
+import { parseSync } from 'rolldown/utils';
 import {spawnSync} from 'node:child_process';
 import {checkSteadyResidency} from './render/tests/residency.mjs';
-import {test, expect} from 'bun:test';
-import {mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, symlinkSync} from 'node:fs';
+import {test, expect, onTestFinished} from 'bun:test';
+import {mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, symlinkSync, cpSync, existsSync} from 'node:fs';
 import {resolve, dirname} from 'node:path';
 import {tmpdir} from 'node:os';
 import {agreePins, nativeProofHost, webUnavailable, pinRecorder, proofStatus, facilityReport, artifactDigest, closeSessions, equal, paranoidRuns, buildInputHash, ensureBuildReceipt, proofInputFiles} from './proof.mjs';
-import {assertNoLiveEdits, proofCommand, worldObservations, pinRevision} from './proof.mjs';
+import {assertNoLiveEdits, proofCommand, worldObservations, pinRevision, captureWorld, diffWorlds, formatWorldDiff} from './proof.mjs';
+import {removePrivateTree} from '../scripts/filesystem.mjs';
+import {alive} from '../scripts/processes.mjs';
 import {comparePlacement} from './games/placement-fixture/proof.mjs';
 import {typeArguments, typeFor, browserKey, nativeKey, render, worldView, tapRefusal, assertWebDistApp, clockSpan, main} from '../scripts/agent.mjs';
 test('external app sources and assets include every extension while outputs stay excluded', () => {
@@ -398,28 +401,39 @@ test('steady residency skips no-device worlds and asserts only device-backed wor
 });
 
 test('explicit focus in a commit precedes autofocus and its authored side effects', () => {
-  const source=readFileSync(resolve(import.meta.dir,'../host/web/glue.js'),'utf8');
-  // The commit's tail: explicit focus commands, then autofocus (6dbf594b moved autofocus into navigation.js).
-  const start=source.indexOf('  for (const command of focusCommands)'), end=source.indexOf('  positionContexts(); presence.live?.after');
-  expect(start).toBeGreaterThan(-1); expect(end).toBeGreaterThan(start);
+  const source=readFileSync(resolve(import.meta.dir,'../host/web/wasm/commit.js'),'utf8');
+  const statements=parseSync('commit.js',source).program.body.find(node=>node.type==='FunctionDeclaration' && node.id.name==='apply').body.body;
+  // `apply` reads the commands once before, for the scrolls they ask for; the cut starts where it runs them.
+  const start=statements.find(node=>node.type==='ForOfStatement' && node.right.name==='focusCommands' && source.slice(node.start,node.end).includes('runFocusCommands('))?.start;
+  const end=statements.find(node=>node.type==='ExpressionStatement' && node.expression.callee?.name==='positionContexts')?.start;
+  expect(start).toBeDefined(); expect(end).toBeGreaterThan(start);
   const code=runFocusCommands.toString()+';\n'+source.slice(start,end);
   const calls=[], explicit={id:'chosen',isConnected:true,matches:()=>false,getClientRects:()=>[{}],focus:()=>{calls.push('explicit');document.activeElement=explicit;}};
   const document={activeElement:null};
-  // `inputHandlers` (the tail's route-arrival call, optional there) has no
-  // part in the order under test, so it stands in as absent.
-  new Function('focusAutofocus','focusCommands','inputReady','root','inertAncestor','getComputedStyle','log','document','inputHandlers','popoverCommand',code)(
-    ()=>{if(!document.activeElement) calls.push('autofocus side effect');},[{name:'focus',args:['chosen']}],true,{querySelectorAll:()=>[explicit]},()=>false,()=>({visibility:'visible'}),()=>{},document,undefined,()=>{});
-  expect(calls).toEqual(['explicit']);
+  // `host.inputHandlers` (the tail's route-arrival call, optional there) has no
+  // part in the order under test, so it stands in as absent. `reveals` and `holding`
+  // are what `apply` finds in a batch with no `scrollIntoView` and no `hold`, as this one is.
+  // `liveById` (routes.js) is the lookup `runFocusCommands` makes, with no element leaving.
+  new Function('focusAutofocus','focusCommands','host','root','inertAncestor','getComputedStyle','log','document','popoverCommand','reveals','holding','liveById',code)(
+    ()=>{calls.push(document.activeElement ? 'autofocus' : 'autofocus side effect');},[{name:'focus',args:['chosen']}],{inputReady:true},{querySelectorAll:()=>[explicit]},()=>false,()=>({visibility:'visible'}),()=>{},document,()=>{},[],false,
+    (id,root)=>root.querySelectorAll('[id]').find(node=>node.id===id) ?? null);
+  expect(calls).toEqual(['explicit','autofocus']);
 });
 
-test('KeyP forbids texture uploads and pipeline creation as well as requiring new geometry', async () => {
+test('residency counts uploads across readiness resets and rejects extra work', async () => {
   const {checkResidency}=await import('./render/tests/residency.mjs');
-  const state=(textureUploads=0,meshUploads=0,pipelineCreations=0)=>({ready:true,gpu:{afterReady:{textureUploads,meshUploads,pipelineCreations,modelSkinBufferReallocations:0}}});
-  for (const error of ['none','texture','pipeline']) {
-    const checks=[], responses=[{before:state(),after:state()}, {before:state(),after:state(1)}, {before:state(1),after:state(1)},
-      {before:state(1),after:state(error==='texture'?2:1,1,error==='pipeline'?1:0)}];
+  const work=(meshUploads=0,textureUploads=0,pipelineCreations=0)=>({textureUploads,meshUploads,pipelineCreations,modelSkinBufferReallocations:0});
+  const state=(before=work(),after=work())=>({ready:true,gpu:{beforeReady:before,afterReady:after}});
+  for (const reset of [false,true]) for (const error of ['none','missing','texture','pipeline']) {
+    const initial=state(work(4,1,31),work(0,0,1));
+    const uploads=work(error==='missing'?0:1,error==='texture'?1:0,error==='pipeline'?1:0);
+    const after=reset
+      ? state(work(4+uploads.meshUploads,1+uploads.textureUploads,32+uploads.pipelineCreations))
+      : state(work(4,1,31),work(uploads.meshUploads,uploads.textureUploads,1+uploads.pipelineCreations));
+    const checks=[], responses=[...Array.from({length:3},()=>({before:initial,after:initial})),{before:initial,after}];
     await checkResidency({run:async()=>responses.shift()}, {}, (name,ok)=>checks.push([name,ok]), ()=>{});
-    expect(checks.find(([name])=>name==='new model name reuses textures and pipelines')[1]).toBe(error==='none');
+    expect(checks.filter(([,ok])=>!ok).map(([name])=>name), `${reset} ${error}`).toEqual(
+      error==='none' ? [] : [error==='missing' ? 'new model name uploads geometry after arrival' : 'new model name reuses textures and pipelines']);
   }
 });
 
@@ -696,13 +710,14 @@ for (const scenario of ['report','repin','external-repin', ...['ordinary','repea
 
 
 test('clock settle diagnostic names busy, held input, and logs on a real unsettled reply', async () => {
-  const source=readFileSync(resolve(import.meta.dir,'../scripts/agent.mjs'),'utf8');
+  const source=readFileSync(resolve(import.meta.dir,'../scripts/agent-session.mjs'),'utf8');
   const a=source.indexOf("    async clock("), b=source.indexOf('\n    /** Pixels as PNG',a);
   expect(a).toBeGreaterThanOrEqual(0); expect(b).toBeGreaterThan(a);
-  const s={now:0,op:async req=>{expect(req).toEqual({op:'clock',settle:true});return {clock:100,settled:false,world:{changing:['player']}};}};
+  const s={now:0,op:async req=>{expect(req).toEqual({op:'clock',settle:true});return {clock:100,settled:false,world:[{canvas:1,quiescent:false,changing:['player']}]};}};
   // The method reads the module's step constant and growth rule; pass them in as the module would.
   // A settle asks each drawing world for its tells (agent-inspect.mjs): none here.
-  const clock=new Function('s','CLOCK_STEP_MS','clockSpan','worldTells',`return ({${source.slice(a,b)}}).clock;`)(s,1000,clockSpan,async (_, r) => r);
+  // `env` is the launch's environment, where `--live` (which refuses the clock) would be: this drive holds its clock.
+  const clock=new Function('s','CLOCK_STEP_MS','clockSpan','worldTells','env',`return ({${source.slice(a,b)}}).clock;`)(s,1000,clockSpan,async (_, r) => r,{});
   const reply=await clock();
   expect(reply.diagnostic).toContain('clock settle did not reach quiescence');
   expect(reply.diagnostic).toContain('state world:* busy');
@@ -713,8 +728,10 @@ test('clock settle diagnostic names busy, held input, and logs on a real unsettl
 function pinLiterals(path, text) {
   const evidence=/(^|\/)(artifacts|diaries)\/|^game\/(bench|bakeoff\/[^/]+)\/results\/|^(llp|issues|vendor)\//;
   if(/(^|\/)(Cargo\.lock|bun\.lock|shells\.lock)$/.test(path) || path.endsWith('/pins.json') || evidence.test(path) || path==='scripts/fixtures/fonts/SOURCE.md') return [];
-  const generated = path === '.llp/skills-receipt.json' || path.endsWith('/.baked-assets.json') || ['update/tests/it/fixtures/publisher/canonical.bin','update/tests/it/fixtures/publisher/exact.json'].includes(path);
+  const generated = path === '.llp/skills-receipt.json' || path.endsWith('/.baked-assets.json') || ['update/tests/it/fixtures/publisher/canonical.bin','update/tests/it/fixtures/publisher/exact.json','update/tests/it/fixtures/publisher/assets.json'].includes(path);
   if (generated) return [];
+  // A game's `looks/looks.json` lists the SHA-256 of each reference frame beside it and of the inputs that drew them: pictures' digests, not world pins.
+  if (/^game\/games\/[^/]+\/looks\/looks\.json$/.test(path)) return [];
   const samples = new Set(['b510eca2e2ef33f62f9ed57d6e7ce2d10'+'ebb2bdebc4a8e59d347719ba81abdf4', 'a1e3b04de97b11de564ce6e53b95f02954'+'a297f0008183ac63a4f5974f6b32d8', 'd97044e701822bac5a62696459b27d7b3'+'75aada5de8574ed4362edbba94771f7']);
   const constants=new Set(['9e3779b1'+'85ebca87','c2b2ae3d'+'27d4eb4f'].map(v=>'0x'+v));
   return [...text.matchAll(/0x[0-9a-fA-F]{16}|(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])/g)].map(m=>m[0])
@@ -727,6 +744,8 @@ test('pin scan includes authored benchmark tests and ordinary digest strings', (
   expect(pinLiterals('game/bench/results/receipt.md',digest)).toEqual([]);
   expect(pinLiterals('game/bakeoff/garden/results/2026-10-06-r1/exact2/DIARY.md',hash)).toEqual([]); // a results diary is evidence, as the bench's is
   expect(pinLiterals('Cargo.lock',digest)).toEqual([]);
+  expect(pinLiterals('game/games/garden/looks/looks.json',digest)).toEqual([]);
+  for(const path of ['game/games/garden/looks/other.json','game/games/garden/logic/looks/looks.json','game/bench/looks/looks.json']) expect(pinLiterals(path,digest)).toEqual([digest]);
   expect(pinLiterals('game/engine/src/data/text.rs','0'.repeat(64))).toEqual([]); // Decimal padding, not a world pin.
   expect(pinLiterals('game/engine/src/data/text.rs',digest)).toEqual([digest]);
   expect(pinLiterals('game/engine/tests/foo.rs','0'.repeat(64))).toEqual(['0'.repeat(64)]);
@@ -936,9 +955,9 @@ test('R13 output names nested in logic remain proof inputs and change the hash',
 
 test('a game\'s helper scripts are not proof inputs; its build inputs are', async () => {
   const {proofInputExcluded}=await import('./proof.mjs');
-  for(const file of ['bench.mjs','live.mjs','jev-proxy.mjs','tools/probe.js','tools/levels.ops','proof.mjs','pins.json','README.md','drive.sh','shots/exported.json','repros/bug.contract','app.test.contract','logic/src/foo.test.rs'])
+  for(const file of ['bench.mjs','live.mjs','jev-proxy.mjs','tools/probe.js','tools/levels.ops','proof.mjs','pins.json','README.md','drive.sh','shots/exported.json','repros/bug.contract','app.test.contract','logic/src/foo.test.rs','scratch.bin'])
     expect(proofInputExcluded(`game/games/forest/${file}`,'forest')).toBe(true);
-  for(const file of ['logic/src/lib.rs','logic/build.mjs','data/src/lib.rs','gpu/shaders/sky.wgsl','assets/x.js','render/view.mjs','app.contract','app.json','island.level.json','Cargo.toml','Cargo.lock'])
+  for(const file of ['logic/src/lib.rs','logic/build.mjs','logic/src/sine.bin','logic/data/table.bin','data/src/lib.rs','gpu/shaders/sky.wgsl','assets/x.js','render/view.mjs','render/data/lut.bin','app.contract','app.json','island.level.json','Cargo.toml','Cargo.lock'])
     expect(proofInputExcluded(`game/games/forest/${file}`,'forest')).toBe(false);
   // Shared SDK scripts stay inputs: the web glue is JavaScript.
   expect(proofInputExcluded('host/web/gpu-glue.js','forest')).toBe(false);
@@ -953,6 +972,17 @@ test('R13 Fox screenshot reply scales logical bounds at DPR 2 and 3', async () =
     const result=foxScreenshotPixels({width,height,data},{x:90,y:20,w:30,h:20},{w,h,scale});
     expect(result.ok).toBe(true);expect(result.crop).toEqual([90*scale,20*scale,120*scale,40*scale]);
   }
+});
+
+test('Fox samples the fitted game viewport inside a phone display capture', async () => {
+  const { foxScreenshotPixels } = await import('./games/skinned-fixture/proof.mjs');
+  const width = 100, height = 220, data = new Uint8Array(width * height * 4).fill(255);
+  const space = { screen: { x: 10, y: 80, w: 80, h: 45 }, viewport: { w: 160, h: 90 } };
+  for (let y = 90; y < 100; y++) for (let x = 55; x < 70; x++)
+    data.set([150 + x % 10 * 8, 70, 20, 255], (y * width + x) * 4);
+  const reply = { w: width, h: height, scale: 1, captureSpace: 'screen', front: true };
+  const result = foxScreenshotPixels({ width, height, data }, { x: 90, y: 20, w: 30, h: 20 }, reply, space);
+  expect(result).toMatchObject({ ok: true, crop: [45, 10, 60, 20] });
 });
 
 test('engine test sources are not bake inputs: editing one leaves the proof input hash alone', () => {
@@ -1002,7 +1032,7 @@ test('E10 browser buttons retain UA keyboard focus and hover feedback', async ()
   const server=Bun.serve({port:0,fetch(request) {
     const path=new URL(request.url).pathname;
     if(path==='/') return new Response(readFileSync(resolve(root,'index.html'),'utf8').replace('<script type="module" src="./glue.js"></script>','').replace('<div id="exact-root"></div>','<div id="exact-root"><div id="canvas" data-gpu-input tabindex="-1"><button id="pause" style="background:#202731;color:white;padding:12px">Pause</button></div></div>'),{headers:{'content-type':'text/html'}});
-    if(path.endsWith('.js')) return new Response(Bun.file(resolve(root,path.slice(1))),{headers:{'content-type':'text/javascript'}});
+    if(path.endsWith('.js')) return new Response(hostFixtureFile(resolve(root,path.slice(1))),{headers:{'content-type':'text/javascript'}});
     return new Response('',{status:404});
   }});
   const suite=await cdpBrowser(),{cdp}=suite;
@@ -1040,58 +1070,65 @@ test('E10 browser buttons retain UA keyboard focus and hover feedback', async ()
   }
 },60000);
 
-test('E10 Beacons and skinned Linux proof hashes match release under the fast profile', async () => {
-  const {cpSync, existsSync} = await import('node:fs');
-  const root=mkdtempSync(resolve(tmpdir(),'e10-profiles-'));
+test.serial('E10 Beacons and skinned Linux proof hashes match release under the fast profile', async () => {
+  // At a test's limit Bun waits for no `finally` and signals only the process the test spawned, which a proof in a
+  // build outlives. It does run this hook, which it allows in a serial test only. Each proof leads a process group
+  // with a watcher that kills the group once this process's pipe to it closes: at the proof's exit, in the hook, or
+  // when this process is killed.
+  const dirs=[]; let proof, over=false;
+  onTestFinished(async () => {
+    over=true; await proof?.stdin.end(); await proof?.exited;
+    // The watcher's kill reached every member at once. The bound is for a member nobody reaps, which keeps the group's id.
+    for(const end=Date.now()+30000; proof && alive(-proof.pid) && Date.now()<end;) await Bun.sleep(50);
+    dirs.forEach(dir => removePrivateTree(dir));
+  },120000);
+  const root=mkdtempSync(resolve(tmpdir(),'e10-profiles-')); dirs.push(root);
   // The shared filesystem helper builds below this excluded output container.
   mkdirSync(resolve(import.meta.dir,'../target'),{recursive:true});
-  try {
-    for(const name of ['beacons','skinned-fixture']) {
-      const rows=[];
-      for(const profile of ['gpu-dev','release']) {
-        // Keep relative proof imports working while giving each profile fresh,
-        // private outputs. Never remove a developer's assets or compiler cache.
-        const app=mkdtempSync(resolve(import.meta.dir,'games',`e10-${name}-`));
-        const source=resolve(import.meta.dir,'games',name);
-        try {
-          for(const entry of readdirSync(source)) {
-            if(['target','artifacts','.shells','dist','dist.previous','dist-windows','assets','.baked-assets.json'].includes(entry)) continue;
-            cpSync(resolve(source,entry),resolve(app,entry),{recursive:true});
-          }
-          const receipt=resolve(app,'artifacts',profile==='gpu-dev'?'build-linux-gpu.sha256':'build-linux.sha256');
-          let stable;
-          for(const phase of ['fresh','stable','cached']) {
-            const out=resolve(root,`${name}-${profile}-${phase}`);mkdirSync(out,{recursive:true});
-            const child=Bun.spawn([process.execPath,resolve(app,'proof.mjs'),'linux'],{
-              cwd:resolve(import.meta.dir,'..'),
-              env:{...process.env,CARGO_TARGET_DIR:resolve(app,'target'),EXACT_PROOF_OUT:out,EXACT_GAME_PROOF_PROFILE:profile},
-              stdout:Bun.file(resolve(out,'run.log')),stderr:Bun.file(resolve(out,'build.log')),
-            });
-            const code=await child.exited, log=readFileSync(resolve(out,'run.log'),'utf8');
-            if(code !== 0) throw new Error(`${name} ${profile} ${phase}: ${log.slice(-4000)}\n${readFileSync(resolve(out,'build.log'),'utf8').slice(-2000)}`);
-            const row=JSON.parse(readFileSync(resolve(out,'summary.json'),'utf8'));
-            expect(log).not.toContain('changed during build');
-            if(phase==='fresh') {
-              expect(row.status).toBe('PASS'); expect(existsSync(receipt)).toBe(true);
-            } else {
-              expect(row.status).toBe('PASS'); expect(existsSync(receipt)).toBe(true);
-              if(phase==='stable') { stable=row; rows.push(row); }
-              else if(phase==='cached') {
-                expect(log).toContain('BUILD cached');
-                expect(row.worlds).toEqual(stable.worlds); expect(row.pins).toEqual(stable.pins);
-              }
-            }
-            console.log(`E10 ${name} ${profile} ${phase}: ${row.status}`);
-          }
-        } finally {rmSync(app,{recursive:true,force:true});}
+  for(const name of ['beacons','skinned-fixture']) {
+    const rows=[];
+    for(const profile of ['gpu-dev','release']) {
+      // Keep relative proof imports working while giving each profile fresh,
+      // private outputs. Never remove a developer's assets or compiler cache.
+      const app=mkdtempSync(resolve(import.meta.dir,'games',`e10-${name}-`)); dirs.push(app);
+      const source=resolve(import.meta.dir,'games',name);
+      for(const entry of readdirSync(source)) {
+        if(['target','artifacts','.shells','dist','dist.previous','dist-windows','assets','.baked-assets.json'].includes(entry)) continue;
+        cpSync(resolve(source,entry),resolve(app,entry),{recursive:true});
       }
-      expect(rows[0].worlds).toEqual(rows[1].worlds);
-      expect(rows[0].pins).toEqual(rows[1].pins);
+      const receipt=resolve(app,'artifacts',profile==='gpu-dev'?'build-linux-gpu.sha256':'build-linux.sha256');
+      let stable;
+      for(const phase of ['fresh','stable','cached']) {
+        const out=resolve(root,`${name}-${profile}-${phase}`);mkdirSync(out,{recursive:true});
+        proof=Bun.spawn(['/bin/sh','-c','exec 3<&0; (cat <&3 >/dev/null; kill -9 0) & exec "$@" 3<&- </dev/null','sh',process.execPath,resolve(app,'proof.mjs'),'linux'],{
+          cwd:resolve(import.meta.dir,'..'),detached:true,stdin:'pipe',
+          // The host keeps a proof's stores under the cache home.
+          env:{...process.env,CARGO_TARGET_DIR:resolve(app,'target'),EXACT_PROOF_OUT:out,EXACT_GAME_PROOF_PROFILE:profile,XDG_CACHE_HOME:resolve(root,'cache')},
+          stdout:Bun.file(resolve(out,'run.log')),stderr:Bun.file(resolve(out,'build.log')),
+        });
+        const code=await proof.exited;
+        if(over) return; // The test timed out, and the hook stops this proof.
+        const log=readFileSync(resolve(out,'run.log'),'utf8');
+        if(code !== 0) throw new Error(`${name} ${profile} ${phase}: ${log.slice(-4000)}\n${readFileSync(resolve(out,'build.log'),'utf8').slice(-2000)}`);
+        const row=JSON.parse(readFileSync(resolve(out,'summary.json'),'utf8'));
+        expect(log).not.toContain('changed during build');
+        expect(row.status).toBe('PASS'); expect(existsSync(receipt)).toBe(true);
+        if(phase==='stable') { stable=row; rows.push(row); }
+        else if(phase==='cached') {
+          expect(log).toContain('BUILD cached');
+          expect(row.worlds).toEqual(stable.worlds); expect(row.pins).toEqual(stable.pins);
+        }
+        console.log(`E10 ${name} ${profile} ${phase}: ${row.status}`);
+      }
+      removePrivateTree(app); // The next build needs the disk.
     }
-  } finally {rmSync(root,{recursive:true,force:true});}
+    expect(rows[0].worlds).toEqual(rows[1].worlds);
+    expect(rows[0].pins).toEqual(rows[1].pins);
+  }
 // Four fresh-output builds, then a stable run and a cache hit. This checks
-// hash equivalence and receipt policy, not build latency.
-},1200000);
+// hash equivalence and receipt policy, not build latency. The test takes 21 to 24 minutes
+// on a shared 96-core Linux machine; the rest of its limit is room for a busier one.
+},3600000);
 
 
 test('proof commands quote the actual script and every argument', async () => {
@@ -1246,9 +1283,11 @@ test('phone carrier copies before launch, saves over the socket and owns its pro
     const root = process.env.EXACT_PHONE_TEST_ROOT, dir = mkdtempSync(resolve(tmpdir(), 'phone-carrier-'));
     const bundle = resolve(dir, 'Phone.app'), input = resolve(dir, 'input.world'), output = resolve(dir, 'output.world');
     const bytes = Buffer.from([0, 1, 127, 255]), calls = [], children = [];
-    const app = {id:'com.exact.phone-fixture',dir,target:dir,crate:kind=>`phone-fixture-${kind}`};
+    const app = {id:'com.exact.phone-fixture',dir,target:dir,manifest:{},crate:kind=>`phone-fixture-${kind}`};
     mkdirSync(bundle); writeFileSync(input, bytes);
-    writeFileSync(resolve(bundle, 'Phone'), JSON.stringify({id:'0'.repeat(32),inputs:{app:app.id}}));
+    // A 64-bit Mach-O header with no load commands, then the identity the build embeds.
+    const header = Buffer.alloc(32); header.writeUInt32LE(0xfeedfacf);
+    writeFileSync(resolve(bundle, 'Phone'), Buffer.concat([header, Buffer.from(JSON.stringify({id:'0'.repeat(32),inputs:{app:app.id}}))]));
     const apps = await import(resolve(root, 'scripts/app.mjs'));
     const apple = await import(resolve(root, 'host/apple/build.mjs'));
     const devices = await import(resolve(root, 'host/apple/devices.mjs'));
@@ -1263,7 +1302,6 @@ test('phone carrier copies before launch, saves over the socket and owns its pro
       spawnSync(command, args, options) {
         // useXcode (6c03c1dec) asks which developer directory is selected before any xcrun.
         if (command === 'xcode-select') return cp.spawnSync(command, args, options);
-        if (command === 'otool') { assert.deepEqual(args, ['-L', resolve(bundle, 'Phone')]); return {status:0, stdout:''}; }
         assert.equal(command, 'xcrun'); calls.push(args);
         if (args.includes('copy')) {
           assert.equal(args[args.indexOf('--source') + 1], input);
@@ -1305,7 +1343,7 @@ test('phone carrier copies before launch, saves over the socket and owns its pro
       assert(children.every(child => child.exitCode !== null || child.signalCode !== null));
       assert.deepEqual(calls.map(args => args[2]), ['install','copy','process','install','copy','process']);
       refuseCopy = true;
-      await assert.rejects(open(options), /phone world copy: fixture transfer refused/);
+      await assert.rejects(open(options), /phone exact-agent\.world copy: fixture transfer refused/);
       assert.equal(children.length, 2);
       const count = calls.length; truncateSync(input, 256 * 1024 * 1024 + 1);
       await assert.rejects(open(options), /256 MiB/); assert.equal(calls.length, count);

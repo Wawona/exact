@@ -3,6 +3,7 @@
 //   launch time = (constructor − process start) + (didFinishLaunching − delegate init)
 //   time to first render = first vsync after the first tree's commit − didFinishLaunching
 // Time to first render assumes the render server shows a commit at the next vsync.
+import CExact
 import CExactLaunch
 import Foundation
 import QuartzCore
@@ -16,7 +17,7 @@ public final class ExactLaunch: NSObject {
     public static let shared = ExactLaunch()
 
     public enum Mark: String, CaseIterable {
-        case process, constructor, main, delegateInit, didFinishLaunching, scene, boot, commit, present, activated, interactive
+        case process, constructor, main, delegateInit, didFinishLaunching, scene, boot, commit, present, world, activated, interactive
     }
 
     let facts = exact_launch_constructor_facts()
@@ -37,6 +38,8 @@ public final class ExactLaunch: NSObject {
     private(set) var activation = "pending"
     private(set) var bootPath: String?
     private weak var launchSession: ExactSession?
+    /// Where the observer's lines go with `EXACT_OBSERVE_LOG=1`: stderr, or a test's own; nil without it.
+    var observeLog: ((String) -> Void)? = ExactEnv.environment["EXACT_OBSERVE_LOG"] == "1" ? { fputs("observe: \($0)\n", stderr) } : nil
     private var commitPending = false
     private(set) var link: CADisplayLink?
     private var vsync: Vsync?
@@ -58,7 +61,7 @@ public final class ExactLaunch: NSObject {
     /// The screen changed since its last presented frame.
     private var contentDirty = false
     /// The vsync at which a settled screen becomes interactive, unless work reappears.
-    private var candidate: Double?
+    private(set) var candidate: Double?
     private var evaluateScheduled = false
     /// The app's `aria-busy` elements were the last outstanding work.
     private var declaredLast = false
@@ -79,13 +82,27 @@ public final class ExactLaunch: NSObject {
     /// constructor and here is every other image's initializers.
     public func main() {
         if marks[.main] == nil { marks[.main] = CACurrentMediaTime() }
+        // The app's preloads leave now, before UIKit. iOS prewarming runs this
+        // long before a person opens the app, and then they wait (LLP 1162.000 D4).
+        exact_preloads_begin(facts.prewarm != 0 ? 1 : 0)
     }
 
     /// Called from the app delegate's init, inside `UIApplicationMain` and after
     /// any prewarm pause. Observe calls this mark "main".
     public func delegateInit() {
         if marks[.delegateInit] == nil { marks[.delegateInit] = CACurrentMediaTime() }
+        // The first code of a prewarmed process's real launch: what `main` deferred leaves here.
+        exact_preloads_launched()
     }
+
+    /// A person has opened the app: the preloads that wait for that leave
+    /// (`"when": "foreground"`, LLP 1162.000 D4). On iOS this is the scene
+    /// entering the foreground: a background start can connect a scene that is
+    /// never drawn.
+    public func opened() { exact_preloads_opened() }
+
+    /// macOS has no prewarming: its `main` begins the preloads.
+    public static func beginPreloads() { exact_preloads_begin(0) }
 
     /// Called as `didFinishLaunching` returns, after the session is made.
     /// `hidden` means macOS launched the app hidden, as a login item does.
@@ -101,9 +118,9 @@ public final class ExactLaunch: NSObject {
         watchInterruption()
         guard suppressed == nil, !ExactEnv.agentMode else { return }
         link = mainDisplayLink(self, #selector(tick(_:)))
+        // What held it is what the last answer read: a read still on its way is not waited for.
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.ttiTimeout) { [weak self] in
             guard let self, ttiOutcome == nil, suppressed == nil else { return }
-            if let o = outstandingNow() { lastOutstanding = o }
             finish("timeout")
         }
     }
@@ -150,7 +167,24 @@ public final class ExactLaunch: NSObject {
     /// What activation spent, seconds: the app's Swift module load, each
     /// `dataReady` call (the last one runs the data module's start), how
     /// long and how often it said pending, and applying its first batch.
-    private var data: (module: Double, waited: Double, polls: Int, ready: Double, apply: Double, first: Double?) = (0, 0, 0, 0, 0, nil)
+    /// The marks, as `CACurrentMediaTime`: activation's start, the module's
+    /// evaluation on the owner when the draw posted it (LLP 1027.008 D3),
+    /// and the end of the `dataReady` that activated, by which its requests
+    /// are with the executor.
+    private var data: (module: Double, waited: Double, polls: Int, ready: Double, apply: Double, first: Double?,
+                       evaluation: (from: Double, to: Double)?, asked: Double?) = (0, 0, 0, 0, 0, nil, nil, nil)
+
+    /// The draw posted the module's evaluation to the owner: activation starts now.
+    func evaluating(_ session: ExactSession) {
+        guard session === launchSession, ttiOutcome == nil else { return }
+        if data.first == nil { data.first = CACurrentMediaTime() }
+        scheduleEvaluate()
+    }
+
+    func evaluated(_ session: ExactSession, from: Double, to: Double) {
+        guard session === launchSession, ttiOutcome == nil, data.evaluation == nil else { return }
+        data.evaluation = (from, to)
+    }
 
     func modulePrepared(_ session: ExactSession, seconds: Double) {
         guard session === launchSession, ttiOutcome == nil else { return }
@@ -168,6 +202,7 @@ public final class ExactLaunch: NSObject {
         } else {
             data.ready = ready
             data.waited = now - ready - data.module - (data.first ?? now)
+            data.asked = now
         }
     }
 
@@ -183,22 +218,43 @@ public final class ExactLaunch: NSObject {
         scheduleEvaluate()
     }
 
-    /// Re-reads outstanding work after this run-loop turn and its commit finish.
-    func applied(_ session: ExactSession, changed: Bool, what: () -> String = { "" }) {
+    /// Work ended (`ExactSession.workEnded`): re-reads outstanding work after
+    /// this run-loop turn and its commit finish.
+    func workEnded(_ session: ExactSession) {
         guard session === launchSession, ttiOutcome == nil else { return }
+        scheduleEvaluate()
+    }
+
+    /// Records a batch that changed the screen, including an orientation change the presenter resolved.
+    func applied(_ session: ExactSession, _ batch: Batch, orientationChanged: Bool = false) {
+        guard session === launchSession, ttiOutcome == nil, batch.changesScreen || orientationChanged else { return }
         // Nothing outstanding, but the screen still changing: TTI waits for
         // a frame with no change, so this is what holds it then (a fresh
         // answer replacing a kept one, a fade). Its span: first to last.
-        if changed, lastOutstanding.isEmpty, marks[.present] != nil {
+        if lastOutstanding.isEmpty, marks[.present] != nil {
             let now = CACurrentMediaTime(), item = "screen:changing"
             if spans[item] == nil { spanOrder.append(item) }
             spans[item] = (spans[item]?.from ?? now, now)
             if changes.count < 12, let p = marks[.process] {
-                changes.append("\(String(format: "%.0f", (now - p) * 1000)) \(what())")
+                changes.append("\(String(format: "%.0f", (now - p) * 1000)) \(Self.summary(batch, session.presenter))")
             }
         }
-        if changed { contentDirty = true; candidate = nil }
-        scheduleEvaluate()
+        contentDirty = true; candidate = nil
+    }
+
+    /// A batch's op kinds and a few of the views it touched (test ID, else
+    /// kind), or what it changed with no ops, for the TTI trace.
+    private static func summary(_ batch: Batch, _ presenter: Presenter) -> String {
+        if batch.ops.isEmpty { return [batch.controls ? "controls" : nil, batch.facts ? "facts" : nil, batch.rootTabs != nil ? "rootTabs" : nil, batch.orientation != nil ? "orientation" : nil].compactMap { $0 }.joined(separator: " ") }
+        var kinds: [String: Int] = [:], names: [String] = []
+        for op in batch.ops {
+            kinds[op.op.rawValue, default: 0] += 1
+            guard op.nodeID != nil, names.count < 4 else { continue }
+            let view = presenter.views[op.id]; let name = view?.props["testId"] ?? view?.kind ?? op.kind
+            if !names.contains(name) { names.append(name) }
+        }
+        let ops = kinds.sorted { $0.value > $1.value }.prefix(3).map { "\($0.key)×\($0.value)" }.joined(separator: " ")
+        return names.isEmpty ? ops : "\(ops) (\(names.joined(separator: ", ")))"
     }
 
     // MARK: Commit and vsync
@@ -214,8 +270,31 @@ public final class ExactLaunch: NSObject {
         resolvePresent()
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
-        vsync = Vsync(link)
+    private var firstWorldPresentation: Double?
+
+    /// Keep the first gpu_on_presented notice until the tree presents, so the
+    /// present → world → interactive marks cannot date the world before first pixel.
+    public func worldPresented() {
+        guard launchSession != nil, firstWorldPresentation == nil else { return }
+        firstWorldPresentation = CACurrentMediaTime()
+        resolveWorldPresentation()
+    }
+
+    private func resolveWorldPresentation() {
+        guard marks[.world] == nil, let at = firstWorldPresentation,
+              let present = marks[.present] else { return }
+        let world = max(at, present)
+        marks[.world] = world
+        // A canvas's first frame, which the startup line (its tree alone) may already have been printed without: said
+        // once, on the startup line's clock, for a reader waiting to capture a GPU canvas.
+        if launchSession != nil, let process = marks[.process] { observeLog?("world \(String(format: "%.1f", (world - process) * 1000))") }
+    }
+
+    @objc private func tick(_ link: CADisplayLink) { frame(Vsync(link)) }
+
+    /// A display-link callback's sample (a test's own, as its timestamps are read-only).
+    func frame(_ sample: Vsync) {
+        vsync = sample
         resolvePresent()
         if marks[.present] != nil, ttiOutcome != nil || suppressed != nil || ExactEnv.agentMode { stopWatching(); return }
         confirmCandidate()
@@ -227,6 +306,7 @@ public final class ExactLaunch: NSObject {
     private func resolvePresent() {
         guard let commit = marks[.commit], marks[.present] == nil, let present = vsync?.next(after: commit) else { return }
         marks[.present] = present
+        resolveWorldPresentation()
         loadServices(.afterFirstPixel)
         if ttiOutcome != nil || suppressed != nil || ExactEnv.agentMode { loadServices(.afterStartup) }
         scheduleEvaluate()
@@ -239,42 +319,126 @@ public final class ExactLaunch: NSObject {
         evaluateScheduled = true
         DispatchQueue.main.async { [weak self] in
             self?.evaluateScheduled = false
-            self?.evaluate()
+            guard let self else { return }
+            if let session = self.launchSession { session.afterBootOwner { [weak self] in self?.evaluate() } }
+            else { self.evaluate() }
         }
     }
 
-    /// The launch session's outstanding work, from the runner and the host.
-    /// Empty when the screen can be used.
-    private func outstandingNow() -> [String]? {
-        guard let session = launchSession, let ledger = Self.ledger(session) else { return nil }
-        if ledger.poisoned { finish("logic_failed"); return nil }
-        failedResources = ledger.failed
-        return ledger.items + (activation != "ready" ? ["activation"] : [])
+    /// Reads of outstanding work on their way.
+    private(set) var reads = 0
+
+    /// The launch session's outstanding work, from the runner and the host,
+    /// when the owner read it, and whether no work ended on main meanwhile
+    /// (`Ledger.quiet`); empty when the screen can be used, nil when there
+    /// is none to read or startup has ended. While the data source is
+    /// prepared on the owner only activation is outstanding (LLP 1027.008 D2).
+    private func readOutstanding(_ then: @escaping (_ outstanding: [String]?, _ at: Double, _ quiet: Bool) -> Void) {
+        guard let session = launchSession else { return then(nil, CACurrentMediaTime(), true) }
+        if session.dataPreparing { return then(["activation"], CACurrentMediaTime(), true) }
+        reads += 1
+        Self.readLedger(session, while: { [weak self] in self?.ttiOutcome == nil && self?.suppressed == nil }) { [weak self] ledger in
+            guard let self else { return }
+            reads -= 1
+            guard let ledger, ttiOutcome == nil, suppressed == nil else { return then(nil, CACurrentMediaTime(), true) }
+            if ledger.poisoned { finish("logic_failed"); return then(nil, ledger.at, ledger.quiet) }
+            failedResources = ledger.failed
+            then(ledger.items + (activation != "ready" ? ["activation"] : []), ledger.at, ledger.quiet)
+        }
     }
 
     /// A session's outstanding work from the runner and the host, as
-    /// `kind:name` items, plus failed resources and whether the runner is poisoned.
-    static func ledger(_ session: ExactSession) -> (items: [String], failed: [String], poisoned: Bool)? {
-        guard let data = session.agent("{\"op\":\"outstanding\"}").data(using: .utf8),
-              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    /// `kind:name` items, its failed resources, whether the runner is
+    /// poisoned, and when the owner read it.
+    struct Ledger {
+        let items: [String], failed: [String], poisoned: Bool, at: Double
+        /// No work ended on main between asking and the answer.
+        var quiet = true
+    }
+
+    /// `session`'s ledger, now: main waits for the owner. For a reply that
+    /// needs it (the agent's settle); a metric reads it with `readLedger`.
+    static func ledger(_ session: ExactSession) -> Ledger? {
+        guard session.state != .destroyed else { return nil }
+        return ledger(session, reply: session.runtime.ask(exact_outstanding, ""), at: CACurrentMediaTime())
+    }
+
+    /// `session`'s ledger for a metric, read on the owner behind the work
+    /// queued there and answered on main, which never waits for it (LLP 1072
+    /// T3): a first build on the owner delays the answer, not the frames.
+    /// Its time is when the owner read it, or when main last finished landing
+    /// work before the answer if later: what that work published was not
+    /// on screen when the owner read. An empty answer timed so by a landing
+    /// after the read, which another owner job followed or waits behind (the
+    /// landing's own call, an advance it posted), may miss what that job
+    /// begins, and is read again. Any other answer stands: with no landing
+    /// after the read, what follows the read begins after its time, and one
+    /// that lists work can only hold a mark back. A metric's read is not
+    /// counted among the jobs that follow, so two never make each other read
+    /// again. An answer from a runner replaced since the ask is read again.
+    /// Nil when there is none to read, or once `live` no longer holds.
+    static func readLedger(_ session: ExactSession, since ended: Double? = nil, while live: @escaping () -> Bool = { true },
+                           then: @escaping (Ledger?) -> Void) {
+        guard session.state != .destroyed else { return then(nil) }
+        let ended = ended ?? session.workEndedAt, lease = session.runtime.completionLease
+        session.runtime.askLater(exact_outstanding, "") { [weak session] reply, at, job in
+            DispatchQueue.main.async {
+                guard let session, session.state != .destroyed, live() else { return then(nil) }
+                guard session.runtime.accepts(lease) else { return readLedger(session, since: ended, while: live, then: then) }
+                guard let reply, var ledger = ledger(session, reply: reply, at: max(at, session.workEndedAt)) else { return then(nil) }
+                if ledger.items.isEmpty, session.workEndedAt > at, Owner.shared.jobsAsked != job {
+                    return readLedger(session, since: ended, while: live, then: then)
+                }
+                ledger.quiet = session.workEndedAt == ended
+                then(ledger)
+            }
+        }
+    }
+
+    /// The ledger the runner's `reply` gives, with the host's outstanding
+    /// work read now; nil for a destroyed session or a runner that answers
+    /// with an error (busy, gone), whose missing lists would otherwise read
+    /// as nothing outstanding. The runner's reply comes first: work sent to
+    /// the owner before it has published its batch by then, which
+    /// `hostOutstanding` counts until it lands.
+    private static func ledger(_ session: ExactSession, reply: String, at: Double) -> Ledger? {
+        guard session.state != .destroyed, let o = try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any],
+              o["error"] == nil else { return nil }
         var out: [String] = []
         for key in ["requests", "streams", "awaiting", "oneShots", "busy"] {
             out += (o[key] as? [String] ?? []).map { "\(key):\($0)" }
         }
         out += session.hostOutstanding.map { "host:\($0)" }
-        return (out, o["failed"] as? [String] ?? [], o["poisoned"] as? Bool == true)
+        return Ledger(items: out, failed: o["failed"] as? [String] ?? [], poisoned: o["poisoned"] as? Bool == true, at: at)
     }
 
-    /// Runs the turn after an apply or activation. With nothing outstanding,
-    /// the interactive mark is the next vsync if the screen changed, else now.
-    /// It is never earlier than the first render.
+    /// An evaluation's read is on its way, and another was asked meanwhile.
+    private var evaluating = false, evaluateAgain = false
+
+    /// Runs the turn after work ended or activation, once the owner has
+    /// answered: `settle`. One read is on its way at a time, so reads do not
+    /// queue up on a busy owner ahead of the person's input.
     private func evaluate() {
-        guard ttiOutcome == nil, suppressed == nil, let outstanding = outstandingNow() else { return }
+        guard ttiOutcome == nil, suppressed == nil else { return }
+        guard !evaluating else { evaluateAgain = true; return }
+        evaluating = true
+        readOutstanding { [weak self] outstanding, at, _ in
+            guard let self else { return }
+            evaluating = false
+            settle(outstanding, at: at)
+            if evaluateAgain { evaluateAgain = false; evaluate() }
+        }
+    }
+
+    /// With nothing outstanding at `seen`, when the owner read the ledger,
+    /// the interactive mark is the next vsync after it if the screen changed,
+    /// else `seen`. It is never earlier than the first render.
+    private func settle(_ outstanding: [String]?, at seen: Double) {
+        guard ttiOutcome == nil, suppressed == nil, let outstanding else { return }
         if outstanding.isEmpty, !lastOutstanding.isEmpty, lastOutstanding.allSatisfy({ $0.hasPrefix("busy:") }) { declaredLast = true }
         if outstanding != lastOutstanding || trace.isEmpty, trace.count < 32, let p = marks[.process] {
-            trace.append("\(String(format: "%.1f", (CACurrentMediaTime() - p) * 1000)) [\(outstanding.joined(separator: ", "))]")
+            trace.append("\(String(format: "%.1f", (seen - p) * 1000)) [\(outstanding.joined(separator: ", "))]")
         }
-        let seen = CACurrentMediaTime()
         for item in outstanding where spans[item]?.to != nil || spans[item] == nil {
             if spans[item] == nil { spanOrder.append(item) }
             spans[item] = (spans[item]?.from ?? seen, nil)
@@ -282,21 +446,35 @@ public final class ExactLaunch: NSObject {
         for item in lastOutstanding where !outstanding.contains(item) { spans[item]?.to = seen }
         lastOutstanding = outstanding
         guard outstanding.isEmpty, marks[.present] != nil else { candidate = nil; return }
-        let now = CACurrentMediaTime()
         if contentDirty {
-            candidate = vsync?.next(after: now)
+            // A candidate stands until work reappears or a batch changes the
+            // screen (`applied`): work that ends showing nothing new, after
+            // its vsync and before the callback that confirms it, would
+            // otherwise move it a frame later each time.
+            if candidate == nil { candidate = vsync?.next(after: seen) }
         } else {
-            interactive(at: now)
+            interactive(at: seen)
         }
     }
 
+    /// A candidate's confirmation is waiting for the owner's answer.
+    private var confirming = false
+
     /// Confirms the candidate vsync if no work became outstanding before it.
     private func confirmCandidate() {
-        guard let target = candidate, let v = vsync, v.at >= target, ttiOutcome == nil else { return }
-        candidate = nil
-        guard let outstanding = outstandingNow(), outstanding.isEmpty else { scheduleEvaluate(); return }
-        contentDirty = false
-        interactive(at: target)
+        guard let target = candidate, let v = vsync, v.at >= target, ttiOutcome == nil, !confirming else { return }
+        confirming = true
+        readOutstanding { [weak self] outstanding, _, quiet in
+            guard let self else { return }
+            confirming = false
+            // A batch that changed the screen meanwhile cleared it (`applied`).
+            guard candidate == target, ttiOutcome == nil, suppressed == nil else { return }
+            candidate = nil
+            // Work that ended meanwhile without a batch (an SVG picture installed) may show after the candidate.
+            guard let outstanding, outstanding.isEmpty, quiet else { return scheduleEvaluate() }
+            contentDirty = false
+            interactive(at: target)
+        }
     }
 
     private func interactive(at t: Double) {
@@ -309,7 +487,7 @@ public final class ExactLaunch: NSObject {
         ttiOutcome = outcome
         stopWatching()
         ExactJournal.shared.record("startup", report())
-        if ExactEnv.environment["EXACT_OBSERVE_LOG"] == "1", launchSession != nil { fputs("observe: startup \(smokeLine())\n", stderr) }
+        if launchSession != nil { observeLog?("startup \(smokeLine())") }
         if marks[.present] != nil { loadServices(.afterStartup) }
     }
 
@@ -339,13 +517,23 @@ public final class ExactLaunch: NSObject {
     private func load(_ s: (module: String, when: ExactServiceLoad, config: [String: Any], handoff: () -> Data)) {
         loaded.insert(s.module)
         DispatchQueue.main.async {
-            let config = (try? JSONSerialization.data(withJSONObject: s.config)) ?? Data("{}".utf8)
-            guard let service = ExactService.load(module: s.module, config: config, handoff: s.handoff()) else {
-                self.failed.insert(s.module)
-                return ExactJournal.shared.loadEnded(s.module, nil)
-            }
-            ExactJournal.shared.attach(service)
+            if let session = self.launchSession { session.afterBootOwner { self.loadService(s) } }
+            else { self.loadService(s) }
         }
+    }
+
+    private func loadService(_ s: (module: String, when: ExactServiceLoad, config: [String: Any], handoff: () -> Data)) {
+        let config = (try? JSONSerialization.data(withJSONObject: s.config)) ?? Data("{}".utf8)
+        guard let service = ExactService.load(module: s.module, config: config, handoff: s.handoff()) else {
+            self.failed.insert(s.module)
+            return ExactJournal.shared.loadEnded(s.module, nil)
+        }
+        ExactJournal.shared.attach(service)
+        #if os(iOS)
+        // Loaded after the app left the foreground (it went during startup): the replayed
+        // `background` event sends without the background task that `background()` holds.
+        if UIApplication.shared.applicationState == .background { service.background() }
+        #endif
     }
 
     private func stopWatching() {
@@ -369,6 +557,13 @@ public final class ExactLaunch: NSObject {
             stopWatching()
             if marks[.present] != nil { loadServices(.afterStartup) }
         }
+        #if !os(macOS)
+        // The services also send when the app resigns active, as expo-observe does
+        // (its `ObserveAppDelegateSubscriber`).
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+            ExactJournal.shared.background()
+        }
+        #endif
     }
 
     // MARK: Cold or warm, by Observe's heuristic (`AppStartupMonitoring.getAppLaunchType`)
@@ -420,8 +615,14 @@ public final class ExactLaunch: NSObject {
             // From the first commit to the first node's draw receipt, which
             // starts activation (the render server's first draw).
             let receipt = marks[.commit].flatMap { c in data.first.map { ms(max(0, $0 - c)) } }
-            out["data"] = ["appModule": ms(data.module), "waited": ms(max(0, data.waited)), "polls": data.polls,
-                           "ready": ms(data.ready), "apply": ms(data.apply), "receipt": receipt as Any]
+            var report: [String: Any] = ["appModule": ms(data.module), "waited": ms(max(0, data.waited)), "polls": data.polls,
+                                         "ready": ms(data.ready), "apply": ms(data.apply), "receipt": receipt as Any]
+            // After activation's start: the evaluation's start and end, and the asks.
+            if let first = data.first {
+                if let (from, to) = data.evaluation { report["evaluation"] = [ms(from - first), ms(to - first)] }
+                if let asked = data.asked { report["asked"] = ms(asked - first) }
+            }
+            out["data"] = report
         }
         if let p = marks[.process], !spans.isEmpty {
             let ms = { (t: Double) in ((t - p) * 1000 * 10).rounded() / 10 }
@@ -433,13 +634,42 @@ public final class ExactLaunch: NSObject {
             }
         }
         if !NavigationMarks.shared.recent.isEmpty { out["navigation"] = NavigationMarks.shared.recent }
+        let preloads = preloadMarks()
+        if !preloads.isEmpty { out["preloads"] = preloads }
         if let session { out["launchSession"] = session === launchSession }
         if facts.traced != 0 { out["debugger"] = true }
         if let p = marks[.process] {
-            out["marks"] = Dictionary(uniqueKeysWithValues: marks.map { ($0.key.rawValue, (($0.value - p) * 1000 * 10).rounded() / 10) })
+            var ms = Dictionary(uniqueKeysWithValues: marks.map { ($0.key.rawValue, (($0.value - p) * 1000 * 10).rounded() / 10) })
+            // When this report was made, so a reader can place each mark in wall time.
+            ms["reported"] = ((CACurrentMediaTime() - p) * 1000 * 10).rounded() / 10
+            out["marks"] = ms
         }
         out["metrics"] = metrics()
         return out
+    }
+
+    /// Each preload's marks in ms from process start (from the delegate's
+    /// initializer on a prewarmed launch, whose process start is the prewarm):
+    /// handed to the client, reply complete, and the commit that first carried
+    /// its content, with that commit's place after the first (LLP 1162.000 D4).
+    func preloadMarks() -> [[String: Any]] {
+        let origin = facts.prewarm != 0 ? marks[.delegateInit] : marks[.process]
+        guard let origin else { return [] }
+        let ms = { (t: Double) in ((t - origin) * 1000 * 10).rounded() / 10 }
+        return (0..<exact_preloads_count()).map { index in
+            let mark = exact_preloads_mark(index)
+            var bytes = [UInt8](repeating: 0, count: exact_preloads_name(index, nil, 0))
+            _ = exact_preloads_name(index, &bytes, bytes.count)
+            var row: [String: Any] = ["name": String(decoding: bytes, as: UTF8.self)]
+            if mark.handed > 0 { row["handed"] = ms(mark.handed) }
+            if mark.completed > 0 { row["completed"] = ms(mark.completed) }
+            if mark.committed > 0 {
+                row["committed"] = ms(mark.committed)
+                row["sequence"] = mark.sequence
+                if let first = marks[.commit] { row["afterFirstCommit"] = ((mark.committed - first) * 1000 * 10).rounded() / 10 }
+            }
+            return row
+        }
     }
 
     func metrics() -> [String: Double] {
@@ -462,7 +692,13 @@ extension ExactLaunch {
         let marks = self.marks[.process].map { p in
             Mark.allCases.compactMap { m in self.marks[m].map { "\(m.rawValue) \(String(format: "%.1f", ($0 - p) * 1000))" } }.joined(separator: " · ")
         } ?? ""
-        return "\(launchType ?? "?") \(bootPath ?? "?") tti \(ttiOutcome ?? "pending")\(lastOutstanding.isEmpty ? "" : " outstanding \(lastOutstanding)") \(suppressed.map { "suppressed: \($0) " } ?? "")activation \(activation); \(metrics.isEmpty ? "no metrics" : metrics); marks \(marks); ledger \(trace.joined(separator: " → "))"
+        let line = "\(launchType ?? "?") \(bootPath ?? "?") tti \(ttiOutcome ?? "pending")\(lastOutstanding.isEmpty ? "" : " outstanding \(lastOutstanding)") \(suppressed.map { "suppressed: \($0) " } ?? "")activation \(activation); \(metrics.isEmpty ? "no metrics" : metrics); marks \(marks); ledger \(trace.joined(separator: " → "))"
+        // Each preload: handed to the client, reply complete, the commit that carried it (LLP 1162.000 D4).
+        let preloads = preloadMarks().map { row -> String in
+            let part = { (key: String) in (row[key] as? Double).map { " \(key) \(String(format: "%.1f", $0))" } ?? "" }
+            return " · preload \(row["name"] as? String ?? "?")" + part("handed") + part("completed") + part("committed") + part("afterFirstCommit")
+        }.joined()
+        return line + preloads
     }
 }
 
@@ -482,17 +718,19 @@ struct Vsync {
     let at: Double
     let interval: Double
 
-    init(_ link: CADisplayLink) {
-        // On ProMotion, `duration` can stay nominal while the real cadence changes.
-        let interval = link.targetTimestamp - link.timestamp
-        at = link.timestamp
-        self.interval = interval > 0 ? interval : link.duration
-    }
-
     /// The first vsync strictly after `t`, on this sample's grid.
     func next(after t: Double) -> Double? {
         guard interval > 0 else { return nil }
         let g = at + ((t - at) / interval).rounded(.up) * interval
         return g <= t ? g + interval : g
+    }
+}
+
+// An extension, so the struct keeps its memberwise initializer.
+extension Vsync {
+    init(_ link: CADisplayLink) {
+        // On ProMotion, `duration` can stay nominal while the real cadence changes.
+        let interval = link.targetTimestamp - link.timestamp
+        self.init(at: link.timestamp, interval: interval > 0 ? interval : link.duration)
     }
 }

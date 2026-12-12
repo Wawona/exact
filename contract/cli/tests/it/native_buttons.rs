@@ -3,21 +3,14 @@
 //! symbol `image` children its face, its style from `buttonStyles` — and
 //! everything Contract can see that the platform cannot draw is refused.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, NodeType, PressFace, PropId, PropValue};
-use exact_runner::{DataError, DataSource, Event, Runner, RunnerError, Value};
+use exact_runner::{Event, Runner, RunnerError, Value};
 
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _args: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.to_string()))
-    }
-}
-
-fn boot(src: &str) -> Runner<NoData> {
+fn boot(src: &str) -> Runner<Source> {
     Runner::boot(
         contract::compile(src).unwrap_or_else(|e| panic!("{e}")),
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -25,7 +18,7 @@ fn boot(src: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn view_of(r: &Runner<NoData>, test_id: &str) -> u32 {
+fn view_of(r: &Runner<Source>, test_id: &str) -> u32 {
     let key = r.kernel().find_by_test_id(test_id)[0];
     r.kernel().node_by_key(key).unwrap().id
 }
@@ -138,6 +131,8 @@ fn its_face_is_its_children_read_live() {
             leading: true,
             label: None,
             fits: true,
+            badge: None,
+            item_badge: None,
         }
     );
     r.dispatch(b, Event::Press).unwrap();
@@ -153,6 +148,67 @@ fn its_face_is_its_children_read_live() {
         ),
         Err(RunnerError::InvalidEvent { .. } | RunnerError::NoHandler { .. })
     ));
+}
+
+#[test]
+fn a_grouped_button_made_native_by_a_class_can_match_its_face() {
+    let source = r#"style Native
+  appearance="auto"
+component App
+  state name: option<string> = none
+  action go
+    name = some("Ready")
+  view
+    column width=402 height=874
+      list appearance="auto" flex=1
+        section
+          button class=Native press=go testId="button"
+            match name
+              case some(n)
+                text n
+              case none
+                text "None"
+"#;
+    let nested = source.replace(
+        "            match name\n              case some(n)\n                text n\n              case none\n                text \"None\"",
+        r#"            if true
+              match name
+                case some(n)
+                  if true
+                    text n
+                  else
+                    text "Some"
+                case none
+                  if true
+                    text "None"
+                  else
+                    text "Missing"
+            else
+              text "Other""#,
+    );
+    for source in [source, nested.as_str()] {
+        let mut r = boot(source);
+        let button = view_of(&r, "button");
+        assert_eq!(
+            r.kernel().node(button).unwrap().node_type,
+            NodeType::Control
+        );
+        assert_eq!(
+            r.kernel().press_face(button).unwrap().title.as_deref(),
+            Some("None")
+        );
+        r.dispatch(button, Event::Press).unwrap();
+        assert_eq!(
+            r.kernel().press_face(button).unwrap().title.as_deref(),
+            Some("Ready")
+        );
+        for text in ["text n", "text \"None\""] {
+            let invalid = source.replace(text, &format!("{text} flex-grow=1"));
+            let error = contract::compile(&invalid).unwrap_err();
+            assert_eq!(error.id, "lower-button-style-attr", "{error}");
+            assert!(error.message.contains("`flex-grow`"), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -317,10 +373,209 @@ fn its_face_is_a_title_a_symbol_or_both() {
     }
 }
 
+fn item(view: &str, labels: &[&str]) -> String {
+    let uses: String = labels
+        .iter()
+        .map(|l| format!("      Item(label={l}, go=go)\n"))
+        .collect();
+    let view: String = view.lines().map(|line| format!("    {line}\n")).collect();
+    format!(
+        "component App\n  state busy = false\n  action go\n    busy = !busy\n  view\n    column\n{uses}component Item\n  props\n    label: string\n    go: action\n  view\n{view}"
+    )
+}
+
+fn guarded_item(cond: &str, label: &str, labels: &[&str]) -> String {
+    item(
+        &format!(
+            "if {cond}\n  button appearance=\"auto\" press=go aria-label={label}\n    image \"symbol:add\""
+        ),
+        labels,
+    )
+}
+
+fn assert_label_refused(src: &str) {
+    let Err(e) = contract::compile(src) else {
+        panic!("compiled a native button with a blank label\n{src}");
+    };
+    assert_eq!(e.id, "lower-button-content", "{src}\n{e}");
+    assert!(e.message.contains("never empty"), "{e}");
+}
+
+fn assert_unlabelled_warning(src: &str) {
+    let (result, warnings) = contract::compile_warned(src);
+    result.unwrap_or_else(|e| panic!("{e}\n{src}"));
+    assert_eq!(
+        warnings.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+        ["lower-button-unlabelled"],
+        "{src}\n{warnings:?}"
+    )
+}
+
 #[test]
-fn its_box_carries_place_size_opacity_transforms_and_accent_only() {
+fn a_label_its_if_rules_blank_out_of_is_never_empty() {
+    // #1324: `label=""` inlines to `if "" != ""` around `aria-label=""`, a
+    // button that never renders.
+    for labels in [&["\"\"", "\"Add\""][..], &["(busy ? \"Add\" : \"\")"]] {
+        let src = guarded_item("label != \"\"", "label", labels);
+        boot(&src);
+        let (_, warnings) = contract::compile_warned(&src);
+        assert!(warnings.is_empty(), "{labels:?}: {warnings:?}");
+    }
+    boot(&guarded_item("\"\" != label", "label", &["\"\""]));
+    for (cond, label, labels) in [
+        ("label != \"\"", "\"\"", &["\"Add\""][..]),
+        ("label != \"\"", "label", &["\" \""]),
+        (
+            "label != \"\"",
+            "label",
+            &["(busy ? \"\" : (\" \" + \" \"))"],
+        ),
+        ("label == \"\"", "label", &["\"\""]),
+    ] {
+        assert_label_refused(&guarded_item(cond, label, labels));
+    }
+}
+
+#[test]
+fn an_unlabelled_inline_warns_once_in_either_order() {
+    for labels in [["\"\"", "\" \"", "\" \""], ["\" \"", "\" \"", "\"\""]] {
+        let src = guarded_item("label != \"\"", "label", &labels)
+            .replace("appearance=\"auto\"", "appearance=\"none\"");
+        assert_unlabelled_warning(&src);
+    }
+}
+
+#[test]
+fn a_label_guard_does_not_follow_a_shadowed_binding() {
+    for nested in [
+        "for n in [0] key=n\n            Item(n=n, omitted=\"hidden\", go=go)",
+        "match some(0)\n            case some(n)\n              Item(n=n, omitted=\"hidden\", go=go)\n            case none\n              text \"None\"",
+    ] {
+        let src = format!(
+            r#"component App
+  state busy = false
+  action go
+    busy = !busy
+  view
+    column
+      for n in [1] key=n
+        Item(n=n, omitted="", go=go)
+          {nested}
+component Item
+  props
+    n: number
+    omitted: string
+    go: action
+  slot
+  derive label = n == 1 ? "Add" : ""
+  view
+    if label != omitted
+      button appearance="auto" press=go aria-label=label
+        image "symbol:add"
+      children
+"#
+        );
+        assert_label_refused(&src);
+    }
+}
+
+#[test]
+fn a_label_guard_reaches_the_button_name_in_its_children() {
+    for child in [
+        "svg viewBox=\"0 0 10 10\" width=10 height=10 aria-label=label\n      circle cx=5 cy=5 r=4",
+        "image \"symbol:add\" alt=label",
+        "text label",
+    ] {
+        for labels in [["\"\"", "\"Add\""], ["\"Add\"", "\"\""]] {
+            let src = item(
+                &format!("if label != \"\"\n  button appearance=\"none\" press=go\n    {child}"),
+                &labels,
+            );
+            let (result, warnings) = contract::compile_warned(&src);
+            result.unwrap_or_else(|e| panic!("{src}\n{e}"));
+            assert!(warnings.is_empty(), "{src}\n{warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn a_label_guard_follows_a_forwarded_enum_prop() {
+    let src = r#"component App
+  state busy = false
+  action go
+    busy = !busy
+  view
+    column
+      Item(label="", go=go)
+      Item(label="Add", go=go)
+component Item
+  props
+    label: enum<"", "Add">
+    go: action
+  view
+    if label != ""
+      Face(label=label, go=go)
+component Face
+  props
+    label: enum<"", "Add">
+    go: action
+  view
+    button appearance="auto" press=go aria-label=label
+      image "symbol:add"
+"#;
+    let (result, warnings) = contract::compile_warned(src);
+    result.unwrap_or_else(|e| panic!("{e}"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let else_arm = src
+        .replace(
+            "      Face(label=label, go=go)",
+            "      text \"Add\"\n    else\n      Face(label=label, go=go)",
+        )
+        .replace("appearance=\"auto\"", "appearance=\"none\"");
+    assert_unlabelled_warning(&else_arm);
+}
+
+#[test]
+fn a_label_guard_does_not_exempt_a_separate_empty_literal() {
+    // A use whose label passes the guard keeps the button: one whose label
+    // fails it is a constant arm the compiler drops.
+    assert_label_refused(&guarded_item("label != \"\"", "\"\"", &["\"Add\""]));
+}
+
+#[test]
+fn a_separate_empty_label_warns_under_a_guard() {
+    let src = guarded_item("label != \"\"", "\"\"", &["\"Add\""])
+        .replace("appearance=\"auto\"", "appearance=\"none\"");
+    assert_unlabelled_warning(&src);
+}
+
+#[test]
+fn a_label_guard_does_not_reach_the_else_arm() {
+    let src = item(
+        "if label != \"\"\n  text \"Add\"\nelse\n  button appearance=\"auto\" press=go aria-label=label\n    image \"symbol:add\"",
+        &["\"\""],
+    );
+    assert_label_refused(&src);
+    assert_unlabelled_warning(&src.replace("appearance=\"auto\"", "appearance=\"none\""));
+}
+
+#[test]
+fn a_label_guard_does_not_reach_the_next_sibling() {
+    let src = item(
+        "if label != \"\"\n  text \"Add\"\nbutton appearance=\"auto\" press=go aria-label=label\n  image \"symbol:add\"",
+        &["\"\""],
+    );
+    assert_label_refused(&src);
+    assert_unlabelled_warning(&src.replace("appearance=\"auto\"", "appearance=\"none\""));
+}
+
+/// LLP 1069.011 D6: the author places and sizes a native button's box, and its layout transition moves it by its
+/// centre (LLP 1063)
+#[test]
+fn its_box_carries_place_size_motion_opacity_transforms_and_accent_only() {
     boot(&app(
-        "button appearance=\"auto\" press=go key=keys width=120 margin-top=8 align-self=\"center\" display=(busy ? \"none\" : \"flex\") opacity=0.5 translate=\"4px 0px\" accent-color=\"#34c759\" transition=\"opacity 200ms\" animation=\"fade 300ms\"\n  text \"Go\"",
+        "button appearance=\"auto\" press=go key=keys width=120 margin-top=8 align-self=\"center\" display=(busy ? \"none\" : \"flex\") opacity=0.5 translate=\"4px 0px\" accent-color=\"#34c759\" transition=\"opacity 200ms\" animation=\"fade 300ms\" -exact-layout-transition=\"-exact-spring(290, 34, 1)\"\n  text \"Go\"",
     ));
     for body in [
         "button appearance=\"auto\" press=go background-color=\"#ff0000\"\n  text \"Go\"",
@@ -353,6 +608,8 @@ fn it_goes_where_a_button_goes_and_admits_dialog_and_popover_invokers() {
         "row toolbarPlacement=\"window\" role=\"toolbar\"\n  button appearance=\"auto\" buttonStyle=\"filled\" toolbarPlacement=\"navigation\" press=go\n    text \"Edit\"",
         "button appearance=\"auto\" press=go aria-keyshortcuts=\"Meta+S\"\n  text \"Save\"",
         "column id=\"menu\" popover=\"auto\" role=\"menu\"\n  button appearance=\"auto\" role=\"menuitem\" press=go\n    image \"symbol:send\"\n    text \"Send\"\n  if busy\n    button appearance=\"auto\" press=go\n      text \"Wait\"",
+        "column popover=\"auto\"\n  column role=\"group\"\n    if busy\n      button appearance=\"auto\" press=go\n        image \"symbol:send\"\n        text \"Send\"\n        text \"Send a copy\"",
+        "column popover=\"auto\"\n  column role=\"group\"\n    button buttonStyle=\"plain\" press=go\n      text \"Send\"",
         "scroll swipeContent=\"body\" swipeTrailing=\"mute\" overflow-x=\"scroll\" width=200 height=40\n  row id=\"body\" width=200 height=40\n    button appearance=\"auto\" press=go\n      text \"Open\"\n  button id=\"mute\" appearance=\"auto\" press=go aria-label=\"Mute\"\n    image \"symbol:send\"",
         "column id=\"confirm\" popover=\"auto\" role=\"alertdialog\"\n  text \"Delete it?\"\n  button appearance=\"auto\" popovertarget=\"confirm\" popovertargetaction=\"hide\" press=go destructive=true\n    text \"Delete\"\n  button appearance=\"auto\" popovertarget=\"confirm\" popovertargetaction=\"hide\"\n    text \"Cancel\"",
         "dialog id=\"ask\" closedby=\"any\"\n  button appearance=\"auto\" commandfor=\"ask\" command=\"close\" press=go\n    text \"Send\"",
@@ -365,6 +622,8 @@ fn it_goes_where_a_button_goes_and_admits_dialog_and_popover_invokers() {
         "button appearance=\"auto\" press=go role=\"dialog\"\n  text \"Go\"",
         "button appearance=\"auto\" press=go type=\"submit\"\n  text \"Go\"",
         "column id=\"menu\" popover=\"auto\"\n  row\n    button appearance=\"auto\" press=go\n      text \"Deep\"",
+        "column popover=\"auto\"\n  column role=\"group\"\n    column role=\"group\"\n      button appearance=\"auto\" press=go\n        text \"Deep\"",
+        "column popover=\"auto\"\n  column role=\"group\"\n    button appearance=\"none\" press=go\n      button appearance=\"auto\" press=go\n        text \"Nested\"",
         // A projection makes one item of a custom button, dropping what it holds.
         "row role=\"toolbar\" toolbarPlacement=\"window\"\n  button press=go\n    button appearance=\"auto\" press=go\n      text \"Inner\"",
     ] {
@@ -374,6 +633,25 @@ fn it_goes_where_a_button_goes_and_admits_dialog_and_popover_invokers() {
             message.contains("custom `button`") || message.contains("`\"button\"`"),
             "{body}: {message}"
         );
+    }
+}
+
+#[test]
+fn a_nested_popover_supplies_its_own_native_rows() {
+    for body in [
+        "column popover=\"auto\"\n  button appearance=\"auto\" press=go\n    text \"Outer\"\ncolumn popover=\"auto\"\n  button appearance=\"auto\" press=go\n    text \"Inner\"",
+        "column popover=\"auto\"\n  column popover=\"auto\"\n    button appearance=\"auto\" press=go\n      text \"Inner\"\n  button appearance=\"auto\" press=go\n    text \"Outer\"",
+        "column popover=\"auto\"\n  column role=\"group\"\n    column popover=\"auto\"\n      column role=\"group\"\n        button appearance=\"auto\" press=go\n          text \"Inner\"",
+        "column popover=\"auto\"\n  if busy\n    column popover=\"manual\"\n      column popover=\"auto\"\n        button appearance=\"auto\" press=go\n          text \"Inner\"",
+    ] {
+        contract::compile(&app(body)).unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+    for body in [
+        "column popover=\"auto\"\n  column popover=\"auto\"\n    row\n      button appearance=\"auto\" press=go\n        text \"Too deep\"",
+        "column popover=\"auto\"\n  column popover=\"auto\"\n    button press=go\n      button appearance=\"auto\" press=go\n        text \"Nested button\"",
+    ] {
+        let (id, message) = refused(body);
+        assert_eq!(id, "lower-button-context", "{body}: {message}");
     }
 }
 
@@ -397,6 +675,8 @@ fn every_button_has_a_face_custom_or_native() {
             leading: true,
             label: Some("Save it".into()),
             fits: true,
+            badge: None,
+            item_badge: None,
         })
     );
     let raster = face("raster").unwrap();
@@ -580,6 +860,19 @@ fn platform_rows_belong_only_to_native_buttons_and_roundtrip_through_classes() {
             assert!(message.contains("native button"), "{body}: {message}");
         }
     }
+    // A segmented control takes a size, not a corner style (LLP 1069.011.001 D8)
+    for role in ["tablist", "radiogroup"] {
+        let item = if role == "tablist" { "tab" } else { "radio" };
+        let segments = format!(
+            "  button role=\"{item}\"\n    text \"A\"\n  button role=\"{item}\"\n    text \"B\""
+        );
+        let body = format!("row role=\"{role}\" -exact-control-size=\"large\"\n{segments}");
+        contract::compile(&app(&body)).unwrap_or_else(|e| panic!("{body}: {e}"));
+        let (id, message) = refused(&format!(
+            "row role=\"{role}\" -exact-corner-style=\"capsule\"\n{segments}"
+        ));
+        assert_eq!(id, "lower-button-style-attr", "{role}: {message}");
+    }
     let mut r = boot(&format!("style A\n  -exact-control-size=\"large\"\n  -exact-corner-style=\"capsule\"\nstyle B\n  opacity=1\n{}", app("button appearance=\"auto\" class=(n == 0 ? A : B) press=go testId=\"b\"\n  text \"Go\"")));
     let b = view_of(&r, "b");
     let style = r.kernel().button_face_style(b).unwrap();
@@ -654,6 +947,10 @@ fn the_default_is_native_and_explicit_none_is_bare() {
         ("", true),
         ("appearance=\"auto\"", true),
         ("appearance=\"none\"", false),
+        (
+            "-exact-layout-transition=\"-exact-spring(290, 34, 1)\"",
+            true,
+        ),
     ] {
         assert_eq!(
             appearance_of(&app(&format!("button {attrs} testId=\"b\"\n  text \"Go\""))),
@@ -895,6 +1192,11 @@ fn bare_reasons_live_only_in_the_development_map_and_migration_uses_merged_rows(
             "button display=(n == 0 ? \"none\" : \"flex\") testId=\"b\"\n  text \"Go\"",
             false,
         ),
+        // A layout transition only moves the native button between its places
+        (
+            "button -exact-layout-transition=\"-exact-spring(290, 34, 1)\" testId=\"b\"\n  text \"Go\"",
+            false,
+        ),
     ] {
         let source = app(body);
         let (plan, map) = contract::compile_path_source_mapped(&path, &source).unwrap();
@@ -957,4 +1259,132 @@ fn a_radio_group_whose_radios_paint_is_the_authors_once() {
         (Auto, true),
         "the group's own word stands"
     );
+}
+
+/// LLP 1075.003 §9.9, LLP 1069.011.001 D3 (amended, expo/exact#391): a tab
+/// that names its panel holds its badge beside its face and stays the
+/// platform's tab; the badge is no part of the face. Elsewhere a box is not a
+/// face, and a tab shows one badge.
+#[test]
+fn a_tab_that_names_its_panel_keeps_its_badge_beside_its_face() {
+    let tab = |attrs: &str, badge: &str| {
+        format!(
+            "row role=\"tablist\"\n  button role=\"tab\" aria-controls=\"panel\" aria-selected=true press=go testId=\"tab\"{attrs}\n    image \"symbol:bookmark\"\n    text \"Saved\"\n{badge}column role=\"tabpanel\" id=\"panel\"\n  text \"Panel\""
+        )
+    };
+    let boot_tab = |attrs: &str, badge: &str| boot(&app(&tab(attrs, badge)));
+    let badge = "    if n > 0\n      row background-color=\"-exact-system-red\" border-radius=12 testId=\"badge\"\n        text `${n}`\n";
+    let mut r = boot_tab("", badge);
+    let at = view_of(&r, "tab");
+    assert_eq!(
+        r.kernel().press_face(at).unwrap().badge,
+        None,
+        "no box, no badge"
+    );
+    assert_eq!(
+        r.kernel().node(at).unwrap().node_type,
+        NodeType::Control,
+        "the platform's tab"
+    );
+    r.dispatch(at, Event::Press).unwrap();
+    let face = r.kernel().press_face(view_of(&r, "tab")).unwrap();
+    assert_eq!(
+        (
+            face.title.as_deref(),
+            face.symbol.as_deref(),
+            face.fits,
+            face.badge.as_deref()
+        ),
+        (Some("Saved"), Some("bookmark"), true, Some("1")),
+        "its badge beside its face, a tab bar item's badge"
+    );
+    // Written native, it is admitted too; two badges on one arm are not.
+    boot_tab(" appearance=\"auto\"", badge);
+    let two = format!("{badge}    row background-color=\"-exact-system-red\"\n      text \"!\"\n");
+    let (id, says) = refused(&tab(" appearance=\"auto\"", &two));
+    assert_eq!(
+        (id.as_str(), says.contains("one badge")),
+        ("lower-button-style-attr", true),
+        "{says}"
+    );
+    let r = boot_tab("", &two);
+    assert_eq!(
+        r.kernel().node(view_of(&r, "tab")).unwrap().node_type,
+        NodeType::Pressable,
+        "the bare box under the default"
+    );
+    // A tab of a segmented control (no panel) and a plain button have no badge.
+    let r = boot(&app(&tab("", badge).replace(" aria-controls=\"panel\"", "")));
+    assert_eq!(
+        r.kernel().node(view_of(&r, "tab")).unwrap().node_type,
+        NodeType::Pressable
+    );
+    let r = boot(&app(&tab("", badge).replace(
+        " role=\"tab\" aria-controls=\"panel\" aria-selected=true",
+        "",
+    )));
+    assert_eq!(
+        r.kernel().node(view_of(&r, "tab")).unwrap().node_type,
+        NodeType::Pressable
+    );
+}
+
+/// #2489: a button inside a navigation `header` or `toolbarPlacement="bottom"`
+/// admits one badge box (an empty filled box for an indicator dot, or a box
+/// holding one text) beside its face and stays a native button; an in-page
+/// button or a popover menu row inside the header still refuses it.
+#[test]
+fn a_bar_button_keeps_a_dot_or_string_badge_beside_its_face() {
+    let header_app = |attrs: &str, badge: &str| {
+        app(&format!(
+            "header\n  text \"List\" role=\"heading\" aria-level=1\n  button press=go aria-label=\"Filter\" testId=\"filter\"{attrs}\n    image \"symbol:sf/line.3.horizontal.decrease.circle\"\n{badge}"
+        ))
+    };
+    let dot = "    if n > 0\n      box width=8 height=8 border-radius=4 background-color=\"AccentColor\"\n";
+    let mut r = boot(&header_app("", dot));
+    let at = view_of(&r, "filter");
+    assert_eq!(
+        r.kernel().node(at).unwrap().node_type,
+        NodeType::Control,
+        "header bar button with dot badge stays native"
+    );
+    assert_eq!(r.kernel().press_face(at).unwrap().item_badge, None);
+    r.dispatch(at, Event::Press).unwrap();
+    let face = r.kernel().press_face(view_of(&r, "filter")).unwrap();
+    assert!(face.fits);
+    assert_eq!(face.badge, None, "dot badge carries no text");
+    let item_badge = face.item_badge.expect("dot item_badge");
+    assert_eq!(item_badge.text, None);
+    assert_eq!(item_badge.foreground, None);
+
+    // String badge with explicit foreground color on a header button.
+    let count = "    if n > 0\n      box background-color=\"#ff3b30\"\n        text `${n}` color=\"#ffffff\"\n";
+    let mut r = boot(&header_app(" appearance=\"auto\"", count));
+    let at = view_of(&r, "filter");
+    r.dispatch(at, Event::Press).unwrap();
+    let face = r.kernel().press_face(view_of(&r, "filter")).unwrap();
+    assert_eq!(face.badge.as_deref(), Some("1"));
+    let item_badge = face.item_badge.expect("string item_badge");
+    assert_eq!(item_badge.text.as_deref(), Some("1"));
+    assert!(item_badge.foreground.is_some());
+
+    // Two badge boxes on a bar button are refused under explicit appearance="auto".
+    let two = format!("{dot}    box background-color=\"#ff3b30\"\n      text \"!\"\n");
+    let (id, says) = refused(&format!(
+        "header\n  text \"List\" role=\"heading\" aria-level=1\n  button press=go aria-label=\"Filter\" appearance=\"auto\"\n    image \"symbol:sf/line.3.horizontal.decrease.circle\"\n{two}"
+    ));
+    assert_eq!(id, "lower-button-style-attr", "{says}");
+    assert!(says.contains("one badge"), "{says}");
+
+    // An in-page button refuses a dot badge box under appearance="auto".
+    let (id, says) = refused(&format!(
+        "button press=go aria-label=\"Filter\" appearance=\"auto\"\n  image \"symbol:sf/line.3.horizontal.decrease.circle\"\n{dot}"
+    ));
+    assert_eq!(id, "lower-button-style-attr", "{says}");
+
+    // A menu popover authored inside a header does not inherit bar badge admission.
+    let (id, says) = refused(
+        "header\n  text \"List\" role=\"heading\" aria-level=1\n  column popover=\"auto\" id=\"m\" role=\"menu\"\n    button press=go aria-label=\"Item\" appearance=\"auto\"\n      image \"symbol:star\"\n      if n > 0\n        box width=8 height=8 border-radius=4 background-color=\"AccentColor\"\n",
+    );
+    assert_eq!(id, "lower-button-style-attr", "{says}");
 }

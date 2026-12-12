@@ -1,11 +1,13 @@
 // The GPU module's optional input, message and agent seams (LLP 1046.002 §3).
 // The runner never learns what a surface's world is; the web host is the oracle.
+import CExact
 import Foundation
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
+import ExactAudioHost
 import ExactKit
 
 struct SurfaceControl {
@@ -160,8 +162,14 @@ extension CanvasesHost {
     }
 
     func bindSurface(_ m: GpuModule, _ e: Entry) -> UInt32 {
-        guard let data = try? JSONSerialization.data(withJSONObject: e.values) else { return 1 }
+        let data = e.values
         let now = session?.now() ?? 0
+        // The size first: a stamped bind may tick a new world, which frames
+        // itself for its canvas before its first tick (`Game::first_frame`).
+        let bounds = e.view.bounds.size
+        if bounds.width > 0, bounds.height > 0, let size = m.canvasSize, size(e.id, Float(bounds.width), Float(bounds.height)) != 0 {
+            fputs("exact gpu: \(m.error())\n", stderr)
+        }
         return data.withUnsafeBytes { bytes in
             if let bindAt = m.bindAt { return bindAt(e.id, bytes.bindMemory(to: UInt8.self).baseAddress, data.count, now) }
             return m.bind(e.id, bytes.bindMemory(to: UInt8.self).baseAddress, data.count)
@@ -219,6 +227,31 @@ extension CanvasesHost {
         guard let e = entries[id], e.id != 0, e.view.window != nil,
               session?.presenter.views[id] === e.view else { return nil }
         return e
+    }
+
+    /// A resting surface called `SurfaceWaker::wake` (LLP 1009 D12): mark any
+    /// enclosing `through` ancestor dirty and ask a visible live session for a
+    /// display frame. Under an agent frozen clock (`session.clock != nil`), leave
+    /// the wake latched for the next clock advance.
+    func surfaceWoken() {
+        var dirty = false
+        for e in entries.values where live(e.view.id) === e && e.presentable {
+            guard let m = e.module, m.dirty(e.id) != 0 else { continue }
+            let nested = e.view.canvasAbove.flatMap { entries[$0.id]?.through == true ? $0 : nil }
+            if let outer = nested {
+                outer.needsCapture = true
+                dirty = true
+            } else {
+                #if os(macOS)
+                dirty = true
+                #else
+                if e.view.canvasMetal.map({ shown(e, $0) }) != false { dirty = true }
+                #endif
+            }
+        }
+        if dirty, visible, let session, session.clock == nil {
+            session.frames.requestCanvas()
+        }
     }
 
     func restoreWorld(_ m: GpuModule, _ e: Entry) {
@@ -286,6 +319,41 @@ extension CanvasesHost {
 
     func wantsInput(_ id: UInt32) -> Bool { live(id)?.wantsInput == true }
 
+    /// Settle a drive whose drawable is unavailable. A visible window must
+    /// still present the picture even if its offscreen render cleared dirty.
+    func settleOffscreen(_ e: Entry, box: SIMD3<Float>, now: Double) -> Bool {
+        guard live(e.view.id) === e, e.presentable, let m = e.module, let render = m.renderOffscreen,
+              e.offscreenPending || e.waiting || (e.offscreenBox ?? e.drawnBox) != box || m.dirty(e.id) != 0 || e.wants && now != e.presentedAt else { return false }
+        e.offscreenPending = true
+        let result = render(e.id, box.x, box.y, box.z, now)
+        if result == 3 { rendered(e, result); return false }
+        guard result != 1 else { return false }
+        e.wants = result == 2
+        e.waiting = false
+        e.offscreenPending = m.dirty(e.id) != 0
+        e.offscreenBox = box
+        e.presentedAt = now
+        return true
+    }
+
+    func sampledFrame(of view: NodeView) -> CGImage? {
+        guard let entry = live(view.id), entry.view === view, entry.presentable, !entry.offscreenPending, let module = entry.module, let sample = module.sampleFrame else { return nil }
+        var size = [UInt32](repeating: 0, count: 3)
+        let length = sample(entry.id, &size)
+        let (w, h) = (Int(size[0]), Int(size[1]))
+        let flags = size[2], deep = flags & 1 != 0
+        let stride = deep ? 8 : 4
+        guard w > 0, h > 0, w <= Int.max / stride / h, length == w * h * stride,
+              let count = UInt32(exactly: length), let pixels = module.output(count),
+              let provider = CGDataProvider(data: pixels as CFData),
+              let space = CGColorSpace(name: deep ? CGColorSpace.extendedSRGB : flags & 2 != 0 ? CGColorSpace.displayP3 : CGColorSpace.sRGB) else { return nil }
+        var info = CGBitmapInfo(rawValue: (flags & 4 != 0 ? CGImageAlphaInfo.noneSkipLast : .premultipliedLast).rawValue)
+        if deep { info.formUnion([.floatComponents, .byteOrder16Little]) }
+        return CGImage(width: w, height: h, bitsPerComponent: deep ? 16 : 8, bitsPerPixel: stride * 8,
+                       bytesPerRow: w * stride, space: space, bitmapInfo: info, provider: provider,
+                       decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
     /// Creation waits for first pixel. An agent read must wait for that same work.
     func waitUntilReady() -> Bool {
         let deadline = Date(timeIntervalSinceNow: 20)
@@ -298,15 +366,84 @@ extension CanvasesHost {
         return true
     }
 
+    /// The canvas's record, when the module has a new one, to the app.
+    func publishRecord(_ e: Entry) {
+        guard live(e.view.id) === e, let m = e.module, let take = m.published else { return }
+        let empty = (m.presentationFlags?(e.id) ?? 0) & 4 != 0
+        #if os(macOS)
+        let layer = e.view.canvasMetal?.layer
+        #else
+        let layer = e.view.canvasMetal?.metalLayer
+        #endif
+        if empty {
+            #if os(macOS)
+            layer?.isHidden = true
+            #else
+            e.view.canvasMetal?.hidePicture()
+            #endif
+        }
+        let length = take(e.id)
+        if length != UInt32.max, let data = length == 0 ? Data() : m.output(length) {
+            if !empty, layer?.isHidden == true,
+               let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               record["presented"] as? Bool == true { layer?.isHidden = false }
+            if publishers[e.name] === e { surfaceRecord(e.name, String(decoding: data, as: UTF8.self)) }
+        }
+    }
+
+    /// A frame went to the compositor (`gpu_on_presented`): the records whose
+    /// `presented` changed reach the app now, since a canvas that wants no
+    /// further frame is not serviced again (LLP 1009).
+    func publishPresented() {
+        for e in Array(entries.values) { publishRecord(e) }
+    }
+
+    /// Each canvas of a surface runs its own world; the first live one alone
+    /// publishes the surface's record (LLP 1046.003).
     func claimPublisher(_ e: Entry) {
         if publishers[e.name] == nil { publishers[e.name] = e }
-        else { fputs("exact gpu: surface \(e.name): duplicate live publisher ignored\n", stderr) }
     }
 
     func releasePublisher(_ e: Entry) {
         guard publishers[e.name] === e else { return }
         publishers.removeValue(forKey: e.name)
+        updatePerformanceTimer()
         surfaceRecord(e.name, nil)
+        session?.canvasPerformanceRecord(e.name, nil)
+    }
+
+    func updatePerformanceTimer() {
+        for e in entries.values where e.id != 0 {
+            guard let m = e.module else { continue }
+            let enabled = publishers[e.name] === e && session?.canvasPerformanceRequested(e.name) == true
+            if enabled != e.performance {
+                e.performance = enabled
+                _ = m.performanceReporting?(e.id, enabled)
+            }
+        }
+        guard visible, session?.clock == nil, publishers.values.contains(where: { $0.performance && $0.id != 0 }) else {
+            performanceTimer?.invalidate(); performanceTimer = nil; return
+        }
+        guard performanceTimer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.updatePerformanceTimer()
+            guard self.performanceTimer != nil else { return }
+            for e in Array(self.publishers.values) { self.performanceRecord(e) }
+        }
+        timer.tolerance = 0.1
+        performanceTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    func performanceRecord(_ e: Entry) {
+        if e.performance, live(e.view.id) === e, publishers[e.name] === e, let m = e.module, let take = m.performance {
+            if performanceTimer == nil { updatePerformanceTimer() }
+            let length = take(e.id, ProcessInfo.processInfo.systemUptime * 1000)
+            if length != UInt32.max, length <= 16 * 1024, let data = m.output(length) {
+                session?.canvasPerformanceRecord(e.name, String(decoding: data, as: UTF8.self))
+            }
+        }
     }
 
     func surfaceRecord(_ name: String, _ json: String?) {
@@ -317,19 +454,91 @@ extension CanvasesHost {
     /// The module's answer when a canvas asks for no asset (`AssetChanges::json`).
     static let noAssetChanges = Data(#"{"requests":[],"retired":[]}"#.utf8)
 
+    static func readAsset(_ name: String, resolver: AssetResolver?, roots: [String: URL]) throws -> Data? {
+        guard AssetResolver.validAssetName(name) else { throw CocoaError(.fileReadInvalidFileName) }
+        if name.hasPrefix("app:/") {
+            guard let file = AppFileWalk.open(name, roots: roots) else { return nil }
+            defer { try? file.close() }
+            return try file.readToEnd() ?? Data()
+        }
+        return try resolver?.delivery("assets/" + name)
+    }
+
+    private func assetReader(_ names: [String]) -> (String) throws -> Data? {
+        let resolver = session?.app.resolver
+        var roots: [String: URL] = [:]
+        if names.contains(where: { $0.hasPrefix("app:/") }), let session,
+           let reply = try? JSONSerialization.jsonObject(with: Data(session.runtime.ask(exact_app_roots, "").utf8)) as? [String: Any],
+           let paths = reply["roots"] as? [String: String] {
+            roots = paths.filter { ["data", "cache", "tmp"].contains($0.key) }.mapValues { URL(fileURLWithPath: $0, isDirectory: true) }
+        }
+        return { name in try Self.readAsset(name, resolver: resolver, roots: roots) }
+    }
+
+    /// Read `names` for `e` off the main thread, in order; each lands in
+    /// `e.arrived` and is delivered at once on the main thread, so a canvas's
+    /// deliveries take a turn each between frames.
+    func readAssets(_ names: [String], for e: Entry) {
+        guard !names.isEmpty, session != nil else { return }
+        let read = assetReader(names)
+        for name in names {
+            assetReadSerial += 1
+            let serial = assetReadSerial
+            e.reading[name] = serial
+            assetReads.async { [weak self, weak e] in
+                let bytes = Result { try read(name) }
+                DispatchQueue.main.async {
+                    guard let self, let e, e.reading[name] == serial else { return }
+                    e.reading.removeValue(forKey: name)
+                    e.arrived.append((name, bytes))
+                    if self.live(e.view.id) === e { self.messages(e) }
+                    self.session?.frames.requestCanvas()
+                }
+            }
+        }
+    }
+
+    /// The pads open for a canvas once its world reads them (`gpu_wants_pads`),
+    /// which an action naming a pad button or stick says from its first frame.
+    func openPads(_ e: Entry) {
+        guard let input = e.view.canvasInput as? CanvasInputHost, !input.padsOpened, let m = e.module else { return }
+        if m.wantsPads.map({ $0(e.id) != 0 }) ?? true { input.openPads() }
+    }
+
     func messages(_ e: Entry) {
         // Held posts go out whenever a canvas is serviced, including when the
         // world has nothing to say (the early returns below).
-        defer { deliverPosts() }
+        defer { deliverPosts(); openPads(e) }
         if live(e.view.id) === e, let m = e.module, let take = m.assets, let deliver = m.asset {
             var delivered = false
+            // Under the live clock files are read off the main thread and each
+            // is delivered on the turn it lands; under the agent's clock a
+            // request is answered in this call, as a seekable frame expects.
+            let offMain = session?.clock == nil && !ExactEnv.agentFreezes
             for _ in 0..<16 {
                 // Nearly every frame asks for nothing: no JSON parse for the empty answer.
-                guard let data = m.output(take(e.id)), data != CanvasesHost.noAssetChanges,
-                      let changes = try? JSONSerialization.jsonObject(with: data) as? [String: [String]], let names = changes["requests"], !names.isEmpty else { break }
+                var requests: [String] = []
+                if let data = m.output(take(e.id)), data != CanvasesHost.noAssetChanges,
+                   let changes = try? JSONSerialization.jsonObject(with: data) as? [String: [String]] {
+                    for name in changes["retired"] ?? [] { e.reading.removeValue(forKey: name) }
+                    requests = changes["requests"] ?? []
+                }
+                // Reads that landed are delivered whichever clock asks now.
+                var ready = e.arrived
+                e.arrived = []
+                if offMain {
+                    readAssets(requests, for: e)
+                } else {
+                    // The agent took the clock with reads in flight: they are read
+                    // here, in the order asked, and their late results dropped.
+                    let inFlight = e.reading.sorted { $0.value < $1.value }.map(\.key)
+                    e.reading.removeAll()
+                    let names = inFlight + requests, read = assetReader(names)
+                    ready += names.map { name in (name, Result { try read(name) }) }
+                }
+                guard !ready.isEmpty else { break }
                 delivered = true
-                for name in names {
-                    let delivery = Result { try session?.app.resolver.delivery("assets/" + name) }
+                for (name, delivery) in ready {
                     let chars = Array(name.utf8)
                     let ok = chars.withUnsafeBufferPointer { chars in
                         if case .failure(let error) = delivery {
@@ -358,12 +567,8 @@ extension CanvasesHost {
             }
         }
         if let m = e.module { finishRestore(m, e) }
-        if live(e.view.id) === e, publishers[e.name] === e, let m = e.module, let take = m.published {
-            let length = take(e.id)
-            if length != UInt32.max, let data = length == 0 ? Data() : m.output(length) {
-                surfaceRecord(e.name, String(decoding: data, as: UTF8.self))
-            }
-        }
+        publishRecord(e)
+        performanceRecord(e)
         guard live(e.view.id) === e, let m = e.module, let take = m.messages else { return }
         let length = take(e.id)
         guard length != UInt32.max, let data = m.output(length) else { return }
@@ -374,6 +579,7 @@ extension CanvasesHost {
         for text in texts {
             guard live(e.view.id) === e else { break }
             if text == "exact:audio" { lifecycle.requestAudio(userInitiated: false); continue }
+            if haptics.take(e.view.id, text) { continue }
             if e.view.handlers.contains("message") { session?.presenter.message(e.view.id, text) }
         }
     }
@@ -382,9 +588,21 @@ extension CanvasesHost {
     @discardableResult
     func input(_ view: NodeView, _ event: [String: Any], timestamp: Double? = nil) -> Bool {
         guard let e = live(view.id), e.view === view, e.wantsInput,
-              event["t"] as? String == "blur" || (!view.disabled && !view.inert),
+              Self.ends(event) || (!view.disabled && !view.inert),
               let m = e.module else { return false }
         return input(e, m, event, timestamp: timestamp)
+    }
+
+    /// A blur, or the release of a key, button or touch the adapters hold:
+    /// a disabled or inert canvas still hears it, so its world is not left
+    /// holding input it can no longer release.
+    private static func ends(_ event: [String: Any]) -> Bool {
+        switch event["t"] as? String {
+        case "blur": return true
+        case "key": return event["down"] as? Bool == false
+        case "pointer": return ["up", "cancel"].contains(event["phase"] as? String ?? "")
+        default: return false
+        }
     }
 
     /// Already-owned surface/device identity, including a held key's final release.
@@ -417,7 +635,7 @@ extension CanvasesHost {
     func agent(_ view: UInt32, _ request: [String: Any]) -> [String: Any]? {
         guard let e = live(view), let s = session, let m = e.module, let ask = m.agent else { return nil }
         var request = request
-        let size = s.agentInstance.box(e.view)
+        let size = InspectionGeometry.box(e.view.bounds, of: e.view, viewport: s.presenter.viewport)
         request["width"] = max(1, size.width)
         request["height"] = max(1, size.height)
         request["scale"] = e.view.canvasScale
@@ -460,7 +678,7 @@ extension CanvasesHost {
     }
 
     func decorate(_ request: [String: Any], _ reply: [String: Any]) -> [String: Any] {
-        guard reply["error"] == nil, !Agent.worldRequest(request) else { return reply }
+        guard reply["error"] == nil, request["entity"] == nil, request["world"] as? Bool != true else { return reply }
         var reply = reply
         switch request["op"] as? String {
         case "tree":
@@ -498,6 +716,7 @@ extension CanvasesHost {
         let pending = world.filter { $0["quiescent"] as? Bool == false }
         return WorldClock(pending: settle && !pending.isEmpty,
                           settleAt: pending.compactMap { $0["settleAt"] as? Double }.filter(\.isFinite).max(),
+                          nextTickAt: world.compactMap { $0["nextTickAt"] as? Double }.filter(\.isFinite).min(),
                           reply: world.isEmpty ? [:] : ["world": world.map { $0.filter { ["canvas", "tick", "hash", "quiescent", "error", "assets", "changing"].contains($0.key) } }])
     }
 }
@@ -508,29 +727,46 @@ extension CanvasesHost.Entry {
         wants = presentable && result == 1
     }
     func needsFrame(dirty: Bool, editing: Bool = false) -> Bool {
-        id != 0 && presentable && (wants || dirty || editing)
+        id != 0 && presentable && (offscreenBox != nil || wants || dirty || editing)
+    }
+    /// The canvas's box (points and scale) is not the one it last drew at:
+    /// a canvas at rest draws again for a layout.
+    func resized(_ box: SIMD3<Float>?) -> Bool { drawnBox != nil && box != nil && box != drawnBox }
+}
+
+extension CanvasesHost {
+    /// The display callback this tick runs in, and the device's thermal state,
+    /// for each module's surfaces (`FrameView.time` of a world's hooks).
+    func hostFrame(raw: Double, callback: Double, fastest: Double) {
+        let thermal = Thermal.code
+        for m in modules.values { m.hostFrame?(raw, callback, fastest, thermal) }
+    }
+    /// The highest cap of the canvases that want frames; 0 when one is uncapped.
+    var frameCap: Int {
+        var cap = 0
+        for e in entries.values where e.wants && e.id != 0 {
+            guard let fps = e.module?.maxFps?(e.id), fps > 0 else { return 0 }
+            cap = max(cap, Int(fps))
+        }
+        return cap
     }
 }
 
-// A live surface asks for the session once per process; its category is the
-// app's, set by its one owner (`AudioSession`, LLP 1096 D8).
+/// `ProcessInfo.thermalState` as the module's code (0 unknown, 1 nominal …
+/// 4 critical), kept current by its notification rather than read each frame.
+private enum Thermal {
+    nonisolated(unsafe) static var code: UInt32 = {
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { _ in
+            Thermal.code = Thermal.read()
+        }
+        return Thermal.read()
+    }()
+    static func read() -> UInt32 { UInt32(ProcessInfo.processInfo.thermalState.rawValue) + 1 }
+}
+
 private enum CanvasAudio {
-    nonisolated(unsafe) static var active = false
-    nonisolated(unsafe) static var wanted = false
     nonisolated(unsafe) static var interrupted = false
     nonisolated(unsafe) static var resumeBlocked = false
-    @discardableResult static func activate() -> Bool {
-        // NotificationCenter delivers on the posting thread, not necessarily main.
-        if !Thread.isMainThread { return Owner.shared.callMain { activate() } }
-        guard !ExactEnv.agentMode else { return false }
-        wanted = true
-        guard !active else { return true }
-        #if os(iOS) || os(tvOS)
-        do { try AudioSession.activate() } catch { fputs("exact audio session: \(error)\n", stderr); return false }
-        #endif
-        active = true
-        return true
-    }
 }
 
 /// Every canvas gets notifications even when its session uses the agent clock.
@@ -542,8 +778,9 @@ final class CanvasLifecycle: NSObject {
     private var wantsAudio = false
     private var resumeAllowed: Bool
     private var retryFrames = 0
-    private let activate: () -> Bool
-    init(_ owner: CanvasesHost, activate: @escaping () -> Bool = { CanvasAudio.activate() }) {
+    private let activate: (() -> Bool)?
+    private var audioHeld = false
+    init(_ owner: CanvasesHost, activate: (() -> Bool)? = nil) {
         precondition(Thread.isMainThread)
         self.owner = owner
         self.activate = activate
@@ -563,12 +800,43 @@ final class CanvasLifecycle: NSObject {
                      UIApplication.willEnterForegroundNotification, UIApplication.didBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(visibilityChanged), name: name, object: nil)
         }
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         AudioSession.listen(ObjectIdentifier(CanvasLifecycle.self)) { Self.heard($0) }
         #endif
         #endif
     }
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit { NotificationCenter.default.removeObserver(self); releaseAudio() }
+    private var producingAudio: Bool {
+        wantsAudio && !hidden && !interrupted && owner?.visible == true
+            && owner?.entries.values.contains(where: { $0.id != 0 }) == true
+    }
+    private func takeAudio() -> Bool {
+        if let activate { return activate() }
+        #if os(iOS) || os(tvOS)
+        if audioHeld { return true }
+        do {
+            try AudioSession.hold(ObjectIdentifier(self), running: { [weak self] in self?.producingAudio ?? false })
+            audioHeld = true
+        } catch {
+            AudioSession.release(ObjectIdentifier(self))
+            fputs("exact audio session: \(error)\n", stderr)
+            return false
+        }
+        #endif
+        return true
+    }
+    private func releaseAudio() {
+        #if os(iOS) || os(tvOS)
+        guard audioHeld else { return }
+        audioHeld = false
+        AudioSession.release(ObjectIdentifier(self))
+        #endif
+    }
+    func removedCanvas() {
+        guard owner?.entries.isEmpty == true else { return }
+        wantsAudio = false
+        releaseAudio()
+    }
     private func onMain(_ work: @escaping () -> Void) {
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
@@ -581,6 +849,8 @@ final class CanvasLifecycle: NSObject {
     }
     private func send(_ code: UInt32, excluding id: UInt32? = nil) {
         precondition(Thread.isMainThread)
+        // No texture plays while the canvases are hidden or interrupted (LLP 1009 D10).
+        owner?.haptics.suspended = hidden || interrupted
         guard let owner, !owner.modules.isEmpty else { return }
         // Each canvas's own artifact (LLP 1009 D6).
         for entry in Array(owner.entries.values) where entry.id != 0 && entry.id != id { entry.module?.lifecycle?(entry.id, code) }
@@ -599,9 +869,12 @@ final class CanvasLifecycle: NSObject {
     private func retryActivation(excluding id: UInt32? = nil) {
         guard wantsAudio, !hidden, resumeAllowed,
               !CanvasAudio.interrupted, !CanvasAudio.resumeBlocked else { return }
-        if activate() {
+        if takeAudio() {
             retryFrames = 0
             if interrupted { interrupted = false; send(3, excluding: id) }
+            #if os(iOS) || os(tvOS)
+            AudioSession.playbackChanged()
+            #endif
         } else {
             retryFrames = 300
             if !interrupted { interrupted = true; send(2, excluding: id) }
@@ -641,13 +914,11 @@ final class CanvasLifecycle: NSObject {
     }
     func refresh(excluding id: UInt32? = nil) {
         precondition(Thread.isMainThread)
-        #if !os(macOS)
-        AppBackground.invalidate()
-        #endif
         let next = !(owner?.visible ?? false)
+        owner?.updatePerformanceTimer()
         let becameVisible = hidden && !next
-        if next { CanvasAudio.active = false }
         if next != hidden { hidden = next; send(hidden ? 0 : 1, excluding: id) }
+        if next { releaseAudio() }
         if becameVisible && !CanvasAudio.interrupted {
             Self.allowRecovery(excluding: self)
         }
@@ -661,16 +932,16 @@ final class CanvasLifecycle: NSObject {
             CanvasAudio.resumeBlocked = !began && !shouldResume
             self.resumeAllowed = !began && shouldResume
             if began {
-                CanvasAudio.active = false
                 self.retryFrames = 0
                 if !self.interrupted { self.interrupted = true; self.send(2) }
+                self.releaseAudio()
             } else if self.resumeAllowed {
                 if self.wantsAudio { self.retryActivation() }
                 else if self.interrupted { self.interrupted = false; self.send(3) }
             }
         }
     }
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// What the session's owner hears, for every live canvas.
     /// The owner follows iOS 27's session life cycle; a canvas observing the
     /// interruption notification itself heard a began and never an end on
@@ -678,6 +949,8 @@ final class CanvasLifecycle: NSObject {
     /// over when the app is active again and no other app's audio plays.
     private static func heard(_ event: AudioSession.Heard) {
         switch event {
+        case .background:
+            for lifecycle in live.allObjects { lifecycle.refresh() }
         case let .interruption(began, resume):
             for lifecycle in live.allObjects { lifecycle.interruption(began: began, shouldResume: resume) }
         case let .appActive(othersPlaying):

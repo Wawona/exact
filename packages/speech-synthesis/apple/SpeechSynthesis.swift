@@ -390,8 +390,9 @@ public final class SpeechSynthesisModule: NSObject, ExactPackage, AVSpeechSynthe
         queue = []
         if let id = current, let u = utterances[id] { u.state = "ended"; u.outcome = "error"; u.error = "interrupted"; u.spoken = nil }
         current = nil
-        reasons.removeAll { $0 == "requested" }
+        reasons.removeAll { ["requested", "interrupted", "focus", "route"].contains($0) }
         boundary = Self.noBoundary
+        heldBoundary = nil
         synthesizer?.stopSpeaking(at: .immediate)
         reclaim()
         announce()
@@ -474,7 +475,8 @@ public final class SpeechSynthesisModule: NSObject, ExactPackage, AVSpeechSynthe
     /// Utterances whose reply was dropped: never the app's (D2).
     public func dispose(_ ids: [String]) {
         advance()
-        for id in ids {
+        // The speaking one last: ending it begins the next queued, which must not be one dropped with it.
+        for id in ids.filter({ $0 != current }) + ids.filter({ $0 == current }) {
             guard let u = utterances[id], u.state != "ended" else { continue }
             say("\(id): its reply was dropped")
             let speaking = current == id

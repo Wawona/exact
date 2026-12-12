@@ -36,7 +36,8 @@ import Speech
 public final class SpeechRecognitionModule: ExactPackage {
     static let history = 20, maxHistory = 200, windowBytes = 256 * 1024, fileBytes = 1 << 20, split = 16 * 1024
     static let wordMs = 300.0, finalMs = 500.0, noSpeechMs = 8000.0
-    static let agentStatus: [String: Any] = ["available": true, "state": "granted", "inputs": ["track", "microphone", "file"], "local": true,
+    static let inputs = ["track", "file"]
+    static let agentStatus: [String: Any] = ["available": true, "state": "granted", "inputs": inputs, "local": true,
                                              "apple": NSNull(), "android": NSNull()]
     static let noInfo: [String: Any] = ["id": "", "leavesDevice": false, "finalCount": 0, "transcript": NSNull(), "files": 0, "error": NSNull()]
     static let noRecognition: [String: Any] = ["id": "", "state": "ended", "audio": false, "sound": false, "speech": false, "results": [Any](),
@@ -47,11 +48,23 @@ public final class SpeechRecognitionModule: ExactPackage {
     private var phrases: [(text: String, words: [String], at: Double)] = []
     private var overlay: [String: Any] = [:], heard: String?
     private var next = 0
+    /// One recognizer per language: constructing one queries the speech service synchronously.
+    private var recognizers: [String: SFSpeechRecognizer] = [:]
+    func recognizer(_ locale: Locale) -> SFSpeechRecognizer? {
+        if let made = recognizers[locale.identifier] { return made }
+        let made = SFSpeechRecognizer(locale: locale)
+        recognizers[locale.identifier] = made
+        return made
+    }
 
     public init(context: ExactPackageContext) { self.context = context }
+    deinit { context.holdReplacement(false, key: "speech-recognition") }
 
     func say(_ line: String) { context.log("speech-recognition: \(line)") }
-    func announce() { context.changed("speech-recognition.speechRecognitionState") }
+    func announce() {
+        context.holdReplacement(recognitions.values.contains { $0.state != "ended" }, key: "speech-recognition")
+        context.changed("speech-recognition.speechRecognitionState")
+    }
 
     // MARK: the names
 
@@ -112,8 +125,8 @@ public final class SpeechRecognitionModule: ExactPackage {
     func status(_ args: [String: Any]) -> [String: Any] {
         if context.agent { return Self.agentStatus.merging(overlay) { $1 } }
         let engine = Self.engine(args), local = args["processLocally"] as? Bool == true
-        let sf = SFSpeechRecognizer(locale: Self.locale(args))
-        var out: [String: Any] = ["inputs": ["track", "file"], "android": NSNull()]
+        let sf = recognizer(Self.locale(args))
+        var out: [String: Any] = ["inputs": Self.inputs, "android": NSNull()]
         let auth = Self.authorization()
         if engine == "sfSpeechRecognizer" {
             let state = ["authorized": "granted", "denied": "denied", "restricted": "denied"][auth] ?? "prompt"
@@ -182,17 +195,21 @@ public final class SpeechRecognitionModule: ExactPackage {
     // MARK: starting
 
     private func start(_ args: [String: Any], _ reply: @escaping ([String: Any]) -> Void) {
-        let given = [args["track"] as? String != nil && !(args["track"] as? String ?? "").isEmpty ? "track" : nil,
-                     args["microphone"] as? Bool == true ? "microphone" : nil,
-                     args["path"] as? String != nil && !(args["path"] as? String ?? "").isEmpty ? "file" : nil].compactMap { $0 }
-        guard given.count == 1, let input = given.first else { return reply(["error": "TypeError"]) }
+        let track = args["track"] as? String ?? "", path = args["path"] as? String ?? ""
+        let input: String, source: String
+        switch (!track.isEmpty, args["microphone"] as? Bool == true, !path.isEmpty) {
+        case (true, false, false): (input, source) = ("track", "on \(track)")
+        case (false, true, false): (input, source) = ("microphone", "on the microphone")
+        case (false, false, true): (input, source) = ("file", "of \(path)")
+        default: return reply(["error": "TypeError"])
+        }
         let s = status(args)
         guard s["available"] as? Bool == true, (s["inputs"] as? [String] ?? []).contains(input) else { return reply(["error": "NotSupportedError"]) }
         let engine = Self.engine(args), local = args["processLocally"] as? Bool == true
-        if input == "track", context.tracks.lookup(args["track"] as! String)?.kind != "audio" { return reply(["error": "InvalidStateError"]) }
+        if input == "track", context.tracks.lookup(track)?.kind != "audio" { return reply(["error": "InvalidStateError"]) }
         var file: URL?
         if input == "file", !context.agent {
-            guard let url = context.file(args["path"] as! String), FileManager.default.fileExists(atPath: url.path) else { return reply(["error": "NotFoundError"]) }
+            guard let url = context.file(path), FileManager.default.fileExists(atPath: url.path) else { return reply(["error": "NotFoundError"]) }
             file = url
         }
         // The SF recognizer asks its authorization at the start that needs it (D11).
@@ -204,16 +221,16 @@ public final class SpeechRecognitionModule: ExactPackage {
         let leaves = context.agent ? !local && s["local"] as? Bool != true : engine == "sfSpeechRecognizer" && !local
         let r = Recognition(id: "recognition-\(context.session)-\(next)", input: input, args: args, leavesDevice: leaves, module: self)
         r.engineWord = engine
-        if let path = args["transcript"] as? String, let url = context.file(path) { r.transcript = (path, url) }
+        if let path = args["transcript"] as? String, context.directory(path) != nil { r.transcript = path }
         // `processLocally` where the recognizer cannot keep audio on the device (D9) opens nothing.
         let refused = local && s["local"] as? Bool != true
         r.prepareTranscript()
         recognitions[r.id] = r
-        say("\(r.id): \(input == "track" ? "on \(args["track"]!)" : "of \(args["path"]!)")\(r.transcript.map { ", transcript \($0.path)" } ?? ""), \(leaves ? "may leave the device" : "on the device"), \(engine)")
+        say("\(r.id): \(source)\(r.transcript.map { ", transcript \($0)" } ?? ""), \(leaves ? "may leave the device" : "on the device"), \(engine)")
         if refused { r.finish("service-not-allowed"); return reply(r.info()) }
         if input == "track" {
             do {
-                r.subscription = try context.tracks.subscribe(args["track"] as! String, r, start: true, origin: "app")
+                r.subscription = try context.tracks.subscribe(track, r, start: true, origin: "app")
             } catch {
                 recognitions[r.id] = nil
                 return reply(["error": (error as? ExactTrackError)?.code ?? "InvalidStateError"])
@@ -238,7 +255,7 @@ public final class SpeechRecognitionModule: ExactPackage {
 
     private func makeEngine(_ word: String, _ r: Recognition, _ args: [String: Any], _ file: URL?) -> RecognitionEngine? {
         if word != "sfSpeechRecognizer", #available(iOS 26, macOS 26, *) { return AnalyzerEngine(word, r, args, file: file) }
-        return RecognizerEngine(r, args, file: file)
+        return RecognizerEngine(r, args, recognizer: recognizer(Self.locale(args)), file: file)
     }
 
     // MARK: the agent's hearing (§9)
@@ -306,7 +323,7 @@ public final class SpeechRecognitionModule: ExactPackage {
 
     public func destroy(_ done: @escaping () -> Void) {
         let group = DispatchGroup()
-        for r in recognitions.values where r.state != "ended" {
+        for r in recognitions.values {
             group.enter()
             r.abort("aborted") { _ in group.leave() }
         }
@@ -328,7 +345,7 @@ final class Recognition: ExactTrackConsumer {
     var state = "starting", audio = false, sound = false, speech = false
     var results: [[String: Any]] = [], finalCount = 0, interim: [String: Any]?
     var error: String?, message: String?
-    var transcript: (path: String, url: URL)?
+    var transcript: String?
     var files = 0, fileSize = 0
     var subscription: ExactSubscription?
     var engine: RecognitionEngine? {
@@ -340,12 +357,14 @@ final class Recognition: ExactTrackConsumer {
     let began: Double
     var cursor: Double, heard = 0
     private unowned let module: SpeechRecognitionModule
+    private let context: ExactPackageContext
     private let writer: DispatchQueue
+    private var transcriptDirectory: ExactPackageDirectory?
     private var waiting: [([String: Any]) -> Void] = []
     private var stopping = false
 
     init(id: String, input: String, args: [String: Any], leavesDevice: Bool, module: SpeechRecognitionModule) {
-        self.id = id; self.input = input; self.leavesDevice = leavesDevice; self.module = module
+        self.id = id; self.input = input; self.leavesDevice = leavesDevice; self.module = module; context = module.context
         continuous = args["continuous"] as? Bool == true
         interimResults = args["interimResults"] as? Bool == true
         history = max(1, min(SpeechRecognitionModule.maxHistory, (args["history"] as? Double).map { Int($0) } ?? SpeechRecognitionModule.history))
@@ -357,7 +376,7 @@ final class Recognition: ExactTrackConsumer {
     // MARK: values
 
     func info() -> [String: Any] {
-        ["id": id, "leavesDevice": leavesDevice, "finalCount": finalCount, "transcript": transcript?.path ?? NSNull(), "files": files,
+        ["id": id, "leavesDevice": leavesDevice, "finalCount": finalCount, "transcript": transcript ?? NSNull(), "files": files,
          "error": state == "ended" ? error ?? NSNull() : NSNull()]
     }
 
@@ -371,7 +390,7 @@ final class Recognition: ExactTrackConsumer {
     func result(_ index: Int, _ alternatives: [(String, Double)], _ start: Double?, _ end: Double?) -> [String: Any] {
         ["index": index, "alternatives": alternatives.prefix(maxAlternatives).map { ["transcript": $0.0, "confidence": $0.1] },
          "start": start ?? NSNull(), "end": end ?? NSNull(),
-         "apple": module.context.agent ? NSNull() : ["engine": engineWord]]
+         "apple": context.agent ? NSNull() : ["engine": engineWord]]
     }
 
     /// A final result (best first): numbered, kept in the window, appended to the transcript; a text over 16 KB
@@ -404,24 +423,19 @@ final class Recognition: ExactTrackConsumer {
 
     /// The directory, emptied as the recognition starts, so a replacement leaves no stale file.
     func prepareTranscript() {
-        guard let url = transcript?.url else { return }
-        writer.async {
-            try? FileManager.default.removeItem(at: url)
-            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        }
+        guard let path = transcript else { return }
+        writer.async { self.transcriptDirectory = self.context.replaceDirectory(path) }
     }
 
     private func write(_ result: [String: Any]) {
-        guard let url = transcript?.url, var line = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) else { return }
+        guard transcript != nil, var line = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys]) else { return }
         line.append(0x0A)
         if files == 0 || fileSize + line.count > SpeechRecognitionModule.fileBytes { files += 1; fileSize = 0 }
         fileSize += line.count
-        let file = url.appendingPathComponent(String(format: "%05d.jsonl", files - 1)), id = id, say = module.say
+        let file = String(format: "%05d.jsonl", files - 1), id = id, context = context
         writer.async {
-            if let handle = try? FileHandle(forWritingTo: file) {
-                handle.seekToEndOfFile(); handle.write(line); try? handle.close()
-            } else if !FileManager.default.createFile(atPath: file.path, contents: line) {
-                DispatchQueue.main.async { say("\(id): \(file.lastPathComponent) not written") }
+            guard self.transcriptDirectory?.append(line, to: file) == true else {
+                return DispatchQueue.main.async { context.log("speech-recognition: \(id): \(file) not written") }
             }
         }
     }
@@ -437,7 +451,10 @@ final class Recognition: ExactTrackConsumer {
         engine = nil; source = nil
         module.say("\(id): ended\(error.map { " (\($0))" } ?? "")\(message.map { ": \($0)" } ?? ""), \(finalCount) final results")
         module.announce()
-        writer.async { [self] in DispatchQueue.main.async { [self] in let i = info(); for f in waiting { f(i) }; waiting = [] } }
+        writer.async { [self] in
+            transcriptDirectory = nil
+            DispatchQueue.main.async { [self] in let i = info(); for f in waiting { f(i) }; waiting = [] }
+        }
     }
 
     /// Answered once the recognition has ended and its files are finished.
@@ -450,7 +467,7 @@ final class Recognition: ExactTrackConsumer {
         whenDone(reply)
         guard state != "ended", !stopping else { return }
         stopping = true
-        if module.context.agent {
+        if context.agent {
             if let interim, let alts = interim["alternatives"] as? [[String: Any]] {
                 final(alts.map { ($0["transcript"] as? String ?? "", $0["confidence"] as? Double ?? 0) }, interim["start"] as? Double, interim["end"] as? Double)
             }
@@ -494,6 +511,7 @@ final class Recognition: ExactTrackConsumer {
     // MARK: the track (D8, D10)
 
     func live(_ source: ExactAudioSource?) {
+        guard state != "ended", !stopping else { return }
         audio = true; sound = true
         self.source = source
         if let source { engine?.live(source) }
@@ -513,12 +531,27 @@ final class Recognition: ExactTrackConsumer {
 
 @available(iOS 26, macOS 26, *)
 final class AnalyzerEngine: RecognitionEngine {
+    private enum Lifecycle { case running, stopped, aborted }
     private weak var r: Recognition?
     private var analyzer: SpeechAnalyzer?
     private var input: AsyncStream<AnalyzerInput>.Continuation?
     private var tap: ExactSubscription?, source: ExactAudioSource?
     private var ready = false, aborted = false
+    /// A stop that came while the analyzer started acts once it has one.
+    private var stopped = false
+    private var setup: Task<Void, Never>?
     private let queue = DispatchQueue(label: "exact.speech-recognition.convert")
+
+    /// Reporting options for `SpeechTranscriber`: enable `.fastResults` alongside
+    /// `.volatileResults` when interim results are requested, matching Apple's
+    /// progressive transcription presets so short utterances emit interim results
+    /// without waiting ~4 s for the first volatile update.
+    static func transcriberReportingOptions(interim: Bool, alternatives: Bool) -> Set<SpeechTranscriber.ReportingOption> {
+        var reporting: Set<SpeechTranscriber.ReportingOption> = []
+        if interim { reporting.formUnion([.volatileResults, .fastResults]) }
+        if alternatives { reporting.insert(.alternativeTranscriptions) }
+        return reporting
+    }
 
     /// The transcriber `word` names for `locale`, or nil when it supports no equivalent locale.
     static func module(_ word: String, _ locale: Locale, interim: Bool, alternatives: Bool) async -> (any SpeechModule)? {
@@ -531,9 +564,7 @@ final class AnalyzerEngine: RecognitionEngine {
                                         attributeOptions: [.audioTimeRange, .transcriptionConfidence])
         }
         guard let l = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else { return nil }
-        var reporting: Set<SpeechTranscriber.ReportingOption> = []
-        if interim { reporting.insert(.volatileResults) }
-        if alternatives { reporting.insert(.alternativeTranscriptions) }
+        let reporting = transcriberReportingOptions(interim: interim, alternatives: alternatives)
         return SpeechTranscriber(locale: l, transcriptionOptions: [], reportingOptions: reporting, attributeOptions: [.audioTimeRange, .transcriptionConfidence])
     }
 
@@ -541,64 +572,186 @@ final class AnalyzerEngine: RecognitionEngine {
         self.r = r
         let locale = SpeechRecognitionModule.locale(args), interim = r.interimResults, alternatives = r.maxAlternatives > 1
         let phrases = (args["phrases"] as? [[String: Any]] ?? []).compactMap { $0["phrase"] as? String }
-        Task { [weak self] in
+        setup = Task { [weak self] in
+            if await Self.haltIfEnded(self) { return }
             guard let module = await Self.module(word, locale, interim: interim, alternatives: alternatives) else {
-                return await self?.end("language-not-supported", "no \(word) for \(locale.identifier)")
+                if await Self.haltIfEnded(self) { return }
+                await self?.end("language-not-supported", "no \(word) for \(locale.identifier)")
+                return
             }
+            if await Self.haltIfEnded(self) { return }
             guard await AssetInventory.status(forModules: [module]) == .installed else {
-                return await self?.end("language-not-supported", "the \(locale.identifier) model is not installed (installSpeechRecognition)")
+                if await Self.haltIfEnded(self) { return }
+                await self?.end("language-not-supported", "the \(locale.identifier) model is not installed (installSpeechRecognition)")
+                return
             }
+            if await Self.haltIfEnded(self) { return }
             guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
-                return await self?.end("language-not-supported", "no analyzer takes audio for the \(locale.identifier) \(word) model here")
+                if await Self.haltIfEnded(self) { return }
+                await self?.end("language-not-supported", "no analyzer takes audio for the \(locale.identifier) \(word) model here")
+                return
             }
+            if await Self.haltIfEnded(self) { return }
             let context = AnalysisContext()
             if !phrases.isEmpty { context.contextualStrings[.general] = phrases }
             do {
                 let analyzer: SpeechAnalyzer
                 if let file {
                     analyzer = try await SpeechAnalyzer(inputAudioFile: AVAudioFile(forReading: file), modules: [module], analysisContext: context, finishAfterFile: true)
+                    switch await self?.hold(analyzer) {
+                    case true: break
+                    case false: return
+                    case nil:
+                        await analyzer.cancelAndFinishNow()
+                        return
+                    }
                 } else {
                     let (stream, input) = AsyncStream.makeStream(of: AnalyzerInput.self)
                     analyzer = SpeechAnalyzer(modules: [module])
                     try await analyzer.setContext(context)
+                    if await Self.haltIfEnded(self) {
+                        input.finish()
+                        await analyzer.cancelAndFinishNow()
+                        return
+                    }
                     try await analyzer.start(inputSequence: stream)
-                    await self?.began(analyzer, input, format)
+                    switch await self?.began(analyzer, input, format) {
+                    case true: break
+                    case false: return
+                    case nil:
+                        input.finish()
+                        await analyzer.cancelAndFinishNow()
+                        return
+                    }
                 }
-                await self?.hold(analyzer)
                 try await self?.results(module)
                 await self?.end(nil)
             } catch {
-                await self?.end(self?.aborted == true ? "aborted" : "audio-capture", "\(error)")
+                await self?.failed(error)
             }
         }
     }
 
-    @MainActor private func hold(_ analyzer: SpeechAnalyzer) { self.analyzer = analyzer }
+    private static func haltIfEnded(_ engine: AnalyzerEngine?) async -> Bool {
+        guard !Task.isCancelled, let state = await engine?.lifecycle() else { return true }
+        switch state {
+        case .running: return false
+        case .stopped:
+            await engine?.end(nil)
+            return true
+        case .aborted:
+            return true
+        }
+    }
 
-    @MainActor private func began(_ analyzer: SpeechAnalyzer, _ input: AsyncStream<AnalyzerInput>.Continuation, _ format: AVAudioFormat) {
+    @MainActor private func lifecycle() -> Lifecycle {
+        aborted ? .aborted : stopped ? .stopped : .running
+    }
+
+    @MainActor private func failed(_ error: Error) {
+        end(aborted ? "aborted" : "audio-capture", "\(error)")
+    }
+
+    @MainActor private func hold(_ analyzer: SpeechAnalyzer) -> Bool {
+        self.analyzer = analyzer
+        if aborted { abort(); return false }
+        if stopped { stop() }
+        return true
+    }
+
+    @MainActor private func began(_ analyzer: SpeechAnalyzer, _ input: AsyncStream<AnalyzerInput>.Continuation, _ format: AVAudioFormat) -> Bool {
         self.analyzer = analyzer; self.input = input
         ready = true
-        if aborted { input.finish(); return }
+        if aborted { abort(); return false }
+        if stopped { stop(); return true }
         if let source { attach(source, format) } else { self.format = format }
+        return true
     }
     private var format: AVAudioFormat?
 
     /// Each buffer of the capture, copied off the audio thread and converted on `queue` to the analyzer's format.
     private func attach(_ source: ExactAudioSource, _ format: AVAudioFormat) {
-        guard tap == nil, let input, let converter = AVAudioConverter(from: source.format, to: format) else { return }
+        guard tap == nil, let input else { return }
         let queue = queue
+        var converter = AVAudioConverter(from: source.format, to: format)
         tap = source.tap { buffer, _ in
             guard let copy = Self.copy(buffer) else { return }
             queue.async {
-                let ratio = format.sampleRate / copy.format.sampleRate
-                guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(Double(copy.frameLength) * ratio) + 16) else { return }
-                var fed = false
-                _ = converter.convert(to: out, error: nil) { _, status in
-                    if fed { status.pointee = .noDataNow; return nil }
-                    fed = true; status.pointee = .haveData; return copy
+                Self.conform(copy, to: format, using: &converter) { out in
+                    input.yield(AnalyzerInput(buffer: out))
                 }
-                if out.frameLength > 0 { input.yield(AnalyzerInput(buffer: out)) }
             }
+        }
+    }
+
+    /// Convert `buffer` to `format` and emit every produced buffer, draining and replacing
+    /// `converter` on any format boundary (including entering passthrough) and looping until
+    /// `buffer` is fully consumed.
+    static func conform(_ buffer: AVAudioPCMBuffer, to format: AVAudioFormat,
+                        using converter: inout AVAudioConverter?, emit: (AVAudioPCMBuffer) -> Void) {
+        guard buffer.frameLength > 0, buffer.format.sampleRate > 0, format.sampleRate > 0 else { return }
+        if let previous = converter,
+           buffer.format == format || previous.inputFormat != buffer.format || previous.outputFormat != format {
+            drain(previous, to: format, emit: emit)
+            converter = nil
+        }
+        if buffer.format == format {
+            emit(buffer)
+            return
+        }
+        if converter == nil {
+            converter = AVAudioConverter(from: buffer.format, to: format)
+        }
+        guard let active = converter else { return }
+        let ratio = format.sampleRate / buffer.format.sampleRate
+        let capacity = max(AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64, 256)
+        var fed = false
+        while true {
+            guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+            var error: NSError?
+            let status = active.convert(to: out, error: &error) { _, inputStatus in
+                if fed {
+                    inputStatus.pointee = .noDataNow
+                    return nil
+                }
+                fed = true
+                inputStatus.pointee = .haveData
+                return buffer
+            }
+            if status == .error || error != nil {
+                converter = nil
+                return
+            }
+            if out.frameLength > 0 { emit(out) }
+            switch status {
+            case .haveData:
+                if out.frameLength == 0 && fed { return }
+            case .inputRanDry:
+                return
+            case .endOfStream:
+                converter = nil
+                return
+            case .error:
+                converter = nil
+                return
+            @unknown default:
+                return
+            }
+        }
+    }
+
+    private static func drain(_ converter: AVAudioConverter, to format: AVAudioFormat, emit: (AVAudioPCMBuffer) -> Void) {
+        let capacity: AVAudioFrameCount = 1024
+        while true {
+            guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+            var error: NSError?
+            let status = converter.convert(to: out, error: &error) { _, inputStatus in
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            if status == .error || error != nil { return }
+            if out.frameLength > 0 { emit(out) }
+            if status != .haveData || out.frameLength == 0 { return }
         }
     }
 
@@ -638,23 +791,28 @@ final class AnalyzerEngine: RecognitionEngine {
     }
 
     func live(_ source: ExactAudioSource) {
+        guard !stopped, !aborted else { return }
         self.source = source
         if ready, let format { attach(source, format) }
     }
 
     func stop() {
+        stopped = true
         tap?.cancel(); tap = nil
         input?.finish()
-        let analyzer = analyzer
-        Task { try? await analyzer?.finalizeAndFinishThroughEndOfInput() }
+        if let analyzer {
+            Task { try? await analyzer.finalizeAndFinishThroughEndOfInput() }
+        }
     }
 
     func abort() {
         aborted = true
+        setup?.cancel(); setup = nil
         tap?.cancel(); tap = nil
         input?.finish()
-        let analyzer = analyzer
-        Task { await analyzer?.cancelAndFinishNow() }
+        if let analyzer {
+            Task { await analyzer.cancelAndFinishNow() }
+        }
     }
 }
 
@@ -670,33 +828,60 @@ final class RecognizerEngine: RecognitionEngine {
     private var tap: ExactSubscription?
     private var stopping = false, aborted = false
     private let lock = NSLock()
+    /// Under `lock`: the reader reads no further once the recognition stops, aborts or ends.
+    private var halted = false
     private var segmentStart = 0.0
+    /// Under `lock`: a live request's audio was ended at a seam, and `held` is what the track heard since, for the
+    /// next request.
+    private var seaming = false
+    private var held: [AVAudioPCMBuffer] = []
+    /// Under `lock`: aborted before its first request began or while creating its task.
+    private var cancelled = false
+    private let interim: Bool
+    /// Where the first request and its task are created, off the main thread.
+    private static let starts = DispatchQueue(label: "exact.speech-recognition.start", qos: .userInitiated)
 
-    init(_ r: Recognition, _ args: [String: Any], file: URL?) {
-        self.r = r; self.args = args; self.file = file
-        recognizer = SFSpeechRecognizer(locale: SpeechRecognitionModule.locale(args))
+    init(_ r: Recognition, _ args: [String: Any], recognizer: SFSpeechRecognizer?, file: URL?) {
+        self.r = r; self.args = args; self.file = file; interim = r.interimResults
+        self.recognizer = recognizer
         guard recognizer?.isAvailable == true else {
             DispatchQueue.main.async { r.engineEnded("language-not-supported", "SFSpeechRecognizer is not available for this language") }
             return
         }
-        begin()
-        if let file { DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.read(file) } }
+        // Hold buffers arriving before the first request begins on `starts`.
+        seaming = true
+        Self.starts.async { [self] in
+            begin()
+            if let file { DispatchQueue.global(qos: .userInitiated).async { [weak self] in self?.read(file) } }
+        }
     }
 
     private func begin() {
         let request = SFSpeechAudioBufferRecognitionRequest()
         let apple = args["apple"] as? [String: Any] ?? [:]
-        request.shouldReportPartialResults = r?.interimResults ?? false
+        request.shouldReportPartialResults = interim
         request.requiresOnDeviceRecognition = args["processLocally"] as? Bool == true
         request.contextualStrings = (args["phrases"] as? [[String: Any]] ?? []).compactMap { $0["phrase"] as? String }
         if let punctuation = apple["addsPunctuation"] as? Bool { request.addsPunctuation = punctuation }
         let hints: [String: SFSpeechRecognitionTaskHint] = ["unspecified": .unspecified, "dictation": .dictation, "search": .search, "confirmation": .confirmation]
         if let hint = (apple["taskHint"] as? String).flatMap({ hints[$0] }) { request.taskHint = hint }
-        lock.lock(); self.request = request; lock.unlock()
-        let offset = segmentStart
-        task = recognizer?.recognitionTask(with: request) { [weak self] result, error in
+        lock.lock()
+        guard !cancelled else { lock.unlock(); return }
+        self.request = request
+        for buffer in held { request.append(buffer) }
+        held = []; seaming = false
+        let offset = segmentStart, stopped = halted && file == nil
+        lock.unlock()
+        let task = recognizer?.recognitionTask(with: request) { [weak self] result, error in
             DispatchQueue.main.async { self?.answered(result, error, offset) }
         }
+        lock.lock()
+        let cancelNow = cancelled
+        self.task = cancelNow ? nil : task
+        lock.unlock()
+        if cancelNow { task?.cancel(); return }
+        // Stopped before its first request began: what was held is all it hears.
+        if stopped { request.endAudio() }
     }
 
     private func answered(_ result: SFSpeechRecognitionResult?, _ error: Error?, _ offset: Double) {
@@ -711,20 +896,40 @@ final class RecognizerEngine: RecognitionEngine {
             if result.isFinal { segmentEnded() }
         } else if let error {
             let code = (error as NSError).code
-            // 1110: no speech detected; 301: the request was canceled.
-            if code == 1110, r.continuous, !stopping { return segmentEnded() }
-            r.engineEnded(code == 1110 ? "no-speech" : code == 301 ? "aborted" : r.leavesDevice ? "network" : "audio-capture", error.localizedDescription)
+            lock.lock(); let seamed = seaming; lock.unlock()
+            // 1110: no speech detected; 301: the request was canceled. A file runs to its end (D9), so a silent request of one is a seam.
+            // A live request ended at a seam goes on in the next, whatever its task answered.
+            if seamed || (code == 1110 && (r.continuous || file != nil) && !stopping) { return segmentEnded() }
+            end(code == 1110 ? "no-speech" : code == 301 ? "aborted" : r.leavesDevice ? "network" : "audio-capture", error.localizedDescription)
         }
     }
 
     /// A request ended: the recognition goes on in a new one, or ends.
     private func segmentEnded() {
         guard let r, r.state != "ended" else { return }
-        if stopping || (!r.continuous && file == nil) { return r.engineEnded(nil) }
-        if file != nil, readDone { return r.engineEnded(nil) }
+        if stopping {
+            // What the track heard between a seam and the stop is recognized in a last request.
+            lock.lock(); let rest = !held.isEmpty; lock.unlock()
+            guard rest else { return end(nil) }
+            begin()
+            lock.lock(); let request = request; lock.unlock()
+            request?.endAudio()
+            return
+        }
+        if !r.continuous && file == nil { return end(nil) }
+        lock.lock(); let readDone = readDone; lock.unlock()
+        if file != nil, readDone { return end(nil) }
         r.seam("the request ended")
         begin()
     }
+
+    private func end(_ error: String?, _ text: String? = nil) {
+        halt()
+        r?.engineEnded(error, text)
+    }
+
+    private func halt() { lock.lock(); halted = true; lock.unlock() }
+    private var isHalted: Bool { lock.lock(); defer { lock.unlock() }; return halted }
 
     // The file, read in segments of under a minute each (D9).
     private var readDone = false
@@ -734,7 +939,7 @@ final class RecognizerEngine: RecognitionEngine {
         }
         let format = f.processingFormat, chunk = AVAudioFrameCount(format.sampleRate)
         var inSegment = 0.0
-        while !aborted, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk), (try? f.read(into: buffer)) != nil, buffer.frameLength > 0 {
+        while !isHalted, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk), (try? f.read(into: buffer)) != nil, buffer.frameLength > 0 {
             lock.lock(); let request = request; lock.unlock()
             request?.append(buffer)
             inSegment += Double(buffer.frameLength) / format.sampleRate
@@ -743,25 +948,40 @@ final class RecognizerEngine: RecognitionEngine {
                 segmentStart += inSegment * 1000
                 inSegment = 0
                 request?.endAudio()
-                while !aborted { lock.lock(); let same = self.request === request; lock.unlock(); if !same { break }; usleep(20000) }
+                while !isHalted { lock.lock(); let same = self.request === request; lock.unlock(); if !same { break }; usleep(20000) }
             }
         }
-        readDone = true
-        lock.lock(); let request = request; lock.unlock()
+        lock.lock(); readDone = true; let request = request; lock.unlock()
         request?.endAudio()
     }
 
+    /// The track's buffers, on the audio thread. A continuous recognition's request ends its audio after a segment's
+    /// worth, as the file reader's does, and what is heard until the next request begins is held for it.
     func live(_ source: ExactAudioSource) {
-        guard tap == nil else { return }
+        guard tap == nil, !stopping, !aborted else { return }
+        let continuous = r?.continuous == true
+        var inSegment = 0.0
         tap = source.tap { [weak self] buffer, _ in
             guard let self else { return }
-            self.lock.lock(); let request = self.request; self.lock.unlock()
-            request?.append(buffer)
+            self.lock.lock(); defer { self.lock.unlock() }
+            guard let request = self.request else {
+                if self.seaming, !self.halted { self.held.append(buffer) }
+                return
+            }
+            request.append(buffer)
+            inSegment += Double(buffer.frameLength) / buffer.format.sampleRate
+            guard continuous, inSegment >= Self.segment else { return }
+            self.segmentStart += inSegment * 1000
+            inSegment = 0
+            self.request = nil
+            self.seaming = true
+            request.endAudio()
         }
     }
 
     func stop() {
         stopping = true
+        halt()
         tap?.cancel(); tap = nil
         lock.lock(); let request = request; lock.unlock()
         request?.endAudio()
@@ -769,7 +989,9 @@ final class RecognizerEngine: RecognitionEngine {
 
     func abort() {
         aborted = true
+        halt()
         tap?.cancel(); tap = nil
+        lock.lock(); cancelled = true; let task = task; self.task = nil; lock.unlock()
         task?.cancel()
     }
 }

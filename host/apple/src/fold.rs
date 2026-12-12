@@ -68,18 +68,113 @@ impl<D: DataSource> Host<D> {
     /// against everywhere, root and every sheet, never a sheet's viewport,
     /// so no length follows a sheet's height. `None`: the layout viewport.
     pub fn set_screen(&mut self, screen: Option<(f32, f32)>) -> String {
-        let env = self.runner.kernel().env().with_screen(screen);
-        self.set_environment(env)
+        self.set_view(Some(screen), None, None, None, None, None, &[], &[])
+    }
+
+    /// What the runner answers `exactViewport()` and media queries from: the
+    /// window's width where the host told one (`Env::screen`), over the layout
+    /// viewport's height, which a keyboard trims (LLP 1039 D9). A page laid
+    /// out in one column of its window reads the window's width, as its `vw`
+    /// does (LLP 1115.002 D8.2 item 7).
+    fn read_size(&self, (width, height): (f32, f32)) -> (f64, f64) {
+        let screen = self.runner.kernel().env().screen;
+        let width = screen.map_or(width, |(w, _)| if w > 0.0 { w } else { width });
+        (f64::from(width), f64::from(height))
     }
 
     pub(super) fn set_environment(&mut self, env: Env) -> String {
+        let previous = self.runner.kernel().env();
         let mut batch = Batch::new();
-        let error = match self.environment_into(env, None, &mut batch) {
-            Ok(false) => None,
-            Ok(true) => self.layout(&mut batch).err(),
-            Err(e) => Some(e),
-        };
+        let changed = self.environment_into(env, None, &mut batch);
+        let mut error = changed.as_ref().err().cloned();
+        if error.is_none() {
+            match self.runner.refresh_geometry() {
+                Ok(Some(receipt)) => {
+                    return self.commit_into(
+                        &[Timed {
+                            at_ms: self.now_ms,
+                            receipt,
+                        }],
+                        None,
+                        batch,
+                    )
+                }
+                Err(e) => {
+                    return self.geometry_refused(
+                        Batch::new(),
+                        format!("viewport geometry: {e:?}"),
+                        Some(previous),
+                    )
+                }
+                Ok(None) => {}
+            }
+            if changed == Ok(true) {
+                error = self.layout(&mut batch).err();
+            }
+        }
         self.finish(batch, error)
+    }
+
+    /// Restore a refused environment while keeping any operations already
+    /// committed into `batch` (whose state `self.mirror` has already observed).
+    pub(super) fn geometry_refused(
+        &mut self,
+        mut batch: Batch,
+        mut error: String,
+        previous: Option<Env>,
+    ) -> String {
+        if let Some(env) = previous {
+            let kernel = self.runner.kernel_mut();
+            let _ = kernel.set_env(env.clone());
+            let _ = kernel.set_segments(env.cols, env.rows, env.segments);
+        }
+        // Rebuild dictionaries after the runner restores a refused environment.
+        for id in self.preorder() {
+            self.update(id, &mut batch);
+        }
+        self.emit_paragraphs(&mut batch);
+        if let Err(layout) = self.layout(&mut batch) {
+            error.push_str(&format!("; restored layout: {layout}"));
+        }
+        self.finish(batch, Some(error))
+    }
+
+    /// The viewport's change into `batch`, after what it holds (`set_view`),
+    /// with the keyboard's overlap when told.
+    pub(super) fn resize_inner(
+        &mut self,
+        width: f32,
+        height: f32,
+        keyboard: Option<f64>,
+        mut batch: Batch,
+        error: Option<String>,
+        previous: Option<Env>,
+    ) -> String {
+        let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
+                                               // @ref LLP 1039 D2 — merge re-answer and relayout, once.
+        let size = Some(self.read_size((width, height)));
+        let receipt = match self.runner.set_view(size, keyboard, None, None) {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                return self.geometry_refused(
+                    batch,
+                    join_error(error, format!("viewport: {e:?}")),
+                    previous,
+                )
+            }
+        };
+        self.viewport = (width, height);
+        self.height_targets_dirty = true;
+        self.presence.snap = true;
+        if let Some(receipt) = receipt {
+            let at_ms = self.now_ms;
+            return self.commit_into(&[Timed { at_ms, receipt }], error, batch);
+        }
+        let laid_out = self.layout(&mut batch).err();
+        if let Some(canvas) = self.turn.canvas {
+            (canvas.turn)(self, &mut batch);
+        }
+        self.finish(batch, error.or(laid_out))
     }
 
     /// `env` set, and the segments' rects on the kernel's grid when given,
@@ -116,12 +211,15 @@ impl<D: DataSource> Host<D> {
 
     /// What changed of the view at once, each part only when given: the
     /// window's size (`None` in it clears it), the safe-area insets, the
-    /// layout regions, the viewport and the segments' rects on the grid the
-    /// kernel has, in one batch under one layout, as the calls one by one
-    /// would leave them. An iOS boot's view takes the whole window as its
-    /// tab bar comes (LLP 1123 D1), which changes the first four
-    /// (`ExactView.fit`); a keyboard changes the viewport and the
-    /// segments' extents together (LLP 1078, the keyboard).
+    /// layout regions, the viewport, the segments' rects on the grid the
+    /// kernel has, the software keyboard's overlap and native containing
+    /// blocks and placements, in one batch under one layout and one commit,
+    /// as the calls one by one would leave them.
+    /// An iOS boot's view takes the whole window as its tab bar comes (LLP
+    /// 1123 D1), which changes the first four (`ExactView.fit`); a keyboard
+    /// changes the viewport, the segments' extents and its overlap together
+    /// (LLP 1078, the keyboard; LLP 1039 D9).
+    #[allow(clippy::too_many_arguments)]
     pub fn set_view(
         &mut self,
         screen: Option<Option<(f32, f32)>>,
@@ -129,8 +227,47 @@ impl<D: DataSource> Host<D> {
         regions: Option<Option<[[f32; 4]; 5]>>,
         size: Option<(f32, f32)>,
         segments: Option<Vec<exact_kernel::Rect>>,
+        keyboard: Option<f32>,
+        blocks: &[(exact_kernel::ViewId, Option<exact_kernel::HostBlock>)],
+        placements: &[(exact_kernel::ViewId, Option<exact_runner::BlockPlacement>)],
     ) -> String {
-        let mut env = self.runner.kernel().env();
+        self.set_view_at(
+            screen,
+            insets,
+            regions,
+            size,
+            segments,
+            keyboard,
+            None,
+            blocks,
+            placements,
+            crate::host::OwnerReports::default(),
+            None,
+        )
+    }
+
+    /// A combined view change at the presenter's sampled time. Due timers
+    /// see the previous viewport, as they do through `resize_at`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_view_at(
+        &mut self,
+        screen: Option<Option<(f32, f32)>>,
+        insets: Option<[f32; 4]>,
+        regions: Option<Option<[[f32; 4]; 5]>>,
+        size: Option<(f32, f32)>,
+        segments: Option<Vec<exact_kernel::Rect>>,
+        keyboard: Option<f32>,
+        fit: Option<Option<[f32; 4]>>,
+        blocks: &[(exact_kernel::ViewId, Option<exact_kernel::HostBlock>)],
+        placements: &[(exact_kernel::ViewId, Option<exact_runner::BlockPlacement>)],
+        owners: crate::host::OwnerReports,
+        now_ms: Option<f64>,
+    ) -> String {
+        let keyboard = keyboard.map(f64::from);
+        self.route_overflow.dirty |=
+            keyboard.is_some_and(|height| height != self.runner.viewport().keyboard_height);
+        let previous = self.runner.kernel().env();
+        let mut env = previous.clone();
         if let Some(screen) = screen {
             env = env.with_screen(screen);
         }
@@ -140,23 +277,103 @@ impl<D: DataSource> Host<D> {
         if let Some(regions) = regions {
             env = env.with_regions(regions);
         }
+        if !env.is_finite() {
+            return self.refuse_call("view: invalid environment".into());
+        }
+        if size.is_some() || keyboard.is_some() {
+            let now = self.runner.viewport();
+            let (width, height) =
+                size.map_or((now.width, now.height), |(w, h)| (w as f64, h as f64));
+            let candidate = exact_runner::Viewport {
+                width,
+                height,
+                keyboard_height: keyboard.unwrap_or(now.keyboard_height),
+                ..now
+            };
+            if let Err(e) = candidate.validate() {
+                return self.refuse_call(format!("viewport: {e:?}"));
+            }
+        }
         // Rects off the kernel's grid are refused before anything changes.
         if let Some(rects) = &segments {
             let next = env.with_segments(env.cols, env.rows, rects.clone());
             if !next.segments_consistent() || !next.is_finite() {
-                return self.finish(Batch::new(), Some("view: segments off the grid".into()));
+                return self.refuse_call("view: segments off the grid".into());
             }
         }
-        let mut batch = Batch::new();
-        let changed = self.environment_into(env, segments, &mut batch);
-        let error = changed.as_ref().err().cloned();
-        match size {
-            Some((width, height)) => self.resize_inner(width, height, batch, error),
-            None if changed == Ok(true) => {
-                let laid_out = self.layout(&mut batch).err();
-                self.finish(batch, laid_out)
+        if let Some(why) = self.refused_report(&owners) {
+            return self.refuse_call(why);
+        }
+        // The window's aspect-fit guide for the first root (LLP 1123 D16): the kernel refuses a
+        // malformed rectangle before it changes anything, and so before the blocks are applied
+        let fitted = match (fit, self.runner.roots().first().copied()) {
+            (Some(fit), Some(root)) => match self.runner.kernel_mut().set_root_fit(root, fit) {
+                Ok(fitted) => fitted,
+                Err(e) => {
+                    return self
+                        .refuse_call(format!("view: the aspect-fit guide is refused: {e:?}"))
+                }
+            },
+            _ => false,
+        };
+        // A window that widens beside a page that keeps its width is a resize to
+        // what reads the width: due timers see the old one, and motion snaps
+        let told = screen.map(|s| f64::from(s.map_or(self.viewport.0, |(w, _)| w)));
+        let widens = size.is_none() && told.is_some_and(|w| w != self.runner.viewport().width);
+        self.presence.snap |= widens;
+        let (mut batch, error) = if size.is_some() || widens {
+            if let Some(now) = now_ms {
+                self.now_ms = now.max(self.now_ms);
             }
-            None => self.finish(batch, error),
+            self.settle_resize_clock(Batch::new(), None)
+        } else {
+            (Batch::new(), None)
+        };
+        // A refusal past here keeps the blocks and reports applied: only the
+        // environment's change and the viewport's geometry can still refuse,
+        // each checked above for what it can refuse alone
+        let (blocked, owed) = self.blocks_into(blocks, placements, owners);
+        let error = error.or(blocked);
+        let changed = self.environment_into(env, segments, &mut batch);
+        if let Err(env_error) = changed {
+            return self.geometry_refused(batch, join_error(error, env_error), Some(previous));
+        }
+        match size {
+            Some((width, height)) => {
+                self.resize_inner(width, height, keyboard, batch, error, Some(previous))
+            }
+            None => {
+                // A window that widened beside a page that did not: the width read follows it
+                let read = screen.is_some().then(|| self.read_size(self.viewport));
+                match self.runner.set_view(read, keyboard, None, None) {
+                    Ok(Some(receipt)) => {
+                        return self.commit_into(
+                            &[Timed {
+                                at_ms: self.now_ms,
+                                receipt,
+                            }],
+                            error,
+                            batch,
+                        )
+                    }
+                    Err(e) => {
+                        return self.geometry_refused(
+                            batch,
+                            join_error(error, format!("viewport geometry: {e:?}")),
+                            Some(previous),
+                        )
+                    }
+                    Ok(None) => {}
+                }
+                if changed != Ok(true) && blocks.is_empty() && !owed && !fitted {
+                    return self.finish(batch, error);
+                }
+                let laid_out = self.layout(&mut batch).err();
+                if let Some(canvas) = self.turn.canvas {
+                    (canvas.turn)(self, &mut batch);
+                }
+                self.finish(batch, error.or(laid_out))
+            }
         }
     }
 
@@ -213,16 +430,27 @@ impl<D: DataSource> Host<D> {
                 self.finish(batch, error)
             }
             Ok(None) => self.finish(batch, None),
-            Err(e) => self.finish(batch, Some(format!("segments: {e:?}"))),
+            Err(e) => self.geometry_refused(Batch::new(), format!("segments: {e:?}"), None),
         }
+    }
+}
+
+fn join_error(prior: Option<String>, next: String) -> String {
+    match prior {
+        Some(mut prior) => {
+            prior.push_str("; ");
+            prior.push_str(&next);
+            prior
+        }
+        None => next,
     }
 }
 
 impl<D: exact_runner::DataSource> crate::Host<D> {
     /// Change only the control text part of the existing environment and relayout.
     pub fn set_control_text_styles(&mut self, styles: exact_kernel::ControlTextStyles) -> String {
-        let fonts = self.runner.kernel().env().button_fonts;
-        self.measuring_traits_changed(Some((styles, fonts)))
+        let env = self.runner.kernel().env();
+        self.measuring_traits_changed(Some((styles, env.button_fonts, env.bar_item_font)))
     }
     /// The text engine's line boxes round to another scale (LLP 1008 §3):
     /// every paragraph is measured again, and the auto heights running
@@ -245,12 +473,14 @@ impl<D: exact_runner::DataSource> crate::Host<D> {
         fonts: Option<(
             exact_kernel::ControlTextStyles,
             Option<exact_kernel::ButtonFonts>,
+            Option<exact_kernel::ControlFont>,
         )>,
     ) -> String {
         let mut env = self.runner.kernel().env().clone();
-        if let Some((styles, button_fonts)) = fonts {
+        if let Some((styles, button_fonts, bar_item_font)) = fonts {
             env.control_text_styles = Some(styles);
             env.button_fonts = button_fonts;
+            env.bar_item_font = bar_item_font;
         }
         self.presence.unauthored = true;
         self.height_targets_dirty = true;

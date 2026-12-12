@@ -134,31 +134,38 @@ pub fn decode(bytes: &[u8]) -> Result<Frame, DecodeError> {
 /// Builds one frame.
 #[derive(Debug, Clone)]
 pub struct FrameBuilder {
-    root_id: u32,
-    batch: u64,
     body: Writer,
 }
 
 impl FrameBuilder {
     /// Start a frame for `root_id` (0 = whole kernel) with producer batch `batch`.
     pub fn new(root_id: u32, batch: u64) -> Self {
-        FrameBuilder {
-            root_id,
-            batch,
-            body: Writer::new(),
-        }
+        let mut body = Writer::new();
+        body.bytes(&MAGIC);
+        body.u16(REVISION);
+        body.u16(HEADER_LEN as u16);
+        body.u32(0); // back-patched in build()
+        body.u32(root_id);
+        body.u64(batch);
+        body.u64(SCHEMA_DIGEST);
+        body.u32(0);
+        body.u32(0);
+        debug_assert_eq!(body.len(), HEADER_LEN);
+        FrameBuilder { body }
     }
 
     /// Append one op.
     pub fn op(&mut self, op: &Op) -> &mut Self {
-        let mut payload = Writer::new();
-        op.encode_payload(&mut payload);
         self.body.u16(op.opcode() as u16);
         self.body.u16(0);
         self.body.u32(op.target());
-        self.body.u32(payload.len() as u32);
+        let len_pos = self.body.len();
         self.body.u32(0);
-        self.body.bytes(payload.as_slice());
+        self.body.u32(0);
+        let payload_start = self.body.len();
+        op.encode_payload(&mut self.body);
+        let payload_len = (self.body.len() - payload_start) as u32;
+        self.body.put_u32_at(len_pos, payload_len);
         self.body.pad8();
         self
     }
@@ -172,20 +179,10 @@ impl FrameBuilder {
     }
 
     /// Finish the frame.
-    pub fn build(self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.bytes(&MAGIC);
-        w.u16(REVISION);
-        w.u16(HEADER_LEN as u16);
-        w.u32((HEADER_LEN + self.body.len()) as u32);
-        w.u32(self.root_id);
-        w.u64(self.batch);
-        w.u64(SCHEMA_DIGEST);
-        w.u32(0);
-        w.u32(0);
-        debug_assert_eq!(w.len(), HEADER_LEN);
-        w.bytes(self.body.as_slice());
-        w.into_vec()
+    pub fn build(mut self) -> Vec<u8> {
+        let total = self.body.len() as u32;
+        self.body.put_u32_at(8, total);
+        self.body.into_vec()
     }
 }
 
@@ -241,6 +238,22 @@ mod tests {
         assert_eq!(frame.root_id, 7);
         assert_eq!(frame.batch, 42);
         assert_eq!(frame.ops, ops);
+    }
+
+    /// A row past a `u8` style id, in the style mask's fifth word, crosses
+    /// the wire and back (LLP 1123 D10).
+    #[test]
+    fn a_style_row_past_255_round_trips() {
+        let id = crate::StyleId::SafeAreaIgnore;
+        assert!(id.bit() > 255);
+        let mut patch = crate::generated::StyleProps::default();
+        let value = crate::StyleValue::Text("container top".into());
+        patch.set_dynamic(id, &value).unwrap();
+        let ops = vec![Op::SetStyle {
+            id: 2,
+            patch: Box::new(patch),
+        }];
+        assert_eq!(decode(&encode(0, 1, &ops)).unwrap().ops, ops);
     }
 
     #[test]

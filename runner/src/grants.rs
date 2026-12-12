@@ -1,7 +1,7 @@
 //! Whole-set grant admission, sharing ibex2's pure grammar.
 //! @ref LLP 1016 D6 / LLP 1018 D3. Presenter and device grants remain
 //! with their owning executors, exactly as `io_grants` treats them.
-pub use exact_grants::{is_service_type, DEVELOPMENT, LOCAL_NETWORK};
+pub use exact_grants::{is_loopback, is_service_type, DEVELOPMENT, LOCAL_NETWORK, LOOPBACK};
 
 /// A grant spec that parsed: its lines, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,21 +35,136 @@ impl<'a> Grants<'a> {
     }
 }
 
-/// How the runner reads an I/O grant line (`net.fetch …`, `secret.keep …`),
-/// when an archive links I/O (LLP 1047.001): its own lines (devices, auth)
-/// it reads itself. An archive without I/O names no grant grammar, and the
-/// URL parsing an origin needs with it.
-pub type GrantsLink = Option<fn(&str) -> Result<(), String>>;
+/// The grant each of `plan`'s declared sources carries, `net.fetch <origin>`,
+/// once each, in the plan's order (LLP 1162.001 D3).
+pub fn declared(plan: &exact_plan::Plan) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for row in &plan.fetches {
+        let line = format!("net.fetch {}", plan.str(row.origin));
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
 
-/// Read one I/O grant line: [`GrantsLink`]'s linked value.
+/// `grants`, the data module's, with `plan`'s declared lines after it that
+/// it does not already have: what a host endows its executor with.
+pub fn with_declared(grants: &str, plan: &exact_plan::Plan) -> String {
+    let mut out = grants.to_string();
+    for line in declared(plan) {
+        if !grants.lines().any(|l| l.trim() == line) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+    }
+    out
+}
+
+/// Refuse a plan whose declared `source` fetch origins exceed the binary's baked
+/// `grantCeiling`. Production hosts call this before activating a downloaded or
+/// booted plan so an update cannot widen network egress beyond the signed binary.
+pub fn check_plan_against_ceiling(
+    plan: &exact_plan::Plan,
+    ceiling: Option<&str>,
+) -> Result<(), String> {
+    if plan.fetches.is_empty() {
+        return Ok(());
+    }
+    let Some(spec) = ceiling else {
+        let first = plan.str(plan.fetches[0].origin);
+        return Err(format!(
+            "plan declares source origin `{first}`, but the binary has no baked grantCeiling"
+        ));
+    };
+    let set = exact_grants::GrantSet::parse(&crate::io_grants(spec))
+        .map_err(|error| format!("binary baked grantCeiling is invalid: {error}"))?;
+    for row in &plan.fetches {
+        let raw = plan.str(row.origin);
+        let origin = exact_grants::origin_of(raw)
+            .map_err(|why| format!("plan declares invalid source origin `{raw}`: {why}"))?;
+        if !set.permits(&exact_grants::Operation::Fetch { origin }) {
+            return Err(format!(
+                "plan declares source origin `{raw}` outside the binary's baked grantCeiling"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How the runner reads I/O grants (`net.fetch …`, `secret.keep …`) and
+/// what they admit, when an archive links I/O (LLP 1047.001): its own lines
+/// (devices, auth) it reads itself. An archive without I/O names no grant
+/// grammar, and none of the URL parsing an origin needs with it; there an
+/// I/O line is refused by name and nothing is admitted, as under grants
+/// that name nothing.
+pub type GrantsLink = Option<&'static GrantLinks>;
+
+/// [`GrantsLink`]'s linked value: [`LINKED`].
+#[derive(Debug)]
+pub struct GrantLinks {
+    /// Read one I/O grant line: [`validate`].
+    pub validate: fn(&str) -> Result<(), String>,
+    /// The line that admits a request to a URL: [`admitting`].
+    pub admitting: for<'a> fn(&'a str, Option<&'a str>, &str) -> Option<&'a str>,
+    /// Whether an `auth.session` grant's origin admits a sign-in page's
+    /// origin: [`session_admits`].
+    pub session_admits: fn(&str, &str) -> bool,
+    /// Whether an `fs.read` or `fs.write` line admits a path:
+    /// [`crate::save_file::covered`].
+    pub covers: fn(&str, &str, &str) -> bool,
+    /// Whether a child process's operation is held to the app's origin
+    /// (LLP 1133.007 D13), or why data code may not call it from any;
+    /// `process.spawn` lines link I/O.
+    pub process: fn(&str) -> Result<bool, String>,
+}
+
+/// The I/O grant grammar.
+pub const LINKED: GrantLinks = GrantLinks {
+    validate,
+    admitting,
+    session_admits,
+    covers: crate::save_file::covered,
+    process: crate::runner::process_held,
+};
+
+/// Read one I/O grant line.
 pub fn validate(line: &str) -> Result<(), String> {
     exact_grants::GrantSet::parse(line).map(|_| ())
+}
+
+/// Whether `grant`, the origin an `auth.session` line names, admits a
+/// sign-in page at `origin`, as an exact-origin or subdomain `net.fetch` line
+/// would admit a fetch. Non-origin targets (`self`, `loopback`, `local-network`,
+/// scheme-wide) are refused (LLP 1016 D6).
+pub fn session_admits(grant: &str, origin: &str) -> bool {
+    use exact_grants::{Grant, GrantSet, Operation};
+    if !crate::auth::is_session_grant_origin(grant) {
+        return false;
+    }
+    let Ok(origin) = exact_grants::origin_of(origin) else {
+        return false;
+    };
+    let Ok(set) = GrantSet::parse(&format!("net.fetch {grant}")) else {
+        return false;
+    };
+    !set.is_empty()
+        && set.iter().all(|g| {
+            matches!(
+                g,
+                Grant::Fetch(o) | Grant::FetchSubdomains(o)
+                    if matches!(o.scheme.as_str(), "http" | "https")
+            )
+        })
+        && set.permits(&Operation::Fetch { origin })
 }
 
 /// Parse `spec` whole: its grants, or every line that is not one, each as
 /// `line N: why` (ibex2's wording where the rule is ibex2's).
 pub fn parse(spec: &str) -> Result<Grants<'_>, Vec<String>> {
-    parse_with(spec, Some(validate))
+    parse_with(spec, Some(&LINKED))
 }
 
 /// [`parse`] with the I/O grammar `link` names; without one, an I/O line is
@@ -60,7 +175,10 @@ pub fn parse_with(spec: &str, link: GrantsLink) -> Result<Grants<'_>, Vec<String
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(why) = own(line).then(|| listen_refusal(line)).flatten() {
+        if let Some(why) = own(line)
+            .then(|| listen_refusal(line).or_else(|| launch_refusal(line)))
+            .flatten()
+        {
             errors.push(format!("line {}: {why}", index + 1));
         } else if exact_grants::process::is_process_line(line) {
             match exact_grants::process::validate(line) {
@@ -71,7 +189,7 @@ pub fn parse_with(spec: &str, link: GrantsLink) -> Result<Grants<'_>, Vec<String
             lines.push(line);
         } else {
             let read = match link {
-                Some(validate) => validate(line),
+                Some(link) => (link.validate)(line),
                 None => Err(format!("`{line}` is I/O, which this archive does not link")),
             };
             match read {
@@ -124,13 +242,44 @@ pub fn admitting<'a>(spec: &'a str, scope: Option<&'a str>, url: &str) -> Option
     })
 }
 
-/// The line that admits a stream `request` under its scope, as
+/// `url` as a refusal may name it, and whether it has a user name or
+/// password: without its userinfo, query or fragment, any of which may
+/// carry a credential. Tabs and newlines are removed first, as the URL
+/// Standard's parser removes them; the authority runs from after the
+/// scheme's `:` and any slashes or backslashes to the next `/`, and its
+/// userinfo is what precedes its last `@`
+/// (<https://url.spec.whatwg.org/#authority-state>). That reads as userinfo
+/// all the parser does, and more where a backslash ends a special URL's
+/// authority before an `@`.
+pub fn redacted(url: &str) -> (String, bool) {
+    let url: String = url
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return (url.to_owned(), false);
+    };
+    let authority = rest.trim_start_matches(['/', '\\']);
+    let slashes = &rest[..rest.len() - authority.len()];
+    let end = authority.find('/').unwrap_or(authority.len());
+    match authority[..end].rfind('@') {
+        Some(at) => (format!("{scheme}:{slashes}{}", &authority[at + 1..]), true),
+        None => (url.to_owned(), false),
+    }
+}
+
+/// The line that admits a stream `request` under its scope, as `link`'s
 /// [`admitting`] for a URL; for a child process, the first `process.spawn`
 /// line that names its program (LLP 1133.007 D2's `state.streams`).
-pub fn admitting_request<'a>(spec: &'a str, request: &'a crate::Request) -> Option<&'a str> {
+pub fn admitting_request<'a>(
+    link: GrantsLink,
+    spec: &'a str,
+    request: &'a crate::Request,
+) -> Option<&'a str> {
     let scope = request.grants.as_deref();
     if !request.is_process() {
-        return admitting(spec, scope, &request.url);
+        return link.and_then(|link| (link.admitting)(spec, scope, &request.url));
     }
     let program = crate::process::summary(&request.body).1?;
     let lines = |text: &'a str| text.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -157,13 +306,15 @@ pub fn refusal(errors: &[String]) -> String {
 /// (`payment.*`, LLP 1133.034 D13), never by the I/O executor's grammar;
 /// and the desktop-process lines (`process.spawn`, `env.read login:`,
 /// `secret.hold`, LLP 1133.007 §6), which the runner and the data executor
-/// read with `exact_grants::process`, and `net.listen`, which the listener
-/// checks (LLP 1133.005 D11).
+/// read with `exact_grants::process`, `net.listen`, which the listener
+/// checks (LLP 1133.005 D11), and `env.launch`, which the data executor
+/// reads ([`launch_names`]).
 pub(crate) fn own(line: &str) -> bool {
     line == "doc.keep"
         || exact_grants::process::is_process_line(line)
         || line.starts_with("net.dns-sd ")
         || line.split_whitespace().next() == Some("net.listen")
+        || matches!(line, "clipboard.read" | "clipboard.probe")
         || line == "browser.automation"
         || line == "payment.google-pay"
         || line.starts_with("payment.apple-pay ")
@@ -172,6 +323,42 @@ pub(crate) fn own(line: &str) -> bool {
         || crate::device::is_device_line(line)
         || crate::hardened::is_runtime_line(line)
         || line.starts_with("auth.")
+        || line.split_whitespace().next() == Some(LAUNCH)
+}
+
+/// A setting a launch may give (LLP 1153.002 D2): `env.launch <NAME>`, one
+/// line for each name app.json's `env` marks, which the bake writes (an
+/// authored one is refused there). A host answers a launch's value only for
+/// a name its module's grants carry, so no other variable of the process is
+/// read, and an update, which carries exactly the binary's grants, adds none.
+pub const LAUNCH: &str = "env.launch";
+
+/// The names `spec`'s `env.launch` lines carry.
+pub fn launch_names(spec: &str) -> impl Iterator<Item = &str> {
+    spec.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some(LAUNCH))
+            .then(|| words.next())
+            .flatten()
+    })
+}
+
+/// Why an `env.launch` line is not one, if it is not: its one target is a
+/// setting's name (`[A-Z][A-Z0-9_]*`) and not the host's (`EXACT_…`).
+fn launch_refusal(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace();
+    if words.next() != Some(LAUNCH) {
+        return None;
+    }
+    let name = words.next().unwrap_or_default();
+    let setting = name.starts_with(|c: char| c.is_ascii_uppercase())
+        && (name.chars()).all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with("EXACT_");
+    (!setting || words.next().is_some()).then(|| {
+        format!(
+            "`{line}`: `{LAUNCH}` takes one setting's name, `[A-Z][A-Z0-9_]*` and not `EXACT_…`"
+        )
+    })
 }
 
 /// Why an own line naming `net.listen` is not one, if it is not.
@@ -260,6 +447,7 @@ fn quote(text: &str, out: &mut String) {
 fn grant_json(grant: &exact_grants::Grant, out: &mut String) {
     use exact_grants::Grant;
     match grant {
+        Grant::FetchSelf => out.push_str(r#"["fetch-self"]"#),
         Grant::Fetch(origin)
         | Grant::FetchSubdomains(origin)
         | Grant::WebSocket(origin)
@@ -293,6 +481,8 @@ fn grant_json(grant: &exact_grants::Grant, out: &mut String) {
             }
             out.push(']');
         }
+        Grant::FetchLoopback => out.push_str(r#"["fetch-loopback"]"#),
+        Grant::WebSocketLoopback => out.push_str(r#"["websocket-loopback"]"#),
         Grant::FetchScheme(scheme) | Grant::WebSocketScheme(scheme) => {
             let kind = match grant {
                 Grant::FetchScheme(_) => "fetch-scheme",
@@ -387,6 +577,81 @@ pub fn normalized_json(spec: &str) -> String {
 mod tests {
     use super::normalized_json;
 
+    /// LLP 1153.002 D2: the bake's line for a setting a launch may give is
+    /// exact2's own, no I/O grant, and names one setting.
+    #[test]
+    fn an_env_launch_line_names_one_setting_and_is_no_io_grant() {
+        let spec = "net.fetch https:\nenv.launch API_BASE_URL\nenv.launch PICTURES";
+        assert!(super::parse(spec).is_ok());
+        let names: Vec<&str> = super::launch_names(spec).collect();
+        assert_eq!(names, ["API_BASE_URL", "PICTURES"]);
+        assert_eq!(crate::io_grants(spec), "net.fetch https:");
+        assert!(normalized_json(spec).contains(r#"[2,"env.launch API_BASE_URL",null,null]"#));
+        for bad in [
+            "env.launch",
+            "env.launch lower",
+            "env.launch EXACT_AGENT",
+            "env.launch A B",
+        ] {
+            let errors = super::parse(bad).unwrap_err();
+            assert!(
+                errors[0].contains("takes one setting's name"),
+                "{bad}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_redacted_url_has_no_userinfo_query_or_fragment() {
+        for (url, shown, userinfo) in [
+            (
+                "https://example.com/f?token=t#x",
+                "https://example.com/f",
+                false,
+            ),
+            (
+                "https://example.com/@alice",
+                "https://example.com/@alice",
+                false,
+            ),
+            (
+                "https://alice:secret@example.com/f?x",
+                "https://example.com/f",
+                true,
+            ),
+            ("https://alice@example.com", "https://example.com", true),
+            (
+                "https://a@b:secret@example.com/f",
+                "https://example.com/f",
+                true,
+            ),
+            (
+                "HTTPS://alice:secret@example.com",
+                "HTTPS://example.com",
+                true,
+            ),
+            (
+                "https:alice:secret@example.com/f",
+                "https:example.com/f",
+                true,
+            ),
+            (
+                "https:\\\\alice:secret@example.com/",
+                "https:\\\\example.com/",
+                true,
+            ),
+            (
+                "https://al\tice:sec\nret@example.com/",
+                "https://example.com/",
+                true,
+            ),
+            ("https://example.com\\@evil.com/", "https://evil.com/", true),
+            ("example.com/f", "example.com/f", false),
+        ] {
+            assert_eq!(super::redacted(url), (shown.to_owned(), userinfo), "{url}");
+        }
+    }
+
     #[test]
     fn quoted_targets_keep_source_spelling_beside_decoded_namespaces() {
         let source = "fs.read \"C:\\\\With Space\\\\雪\"\nfs.write \"doc:/chosen/a b\"";
@@ -436,6 +701,23 @@ mod tests {
         let twice = super::parse("secret.keep ssh.password\nsecret.hold ssh.password").unwrap_err();
         assert!(twice[0].starts_with("secret-name-twice"), "{twice:?}");
         assert!(super::parse("fs.read home:/").unwrap_err()[0].contains("home-grant-whole"));
+    }
+
+    #[test]
+    fn known_folder_lines_are_write_only_and_separate_from_documents() {
+        let spec = "fs.write documents:/
+fs.write pictures:/Exports
+fs.read doc:/";
+        assert_eq!(super::parse(spec).unwrap().lines().len(), 3);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&super::normalized_json(spec)).unwrap();
+        assert_eq!(
+            parsed["entries"][0][2],
+            serde_json::json!(["fs-write", "documents:"])
+        );
+        for capability in ["fs.read", "sqlite.open"] {
+            assert!(super::parse(&format!("{capability} documents:/")).is_err());
+        }
     }
 
     /// `browser.automation` is the runner's own line and names no target
@@ -511,6 +793,63 @@ mod tests {
     }
 
     #[test]
+    fn loopback_lines_normalize_admit_and_are_refused_by_session_admits() {
+        let spec = "net.fetch loopback\nnet.websocket loopback";
+        let json = normalized_json(spec);
+        assert!(json.contains(r#"["fetch-loopback"]"#), "{json}");
+        assert!(json.contains(r#"["websocket-loopback"]"#), "{json}");
+        assert_eq!(
+            super::admitting(spec, None, "http://127.0.0.1:49152/health"),
+            Some("net.fetch loopback")
+        );
+        assert_eq!(
+            super::admitting(spec, None, "wss://[::1]:8443/rpc"),
+            Some("net.websocket loopback")
+        );
+        assert_eq!(super::admitting(spec, None, "http://192.168.1.40/"), None);
+        assert_eq!(super::admitting(spec, None, "http://example.com/"), None);
+        assert!(super::session_admits(
+            "http://127.0.0.1:4400",
+            "http://127.0.0.1:4400/cb"
+        ));
+        assert!(super::session_admits(
+            "https://login.example/",
+            "https://login.example/authorize"
+        ));
+        assert!(super::session_admits(
+            "https://*.example.com",
+            "https://auth.example.com/login"
+        ));
+        for target in [
+            "self",
+            "loopback",
+            "local-network",
+            "local-network development",
+            "http:",
+            "https:",
+            "https://login.example\u{0000}",
+            "https://login.example/path",
+            "https://login.example\\path",
+            "https://login.example?a=1",
+            "https://login.example#frag",
+            "https://user@login.example",
+        ] {
+            assert!(
+                !super::session_admits(target, "http://127.0.0.1:4400/cb"),
+                "session_admits must refuse `{target}`"
+            );
+            assert!(
+                !super::session_admits(target, "https://auth.example.com/login"),
+                "session_admits must refuse `{target}`"
+            );
+            assert!(
+                !super::session_admits(target, "https://login.example/authorize"),
+                "session_admits must refuse `{target}`"
+            );
+        }
+    }
+
+    #[test]
     fn normalized_output_uses_javascript_json_control_escapes_before_sealing() {
         let json = normalized_json(
             "net.fetch\u{c}https://api.example\n# back\u{8}space\n# line\u{2028}separator\n# paragraph\u{2029}separator",
@@ -519,5 +858,42 @@ mod tests {
         assert!(json.contains("# back\\bspace"), "{json}");
         assert!(json.contains("# line\\u2028separator"), "{json}");
         assert!(json.contains("# paragraph\\u2029separator"), "{json}");
+    }
+
+    #[test]
+    fn plan_declared_sources_must_stay_within_baked_grant_ceiling() {
+        let mut builder = exact_plan::builder::PlanBuilder::new(0, 0);
+        assert_eq!(
+            super::check_plan_against_ceiling(builder.plan(), None),
+            Ok(())
+        );
+        builder.fetch(
+            exact_plan::SourcesId(0),
+            "GET",
+            "https://api.example.com/items",
+            "https://api.example.com",
+            &[],
+            &[],
+            "",
+            "",
+            "",
+        );
+        let plan = builder.plan();
+        assert_eq!(
+            super::check_plan_against_ceiling(plan, Some("net.fetch https://api.example.com")),
+            Ok(())
+        );
+        assert_eq!(
+            super::check_plan_against_ceiling(plan, Some("net.fetch https://*.example.com")),
+            Ok(())
+        );
+        assert!(super::check_plan_against_ceiling(
+            plan,
+            Some("net.fetch https://other.example.com")
+        )
+        .unwrap_err()
+        .contains("https://api.example.com"));
+        assert!(super::check_plan_against_ceiling(plan, Some("")).is_err());
+        assert!(super::check_plan_against_ceiling(plan, None).is_err());
     }
 }

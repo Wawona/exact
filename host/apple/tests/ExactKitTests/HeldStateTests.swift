@@ -333,14 +333,12 @@ final class HeldStateTests: XCTestCase {
         XCTAssertEqual(dropped, ["replaced", "replaced"])
     }
 
-    /// Active feedback follows a declared handler, as the author guide specifies.
-    @MainActor func testAPresslessLinkDoesNotTakeAnActiveHold() throws {
+    /// Active feedback follows the nearest press, a declared handler or a
+    /// link's `href`, as CSS's `:active` holds on a link (LLP 1121 D8).
+    @MainActor func testAPresslessLinkTakesAnActiveHold() throws {
         let (p, _, _) = try fixture()
         let link = try XCTUnwrap(p.views[6]), label = try XCTUnwrap(p.views[7])
         XCTAssertNotNil(link.defaultLink)
-        XCTAssertNil(label.hold("active", dropped: nil).held)
-        XCTAssertFalse(link.holds("active"))
-        link.handlers = ["press"]
         XCTAssertEqual(label.hold("active", dropped: nil).held, "active")
         XCTAssertTrue(link.holds("active"))
     }
@@ -364,13 +362,22 @@ final class HeldStateTests: XCTestCase {
 
     #if EXACT_INSPECT
     /// The fixture plan booted in a session in a window: the card and its child (a flat leaf on iOS).
-    @MainActor private func booted(_ label: String) throws -> (ExactSession, Presenter, NodeView, UInt32) {
+    @MainActor private func booted(_ label: String, hosted: Bool = false) throws -> (ExactSession, Presenter, NodeView, UInt32) {
         let session = ExactApp.shared.makeSession(label: label)
         let plan = try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_HELD_STATE_PLAN"], "build.mjs --test compiles tests/fixtures/held-state.contract")))
         #if os(iOS)
-        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        if hosted, let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = frame
+            let controller = UIViewController()
+            controller.view = session.presenter.viewport
+            window.rootViewController = controller
+        } else {
+            window = UIWindow(frame: frame)
+            window.addSubview(session.presenter.viewport)
+        }
         session.presenter.viewport.frame = window.bounds
-        window.addSubview(session.presenter.viewport)
         window.makeKeyAndVisible()
         #else
         _ = NSApplication.shared
@@ -387,6 +394,143 @@ final class HeldStateTests: XCTestCase {
         })
         return (session, p, card, child)
     }
+    @MainActor func testHoverScaleUsesTheSessionMotionAndKeepsTheLayoutBox() throws {
+        let (session, p, _, _) = try booted("hover-scale")
+        defer { session.destroy() }
+        let view = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "hover-scale" })
+        session.clock = session.now()
+        session.apply(session.runtime.tick(now: session.now()))
+        let start = session.now(), box = view.layoutBounds
+        view.lookState(hovered: true)
+        waitForMainQueue()
+        session.clock = start + 75
+        session.apply(session.runtime.tick(now: session.now()))
+        XCTAssertEqual(view.scale.x, 1.1, accuracy: 0.001)
+        XCTAssertEqual(view.scale.y, 1.1, accuracy: 0.001)
+        XCTAssertEqual(view.layoutBounds, box)
+        session.clock = start + 150
+        session.apply(session.runtime.tick(now: session.now()))
+        XCTAssertEqual(view.scale.x, 1.2, accuracy: 0.001)
+        XCTAssertEqual(view.scale.y, 1.2, accuracy: 0.001)
+        view.lookState(hovered: false)
+        waitForMainQueue()
+        session.clock = start + 300
+        session.apply(session.runtime.tick(now: session.now()))
+        XCTAssertEqual(view.scale.x, 1, accuracy: 0.001)
+        XCTAssertEqual(view.scale.y, 1, accuracy: 0.001)
+        XCTAssertEqual(view.layoutBounds, box)
+    }
+
+    #if os(iOS)
+    @MainActor func testInsertedNativeRangeMeasurementKeepsTheMovingSiblingInPlace() throws {
+        let (session, p, _, _) = try booted("inserted-range-size")
+        defer { session.destroy() }
+        session.clock = session.now()
+        waitForMainQueue()
+        let following = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "range-following" })
+        let reveal = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "reveal-range" })
+        let y = following.convert(following.bounds, to: p.viewport).minY
+        session.apply(session.runtime.press(reveal.id, now: session.now()))
+        XCTAssertEqual(following.convert(following.bounds, to: p.viewport).minY, y, accuracy: 0.01)
+        waitForMainQueue()
+        let range = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "inserted-slider" })
+        let slider = try XCTUnwrap(p.controls.controls[range.id] as? UISlider)
+        XCTAssertEqual(range.layoutBounds.height, ceil(slider.intrinsicContentSize.height), accuracy: 0.01)
+        XCTAssertEqual(following.convert(following.bounds, to: p.viewport).minY, y, accuracy: 0.01, "the measurement batch keeps the current presentation")
+        session.clock = session.now() + 20
+        session.apply(session.runtime.tick(now: session.now()))
+        XCTAssertGreaterThan(following.convert(following.bounds, to: p.viewport).minY, y)
+    }
+    @MainActor func testInsertedNativeRangePaintsBelowTheMovingPositiveZSibling() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "window pixels require a hosted scene") }
+        try assertRangePaintsBelowMovingSibling(reveal: "reveal-range")
+    }
+    @MainActor func testEnteringNativeRangePaintsBelowTheMovingPositiveZSibling() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "window pixels require a hosted scene") }
+        try assertRangePaintsBelowMovingSibling(reveal: "reveal-entering-range")
+    }
+    @MainActor private func assertRangePaintsBelowMovingSibling(reveal revealId: String) throws {
+        let (session, p, _, _) = try booted("inserted-range-order", hosted: true)
+        defer { session.destroy() }
+        session.clock = session.now()
+        waitForMainQueue()
+        let reveal = try XCTUnwrap(p.views.values.first { $0.props["testId"] == revealId })
+        session.apply(session.runtime.press(reveal.id, now: session.now()))
+        waitForMainQueue()
+        let following = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "range-following" })
+        let inserted = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "inserted-range" })
+        XCTAssertGreaterThan(following.paintZPosition, inserted.paintZPosition)
+        let start = session.now()
+        for elapsed in [0.0, 20.0, 80.0] {
+            session.clock = start + elapsed
+            session.apply(session.runtime.tick(now: session.now()))
+            if revealId == "reveal-entering-range", elapsed > 0 {
+                XCTAssertGreaterThan(inserted.layer.opacity, 0)
+                XCTAssertLessThan(inserted.layer.opacity, 1)
+            }
+            let overlap = following.convert(following.bounds, to: p.viewport)
+                .intersection(inserted.convert(inserted.bounds, to: p.viewport))
+                .intersection(p.viewport.bounds).offsetBy(dx: -p.viewport.bounds.minX, dy: -p.viewport.bounds.minY).insetBy(dx: 2, dy: 2)
+            XCTAssertGreaterThan(overlap.height, 2)
+            guard !overlap.isNull, overlap.width > 0, overlap.height > 2 else { continue }
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.preferredRange = .standard
+            var captured = false
+            let shot = try XCTUnwrap(UIGraphicsImageRenderer(bounds: p.viewport.bounds, format: format).image { _ in
+                captured = p.viewport.drawHierarchy(in: p.viewport.bounds, afterScreenUpdates: true)
+            }.cgImage)
+            XCTAssertTrue(captured, "UIKit drew the hierarchy")
+            guard captured else { continue }
+            var bytes = [UInt8](repeating: 0, count: shot.width * shot.height * 4)
+            try bytes.withUnsafeMutableBytes { data in
+                let context = try XCTUnwrap(CGContext(data: data.baseAddress, width: shot.width, height: shot.height,
+                    bitsPerComponent: 8, bytesPerRow: shot.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+                context.draw(shot, in: CGRect(x: 0, y: 0, width: shot.width, height: shot.height))
+            }
+            var uncovered = 0
+            for y in Int(ceil(overlap.minY))..<Int(floor(overlap.maxY)) {
+                for x in Int(ceil(overlap.minX))..<Int(floor(overlap.maxX)) {
+                    let i = (y * shot.width + x) * 4
+                    if bytes[i] > 2 || bytes[i + 1] > 2 || bytes[i + 2] < 253 { uncovered += 1 }
+                }
+            }
+            if uncovered > 0 {
+                let attachment = XCTAttachment(image: UIImage(cgImage: shot))
+                attachment.name = "inserted-range-overlap-\(Int(elapsed))ms"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            XCTAssertEqual(uncovered, 0, "the opaque positive-z sibling covers the inserted label and native slider")
+        }
+    }
+    #endif
+
+    @MainActor func testKeyedChangeReadsAppliedLayoutAndFocusesTheNewControl() throws {
+        let (session, p, _, _) = try booted("keyed-change")
+        defer { session.destroy() }
+        #if os(macOS)
+        window.orderFrontRegardless()
+        XCTAssertTrue(window.isVisible, "the agent's native click needs a window on screen")
+        #endif
+        let agent = Agent(session: session)
+        let taken = try XCTUnwrap(agent.clock(["take": true])["clock"] as? Double)
+        // The runner's final live sample can exceed the host's takeover time; align them before arming tasks.
+        let from = try XCTUnwrap(agent.clock(["to": taken])["clock"] as? Double)
+        let start = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "change-start" })
+        func slots() -> [String: Any] {
+            let state = (try? JSONSerialization.jsonObject(with: Data(session.agent(#"{"op":"state"}"#).utf8))) as? [String: Any]
+            return state?["slots"] as? [String: Any] ?? [:]
+        }
+        XCTAssertNil(agent.tap(["id": Int(start.id)])["error"])
+        XCTAssertNil(agent.clock(["land": true])["error"])
+        XCTAssertEqual(slots()["changeSeen"] as? Double, 80)
+        XCTAssertEqual(slots()["changeAt"] as? Double, from)
+        waitFor("the change's focus command reaches the newly applied input") { slots()["changeFocused"] as? Bool == true }
+        XCTAssertNil(agent.clock(["to": from + 10])["error"])
+        XCTAssertEqual(slots()["changeSeen"] as? Double, 160, "the timer's size receipt must be applied before the change reads it")
+        XCTAssertEqual(slots()["changeAt"] as? Double, from + 5)
+    }
+
     private func hold(_ app: ExactApp, _ session: ExactSession, _ id: UInt32, revision: Int, plan: String? = nil) {
         let node = (try? JSONSerialization.jsonObject(with: Data(session.agent("{\"op\":\"node\",\"id\":\(id)}").utf8))) as? [String: Any] ?? [:]
         var frame: [String: Any] = ["kind": "hold", "revision": revision, "hold": ["site": node["site"] ?? NSNull(), "instance": node["instance"] ?? [], "state": "active"]]
@@ -605,7 +749,7 @@ final class HeldStateTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        if let design { try design.write(to: dir.appendingPathComponent("app.tamber"), atomically: true, encoding: .utf8) }
+        if let design { try design.write(to: dir.appendingPathComponent("app.forma"), atomically: true, encoding: .utf8) }
         try """
         component App
           state n = 0
@@ -635,7 +779,7 @@ final class HeldStateTests: XCTestCase {
         _ = NSApplication.shared
         let app = ExactApp.shared, session = app.makeSession(label: "held-tokens")
         defer { session.destroy() }
-        let first = try plan("Glow", look: ":hover\n          background-color = \"glow\"", design: "tamber t\n\ntheme\n  glow = #ffff00\n")
+        let first = try plan("Glow", look: ":hover\n          background-color = \"glow\"", design: "forma t\n\ntheme\n  glow = #ffff00\n")
         XCTAssertNil(session.boot(plan: first, size: CGSize(width: 400, height: 300)).error)
         let view = ExactView(session: session)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
@@ -653,9 +797,10 @@ final class HeldStateTests: XCTestCase {
     #endif
 
     #if EXACT_INSPECT
-    /// The real path (`ExactApp.applyTogether`): under the same plan the hold
-    /// is taken again, one `held` at the same revision, nothing gone; under
-    /// another nothing is said (the server's replay corresponds it).
+    /// The real path (`ExactApp.applyTogether`): under the same plan the swap
+    /// keeps the card's view (LLP 1029.000.002 D3) and the hold is taken again
+    /// on it, one `held` at the same revision, nothing gone; under another
+    /// nothing is said (the server's replay corresponds it).
     @MainActor func testANewGenerationTakesTheHoldAgainUnderTheSamePlanAndSaysNothingUnderAnother() throws {
         _ = NSApplication.shared
         let app = ExactApp.shared, session = app.makeSession(label: "held-state")
@@ -686,22 +831,22 @@ final class HeldStateTests: XCTestCase {
         let answer = try XCTUnwrap(HeldState.rows(for: label, in: p))
         XCTAssertEqual(answer["node"] as? Int, Int(card.id))
         XCTAssertEqual((answer["site"] as? NSNumber)?.intValue, (try node(card.id)["site"] as? NSNumber)?.intValue)
-        XCTAssertTrue(app.apply(first))
+        XCTAssertEqual(app.apply(first), .applied)
         XCTAssertEqual(heard.count, 2, "\(heard)")
         XCTAssertEqual(heard.last?["state"] as? String, "active")
         XCTAssertEqual(heard.last?["revision"] as? Int, 7)
         XCTAssertNil(heard.last?["reason"])
-        let again = try XCTUnwrap(HeldState.view)
-        XCTAssertFalse(again === card, "the new generation's card")
-        XCTAssertEqual(again.props["testId"], "card")
-        XCTAssertTrue(app.apply(try plan("Another")))
+        XCTAssertTrue(p.views[card.id] === card, "the swap keeps the card")
+        XCTAssertTrue(card.holds("active"))
+        XCTAssertEqual(card.style["background_color"], ink([0, 0, 255, 255]), "the press paint shows")
+        XCTAssertEqual(app.apply(try plan("Another")), .applied)
         XCTAssertEqual(heard.count, 2, "\(heard)")
         XCTAssertNil(HeldState.view)
     }
 
-    /// A hover held under the pointer through a same-plan swap: the new
-    /// card's hover is taken from a live hit test, so a move within it after
-    /// says nothing.
+    /// A hover held under the pointer through a same-plan swap, which keeps
+    /// the card: taken again, the hold reads whether the pointer is over it
+    /// from a live hit test, so a move within it after says nothing.
     @MainActor func testAHeldHoverKeepsThroughASamePlanSwapWhileThePointerMovesWithin() throws {
         _ = NSApplication.shared
         let app = ExactApp.shared, session = app.makeSession(label: "held-hover-swap")
@@ -719,16 +864,17 @@ final class HeldStateTests: XCTestCase {
         HeldState.heard = { heard.append($0) }
         app.holdCommand(["kind": "hold", "revision": 8, "hold": ["site": node["site"]!, "instance": node["instance"] ?? [], "state": "hover"]])
         XCTAssertTrue(card.holds("hover"), "\(heard)")
-        XCTAssertTrue(app.apply(first))
-        let again = try XCTUnwrap(HeldState.view)
-        XCTAssertFalse(again === card)
+        XCTAssertEqual(app.apply(first), .applied)
+        XCTAssertTrue(p.views[card.id] === card, "the swap keeps the card")
+        XCTAssertTrue(card.holds("hover"), "\(heard)")
         var path: [NodeView] = []
-        var at: NSView? = again.subviews.compactMap { $0 as? NodeView }.first ?? again
+        var at: NSView? = card.subviews.compactMap { $0 as? NodeView }.first ?? card
         while let v = at { if let n = v as? NodeView { path.append(n) }; at = v.superview }
         p.setHoverPath(path)
-        p.setHoverPath(Array(path.drop { $0 !== again }))
-        XCTAssertTrue(again.holds("hover"), "a move within: \(heard)")
-        XCTAssertEqual(heard.map { $0["reason"] as? String }, [nil, nil], "\(heard)")
+        p.setHoverPath(Array(path.drop { $0 !== card }))
+        XCTAssertTrue(card.holds("hover"), "a move within: \(heard)")
+        XCTAssertEqual(heard.map { $0["state"] as? String }, ["hover", "hover"], "the hold and its taking again, no letting go: \(heard)")
+        XCTAssertEqual(heard.map { $0["revision"] as? Int }, [8, 8])
     }
     #endif
     #else

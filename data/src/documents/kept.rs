@@ -208,7 +208,7 @@ fn load(file: &Path) -> Option<Store> {
         .write(true)
         .open(file.with_extension("lock"))
         .ok()?;
-    lock.try_lock().ok()?;
+    crate::try_lock(&lock).ok()?;
     let read: Value = match std::fs::read(file) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .ok()
@@ -401,8 +401,9 @@ pub fn keep(owner: u64, real: &Path, bookmark: &str, mode: &str) -> Option<Strin
         .records
         .iter()
         .position(|r| r.identity == identity && r.folder == folder);
-    let mut r = match at {
-        Some(i) => store.records.remove(i),
+    let was = at.map(|i| (i, store.records.remove(i)));
+    let mut r = match &was {
+        Some((_, r)) => r.clone(),
         None => {
             super::keep(n, &app);
             Record {
@@ -417,8 +418,16 @@ pub fn keep(owner: u64, real: &Path, bookmark: &str, mode: &str) -> Option<Strin
             }
         }
     };
+    // What the list held before this choice, back in place: the set on disk
+    // still holds it.
+    let undo = |records: &mut Vec<Record>| {
+        if let Some((i, r)) = was.clone() {
+            records.insert(i, r);
+        }
+    };
     // Kept before this launch restored it: it resolves from now.
     if r.n != n && !super::adopt(r.n, &real, &r.name, identity, folder, owner, &app) {
+        undo(&mut store.records);
         return None;
     }
     r.mode = mode.into();
@@ -431,6 +440,7 @@ pub fn keep(owner: u64, real: &Path, bookmark: &str, mode: &str) -> Option<Strin
     if save(store).is_err() {
         // Not written is not kept: the next launch would not know it.
         store.records.remove(0);
+        undo(&mut store.records);
         return None;
     }
     let listeners = announce(store);
@@ -482,30 +492,62 @@ pub fn list(owner: u64) -> Option<Value> {
     ))
 }
 
+/// Why [`forget`] did not remove a kept document.
+#[derive(Debug)]
+pub enum ForgetError {
+    /// The path is not a document this app keeps.
+    NotKept,
+    /// Saving the updated kept set failed, so the document remains kept.
+    Save(std::io::Error),
+}
+
+impl ForgetError {
+    /// Storage error string for `path`: `document ENOENT` only when unkept,
+    /// preserving the underlying OS error when saving failed.
+    pub fn into_storage_error(self, path: &str) -> String {
+        match self {
+            Self::NotKept => format!("document ENOENT: {path} is not a document this app keeps"),
+            Self::Save(e) => format!("storage: could not save kept documents: {e}"),
+        }
+    }
+}
+
+impl std::fmt::Display for ForgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotKept => f.write_str("not a document this app keeps"),
+            Self::Save(e) => write!(f, "could not save kept documents: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ForgetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotKept => None,
+            Self::Save(e) => Some(e),
+        }
+    }
+}
+
 /// `storage.fs.forgetDocument(path)` (D5): the app's own removal of a kept
 /// document. The host hears it ([`on_forgotten`]) and takes it off the
 /// platform's list; a session reading it keeps it until the app quits.
-pub fn forget(owner: u64, path: &str) -> std::io::Result<()> {
-    let gone = || {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{path} is not a document this app keeps"),
-        )
-    };
-    let n = super::number(path).ok_or_else(gone)?;
+pub fn forget(owner: u64, path: &str) -> Result<(), ForgetError> {
+    let n = super::number(path).ok_or(ForgetError::NotKept)?;
     let mut all = stores();
-    let (_, store) = store_of(&mut all, owner).ok_or_else(gone)?;
+    let (_, store) = store_of(&mut all, owner).ok_or(ForgetError::NotKept)?;
     let at = store
         .records
         .iter()
         .position(|r| {
             format!("{PREFIX}{}/{}", r.n, r.name) == path.trim_end_matches('/') && r.n == n
         })
-        .ok_or_else(gone)?;
+        .ok_or(ForgetError::NotKept)?;
     let r = store.records.remove(at);
     if let Err(e) = save(store) {
         store.records.insert(at, r);
-        return Err(e);
+        return Err(ForgetError::Save(e));
     }
     let listeners = announce(store);
     drop(all);
@@ -563,14 +605,17 @@ pub struct Replaced {
 }
 
 /// The app's own atomic write replaced kept files (D4): each is the file it
-/// wrote now, read through the same folder.
-pub fn carry(owner: u64, replaced: Replaced) {
+/// wrote now, read through the same folder. An error is the set not saved,
+/// for the write to fail with: this session keeps the new file, as the
+/// replaced one is gone, but a relaunch would not until a later save writes
+/// the set. Writing the file again carries it again.
+pub fn carry(owner: u64, replaced: Replaced) -> Result<(), String> {
     let Some((after, false)) = Identity::at(&replaced.directory, &replaced.relative) else {
-        return;
+        return Ok(());
     };
     let mut all = stores();
     let Some((_, store)) = store_of(&mut all, owner) else {
-        return;
+        return Ok(());
     };
     for r in store
         .records
@@ -579,7 +624,12 @@ pub fn carry(owner: u64, replaced: Replaced) {
     {
         r.identity = after;
     }
-    let _ = save(store);
+    save(store).map_err(|e| {
+        format!(
+            "storage: the file was written, but the kept documents could not be saved ({e}), \
+             so a relaunch would not reopen it; write it again to keep it"
+        )
+    })
 }
 
 /// `<n>` was minted for `app`'s session: its counter passes it, for good.

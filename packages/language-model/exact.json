@@ -28,7 +28,7 @@
       "progress": "option<number>",
       "contextWindow": "option<number>",
       "leavesDevice": "bool",
-      "structuredOutput": "enum<enforced|validated|none>",
+      "structuredOutput": "enum<none|enforced|validated>",
       "tools": "bool",
       "apple": "option<AppleLanguageModelStatus>",
       "android": "option<AndroidLanguageModelStatus>"
@@ -111,11 +111,8 @@
     },
     {
       "send": "createLanguageModel",
-      "download": {
-        "when": "downloadable",
-        "origin": "app",
-        "foreground": true
-      },
+      "origin": "app",
+      "foreground": true,
       "gesture": true,
       "handlers": "tools[].name",
       "options": {

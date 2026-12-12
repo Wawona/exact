@@ -69,17 +69,20 @@ function hexColor(hex) {
   if (hex.length === 6 || hex.length === 8) return [p(0), p(2), p(4), (hex.length === 8 ? p(6) : 255) / 255];
   return null;
 }
-function component(t) {
+// A component; an angle, in degrees, only where it is a hue (Chrome drops
+// `rgb(90deg 0 0)`; color/src/lib.rs `component`).
+function component(t, hue = false) {
   if (t === "none") return { num: 0 };
   if (t.endsWith("%")) { const v = number(t.slice(0, -1)); return v === null ? null : { pct: v }; }
   for (const [unit, per] of [["deg", 1], ["grad", 0.9], ["rad", 180 / Math.PI], ["turn", 360]]) {
-    if (t.endsWith(unit)) { const v = number(t.slice(0, -unit.length)); return v === null ? null : { num: v * per }; }
+    if (t.endsWith(unit)) { const v = hue ? number(t.slice(0, -unit.length)) : null; return v === null ? null : { num: v * per }; }
   }
   const v = number(t);
   return v === null ? null : { num: v };
 }
+// A number as CSS Syntax 3 reads one (§4.3.13): not `5.`, `1e` or `1.2.3`.
 function number(t) {
-  if (!t || !/^[0-9.eE+-]+$/.test(t)) return null;
+  if (!t || !/^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(t)) return null;
   const v = Number(t);
   return Number.isFinite(v) ? v : null;
 }
@@ -94,22 +97,28 @@ function hsl(h, s, l) {
   const f = (n) => { const k = (n + h / 30) % 12, a = s * Math.min(l, 1 - l); return l - a * Math.min(Math.max(Math.min(k - 3, 9 - k), -1), 1); };
   return [f(0), f(8), f(4)];
 }
+// CSS white space is space, tab, LF, CR and FF alone (CSS Syntax 3 §4.2;
+// color/src/lib.rs `SPACE`): JavaScript's `trim()` and `\s` also take
+// U+00A0, U+FEFF and the like, which Chrome refuses in a colour.
+const cssTrim = (s) => s.replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, "");
+const cssWords = (s) => cssTrim(s).split(/[ \t\n\r\f]+/);
 function functional(name, body) {
-  body = body.trim();
+  body = cssTrim(body);
   const legacy = body.includes(",");
   let parts, alpha;
   if (legacy) {
-    parts = body.split(",").map((p) => p.trim());
-    if (parts.some((p) => !p || p.includes(" ") || p.includes("/"))) return null;
+    parts = body.split(",").map(cssTrim);
+    // `none` is the space-separated syntax's alone (CSS Color 4 §4.1.2).
+    if (parts.some((p) => !p || p.includes(" ") || p.includes("/") || p === "none")) return null;
     if (parts.length === 4) alpha = parts.pop(); else if (parts.length !== 3) return null;
   } else {
     const [main, a] = body.includes("/") ? body.split("/") : [body, undefined];
-    if (a !== undefined && !a.trim()) return null;
-    alpha = a === undefined ? undefined : a.trim();
-    parts = main.trim().split(/\s+/);
+    if (a !== undefined && !cssTrim(a)) return null;
+    alpha = a === undefined ? undefined : cssTrim(a);
+    parts = cssWords(main);
     if (parts.length !== 3) return null;
   }
-  const c = parts.map(component);
+  const c = parts.map((p, i) => component(p, i === 0 && name !== "rgb" && name !== "rgba"));
   if (c.some((x) => !x)) return null;
   const a = alphaOf(alpha);
   if (a === null) return null;
@@ -121,7 +130,10 @@ function functional(name, body) {
   }
   if (name === "hsl" || name === "hsla" || name === "hwb") {
     if (c[0].pct !== undefined) return null;
-    const frac = (x) => (x.pct !== undefined ? Math.min(1, Math.max(0, x.pct / 100)) : !legacy ? Math.min(1, Math.max(0, x.num / 100)) : null);
+    // hsl() clamps its saturation and lightness to 100%; hwb()'s whiteness and blackness
+    // have no upper bound, a sum over 100% scaled down below (CSS Color 4 §7, §8).
+    const top = name === "hwb" ? Infinity : 1;
+    const frac = (x) => (x.pct !== undefined ? Math.min(top, Math.max(0, x.pct / 100)) : !legacy ? Math.min(top, Math.max(0, x.num / 100)) : null);
     const s = frac(c[1]), l = frac(c[2]);
     if (s === null || l === null) return null;
     let rgb;
@@ -161,17 +173,17 @@ const WIDE_SPACES = { srgb: 4, "srgb-linear": 5, "display-p3": 6, xyz: 7, "xyz-d
 function wide(name, body) {
   let space = null, kind;
   if (name === "color") {
-    const t = body.trimStart(), end = t.search(/\s/);
+    const t = body.replace(/^[ \t\n\r\f]+/, ""), end = t.search(/[ \t\n\r\f]/);
     if (end < 0) return null;
     space = t.slice(0, end); body = t.slice(end); kind = WIDE_SPACES[space];
   } else kind = WIDE[name];
   if (kind === undefined) return null;
   if (body.includes(",")) return undefined;
   const [main, a] = body.includes("/") ? body.split("/") : [body, undefined];
-  if (a !== undefined && !a.trim()) return undefined;
-  const parts = main.trim().split(/\s+/);
+  if (a !== undefined && !cssTrim(a)) return undefined;
+  const parts = cssWords(main);
   if (parts.length !== 3) return undefined;
-  const c = parts.map(component);
+  const c = parts.map((p, i) => component(p, i === 2 && (kind === 1 || kind === 3)));
   if (c.some((x) => !x)) return undefined;
   const pct = [[100, 125, 125], [100, 150, 0], [1, 0.4, 0.4], [1, 0.4, 0], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1], [1, 1, 1]][kind] ?? [1, 1, 1];
   const v = [];
@@ -184,7 +196,7 @@ function wide(name, body) {
   if (kind === 2 || kind === 3) v[0] = Math.min(1, Math.max(0, v[0]));
   if (kind === 1 || kind === 3) { v[1] = Math.max(0, v[1]); v[2] = ((v[2] % 360) + 360) % 360; }
   let alpha = 1;
-  if (a !== undefined) { const x = component(a.trim()); if (!x) return undefined; alpha = x.pct !== undefined ? x.pct / 100 : x.num; }
+  if (a !== undefined) { const x = component(cssTrim(a)); if (!x) return undefined; alpha = x.pct !== undefined ? x.pct / 100 : x.num; }
   alpha = Math.min(1, Math.max(0, alpha));
   const rad = (d) => d * Math.PI / 180;
   const lin = kind === 0 ? labToLinear(v[0], v[1], v[2]) : kind === 1 ? labToLinear(v[0], v[1] * Math.cos(rad(v[2])), v[1] * Math.sin(rad(v[2])))
@@ -197,7 +209,10 @@ function wide(name, body) {
     : mul3(XYZ_TO_SRGB, mul3(D50_TO_D65, v));
   const out = [...lin.map((x) => channel(fromLinear(x) * 255)), Math.round(alpha * 255) / 255];
   out.lin = lin;
-  out.text = `${space ? `color(${space} ` : `${name}(`}${v.map(jsNumber).join(" ")}${alpha < 1 ? ` / ${jsNumber(alpha)}` : ""})`;
+  // A component written `none` is missing (CSS Color 4 §4.4): 0 in the pixels, `none` in the text.
+  const shown = (t, n) => (cssTrim(t) === "none" ? "none" : jsNumber(n));
+  const alphaText = a !== undefined && cssTrim(a) === "none" ? " / none" : alpha < 1 ? ` / ${jsNumber(alpha)}` : "";
+  out.text = `${space ? `color(${space === "xyz" ? "xyz-d65" : space} ` : `${name}(`}${v.map((n, i) => shown(parts[i], n)).join(" ")}${alphaText})`;
   return out;
 }
 // A `display-p3` canvas's colours (LLP 1100 D12a; color/src/lib.rs
@@ -212,16 +227,17 @@ function operands(c, p3) {
 }
 /** A CSS colour as `[r, g, b, a]` (a wide one with its `.text`), `"current"`, or null. */
 export function parseColor(input) {
-  const s = String(input).trim().toLowerCase();
+  const s = cssTrim(String(input)).toLowerCase();
   if (s === "currentcolor") return "current";
   if (s === "transparent") return [0, 0, 0, 0];
   if (s.startsWith("#")) return hexColor(s.slice(1));
   const open = s.indexOf("(");
   if (open >= 0) {
-    if (!s.endsWith(")")) return null;
-    const w = wide(s.slice(0, open).trim(), s.slice(open + 1, -1));
+    // No white space before a function's `(` (CSS Syntax 3 §4.3.4).
+    if (!s.endsWith(")") || /[ \t\n\r\f]$/.test(s.slice(0, open))) return null;
+    const w = wide(s.slice(0, open), s.slice(open + 1, -1));
     if (w !== null) return w ?? null;
-    return functional(s.slice(0, open).trim(), s.slice(open + 1, -1));
+    return functional(s.slice(0, open), s.slice(open + 1, -1));
   }
   const i = NAMED.indexOf(s);
   return i >= 0 && i % 2 === 0 ? hexColor(NAMED[i + 1]) : null;
@@ -253,7 +269,8 @@ const DIRECTION = ["ltr", "rtl", "inherit"];
 const GENERIC = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "math", "emoji", "fangsong"];
 const BASE_SIZE = 10;
 const defaultFont = () => ({ style: 0, weight: 400, stretch: 100, caps: 0, size: 10, families: ["sans-serif"] });
-function fnum(t) { return /^[0-9.eE+-]+$/.test(t) && /[0-9]/.test(t) && Number.isFinite(Number(t)) ? Number(t) : null; }
+// A number as CSS Syntax 3 reads one (canvas/src/font.rs `num`): not `1.` or `1e`.
+function fnum(t) { return /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(t) && Number.isFinite(Number(t)) ? Number(t) : null; }
 function lengthPx(t, pct) {
   t = t.toLowerCase();
   if (pct && t.endsWith("%")) { const v = fnum(t.slice(0, -1)); return v === null ? null : v * BASE_SIZE / 100; }
@@ -266,7 +283,15 @@ function fontTokens(s) {
   const out = []; let cur = "";
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
-    if (c === '"' || c === "'") { const end = s.indexOf(c, i + 1); if (end < 0) return null; cur += s.slice(i, end + 1); i = end; }
+    if (c === '"' || c === "'") {
+      // A string is a token of its own; the input's end closes it; an escape keeps its backslash (canvas/src/font.rs `tokens`).
+      if (cur) return null;
+      let j = i + 1;
+      for (; j < s.length && s[j] !== c; j++) if (s[j] === "\\") j++;
+      cur = s.slice(i, Math.min(j, s.length)) + c; i = j;
+      if (i + 1 < s.length && !/[\s,/]/.test(s[i + 1])) return null;
+      out.push(cur); cur = "";
+    }
     else if (/\s/.test(c)) { if (cur) { out.push(cur); cur = ""; } }
     else if (c === "/" || c === ",") { if (cur) { out.push(cur); cur = ""; } out.push(c); }
     else cur += c;
@@ -274,18 +299,31 @@ function fontTokens(s) {
   if (cur) out.push(cur);
   return out;
 }
+// Escapes resolved (canvas/src/font.rs `unescape`).
+const unescapeCss = (t) => t.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([^]?))/g, (_, hex, ch) => {
+  if (hex === undefined) return ch === "\n" ? "" : ch;
+  const v = parseInt(hex, 16);
+  return v === 0 || v > 0x10ffff || (v >= 0xd800 && v < 0xe000) ? "\ufffd" : String.fromCodePoint(v);
+});
+// One word of an unquoted name: an identifier (canvas/src/font.rs `ident`).
+const identWord = (w) => (/^(-[^0-9]|[^0-9-])/.test(w) && /^(?:[A-Za-z0-9_\u0080-\u{10ffff}-]|\\[^])*$/u.test(w) ? unescapeCss(w) : null);
 function fontFamilies(toks) {
   const out = []; let cur = [], quoted = null;
   const finish = () => {
     if (quoted !== null) { if (cur.length) return false; out.push(quoted); quoted = null; return true; }
     if (!cur.length) return false;
-    for (const w of cur) if (/^[0-9]/.test(w) || ["inherit", "initial", "unset", "default", "revert"].includes(w.toLowerCase())) return false;
-    const name = cur.join(" "), lower = name.toLowerCase();
+    const words = cur.map(identWord);
+    if (words.includes(null)) return false;
+    // A CSS-wide keyword or `default` is no name alone, and a generic keyword cannot start one.
+    const first = words[0].toLowerCase();
+    if ((words.length === 1 && ["inherit", "initial", "unset", "revert", "revert-layer", "default"].includes(first))
+      || (words.length > 1 && ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math"].includes(first))) return false;
+    const name = words.join(" "), lower = name.toLowerCase();
     out.push(GENERIC.includes(lower) ? lower : name); cur = []; return true;
   };
   for (const t of toks) {
     if (t === ",") { if (!finish()) return null; continue; }
-    if (t[0] === '"' || t[0] === "'") { if (cur.length || quoted !== null || t.length < 2) return null; quoted = t.slice(1, -1); continue; }
+    if (t[0] === '"' || t[0] === "'") { if (cur.length || quoted !== null || t.length < 2) return null; quoted = unescapeCss(t.slice(1, -1)); continue; }
     if (quoted !== null || t === "/") return null;
     cur.push(t);
   }
@@ -308,7 +346,7 @@ export function parseFont(input) {
     if (!variant && t === "small-caps") { variant = true; f.caps = 1; i++; continue; }
     if (!weight) {
       let w = t === "bold" || t === "bolder" ? 700 : t === "lighter" ? 100 : null;
-      if (w === null) { const v = fnum(t); if (v !== null && v >= 1 && v <= 1000 && !/[eE]/.test(t)) w = Math.round(v); }
+      if (w === null) { const v = fnum(t); if (v !== null && v >= 1 && v <= 1000) w = Math.trunc(v); }
       if (w !== null) { weight = true; f.weight = w; i++; continue; }
     }
     if (!stretch) { const k = STRETCH.find(([n]) => n === t); if (k) { stretch = true; f.stretch = k[1]; i++; continue; } }
@@ -316,9 +354,10 @@ export function parseFont(input) {
   }
   const st = toks[i]; if (st === undefined) return null;
   const KW = { "xx-small": 9, "x-small": 10, small: 13, medium: 16, large: 18, "x-large": 24, "xx-large": 32, "xxx-large": 48, larger: BASE_SIZE * 1.2, smaller: BASE_SIZE / 1.2 };
-  const size = KW[st.toLowerCase()] ?? lengthPx(st, true);
+  // A length needs a unit, except zero (CSS Values 4 §6.1).
+  const size = KW[st.toLowerCase()] ?? (fnum(st) === 0 ? 0 : lengthPx(st, true));
   if (size === null || size < 0) return null;
-  f.size = size; i++;
+  f.size = Math.min(size, 10000); i++; // Chrome's largest font size (canvas/src/font.rs MAX_SIZE)
   if (toks[i] === "/") {
     const lh = toks[i + 1]; if (lh === undefined) return null;
     const l = lh.toLowerCase();
@@ -330,14 +369,22 @@ export function parseFont(input) {
   f.families = fam;
   return f;
 }
-const quoteFamily = (f) => (f && !/^[0-9]/.test(f) && [...f].every((c) => /[A-Za-z0-9_-]/.test(c) || c.charCodeAt(0) > 127) ? f : `"${f.replace(/"/g, '\\"')}"`);
+// Bare when one identifier that is no keyword of the property, as Chrome writes it (canvas/src/font.rs `quote_family`).
+const FAMILY_KEYWORDS = ["inherit", "initial", "unset", "revert", "revert-layer", "default"], GENERIC_KEYWORDS = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math"];
+const quoteFamily = (f) => {
+  const ascii = f.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const keyword = FAMILY_KEYWORDS.includes(ascii) || (GENERIC_KEYWORDS.includes(ascii) && f !== ascii);
+  const start = /^(-[A-Za-z_\u0080-\u{10ffff}]|[^0-9-])/u.test(f);
+  return !keyword && start && [...f].every((c) => /[A-Za-z0-9_-]/.test(c) || c.codePointAt(0) > 127) ? f : `"${f.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+};
 /** Chrome's serialisation of a canvas font. */
 export function serializeFont(f) {
   let s = "";
   if (f.style === 1) s += "italic ";
   if (f.weight === 700) s += "bold "; else if (f.weight !== 400) s += `${f.weight} `;
   if (f.caps === 1) s += "small-caps ";
-  return `${s}${jsNumber(f.size)}px ${f.families.map(quoteFamily).join(", ")}`;
+  // At most six significant digits, as Chrome writes a CSS number (canvas/src/font.rs `serialize`).
+  return `${s}${jsNumber(Number(f.size.toPrecision(6)))}px ${f.families.map(quoteFamily).join(", ")}`;
 }
 const prepareText = (t) => String(t).replace(/[\t\n\f\r]/g, " ");
 /** A run's metrics at left/alphabetic when no host engine is given (canvas/src/font.rs `Estimate`). */
@@ -363,14 +410,16 @@ export class TextMetrics {
   }
   get [Symbol.toStringTag]() { return "TextMetrics"; }
 }
-function spacing(v, fontSize) {
+// [text, px, em]: `em`, `ex` and `ch` follow the font in force (canvas/src/context/text.rs `spacing`).
+function spacing(v) {
   const t = String(v).trim().toLowerCase(), i = t.search(/[a-z]/);
   if (i <= 0) return null;
   const n = t.slice(0, i), unit = t.slice(i), value = fnum(n);
   if (value === null) return null;
-  const px = unit === "em" ? value * fontSize : lengthPx(t, false);
-  return px === null || !Number.isFinite(px) ? null : [`${jsNumber(value)}${unit}`, px];
+  const [px, em] = unit === "em" ? [0, value] : unit === "ex" || unit === "ch" ? [0, value / 2] : [lengthPx(t, false), 0];
+  return px === null || !Number.isFinite(px) || !Number.isFinite(em) ? null : [`${jsNumber(value)}${unit}`, px, em];
 }
+const usedSpacing = (s, size) => s[1] + s[2] * size;
 
 // --- geometry (canvas/src/geom.rs) ------------------------------------------
 
@@ -404,7 +453,15 @@ function ellipseSegs(cx, cy, rx, ry, rotation, start, end, anticlockwise) {
   const at = (t) => { const x = rx * Math.cos(t), y = ry * Math.sin(t); return [cx + x * cosR - y * sinR, cy + x * sinR + y * cosR]; };
   const tangent = (t) => { const x = -rx * Math.sin(t), y = ry * Math.cos(t); return [x * cosR - y * sinR, x * sinR + y * cosR]; };
   const first = at(s), out = [];
-  if (rx === 0 || ry === 0) { const last = at(e); out.push(["L", last[0], last[1]]); return [first, out]; }
+  if (rx === 0 || ry === 0) {
+    // Blink's `DegenerateEllipse`: lines through each quarter turn the sweep
+    // crosses (geom.rs `quarter_turns`), so the flat ellipse reaches its ends.
+    if (rx !== ry && e !== s) {
+      const step = e > s ? 1 : -1, k0 = e > s ? Math.floor(s / HALF_PI) + 1 : Math.ceil(s / HALF_PI) - 1;
+      for (let k = k0; e > s ? k * HALF_PI < e : k * HALF_PI > e; k += step) { const p = at(k * HALF_PI); out.push(["L", p[0], p[1]]); }
+    }
+    const last = at(e); out.push(["L", last[0], last[1]]); return [first, out];
+  }
   const sweep = e - s;
   if (sweep === 0) return [first, out];
   const n = Math.max(1, Math.ceil(Math.abs(sweep) / HALF_PI - 1e-9));
@@ -420,7 +477,8 @@ function arcToSegs(p0, p1, p2, r) {
   if ((p0[0] === p1[0] && p0[1] === p1[1]) || (p1[0] === p2[0] && p1[1] === p2[1]) || r === 0) return null;
   const v1 = [p0[0] - p1[0], p0[1] - p1[1]], v2 = [p2[0] - p1[0], p2[1] - p1[1]];
   const cross = v1[0] * v2[1] - v1[1] * v2[0], l1 = Math.hypot(v1[0], v1[1]), l2 = Math.hypot(v2[0], v2[1]);
-  if (Math.abs(cross) <= 1e-12 * l1 * l2) return null;
+  // Skia's arcTo treats |sin(turn)| <= 1/4096 as collinear.
+  if (Math.abs(cross) <= (1 / 4096) * l1 * l2) return null;
   const u1 = [v1[0] / l1, v1[1] / l1], u2 = [v2[0] / l2, v2[1] / l2];
   const cos = Math.min(1, Math.max(-1, u1[0] * u2[0] + u1[1] * u2[1]));
   const half = Math.acos(cos) / 2, dist = r / Math.tan(half);
@@ -485,7 +543,7 @@ class Writer {
 // --- the recorder (canvas/src/context.rs) ------------------------------------
 
 const BLACK = [0, 0, 0, 1];
-const defaultText = () => ({ font: defaultFont(), ls: ["0px", 0], ws: ["0px", 0], kerning: 0, rendering: 0, align: 0, baseline: 3, direction: 2 });
+const defaultText = () => ({ font: defaultFont(), ls: ["0px", 0, 0], ws: ["0px", 0, 0], kerning: 0, rendering: 0, align: 0, baseline: 3, direction: 2 });
 const defaults = () => ({ transform: M.identity(), fill: { color: BLACK }, stroke: { color: BLACK }, lineWidth: 1, cap: 0, join: 0,
   miter: 10, dash: [], dashOffset: 0, alpha: 1, composite: 0, shadow: { color: [0, 0, 0, 0] }, shadowBlur: 0, shadowOffset: [0, 0],
   smoothing: [true, 0], text: defaultText(), fontSent: null });
@@ -562,7 +620,7 @@ function dimension(v, which) {
 }
 
 class Inner {
-  constructor() { this.state = defaults(); this.stack = []; this.writer = new Writer(); this.sealed = []; this.subpath = null; this.nextId = 0; this.imageIds = new Map(); this.env = { canvas: 0, currentColor: null, rtl: false, p3: false, host: null }; this.notes = []; }
+  constructor() { this.state = defaults(); this.stack = []; this.writer = new Writer(); this.sealed = []; this.subpath = null; this.nextId = 0; this.imageIds = new Map(); this.patterns = new Map(); this.env = { canvas: 0, currentColor: null, rtl: false, p3: false, host: null }; this.notes = []; }
   op(code, operands) {
     if (this.writer.len + 8 + operands.length * 8 > SEAL && this.writer.ops) { this.sealed.push(this.writer.finish()); this.writer = new Writer(); }
     this.writer.op(code, operands);
@@ -605,7 +663,8 @@ class Inner {
   // Text (canvas/src/context/text.rs)
   rtl() { const d = this.state.text.direction; return d === 2 ? this.env.rtl : d === 1; }
   measureRaw(text) {
-    const t = this.state.text, run = { font: t.font, text, rtl: this.rtl(), ls: t.ls[1], ws: t.ws[1], kerning: t.kerning };
+    const t = this.state.text, size = t.font.size;
+    const run = { font: t.font, text, rtl: this.rtl(), ls: usedSpacing(t.ls, size), ws: usedSpacing(t.ws, size), kerning: t.kerning };
     const host = this.env.host;
     if (!host || !host.measure) return estimate(run);
     const f = t.font;
@@ -616,14 +675,15 @@ class Inner {
   }
   sendFont() {
     const t = this.state.text, f = t.font;
-    const rec = textOperands(f.families.join(","), [f.size, f.weight, f.style, f.stretch, f.caps, t.kerning, t.rendering, t.ls[1], t.ws[1]]);
+    const rec = textOperands(f.families.join(","), [f.size, f.weight, f.style, f.stretch, f.caps, t.kerning, t.rendering,
+      usedSpacing(t.ls, f.size), usedSpacing(t.ws, f.size)]);
     const sent = this.state.fontSent;
     if (!sent || sent.length !== rec.length || !rec.every((v, i) => v === sent[i])) { this.op(OP.Font, rec); this.state.fontSent = rec; }
   }
   drawText(code, text, x, y, maxWidth) {
     x = Number(x); y = Number(y);
     if (!finite(x, y) || !this.paints()) return;
-    if (maxWidth !== undefined) { maxWidth = Number(maxWidth); if (Number.isNaN(maxWidth) || maxWidth <= 0) return; }
+    if (maxWidth !== undefined) { maxWidth = Number(maxWidth); if (!Number.isFinite(maxWidth) || maxWidth <= 0) return; }
     text = prepareText(text);
     const raw = this.measureRaw(text);
     const squeeze = maxWidth !== undefined && maxWidth < raw[0];
@@ -641,6 +701,11 @@ class Inner {
     const size = typeof reply === "string" ? (reply ? JSON.parse(reply) : null) : reply;
     return size && size[0] > 0 && size[1] > 0 ? size : null;
   }
+  // canvas/src/context/image.rs, `hold_patterns`.
+  holdPatterns() {
+    for (const s of [this.state, ...this.stack]) for (const p of [s.fill, s.stroke]) if (p.pattern !== undefined) this.holdPattern(p.pattern);
+  }
+  holdPattern(id) { const src = this.patterns.get(id); if (src !== undefined) this.imageSize(src); }
   imageId(src) {
     src = String(src);
     let id = this.imageIds.get(src);
@@ -699,7 +764,8 @@ function svgPath(text, d) {
   for (;;) {
     skip(false);
     if (at >= s.length) return;
-    if (/[A-Za-z]/.test(s[at])) cmd = s[at++]; else if (!cmd || !more()) return;
+    // `Z` takes no numbers: one after it is the path's first error (SVG 2 §9.5.4), and repeating `Z` would never end.
+    if (/[A-Za-z]/.test(s[at])) cmd = s[at++]; else if (!cmd || cmd === "Z" || cmd === "z" || !more()) return;
     if (first && cmd !== "M" && cmd !== "m") return;
     first = false;
     const rel = cmd === cmd.toLowerCase(), base = rel ? cur : [0, 0];
@@ -882,24 +948,24 @@ export class Recorder {
     g.moveTo(start[0], start[1]); g.segments(segs); this.closePath(); g.moveTo(x, y);
   }
   // Painting
-  _paintPath(path, code, rule, clip) {
+  _paintPath(path, code, rule) {
     const g = this._;
-    if (!clip && !g.paints()) return;
+    if (!g.paints()) return;
     const m = g.state.transform;
     for (const s of path[PATH].segs) { const t = transformSeg(s, m); g.op(PATH_OPS[t[0]], t.slice(1)); }
     g.op(code, rule === undefined ? [] : [rule === "evenodd" ? 1 : 0]);
   }
   fill(a = "nonzero", b = "nonzero") {
-    if (a instanceof Path2D) return this._paintPath(a, OP.FillPath, b, false);
+    if (a instanceof Path2D) return this._paintPath(a, OP.FillPath, b);
     const g = this._; if (g.paints()) g.op(OP.Fill, [a === "evenodd" ? 1 : 0]);
   }
   stroke(path) {
-    if (path instanceof Path2D) return this._paintPath(path, OP.StrokePath, undefined, false);
+    if (path instanceof Path2D) return this._paintPath(path, OP.StrokePath, undefined);
     const g = this._; if (g.paints()) g.op(OP.Stroke, []);
   }
   clip(a = "nonzero", b = "nonzero") {
-    if (a instanceof Path2D) return this._paintPath(a, OP.ClipPath, b, true);
-    this._.op(OP.Clip, [a === "evenodd" ? 1 : 0]);
+    if (a instanceof Path2D) return this._paintPath(a, OP.ClipPath, b);
+    const g = this._; if (g.paints()) g.op(OP.Clip, [a === "evenodd" ? 1 : 0]);
   }
   fillRect(x, y, w, h) { const g = this._; if (finite(x, y, w, h) && g.paints()) g.op(OP.FillRect, [x, y, w, h]); }
   strokeRect(x, y, w, h) { const g = this._; if (finite(x, y, w, h) && g.paints()) g.op(OP.StrokeRect, [x, y, w, h]); }
@@ -929,6 +995,7 @@ export class Recorder {
     if (v instanceof CanvasGradient || v instanceof CanvasPattern) {
       if (v._inner !== g) { g.notes.push(`a ${v instanceof CanvasGradient ? "gradient" : "pattern"} from another canvas was ignored`); return; }
       p = v instanceof CanvasGradient ? { gradient: v._id } : { pattern: v._id };
+      if (p.pattern !== undefined) g.holdPattern(p.pattern);
       g.paintOp(fill, p);
       g.state[slot] = p;
       return;
@@ -1009,7 +1076,7 @@ export class Recorder {
   set textAlign(v) { const k = ALIGN.indexOf(v); if (k >= 0) this._.state.text.align = k; }
   get textBaseline() { return BASELINE[this._.state.text.baseline]; }
   set textBaseline(v) { const k = BASELINE.indexOf(v); if (k >= 0) this._.state.text.baseline = k; }
-  get direction() { return this._.rtl() ? "rtl" : "ltr"; }
+  get direction() { return DIRECTION[this._.state.text.direction]; }
   set direction(v) { const k = DIRECTION.indexOf(v); if (k >= 0) this._.state.text.direction = k; }
   get fontKerning() { return KERNING[this._.state.text.kerning]; }
   set fontKerning(v) { const k = KERNING.indexOf(v); if (k >= 0) this._.state.text.kerning = k; }
@@ -1020,9 +1087,9 @@ export class Recorder {
   get fontStretch() { const s = this._.state.text.font.stretch; return (STRETCH.find(([, p]) => p === s) ?? ["normal"])[0]; }
   set fontStretch(v) { const k = STRETCH.find(([n]) => n === v); if (k) this._.state.text.font.stretch = k[1]; }
   get letterSpacing() { return this._.state.text.ls[0]; }
-  set letterSpacing(v) { const s = spacing(v, this._.state.text.font.size); if (s) this._.state.text.ls = s; }
+  set letterSpacing(v) { const s = spacing(v); if (s) this._.state.text.ls = s; }
   get wordSpacing() { return this._.state.text.ws[0]; }
-  set wordSpacing(v) { const s = spacing(v, this._.state.text.font.size); if (s) this._.state.text.ws = s; }
+  set wordSpacing(v) { const s = spacing(v); if (s) this._.state.text.ws = s; }
   fillText(text, x, y, maxWidth) { this._.drawText(OP.FillText, text, x, y, maxWidth); }
   strokeText(text, x, y, maxWidth) { this._.drawText(OP.StrokeText, text, x, y, maxWidth); }
   measureText(text) {
@@ -1061,6 +1128,7 @@ export class Recorder {
     if (!g.imageSize(image)) return null;
     const img = g.imageId(image), id = g.nextObject();
     g.op(OP.Pattern, [id, img, rep]);
+    g.patterns.set(id, String(image));
     return new CanvasPattern(g, id);
   }
   createImageData(a, b) {
@@ -1125,6 +1193,7 @@ export function canvasSeam(draw) {
       if (!entry || entry.generation !== generation) { entry = { generation, rec: new Recorder() }; recorders.set(canvas, entry); }
       const inner = entry.rec._;
       inner.env = { canvas, currentColor: request.currentColor ?? null, rtl: request.rtl === true, p3: request.colorSpace === "display-p3", host: host ?? null };
+      inner.holdPatterns();
       let wants = false, error = null;
       try {
         const result = draw(surface, args, entry.rec, Object.freeze(frame));

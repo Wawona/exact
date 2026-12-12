@@ -1,15 +1,16 @@
 //! The uploads a runner has asked (LLP 1016.000 D10): for each resource,
 //! the identifying arguments an upload was asked at and how it stands.
 //! Nothing asks an upload again at arguments it has a mark for: the
-//! resource shows the answer the upload ended with, or its failure. The
-//! marks last as long as the runner, and a plan reload or a data module's
-//! update carries them by resource, source and arguments; an upload that
-//! one cut off comes back failed, `interrupted`, once its host says it had
-//! begun to go out, and is asked again if it had not. A launch starts with
-//! none: an app records what an upload answered in its store and stops
+//! resource shows the answer the upload ended with, or its failure. A
+//! change of context leaves one in flight answering at the arguments of its
+//! ask. The marks last as long as the runner, and a plan reload or a data
+//! module's update carries them by resource, source and arguments; an upload
+//! that one cut off comes back failed, `interrupted`, once its host says it
+//! had begun to go out, and is asked again if it had not. A launch starts
+//! with none: an app records what an upload answered in its store and stops
 //! showing the resource, or the launch asks it again.
 
-use super::{DataSource, Runner, Target};
+use super::{DataSource, PendingReq, Runner, Target};
 use crate::failure::{Failure, FailureCode};
 use exact_plan::Value;
 use std::rc::Rc;
@@ -48,23 +49,19 @@ pub struct UploadMark {
 
 /// The failure of an upload cut off before its reply.
 pub(super) fn interrupted() -> Failure {
-    Failure {
-        code: FailureCode::Error,
-        message: "the upload was cut off before its reply; it is not sent again at these arguments"
-            .into(),
-        reason: "interrupted".into(),
-    }
+    Failure::source(
+        FailureCode::Error,
+        "the upload was cut off before its reply; it is not sent again at these arguments".into(),
+        "interrupted".into(),
+    )
 }
 
 /// The failure of an upload asked again whose answer is no longer kept.
 fn already_sent() -> Failure {
-    Failure {
-        code: FailureCode::Error,
-        message: format!(
+    Failure::source(FailureCode::Error, format!(
             "already sent: the upload went out at these arguments, and of a resource's uploads only the newest {ANSWERS_KEPT} keep their answers; give new arguments to send it again"
         ),
-        reason: "already-sent".into(),
-    }
+        "already-sent".into())
 }
 
 /// The marks, oldest first, shared with the checkpoints that copy them
@@ -97,7 +94,19 @@ impl Uploads {
         });
     }
 
-    /// Every mark on its way under `ticket` ends as `end`, and of each
+    /// The reply's later rounds keep every argument set that shared its
+    /// upload. A failure before it went out leaves no upload to remember.
+    pub(super) fn continue_at(&mut self, ticket: u64, next: &mut PendingReq, sent: bool) {
+        if sent {
+            next.upload = true;
+            next.sent = true;
+            self.end(ticket, &UploadEnd::Sent(next.ticket));
+        } else {
+            self.unmark(ticket);
+        }
+    }
+
+    /// Every mark on its way under `ticket` becomes `end`, and of each
     /// resource's ended uploads only the newest [`ANSWERS_KEPT`] keep how
     /// they ended.
     pub(super) fn end(&mut self, ticket: u64, end: &UploadEnd) {
@@ -184,14 +193,12 @@ impl<D: DataSource> Runner<D> {
     /// Resource `i`'s identifying arguments among `args`: its `with`
     /// context reaches the source but does not identify the upload.
     pub(super) fn upload_identity<'a>(&self, i: usize, args: &'a [Value]) -> &'a [Value] {
-        let row = &self.plan.resources[i];
-        let n = (row.args.len as usize).saturating_sub(usize::from(row.context));
-        &args[..n.min(args.len())]
+        &args[..self.identity_len(i).min(args.len())]
     }
 
     /// How resource `i`'s upload asked at `args` stands, if it was asked.
     pub(super) fn upload_at(&self, i: usize, args: &[Value]) -> Option<&UploadEnd> {
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i);
         let (name, source) = (self.plan.str(row.name), self.plan.str(row.source));
         self.uploads.at(name, source, self.upload_identity(i, args))
     }
@@ -203,22 +210,31 @@ impl<D: DataSource> Runner<D> {
 
     /// Whether resource `i`'s failure is an upload's, at the arguments it holds.
     pub(super) fn upload_failed(&self, i: usize) -> bool {
-        (self.failed_args[i].as_ref())
+        (self.resources[i].failed_args.as_ref())
             .is_some_and(|a| matches!(self.upload_at(i, a), Some(UploadEnd::Failed(_))))
     }
 
-    /// Whether resource `i`'s answer is an upload's, in flight, ended or
+    /// Whether resource `i`'s current ask is an upload's, in flight, ended or
     /// failed: nothing asks it again at its arguments (D10).
     pub(super) fn upload_stands(&self, i: usize) -> bool {
-        self.uploading(i)
-            || (self.resources[i].as_ref()).is_some_and(|s| self.upload_at(i, &s.args).is_some())
-            || self.upload_failed(i)
+        if self.pending.iter().any(|p| p.target == Target::Resource(i)) {
+            return self.uploading(i);
+        }
+        if let Some(failed) = self.resources[i].failed_args.as_ref() {
+            match self.upload_at(i, failed) {
+                None => return false,
+                Some(UploadEnd::Failed(_)) => return true,
+                // Carried Sent/Answered and aged Gone stand only when the shown state holds a mark.
+                Some(UploadEnd::Sent(_) | UploadEnd::Answered(_) | UploadEnd::Gone) => {}
+            }
+        }
+        (self.resources[i].state.as_ref()).is_some_and(|s| self.upload_at(i, &s.args).is_some())
     }
 
     /// `target` asked an upload at `args`, handed to its host as `ticket`.
     pub(super) fn upload_sent(&mut self, target: Target, args: &[Value], ticket: u64) {
         let Target::Resource(i) = target else { return };
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i);
         let (name, source) = (self.plan.str(row.name), self.plan.str(row.source));
         let identity = self.upload_identity(i, args).to_vec();
         self.uploads.sent(name, source, &identity, ticket);
@@ -258,9 +274,9 @@ impl<D: DataSource> Runner<D> {
                 .map(|m| (m.resource.clone(), m.args.clone()))
                 .collect();
             self.uploads.unmark(ticket);
-            for i in 0..self.plan.resources.len() {
-                let name = self.plan.str(self.plan.resources[i].name);
-                let shows = (self.failed_args[i].as_ref()).is_some_and(|failed| {
+            for i in 0..self.resources.len() {
+                let name = self.plan.str(self.resource_row(i).name);
+                let shows = (self.resources[i].failed_args.as_ref()).is_some_and(|failed| {
                     let identity = self.upload_identity(i, failed);
                     left.iter()
                         .any(|(r, args)| r == name && args[..] == *identity)
@@ -282,19 +298,16 @@ impl<D: DataSource> Runner<D> {
     ) -> Option<Result<crate::Answer, super::RunnerError>> {
         let failed = |f: &Failure| {
             Err(super::RunnerError::Data {
-                resource: self.plan.str(self.plan.resources[i].name).to_string(),
-                error: super::DataError::Failed(f.code, f.message.clone(), f.reason.clone()),
+                resource: self.plan.str(self.resource_row(i).name).to_string(),
+                error: f.clone().into(),
             })
         };
         Some(match mark? {
             UploadEnd::Answered(v) if self.check_shape(i, v).is_ok() => {
                 Ok(crate::Answer::Now(v.clone()))
             }
-            UploadEnd::Answered(_) => failed(&Failure {
-                code: FailureCode::Shape,
-                message: "the upload's answer no longer fits the resource's shape; it is not sent again at these arguments".into(),
-                reason: "interrupted".into(),
-            }),
+            UploadEnd::Answered(_) => failed(&Failure::source(FailureCode::Shape, "the upload's answer no longer fits the resource's shape; it is not sent again at these arguments".into(),
+                "interrupted".into())),
             UploadEnd::Failed(f) => failed(f),
             UploadEnd::Sent(_) => failed(&interrupted()),
             UploadEnd::Gone => failed(&already_sent()),

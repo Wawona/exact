@@ -24,6 +24,8 @@ struct ExactWidgetEntry: TimelineEntry {
     // Inline archives ask for intrinsic content; GeometryReader receives zero.
     var displaySize = CGSize.zero
     var unavailable = false
+    /// A configured widget's chosen values, the JSON its `snapshot_configuration` slot decodes.
+    var configuration: Data?
 }
 private func embeddedRoot() -> URL {
     Bundle.main.resourceURL ?? Bundle.main.bundleURL
@@ -34,7 +36,8 @@ private func snapshotFamily(_ family: WidgetFamily) -> SnapshotEnvironment.Famil
     case .systemSmall: .systemSmall
     case .systemMedium: .systemMedium
     case .systemLarge: .systemLarge
-    case .systemExtraLarge, .systemExtraLargePortrait: .systemExtraLarge
+    case .systemExtraLarge: .systemExtraLarge
+    case .systemExtraLargePortrait: .systemExtraLargePortrait
     #endif
     #if os(watchOS)
     case .accessoryCorner: .accessoryCorner
@@ -56,7 +59,7 @@ private func snapshotFamily(_ family: WidgetFamily) -> SnapshotEnvironment.Famil
 // LLP 1126.000 WP5: the driver owns the archived layout and applies margins once.
 private func widgetSnapshotView(_ entry: ExactWidgetEntry, displaySize: CGSize, contentSize: CGSize,
                                 facts: SessionFacts, family: WidgetFamily) throws -> some View {
-    let session = try HeadlessSession(plan: entry.plan, entry: entry.kind, props: entry.props,
+    let session = try HeadlessSession(plan: entry.plan, entry: entry.kind, props: entry.props, configuration: entry.configuration,
                                       size: contentSize, facts: facts, assetRoot: entry.root)
     let environment = SnapshotEnvironment(
         family: snapshotFamily(family), entryName: entry.kind,
@@ -73,7 +76,7 @@ private func widgetSnapshotView(_ entry: ExactWidgetEntry, displaySize: CGSize, 
     // SnapshotView retains the session until WidgetKit has evaluated its layout and leaves.
     return SnapshotDriver.view(session: session, displaySize: displaySize, environment: environment)
 }
-// Families share an in-flight answer only within one generation and store revision.
+// Families share an in-flight answer only within one generation, configuration and store revision.
 private enum WidgetRefresh {
     static let queue = DispatchQueue(label: "exact.widget-refresh", qos: .userInitiated)
     /// The group's environment is set once, before any refresh reads it.
@@ -113,6 +116,11 @@ struct ExactTimelineProvider: TimelineProvider {
     func placeholder(in context: Context) -> ExactWidgetEntry { preview(context, placeholder: true) }
     func getSnapshot(in context: Context, completion: @escaping (ExactWidgetEntry) -> Void) { completion(preview(context, placeholder: false)) }
     func getTimeline(in context: Context, completion: @escaping (Timeline<ExactWidgetEntry>) -> Void) {
+        getTimeline(in: context, configuration: nil, completion: completion)
+    }
+    /// `configuration` is a configured placement's chosen values (`ExactIntentTimelineProvider`): its refresh
+    /// receives them, and its timeline is kept and shared apart from other configurations'.
+    func getTimeline(in context: Context, configuration: Data?, completion: @escaping (Timeline<ExactWidgetEntry>) -> Void) {
         #if EXACT_INSPECT
         let start = DispatchTime.now()
         #endif
@@ -137,7 +145,7 @@ struct ExactTimelineProvider: TimelineProvider {
             ? "embedded-" + (Bundle.main.object(forInfoDictionaryKey: "ExactWidgetGeneration") as? String ?? "")
             : root.lastPathComponent
         guard let group = WidgetContainer.root,
-              let cache = try? WidgetTimelineCache(root: group, kind: kind, generation: generation) else {
+              let cache = try? WidgetTimelineCache(root: group, kind: kind, generation: generation, configuration: configuration) else {
             widgetLog.error("getTimeline refused: app group unavailable")
             completion(fallback)
             return
@@ -147,16 +155,16 @@ struct ExactTimelineProvider: TimelineProvider {
             // Kinds share this queue: each refresh's 900 ms, boot included,
             // starts when it leaves the queue, not while another kind runs.
             let deadline = DispatchTime.now() + .milliseconds(900)
-            let timeline: Timeline<ExactWidgetEntry> = autoreleasepool {
+            let (timeline, revision): (Timeline<ExactWidgetEntry>, WidgetTimelineCache) = autoreleasepool {
                 let plan = try? Data(contentsOf: root.appendingPathComponent("plans/\(kind).plan"))
                 do {
                     guard let plan else { throw TimelineFailure(description: "entry plan unavailable") }
-                    let bytes = try cache.resolve {
+                    let (bytes, revision) = try cache.resolveAcrossWrites(while: { DispatchTime.now() < deadline }) {
                         guard DispatchTime.now() < deadline else { throw TimelineFailure(description: "refresh deadline expired") }
                         let refresh = try HeadlessSession(plan: plan, entry: kind, size: size, facts: inputs, assetRoot: root)
                         defer { refresh.close() }
                         let module = Bundle.main.object(forInfoDictionaryKey: "ExactWidgetTypeScript") as? Bool == true ? root : nil
-                        let bytes = try refresh.timeline(at: date, moduleRoot: module, deadline: deadline)
+                        let bytes = try refresh.timeline(at: date, configuration: configuration, moduleRoot: module, deadline: deadline)
                         _ = try WidgetRefresh.entries(bytes, kind: kind, plan: plan, root: root, size: size)
                         return bytes
                     }
@@ -164,16 +172,16 @@ struct ExactTimelineProvider: TimelineProvider {
                     #if EXACT_INSPECT
                     measurement("getTimeline", start: start.uptimeNanoseconds, details: "kind=\(kind) entries=\(entries.count) bytes=\(plan.count)")
                     #endif
-                    return Timeline(entries: entries, policy: .after(max(date.addingTimeInterval(900), entries.last!.date.addingTimeInterval(1))))
+                    return (Timeline(entries: entries, policy: .after(max(date.addingTimeInterval(900), entries.last!.date.addingTimeInterval(1)))), revision)
                 } catch {
                     #if EXACT_INSPECT
                     measurement("getTimeline refused", start: start.uptimeNanoseconds, details: "kind=\(kind)")
                     #endif
                     widgetLog.error("getTimeline refused: \(String(describing: error), privacy: .private)")
-                    return fallback
+                    return (fallback, cache)
                 }
             }
-            WidgetRefresh.waiters.finish(cache, timeline, fallback: fallback)
+            WidgetRefresh.waiters.finish(cache, timeline, revision: revision, fallback: fallback)
         }
     }
 }
@@ -201,6 +209,37 @@ func footprint() -> UInt64 {
     return status == KERN_SUCCESS ? max(info.phys_footprint, UInt64(max(0, info.ledger_phys_footprint_peak))) : 0
 }
 #endif
+enum ExactPlacementsFile {
+    static func record(kind: String, parameters: [String], digest: String, asked: [String: String],
+                       query: (@escaping ([[String: String]?]?) -> Void) -> Void) {
+        WidgetPlacementRecords.recordRead(kind: kind, parameters: parameters, digest: digest, asked: asked,
+                                          root: WidgetContainer.root, appID: WidgetContainer.appID, query: query) { write, elapsed in
+            if let write {
+                widgetLog.notice("placements \(kind, privacy: .public): write=\(String(describing: write), privacy: .public) ms=\(elapsed)")
+            } else {
+                widgetLog.notice("placements \(kind, privacy: .public): WidgetKit did not list the configurations, ms=\(elapsed)")
+            }
+        }
+    }
+}
+// An entity parameter's choices are the entries the app published to the App Group
+// (LLP 1126 D2): Edit Widget runs these in the extension, where no session boots.
+extension ExactConfigurationEntity {
+    private init(_ entry: ContentIndexEntries.Entry) {
+        self.init(id: entry.id, title: entry.title, subtitle: entry.description)
+    }
+    static func exactPublished(matching text: String? = nil, within parent: String? = nil) -> [Self] {
+        ContentIndexEntries.published(kind: exactKind, matching: text, within: parent).map(Self.init)
+    }
+    static func exactChosen(_ ids: [String]) -> [Self] {
+        ContentIndexEntries.chosen(kind: exactKind, ids: ids, title: exactTitle).map(Self.init)
+    }
+    static func exactChild(_ id: String?, parent: String?) -> String? {
+        ContentIndexEntries.child(kind: exactKind, id: id, parent: parent)
+    }
+}
+func exactEntityID<E: ExactConfigurationEntity>(_ entity: E?) -> String? { entity?.id }
+
 // SwiftUI has no public gamut environment key. The configuration seeds this
 // from UIKit traits or the Mac screen; the archived view carries it.
 private struct WidgetDisplayGamut: EnvironmentKey { static let defaultValue = "srgb" }

@@ -25,14 +25,21 @@ fn main() {
     let app_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let target = std::env::var("TARGET").unwrap_or_default();
     let platform = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("ios" | "tvos" | "watchos") => "ios",
+        Ok("ios" | "tvos" | "visionos" | "watchos") => "ios",
         _ => "macos",
     };
     let manifest = contract::Manifest::read(&app_dir).unwrap_or_else(|e| panic!("app.json: {e}"));
     let source = messages_stress_data::MessagesStress;
     let grants = source.grants();
-    let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(grants))
-        .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let compat = exact_bake::compatibility_id(
+        &app_dir,
+        platform,
+        &target,
+        &manifest,
+        Some(grants),
+        exact_bake::hands_out_work!(source),
+    )
+    .unwrap_or_else(|e| panic!("compatibility id: {e}"));
     let host = if compat.inputs["store"]["L"] == "0" {
         "exact_apple"
     } else {
@@ -45,9 +52,7 @@ fn main() {
         out_dir.join("entry.rs"),
         format!(
             "{}\n{}{host}::host!(AppData, PLAN, COMPAT; linked = EXACT_LINKED);\n",
-            source_factory
-                .entry(compat.inputs["rustMode"].as_str().unwrap())
-                .unwrap(),
+            source_factory.entry(&compat.inputs).unwrap(),
             linked
         ),
     )

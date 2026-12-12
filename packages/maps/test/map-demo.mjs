@@ -8,6 +8,7 @@
 //    none`) zoom from where `moveend` last left the camera.
 // 4. Plain tiles: a screenshot, kept for a person to read.
 // 5. A missing source: the web build without `tiles` fails `maps-tiles-missing`.
+// 6. Web panning: an arrow key and a drag with three moves keep the camera near its start.
 //
 // usage: bun packages/maps/test/map-demo.mjs <web|macos|ios> [--browser chromium|firefox|webkit] [--sim <udid>] [--out <dir>]
 //   (Map Demo built for that host first: host/web/build.mjs map-demo, or host/apple/build.mjs [--ios] map-demo-apple)
@@ -45,9 +46,11 @@ const platform = host === 'ios' ? ['--touch', 'platform'] : [];
 
 // 1: a marker selected on the map is the app's `change`.
 {
-  const r = drive(['clock settle', 'tap map/ferry', 'clock settle', 'tree', 'state extensions', 'logs'], platform);
-  const tree = r[3];
-  check('1: tap map/ferry selects it', text(tree, 'selected') === 'Selected: ferry', text(tree, 'selected') || String(JSON.stringify(r[1] ?? r)).slice(0, 400));
+  const r = drive(['clock settle', 'tree', 'tap map/ferry', 'clock settle', 'tree', 'state extensions', 'logs'], platform);
+  const tree = r[4];
+  const parts = r[1]?.nodes?.find(n => n.props?.testId === 'map')?.parts ?? [];
+  check('1: tree lists the declared marker parts', ['ferry', 'coit', 'union', 'chinatown'].every(id => parts.some(p => p.id === id)), JSON.stringify(parts));
+  check('1: tap map/ferry selects it', text(tree, 'selected') === 'Selected: ferry', text(tree, 'selected') || String(JSON.stringify(r[2] ?? r)).slice(0, 400));
   check('1: one pick from the map', text(tree, 'picks').endsWith(': 1'), text(tree, 'picks'));
   const m = maps(r);
   if (host === 'web') check("1: state.extensions shows the marker selected", m?.[0]?.selected === 'ferry', JSON.stringify(m));
@@ -104,6 +107,45 @@ if (host === 'web') {
     const said = `${r.stdout}\n${r.stderr}`;
     check('5: the web build without tiles fails maps-tiles-missing', r.status !== 0 && said.includes('maps-tiles-missing'), said.slice(-800));
   } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+if (host === 'web') {
+  for (const [name, input, longitude] of [
+    ['ArrowRight pans 80 px east', 'type map key ArrowRight', -122.400567],
+    ['a three-move drag pans 9 px east', 'tap map drag -9 0 mouse over 48', -122.403614],
+  ]) {
+    const r = drive(['clock settle', 'tap map', input,
+      `clock until state extensions.maps.implementation.maps.0.camera.longitude == ${longitude} within 3000`,
+      'state extensions']);
+    const camera = maps(r)?.[0]?.camera;
+    check(`6: ${name}`, camera?.longitude === longitude && camera?.latitude === 37.7946 && camera?.zoom === 15,
+      JSON.stringify(camera ?? r));
+  }
+}
+// 7: structured text-pill badges select on the map and render in both light and dark scheme (#2576).
+{
+  const shotLight = resolve(out, `map-demo-badges-light-${host}${browser ? `-${browser}` : ''}.png`);
+  const shotDark = resolve(out, `map-demo-badges-dark-${host}${browser ? `-${browser}` : ''}.png`);
+  const r = drive([
+    'clock settle',
+    'tap toggle-badges',
+    'clock settle',
+    'tap map/ferry',
+    'clock +300',
+    'clock settle',
+    `screenshot ${shotLight}`,
+    'prefer prefers-color-scheme dark',
+    'clock settle',
+    `screenshot ${shotDark}`,
+    'tree',
+    'state extensions',
+    'logs',
+  ], platform);
+  const tree = r.find(x => Array.isArray(x?.nodes));
+  check('7: tapping badged marker ferry selects it', text(tree, 'selected') === 'Selected: ferry', text(tree, 'selected'));
+  check('7: badged selection increments picks', text(tree, 'picks').endsWith(': 1'), text(tree, 'picks'));
+  const m = maps(r);
+  if (host === 'web') check('7: state.extensions lists badge labels and zIndex', m?.[0]?.badges?.ferry?.label === '$24' && m?.[0]?.badges?.coit?.zIndex === 20, JSON.stringify(m));
+  console.log(`     badge screenshots: ${shotLight}, ${shotDark}`);
 }
 console.log(failures ? `${failures} failed` : 'all passed');
 process.exit(failures ? 1 : 0);

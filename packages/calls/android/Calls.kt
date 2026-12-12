@@ -38,6 +38,7 @@ import androidx.core.telecom.CallAttributesCompat
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallsManager
+import dev.exact.canvas.Cause
 import dev.exact.canvas.ExactExtension
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.ForegroundClaim
@@ -66,11 +67,16 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     /** A call Telecom holds: its entry as last handed over, its scope once added, and what our own operations asked. */
-    private class Live(var entry: JSONObject) {
+    internal class Live(var entry: JSONObject) {
         var scope: CallControlScope? = null
         val ended = CompletableDeferred<Unit>()
         val asked = HashSet<String>()
         var claim: ForegroundClaim? = null
+        /** The cause of an end the list made, which Telecom is told; null for an end the person made on Telecom's
+         * side. */
+        var cause: Int? = null
+        /** A button of the call's notification pressed before Telecom added the call, pressed once it has. */
+        var pressed: String? = null
     }
 
     private val calls = LinkedHashMap<String, Live>()
@@ -86,9 +92,11 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
         if (!context.agent) live = WeakReference(this)
     }
 
-    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
+    override fun later(name: String, args: JSONObject, reply: (JSONObject) -> Unit) = later(name, args, null, Cause.none, reply)
+
+    override fun later(name: String, args: JSONObject, preferred: Any?, cause: Cause, reply: (JSONObject) -> Unit) {
         when (name) {
-            "exact:listed" -> { if (!context.agent) follow(args.optJSONArray("entries") ?: JSONArray()); reply(JSONObject()) }
+            "exact:listed" -> { if (!context.agent) follow(args.optJSONArray("entries") ?: JSONArray(), cause); reply(JSONObject()) }
             "callsStatus", "callsStatusSync" -> reply(JSONObject().put("available", true).put("systemUI", !context.agent))
             // The list's names are the runner's (`declared/handed.rs`), never sent here.
             else -> reply(JSONObject().put("error", "NotSupportedError"))
@@ -96,9 +104,12 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     override fun destroy(done: () -> Unit) {
+        context.holdReplacement(false, "calls")
         if (live?.get() === this) live = null
         done()
     }
+
+    private fun updateHold() = context.holdReplacement(calls.values.any { it.entry.optString("state") != "ended" }, "calls")
 
     /** The person's act, as the list's declared choice. */
     internal fun choose(id: String, choice: String) {
@@ -113,7 +124,7 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     /** The runner's list now: each change of an entry since the last becomes Telecom's (module doc). */
-    private fun follow(entries: JSONArray) {
+    private fun follow(entries: JSONArray, cause: Cause) {
         val seen = HashSet<String>()
         for (i in 0 until entries.length()) {
             val e = entries.optJSONObject(i) ?: continue
@@ -122,17 +133,18 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
             seen += id
             val call = calls[id]
             if (call == null) {
-                if (state != "ended") add(id, e)
+                if (state != "ended") add(id, e, cause)
                 continue
             }
             val before = call.entry.optString("state")
             call.entry = e
             claimChanged(call)
             if (state == before) continue
+            if (state == "ended") { work.launch { ended(id, call, e) }; continue }
+            // Before Telecom has added the call there is nothing to operate: [added] applies the entry as it is then.
             val scope = call.scope ?: continue
             work.launch {
                 when {
-                    state == "ended" -> ended(id, call, e)
                     before == "ringing" && state == "connected" ->
                         if (!call.asked.remove("answer-person")) failed(id, "answer", scope.answer(callType(e)))
                     before == "held" && state == "connected" ->
@@ -144,6 +156,7 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
         }
         // An entry gone from the list without our seeing it end has ended.
         for (id in calls.keys.filter { it !in seen }) calls[id]?.let { call -> work.launch { ended(id, call, JSONObject().put("endedReason", "remote")) } }
+        updateHold()
     }
 
     private fun callType(e: JSONObject) =
@@ -151,6 +164,7 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
 
     private suspend fun ended(id: String, call: Live, e: JSONObject) {
         calls.remove(id)
+        updateHold()
         if (!call.asked.remove("end-person")) {
             val cause = when (e.optString("endedReason")) {
                 "local" -> DisconnectCause.LOCAL
@@ -160,6 +174,7 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
                 "answeredElsewhere", "declinedElsewhere" -> DisconnectCause.ANSWERED_ELSEWHERE
                 else -> DisconnectCause.ERROR
             }
+            call.cause = cause
             call.scope?.disconnect(DisconnectCause(cause))
         }
         call.ended.complete(Unit)
@@ -167,13 +182,13 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     /** Add [e] to Telecom inside the `Call` service: the service is claimed first, and the call lives in its block. */
-    private fun add(id: String, e: JSONObject) {
+    private fun add(id: String, e: JSONObject, cause: Cause) {
         val call = Live(e)
         calls[id] = call
         val incoming = e.optString("direction") == "incoming"
         val mic = context.application.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val types = if (mic && context.foregroundService.declared("call", "microphone")) setOf("phoneCall", "microphone") else setOf("phoneCall")
-        call.claim = context.foregroundService.claim("call", types, context.origin, permit = if (context.resumed) null else ForegroundPermit.NotificationAction,
+        call.claim = context.foregroundService.claim("call", types, cause.origin, permit = if (context.resumed) null else ForegroundPermit.NotificationAction,
             notification = { b -> style(b, id, call) }, lost = { why -> Log.i("exact", "calls: $id lost its service: $why"); choose(id, "failed") })
         if (call.claim == null) { calls.remove(id); choose(id, "failed"); return }
         val name = e.optString("displayName").ifEmpty { e.optString("handle") }
@@ -194,11 +209,10 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
                     onSetActive = { if (call.entry.optString("state") == "held") { call.asked += "unhold-person"; choose(id, "unhold") } },
                     onSetInactive = { if (call.entry.optString("state") == "connected") { call.asked += "hold-person"; choose(id, "hold") } },
                 ) {
-                    call.scope = this
                     control?.invoke(this, e)
                     // The scope is a coroutine scope for the call's life; the call stays added until it ends.
                     launch {
-                        if (!incoming && call.entry.optString("state") == "connected") failed(id, "setActive", setActive())
+                        added(id, call, this@addCall, incoming)
                         call.ended.await()
                     }
                 }
@@ -209,6 +223,23 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
                 choose(id, "failed")
             }
         }
+    }
+
+    /** Telecom added the call: what the list and the notification did while it was being added, which had no call to
+     * operate, is done now. The scope is set here, on the main thread before the first suspension, so [follow] either
+     * left a change to this or operates it itself, never both. */
+    internal suspend fun added(id: String, call: Live, scope: CallControlScope, incoming: Boolean) {
+        call.scope = scope
+        if (call.ended.isCompleted) {
+            call.cause?.let { scope.disconnect(DisconnectCause(it)) }
+            return
+        }
+        call.pressed?.let { what -> call.pressed = null; return press(id, call, scope, what) }
+        val state = call.entry.optString("state")
+        if (state != "connected" && state != "held") return
+        val result = if (incoming) scope.answer(callType(call.entry)) else scope.setActive()
+        failed(id, if (incoming) "answer" else "setActive", result)
+        if (state == "held" && result is CallControlResult.Success) failed(id, "setInactive", scope.setInactive())
     }
 
     private fun claimChanged(call: Live) {
@@ -242,18 +273,20 @@ class CallsModule(context: ExtensionContext) : ExactExtension(context) {
     /** A button of the call's notification (D11): Telecom's operation first, then the person's choice. */
     internal fun notificationAction(id: String, what: String) {
         val call = calls[id] ?: return
-        val scope = call.scope ?: return
-        work.launch {
-            when (what) {
-                "answer" -> {
-                    val r = scope.answer(callType(call.entry))
-                    if (r is CallControlResult.Success) { call.asked += "answer-person"; choose(id, "answer") } else failed(id, "answer", r)
-                }
-                "decline", "hangup" -> {
-                    call.asked += "end-person"
-                    scope.disconnect(DisconnectCause(if (what == "decline") DisconnectCause.REJECTED else DisconnectCause.LOCAL))
-                    choose(id, "hangup")
-                }
+        val scope = call.scope ?: run { call.pressed = what; return }
+        work.launch { press(id, call, scope, what) }
+    }
+
+    private suspend fun press(id: String, call: Live, scope: CallControlScope, what: String) {
+        when (what) {
+            "answer" -> {
+                val r = scope.answer(callType(call.entry))
+                if (r is CallControlResult.Success) { call.asked += "answer-person"; choose(id, "answer") } else failed(id, "answer", r)
+            }
+            "decline", "hangup" -> {
+                call.asked += "end-person"
+                scope.disconnect(DisconnectCause(if (what == "decline") DisconnectCause.REJECTED else DisconnectCause.LOCAL))
+                choose(id, "hangup")
             }
         }
     }

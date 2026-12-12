@@ -6,6 +6,7 @@ use exact_kernel::MotionSync;
 use exact_motion::{Animations, Engine, Keyframes};
 
 fn row(text: &str) -> Animations {
+    exact_kernel::style::link_all();
     let pulse = Keyframes::parse("from{opacity:0.4}to{opacity:1}").unwrap();
     let mut a = Animations::parse(text).unwrap();
     a.resolve(|name| (name == "pulse").then_some(&pulse));
@@ -55,7 +56,14 @@ fn a_bare_renewed_node_at_rest_is_not_forgotten_and_one_with_a_transition_is() {
     let change = |node: u64, property: Property, value: f64| Change {
         node,
         property,
-        value: Value::scalar(value),
+        value: Value::new(
+            value,
+            if property == Property::Scale {
+                value
+            } else {
+                0.
+            },
+        ),
         velocity: None,
     };
     let restated = |node: u64, opacity: f64, row: Transitions| MotionSync {

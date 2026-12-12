@@ -9,8 +9,9 @@
 //! element may sit only in an `svg` or `g`, takes only what applies to it,
 //! and handles no events (its `svg` is the one hit and accessibility box).
 
-use crate::{err, tags, LowerError, Lowerer};
+use crate::{err, tags, values, LowerError, Lowerer};
 use contract_syntax::{Attr, BinOp, Expr, File, Span, TemplatePart};
+use contract_types::{Scope, Shapes};
 use exact_motion::animation::LONGHANDS;
 use exact_motion::{Animation, Animations, Keyframes, Property};
 use std::cell::Cell;
@@ -335,12 +336,12 @@ fn shared(attr: &str) -> bool {
 /// A named refusal for an SVG tag outside the subset (LLP 1055 D12).
 pub(crate) fn refused_tag(tag: &str) -> Option<&'static str> {
     Some(match tag {
-        "text" | "tspan" | "textPath" => {
-            "text inside `svg` is refused (LLP 1055 D12); put a `text` beside the `svg`"
+        "textPath" => {
+            "`textPath` (text on a path) is not in exact2's SVG yet \
+             (LLP 1055.000 §4, stage 11); use `text` with `x` and `y` inside `svg`, \
+             with `tspan` for runs"
         }
-        "image" | "feImage" => {
-            "not in exact2's SVG yet: LLP 1055.000 §4 builds it in a later stage"
-        }
+        "feImage" => "not in exact2's SVG yet: LLP 1055.000 §4 builds it in a later stage",
         "hatch" | "hatchpath" | "mesh" | "meshgradient" | "solidcolor" => {
             "refused (LLP 1055.000 §7): Chrome does not implement it"
         }
@@ -356,6 +357,11 @@ impl Lowerer<'_> {
     /// the evaluator that will sample it.
     pub(crate) fn declare_keyframes(&mut self, file: &File) -> Vec<LowerError> {
         let mut errors = Vec::new();
+        let scope = self
+            .types
+            .component_scope(self.root, &self.types.components[0]);
+        // A keyframe takes any colour a row does (`values.rs` links them for rows).
+        exact_kernel::style::link_wide_colors();
         for decl in &file.keyframes {
             if self.keyframes.contains_key(&decl.name) {
                 errors.push(LowerError {
@@ -412,19 +418,21 @@ impl Lowerer<'_> {
                         });
                         continue;
                     }
-                    // A literal, or a palette function of literal arguments
-                    // folded to one (LLP 1062 D9).
-                    let Some(value) = crate::keyframes::constant(&a.value, &file.fns) else {
-                        ok = false;
-                        errors.push(LowerError {
-                            id: "lower-keyframes",
-                            message: format!(
-                                "`{}` in `keyframes {}` is a number or a string known when the app compiles: written, or returned by a function of literal arguments",
+                    let value = match self.constants(&scope).constant(&a.value) {
+                        Ok(value) => value,
+                        Err(reason) => {
+                            ok = false;
+                            let message = format!(
+                                "`{}` in `keyframes {}` is a number or a string known when the app compiles: written, or returned by a function of literal arguments; {reason}",
                                 a.name, decl.name
-                            ),
-                            span: a.span,
-                        });
-                        continue;
+                            );
+                            errors.push(LowerError {
+                                id: "lower-keyframes",
+                                message,
+                                span: a.span,
+                            });
+                            continue;
+                        }
                     };
                     // @ref LLP 1121 D3 — a motion token the fold returned.
                     let value =
@@ -441,15 +449,6 @@ impl Lowerer<'_> {
                         Property::from_author_name(n)
                             .is_some_and(|p| p.is_color() || p == Property::BoxShadow)
                     });
-                    if a.name == "scale" && value.split_whitespace().nth(1).is_some() {
-                        ok = false;
-                        errors.push(LowerError {
-                            id: "lower-keyframes",
-                            message: format!("`scale=\"{value}\"` in `keyframes {}`: exact2's `scale` is one factor for both axes, here and on a row; a per-axis scale is not built. A bar can grow by `translate` inside a box that clips (`overflow=\"hidden\"`)", decl.name),
-                            span: a.span,
-                        });
-                        continue;
-                    }
                     // A design token is the colour it stands for (LLP 1121 D3).
                     let value = match colour.then(|| crate::keyframes::tokens(&value, &self.theme))
                     {
@@ -497,22 +496,11 @@ impl Lowerer<'_> {
             match Keyframes::parse(&css) {
                 Ok(rule) => {
                     self.b.keyframes(&decl.name, &rule.css());
-                    self.keyframes.insert(decl.name.clone(), rule.properties());
+                    self.keyframes.insert(decl.name.clone(), rule);
                 }
                 Err(e) => errors.push(LowerError {
                     id: "lower-keyframes",
-                    message: match e {
-                        // @ref LLP 1019 §13 D10 — the axes interpolate one by one.
-                        exact_motion::ParseError::InvalidAnimation(
-                            exact_motion::AnimationError::NotAnimatable(
-                                Property::FontVariationSettings,
-                            ),
-                        ) => format!(
-                            "`keyframes {}`: every keyframe that sets `font-variation-settings` names the same axes, which interpolate one by one",
-                            decl.name
-                        ),
-                        e => format!("`keyframes {}`: {e:?}", decl.name),
-                    },
+                    message: format!("`keyframes {}`: {e}", decl.name),
                     span: decl.span,
                 }),
             }
@@ -526,11 +514,12 @@ impl Lowerer<'_> {
         tag: &str,
         parent_tag: Option<&str>,
         attrs: &[Attr],
+        scope: &contract_types::Scope,
     ) -> Result<(), LowerError> {
         let in_svg = in_svg(self.svg_depth > 0, parent_tag);
-        check_svg_attrs_with(tag, in_svg, attrs, &|a| {
+        check_svg_attrs_with(tag, in_svg, attrs, &self.constants(scope), &|a| {
             if matches!(a.name.as_str(), "animation" | "-exact-exit-animation") {
-                self.check_animation_names(tag, &a.value)?;
+                self.check_animation_names(tag, in_svg, attrs, &a.value)?;
             }
             if a.name == "animation" && timeline_bound(attrs) {
                 self.check_timeline_rows(&a.value)?;
@@ -542,47 +531,65 @@ impl Lowerer<'_> {
         })
     }
 
-    fn check_animation_names(&self, tag: &str, value: &Expr) -> Result<(), LowerError> {
-        match value {
-            Expr::Str(text, span) => {
-                let Ok(list) = Animations::parse(text) else {
-                    return Ok(()); // the row's own check names the grammar
+    fn check_animation_names(
+        &self,
+        tag: &str,
+        in_svg: bool,
+        attrs: &[Attr],
+        value: &Expr,
+    ) -> Result<(), LowerError> {
+        each_literal(value, &mut |text, span| {
+            let Ok(list) = Animations::parse(text) else {
+                return Ok(()); // the row's own check names the grammar
+            };
+            for a in &list.0 {
+                let Some(frames) = self.keyframes.get(&a.name) else {
+                    return err(
+                        "lower-animation-name",
+                        format!(
+                            "`animation` names `{}`, and no `keyframes {}` is declared",
+                            a.name, a.name
+                        ),
+                        span,
+                    );
                 };
-                for a in &list.0 {
-                    let Some(properties) = self.keyframes.get(&a.name) else {
-                        return err(
-                            "lower-animation-name",
-                            format!(
-                                "`animation` names `{}`, and no `keyframes {}` is declared",
-                                a.name, a.name
-                            ),
-                            *span,
-                        );
-                    };
-                    // An SVG element's transform animates as CSS says (LLP
-                    // 1055.000 D5); `r` is a circle's alone.
-                    if properties.contains(&Property::R)
-                        && !matches!(tag, "circle")
-                        && is_element(tag)
-                    {
-                        return err(
-                            "lower-animation-target",
-                            format!(
-                                "`keyframes {}` animates `r`, which only a `circle` has",
-                                a.name
-                            ),
-                            *span,
-                        );
-                    }
+                let mut spatial_axis = false;
+                for row in attrs.iter().filter(|a| a.name == "rotate") {
+                    each_literal(&row.value, &mut |text, _| {
+                        spatial_axis |= exact_motion::rotation::parse(text)
+                            .is_some_and(|v| v.y != 0.0 || v.z != 0.0);
+                        Ok(())
+                    })?;
                 }
-                Ok(())
+                let takes_axis = frames.0.iter().any(|f| {
+                    f.values
+                        .iter()
+                        .any(|(p, v)| *p == Property::Rotate && [v.y, v.z, v.w] == [0.0; 3])
+                });
+                if in_svg && (frames.spatial_rotation() || spatial_axis && takes_axis) {
+                    return err(
+                        "lower-animation-target",
+                        format!("`keyframes {}` rotates outside the screen plane, which an SVG element cannot draw on Apple or painted hosts (Linux, Android, Windows); animate a box around the `svg` instead", a.name),
+                        span,
+                    );
+                }
+                let properties = frames.properties();
+                // An SVG element's transform animates as CSS says (LLP
+                // 1055.000 D5); `r` is a circle's alone.
+                if properties.contains(&Property::R) && !matches!(tag, "circle") && is_element(tag)
+                {
+                    return err(
+                        "lower-animation-target",
+                        format!(
+                            "`keyframes {}` animates `r`, which only a `circle` has",
+                            a.name
+                        ),
+                        span,
+                    );
+                }
             }
-            Expr::Ternary(_, yes, no, _) => {
-                self.check_animation_names(tag, yes)?;
-                self.check_animation_names(tag, no)
-            }
-            _ => Ok(()),
-        }
+            Ok(())
+        })
     }
 
     /// A timeline-bound animation animates paint rows only (LLP 1057.003
@@ -593,53 +600,46 @@ impl Lowerer<'_> {
     /// animation, so an endless one is refused too: CSS would show its end
     /// at every position, and the hosts hold its start.
     fn check_timeline_rows(&self, value: &Expr) -> Result<(), LowerError> {
-        match value {
-            Expr::Str(text, span) => {
-                let Ok(list) = Animations::parse(text) else {
-                    return Ok(());
-                };
-                for a in &list.0 {
-                    if a.iterations.is_infinite() {
-                        return err(
-                            "lower-timeline-endless",
-                            format!(
-                                "`{}` repeats forever, and this `animation` follows an `animation-timeline`: a timeline spans an animation's whole length, so it must end (LLP 1057.003)",
-                                a.name
-                            ),
-                            *span,
-                        );
-                    }
-                    let unpainted = self.keyframes.get(&a.name).and_then(|properties| {
-                        properties.iter().copied().find(|p| {
-                            !matches!(
-                                p,
-                                Property::Opacity
-                                    | Property::Translate
-                                    | Property::Scale
-                                    | Property::Rotate
-                            ) && !Property::PAINT.contains(p)
-                        })
-                    });
-                    if let Some(p) = unpainted {
-                        return err(
-                            "lower-timeline-row",
-                            format!(
-                                "`keyframes {}` animates `{}`, and this `animation` follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, the colours, box-shadow), never layout or geometry (LLP 1057.003 Q1)",
-                                a.name,
-                                p.name()
-                            ),
-                            *span,
-                        );
-                    }
+        each_literal(value, &mut |text, span| {
+            let Ok(list) = Animations::parse(text) else {
+                return Ok(());
+            };
+            for a in &list.0 {
+                if a.iterations.is_infinite() {
+                    return err(
+                        "lower-timeline-endless",
+                        format!(
+                            "`{}` repeats forever, and this `animation` follows an `animation-timeline`: a timeline spans an animation's whole length, so it must end (LLP 1057.003)",
+                            a.name
+                        ),
+                        span,
+                    );
                 }
-                Ok(())
+                let unpainted = self.keyframes.get(&a.name).and_then(|properties| {
+                    properties.properties().into_iter().find(|p| {
+                        !matches!(
+                            p,
+                            Property::Opacity
+                                | Property::Translate
+                                | Property::Scale
+                                | Property::Rotate
+                        ) && !Property::PAINT.contains(p)
+                    })
+                });
+                if let Some(p) = unpainted {
+                    return err(
+                        "lower-timeline-row",
+                        format!(
+                            "`keyframes {}` animates `{}`, and this `animation` follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, the colours, box-shadow), never layout or geometry (LLP 1057.003 Q1)",
+                            a.name,
+                            p.name()
+                        ),
+                        span,
+                    );
+                }
             }
-            Expr::Ternary(_, yes, no, _) => {
-                self.check_timeline_rows(yes)?;
-                self.check_timeline_rows(no)
-            }
-            _ => Ok(()),
-        }
+            Ok(())
+        })
     }
 
     /// `animation` and its longhands as one `animation` attribute (LLP 1055
@@ -690,7 +690,7 @@ impl Lowerer<'_> {
         };
         let base: Vec<Animation> = match short {
             Some(s) if literal(&s.value) => Animations::parse(&text(&s.value))
-                .map_err(|e| bad(s.span, format!("`animation`: {e:?}")))?
+                .map_err(|e| bad(s.span, format!("`animation`: {e}")))?
                 .0,
             Some(s) => {
                 return Err(bad(
@@ -721,7 +721,7 @@ impl Lowerer<'_> {
                 for (i, entry) in list.iter_mut().enumerate() {
                     entry
                         .set_longhand(&a.name, &items[i % items.len()])
-                        .map_err(|e| bad(a.span, format!("`{}`: {e:?}", a.name)))?;
+                        .map_err(|e| bad(a.span, format!("`{}`: {e}", a.name)))?;
                 }
             }
             list.retain(|a| a.name != "none");
@@ -729,6 +729,12 @@ impl Lowerer<'_> {
         } else {
             // One animation, its parts in shorthand order; a literal list
             // cannot be combined with a computed part.
+            if let Some(s) = short.filter(|_| base.len() > 1) {
+                return Err(bad(
+                    s.span,
+                    "`animation` is a list, and another part is computed: a computed animation is one animation".into(),
+                ));
+            }
             let defaults = base.into_iter().next().unwrap_or_default();
             let mut parts = Vec::new();
             for (i, name) in LONGHANDS.iter().enumerate() {
@@ -740,7 +746,10 @@ impl Lowerer<'_> {
                         return Err(bad(a.span, format!("`{}` is a list, and another part is computed: a computed animation is one animation", a.name)))
                     }
                     Some(a) if literal(&a.value) => parts.push(TemplatePart::Text(text(&a.value))),
-                    Some(a) => parts.push(TemplatePart::Expr(a.value.clone())),
+                    // A class choice's arm that does not set the longhand is
+                    // `none` (class.rs): it is the longhand's initial value
+                    // here, as the shorthand writes it, not text to format.
+                    Some(a) => parts.push(TemplatePart::Expr(unset_as(&a.value, &default_part(&defaults, i)))),
                     None => parts.push(TemplatePart::Text(default_part(&defaults, i))),
                 }
             }
@@ -761,6 +770,21 @@ impl Lowerer<'_> {
     }
 }
 
+/// `value` with each `none` among its choice's arms, at any depth, read as
+/// `initial`: a class choice unsets on one side the rows the other sets.
+fn unset_as(value: &Expr, initial: &str) -> Expr {
+    match value {
+        Expr::None(span) => Expr::Str(initial.to_string(), *span),
+        Expr::Ternary(cond, yes, no, span) => Expr::Ternary(
+            cond.clone(),
+            Box::new(unset_as(yes, initial)),
+            Box::new(unset_as(no, initial)),
+            *span,
+        ),
+        other => other.clone(),
+    }
+}
+
 /// [`Lowerer::check_svg`]'s content model and attribute placement, for a
 /// node `in_svg` or not under `parent_tag`, each attribute's motion checks
 /// by `animation` (the keyframes' own): the design server's write check
@@ -772,10 +796,11 @@ pub(crate) fn check_svg_with(
     parent_tag: Option<&str>,
     attrs: &[Attr],
     span: Span,
+    constants: &crate::keyframes::Context<'_>,
     animation: &dyn Fn(&Attr) -> Result<(), LowerError>,
 ) -> Result<(), LowerError> {
     check_svg_content(tag, in_svg, parent_tag, span)?;
-    check_svg_attrs_with(tag, in_svg, attrs, animation)
+    check_svg_attrs_with(tag, in_svg, attrs, constants, animation)
 }
 
 /// Refuse an invalid SVG structure before checking its attributes.
@@ -816,21 +841,44 @@ pub(crate) fn check_svg_content(
     Ok(())
 }
 
+fn native_clip(value: &Expr) -> bool {
+    match value {
+        Expr::None(_) => true,
+        Expr::Str(v, _) => {
+            exact_kernel::clip::ClipPath::parse(v).is_none_or(|clip| clip.shape_data().is_none())
+        }
+        Expr::Ternary(_, yes, no, _)
+        | Expr::Match {
+            some: yes,
+            none: no,
+            ..
+        } => native_clip(yes) && native_clip(no),
+        Expr::Let { body, .. } | Expr::Typed(body, _, _) => native_clip(body),
+        _ => true,
+    }
+}
+
 fn check_svg_attrs_with(
     tag: &str,
     in_svg: bool,
     attrs: &[Attr],
+    constants: &crate::keyframes::Context<'_>,
     animation: &dyn Fn(&Attr) -> Result<(), LowerError>,
 ) -> Result<(), LowerError> {
     let element = is_element(tag) || (matches!(tag, "svg" | "text") && in_svg);
     for a in attrs {
         // A module tag's own prop named like an SVG attribute (`fx`)
-        // is the module's (LLP 1024 D1).
-        if crate::native::leftover(tag, a) {
+        // is the module's (LLP 1024 D1), and a swipe's selector or retired
+        // name the swipe rules judge (LLP 1057.001 §8); `swipe` itself is
+        // refused below, as every handler but `press` is.
+        if crate::native::leftover(tag, a)
+            || matches!(a.name.as_str(), "swipe-flick" | "swipe-follow")
+            || crate::handlers::swipe::retired(&a.name).is_some()
+        {
             continue;
         }
         // A `clipPath` by reference clips SVG elements (LLP 1055.000 D10);
-        // a box's `clip-path` is a path.
+        // a box takes a path or a basic shape.
         if matches!(tag, "text" | "tspan") && element && a.name == "rotate" {
             return err(
                 "lower-svg-attr",
@@ -850,15 +898,49 @@ fn check_svg_attrs_with(
                 a.span,
             );
         }
+        // @ref LLP 1003.003 D1 — an SVG element's scene, the outer `svg`'s
+        // included, draws its authored clip, so a literal list that names
+        // `clip-path` there would move nothing natively.
+        if (element || tag == "svg")
+            && a.name == "transition"
+            && matches!(&a.value, Expr::Str(v, _) if exact_motion::Transitions::parse(v).is_ok_and(|t| {
+                t.0.iter().any(|d| d.property == exact_motion::TransitionProperty::Property(exact_motion::Property::ClipPath))
+            }))
+        {
+            return err(
+                "lower-attr-value",
+                format!("`transition` names `clip-path`, which moves a box's clip (LLP 1003.003), but `{tag}` is drawn in its SVG scene, whose clip changes at once. Give a surrounding box the `clip-path` and the `transition`"),
+                a.span,
+            );
+        }
         if a.name == "clip-path"
             && !element
             && matches!(&a.value, Expr::Str(v, _) if v.trim_start().starts_with("url("))
         {
             return err(
                 "lower-attr-value",
-                "`clip-path: url(#…)` clips SVG elements; a box takes `path(\"…\")`",
+                "`clip-path: url(#…)` clips SVG elements; a box takes a basic shape or `path(\"…\")`",
                 a.span,
             );
+        }
+        if element && a.name == "clip-path" && !native_clip(&a.value) {
+            let native: Vec<_> = crate::icons::shipped()
+                .into_iter()
+                .filter(|t| {
+                    matches!(
+                        t.name.as_str(),
+                        "ios" | "macos" | "tvos" | "watchos" | "linux" | "windows" | "android"
+                    )
+                })
+                .map(|t| t.described())
+                .collect();
+            if !native.is_empty() {
+                return err(
+                    "lower-svg-clip-host",
+                    format!("basic-shape `clip-path` on SVG elements is not implemented on {}. Use `path()` in CSS pixels on a surrounding box, or `url(#id)` on the SVG element with a `clipPath` in `userSpaceOnUse` coordinates without percentages; computed `url()`, `path()` and `none` also work. Basic shapes work on boxes on every host and on SVG elements on the web", native.join(", ")),
+                    a.span,
+                );
+            }
         }
         if let Some(owners) = owners(&a.name) {
             if !owners.contains(&tag) {
@@ -929,87 +1011,123 @@ fn check_svg_attrs_with(
             _ => None,
         };
         if let Some(name) = length.filter(|_| element) {
-            check_length(name, &a.value)?;
+            check_length(name, &a.value, constants)?;
         }
         animation(a)?;
     }
     Ok(())
 }
 
-/// Whether a node's animations follow a named timeline: any
-/// `animation-timeline` but a literal `auto` or a clock timeline, which
-/// keeps them on the clock (LLP 1055.002).
+/// True if `animation-timeline` can resolve to a progress timeline (anything
+/// other than clock, `auto`, `none`, `unset`, or blank; LLP 1055.002).
 fn timeline_bound(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| {
-        a.name == "animation-timeline"
-            && !matches!(&a.value, Expr::Str(v, _)
-                if v.trim().eq_ignore_ascii_case("auto") || v.trim().starts_with("-exact-clock("))
-    })
+    let detached_or_clock = |v: &str| {
+        let t = v.trim();
+        t.is_empty()
+            || t.eq_ignore_ascii_case("auto")
+            || t.eq_ignore_ascii_case("none")
+            || t.eq_ignore_ascii_case("unset")
+            || t.starts_with("-exact-clock(")
+    };
+    attrs
+        .iter()
+        .filter(|a| a.name == "animation-timeline")
+        .any(|a| {
+            let mut leaves = contract_checking::value_leaves(&a.value).peekable();
+            leaves.peek().is_none()
+                || !leaves.all(|leaf| match leaf {
+                    Expr::None(_) => true,
+                    Expr::Str(v, _) => detached_or_clock(v),
+                    _ => false,
+                })
+        })
 }
 
 /// An `-exact-exit-animation` must end (LLP 1063 D2): its node is removed when it
 /// does, so an `infinite` or `paused` literal is refused here.
 fn exit_ends(value: &Expr) -> Result<(), LowerError> {
-    match value {
-        Expr::Str(text, span) => match Animations::parse(text) {
-            Ok(list) if list.validate_ending().is_err() => err(
-                "lower-exit-endless",
-                "an `-exact-exit-animation` must end: its node is removed when it does, so it cannot be `infinite` or `paused`",
-                *span,
-            ),
-            _ => Ok(()),
-        },
-        Expr::Ternary(_, yes, no, _) => {
-            exit_ends(yes)?;
-            exit_ends(no)
-        }
+    each_literal(value, &mut |text, span| {
+        match Animations::parse(text) {
+        Ok(list) if list.validate_ending().is_err() => err(
+            "lower-exit-endless",
+            "an `-exact-exit-animation` must end: its node is removed when it does, so it cannot be `infinite` or `paused`",
+            span,
+        ),
         _ => Ok(()),
     }
+    })
+}
+
+/// Each string literal `value` can be: through a ternary's or a `match`'s
+/// arms, a type ascription, and a `let`'s body, where a read of the bound
+/// name is its value. Shared initializers are visited once.
+fn each_literal(
+    value: &Expr,
+    check: &mut dyn FnMut(&str, Span) -> Result<(), LowerError>,
+) -> Result<(), LowerError> {
+    for leaf in contract_checking::value_leaves(value) {
+        if let Expr::Str(text, span) = leaf {
+            check(text, *span)?;
+        }
+    }
+    Ok(())
+}
+
+struct LengthCheck<'a, 'b> {
+    constants: &'a crate::keyframes::Context<'b>,
+    remaining: Cell<usize>,
 }
 
 // These props bypass CSS length resolution. NUL represents only unknown text;
 // literal neighbors, including empty strings and separators, stay intact.
-fn length_text(value: &Expr, bindings: &[(&str, &Expr)], budget: &Cell<usize>) -> String {
-    if budget.get() == 0 {
+fn length_text(value: &Expr, bindings: &[(&str, &Expr)], check: &LengthCheck<'_, '_>) -> String {
+    if check.remaining.get() == 0 {
         return "\0".into();
     }
-    budget.set(budget.get() - 1);
+    check.remaining.set(check.remaining.get() - 1);
     match value {
         Expr::Str(text, _) => text.clone(),
         Expr::Number(n, _) => exact_num::Shortest(*n).to_string(),
         Expr::Ident(name, _) => bindings
             .iter()
             .rposition(|(bound, _)| *bound == name)
-            .map(|i| length_text(bindings[i].1, &bindings[..i], budget))
+            .map(|i| length_text(bindings[i].1, &bindings[..i], check))
             .unwrap_or_else(|| "\0".into()),
         Expr::Template(parts, _) => parts
             .iter()
             .map(|part| match part {
                 TemplatePart::Text(text) => text.clone(),
-                TemplatePart::Expr(value) => length_text(value, bindings, budget),
+                TemplatePart::Expr(value) => length_text(value, bindings, check),
             })
             .collect(),
-        Expr::Binary(BinOp::Add, a, b, _) => {
-            crate::keyframes::constant(value, &[]).unwrap_or_else(|| {
-                length_text(a, bindings, budget) + &length_text(b, bindings, budget)
-            })
-        }
+        Expr::Binary(BinOp::Add, a, b, _) => check
+            .constants
+            .constant(value)
+            .unwrap_or_else(|_| length_text(a, bindings, check) + &length_text(b, bindings, check)),
         Expr::Let {
             name, value, body, ..
         } => {
             let mut bindings = bindings.to_vec();
             bindings.push((name, value));
-            length_text(body, &bindings, budget)
+            length_text(body, &bindings, check)
         }
-        Expr::Typed(body, ..) => length_text(body, bindings, budget),
+        Expr::Typed(body, ..) => length_text(body, bindings, check),
         _ => "\0".into(),
     }
 }
 
-fn check_length(name: &str, value: &Expr) -> Result<(), LowerError> {
+fn check_length(
+    name: &str,
+    value: &Expr,
+    constants: &crate::keyframes::Context<'_>,
+) -> Result<(), LowerError> {
     // Shared derives can expand exponentially. Stop static inspection after a
     // bounded number of visits; larger expressions stay unchecked like dynamic inputs.
-    check_length_fragment(name, value, "", "", &[], &Cell::new(4096))
+    let check = LengthCheck {
+        constants,
+        remaining: Cell::new(4096),
+    };
+    check_length_fragment(name, value, "", "", &[], &check)
 }
 
 fn check_length_fragment(
@@ -1018,11 +1136,11 @@ fn check_length_fragment(
     prefix: &str,
     suffix: &str,
     bindings: &[(&str, &Expr)],
-    budget: &Cell<usize>,
+    check: &LengthCheck<'_, '_>,
 ) -> Result<(), LowerError> {
-    check_length_choices(name, value, prefix, suffix, bindings, budget)?;
-    let text = format!("{prefix}{}{suffix}", length_text(value, bindings, budget));
-    if budget.get() == 0 {
+    check_length_choices(name, value, prefix, suffix, bindings, check)?;
+    let text = format!("{prefix}{}{suffix}", length_text(value, bindings, check));
+    if check.remaining.get() == 0 {
         return Ok(());
     }
     check_length_text(name, &text, value.span())
@@ -1036,12 +1154,12 @@ fn check_length_choices(
     prefix: &str,
     suffix: &str,
     bindings: &[(&str, &Expr)],
-    budget: &Cell<usize>,
+    check: &LengthCheck<'_, '_>,
 ) -> Result<(), LowerError> {
-    if budget.get() == 0 {
+    if check.remaining.get() == 0 {
         return Ok(());
     }
-    budget.set(budget.get() - 1);
+    check.remaining.set(check.remaining.get() - 1);
     match value {
         Expr::Ternary(_, yes, no, _)
         | Expr::Match {
@@ -1049,12 +1167,12 @@ fn check_length_choices(
             none: no,
             ..
         } => {
-            check_length_fragment(name, yes, prefix, suffix, bindings, budget)?;
-            check_length_fragment(name, no, prefix, suffix, bindings, budget)
+            check_length_fragment(name, yes, prefix, suffix, bindings, check)?;
+            check_length_fragment(name, no, prefix, suffix, bindings, check)
         }
         Expr::Ident(bound, _) => {
             if let Some(i) = bindings.iter().rposition(|(name, _)| *name == bound) {
-                check_length_choices(name, bindings[i].1, prefix, suffix, &bindings[..i], budget)?;
+                check_length_choices(name, bindings[i].1, prefix, suffix, &bindings[..i], check)?;
             }
             Ok(())
         }
@@ -1066,15 +1184,15 @@ fn check_length_choices(
         } => {
             let mut bindings = bindings.to_vec();
             bindings.push((bound, value));
-            check_length_choices(name, body, prefix, suffix, &bindings, budget)
+            check_length_choices(name, body, prefix, suffix, &bindings, check)
         }
-        Expr::Typed(body, ..) => check_length_choices(name, body, prefix, suffix, bindings, budget),
+        Expr::Typed(body, ..) => check_length_choices(name, body, prefix, suffix, bindings, check),
         Expr::Template(parts, _) => {
             let text: Vec<_> = parts
                 .iter()
                 .map(|part| match part {
                     TemplatePart::Text(text) => text.clone(),
-                    TemplatePart::Expr(value) => length_text(value, bindings, budget),
+                    TemplatePart::Expr(value) => length_text(value, bindings, check),
                 })
                 .collect();
             for (i, part) in parts.iter().enumerate() {
@@ -1085,7 +1203,7 @@ fn check_length_choices(
                         &format!("{prefix}{}", text[..i].concat()),
                         &format!("{}{suffix}", text[i + 1..].concat()),
                         bindings,
-                        budget,
+                        check,
                     )?;
                 }
             }
@@ -1096,17 +1214,17 @@ fn check_length_choices(
                 name,
                 a,
                 prefix,
-                &format!("{}{suffix}", length_text(b, bindings, budget)),
+                &format!("{}{suffix}", length_text(b, bindings, check)),
                 bindings,
-                budget,
+                check,
             )?;
             check_length_choices(
                 name,
                 b,
-                &format!("{prefix}{}", length_text(a, bindings, budget)),
+                &format!("{prefix}{}", length_text(a, bindings, check)),
                 suffix,
                 bindings,
-                budget,
+                check,
             )
         }
         _ => Ok(()),
@@ -1116,11 +1234,9 @@ fn check_length_choices(
 fn check_length_text(name: &str, text: &str, span: Span) -> Result<(), LowerError> {
     use exact_kernel::svg::Length;
 
-    let keywords: &[&str] = match name {
-        "refX" => &["left", "center", "right"],
-        "refY" => &["top", "center", "bottom"],
-        _ => &[],
-    };
+    let keywords = exact_kernel::PropId::from_name(name)
+        .and_then(exact_kernel::svg::length::AttributeLength::of)
+        .map_or(&[][..], |grammar| grammar.keywords);
     if keywords.contains(&text.trim_matches(|c: char| c == '\0' || c.is_whitespace())) {
         return Ok(());
     }
@@ -1182,17 +1298,27 @@ fn check_length_text(name: &str, text: &str, span: Span) -> Result<(), LowerErro
 /// SVG length props take text (LLP 1055.000 D4): a number literal becomes
 /// its text and any other expression is interpolated, so `x1=10`,
 /// `x1="50%"` and `x1=gridX` all lower. `None` when nothing changes.
-pub(crate) fn coerce_lengths(tag: &str, in_svg: bool, attrs: &[Attr]) -> Option<Vec<Attr>> {
+pub(crate) fn coerce_lengths(
+    tag: &str,
+    in_svg: bool,
+    attrs: &[Attr],
+    typing: Option<(&Scope, &Shapes)>,
+) -> Option<Vec<Attr>> {
     // Only an SVG element's attributes are SVG lengths: on a box or a
     // native module's tag (LLP 1024 D8) a same-named attribute is left as
     // written (`mode=` on `exact-fixture` is the module's, not feBlend's).
     if !(is_element(tag) || tag == "svg" || (tag == "text" && in_svg)) {
         return None;
     }
-    coerce(tag, in_svg, attrs)
+    coerce(tag, in_svg, attrs, typing)
 }
 
-fn coerce(tag: &str, in_svg: bool, attrs: &[Attr]) -> Option<Vec<Attr>> {
+fn coerce(
+    tag: &str,
+    in_svg: bool,
+    attrs: &[Attr],
+    typing: Option<(&Scope, &Shapes)>,
+) -> Option<Vec<Attr>> {
     // SVG text's `x`, `y`, `dx`, `dy` are position lists, not geometry
     // rows (LLP 1055.000 D11): they lower to their own props.
     let text = tag == "tspan" || (tag == "text" && in_svg);
@@ -1222,7 +1348,7 @@ fn coerce(tag: &str, in_svg: bool, attrs: &[Attr]) -> Option<Vec<Attr>> {
                 }
             })
             .collect();
-        let coerced = coerce("g", in_svg, &renamed);
+        let coerced = coerce("g", in_svg, &renamed, typing);
         return Some(coerced.unwrap_or(renamed));
     }
     if text {
@@ -1242,36 +1368,34 @@ fn coerce(tag: &str, in_svg: bool, attrs: &[Attr]) -> Option<Vec<Attr>> {
                 }
             })
             .collect();
-        let coerced = coerce("", false, &renamed);
+        let coerced = coerce("", false, &renamed, typing);
         return Some(coerced.unwrap_or(renamed));
     }
     let svg = is_element(tag) || tag == "svg";
     // A geometry property's presentation attribute is a unitless number
     // (`y="46"`), which CSS's grammar for the row would refuse.
-    let unitless = |a: &Attr| {
-        svg && matches!(
-            a.name.as_str(),
-            "x" | "y" | "rx" | "ry" | "cx" | "cy" | "r" | "width" | "height"
-        ) && matches!(&a.value, Expr::Str(t, _) if exact_num::parse_f64(t.trim()).is_ok_and(f64::is_finite))
+    let coordinate = |a: &Attr| {
+        if !svg
+            || !matches!(
+                a.name.as_str(),
+                "x" | "y" | "rx" | "ry" | "cx" | "cy" | "r" | "width" | "height"
+            )
+        {
+            return None;
+        }
+        coordinate_value(&a.value, typing)
     };
-    if !attrs
-        .iter()
-        .any(|a| unitless(a) || (is_length_prop(&a.name) && !matches!(a.value, Expr::Str(..))))
-    {
+    if !attrs.iter().any(|a| {
+        coordinate(a).is_some() || (is_length_prop(&a.name) && !matches!(a.value, Expr::Str(..)))
+    }) {
         return None;
     }
     Some(
         attrs
             .iter()
             .map(|a| {
-                if unitless(a) {
-                    let Expr::Str(t, span) = &a.value else {
-                        unreachable!("unitless is a string")
-                    };
-                    return Attr {
-                        value: Expr::Number(exact_num::parse_f64(t.trim()).unwrap_or(0.0), *span),
-                        ..a.clone()
-                    };
+                if let Some(value) = coordinate(a) {
+                    return Attr { value, ..a.clone() };
                 }
                 if !is_length_prop(&a.name) {
                     return a.clone();
@@ -1287,28 +1411,84 @@ fn coerce(tag: &str, in_svg: bool, attrs: &[Attr]) -> Option<Vec<Attr>> {
     )
 }
 
+fn coordinate_value(value: &Expr, typing: Option<(&Scope, &Shapes)>) -> Option<Expr> {
+    match value {
+        Expr::Str(t, span) => exact_num::parse_f64(t.trim())
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| Expr::Number(n, *span)),
+        Expr::Template(parts, span) => {
+            let (scope, shapes) = typing?;
+            let holes = values::number_holes(parts, scope, shapes)?;
+            if let [number] = holes.as_slice() {
+                return Some((**number).clone());
+            }
+            let mut parts: Vec<_> = holes.into_iter().cloned().map(TemplatePart::Expr).collect();
+            parts.push(TemplatePart::Text("px".into()));
+            Some(Expr::Template(parts, *span))
+        }
+        Expr::Ternary(test, yes, no, span) => {
+            let a = coordinate_value(yes, typing);
+            let b = coordinate_value(no, typing);
+            (a.is_some() || b.is_some()).then(|| {
+                Expr::Ternary(
+                    test.clone(),
+                    a.map(Box::new).unwrap_or_else(|| yes.clone()),
+                    b.map(Box::new).unwrap_or_else(|| no.clone()),
+                    *span,
+                )
+            })
+        }
+        Expr::Match {
+            subject,
+            var,
+            some,
+            none,
+            span,
+        } => {
+            let (outer, shapes) = typing?;
+            let mut inner = outer.clone();
+            if let Ok(contract_types::Ty::Option(ty)) =
+                contract_types::infer(subject, outer, shapes)
+            {
+                inner.push(vec![(var.clone(), contract_types::Ref::Local(0), *ty)]);
+            }
+            let a = coordinate_value(some, Some((&inner, shapes)));
+            let b = coordinate_value(none, typing);
+            (a.is_some() || b.is_some()).then(|| Expr::Match {
+                subject: subject.clone(),
+                var: var.clone(),
+                some: a.map(Box::new).unwrap_or_else(|| some.clone()),
+                none: b.map(Box::new).unwrap_or_else(|| none.clone()),
+                span: *span,
+            })
+        }
+        Expr::Typed(inner, ..) => coordinate_value(inner, typing),
+        _ => None,
+    }
+}
+
 /// One longhand's text from an animation (for a composed template).
 fn default_part(a: &Animation, index: usize) -> String {
     match index {
-        0 => {
-            if a.name.is_empty() {
-                "none".into()
-            } else {
-                a.name.clone()
-            }
-        }
+        0 => if a.name.is_empty() { "none" } else { &a.name }.into(),
         1 => format!("{}s", exact_num::Shortest(a.duration)),
         2 => exact_motion::animation::easing_css(&a.easing),
         3 => format!("{}s", exact_num::Shortest(a.delay)),
-        4 => {
-            if a.iterations.is_infinite() {
-                "infinite".into()
-            } else {
-                exact_num::Shortest(a.iterations).to_string()
-            }
-        }
+        4 if a.iterations.is_infinite() => "infinite".into(),
+        4 => exact_num::Shortest(a.iterations).to_string(),
         5 => a.direction.name().into(),
         6 => a.fill.name().into(),
         _ => if a.paused { "paused" } else { "running" }.into(),
+    }
+}
+
+/// The motion grammar's own sentence for a literal `animation` it refuses.
+pub(crate) fn animation_reason(e: &exact_kernel::StyleValueError, value: &Expr) -> Option<String> {
+    match (e, value) {
+        (exact_kernel::StyleValueError::BadAnimation { .. }, Expr::Str(t, _)) => {
+            Animations::parse(t).err().map(|e| e.to_string())
+        }
+        _ => None,
     }
 }

@@ -32,7 +32,7 @@
 //! browser's event loop has it (LLP 1027.003.000 §13, option 1; hn-reader
 //! F7): an answer that awaits a promise another answer started (a fetch
 //! memoized across answers, a queue behind another's storage) waits while
-//! the module has work outstanding and is asked again after each delivery;
+//! the module has work outstanding and is asked again when its chain moves (LLP 1162 D3);
 //! one that waits with nothing outstanding is refused as pending on nothing.
 //! A worker-placed source runs one turn to its end, so it still refuses one.
 //! `store` is `{get, set, forget}` over the runner's [`Store`]: reads
@@ -42,8 +42,8 @@
 //! formatting without an explicit timestamp refuse, including at module
 //! initialization and after await. Explicit-value Date construction and UTC
 //! arithmetic remain available. An answer's own `setTimeout` (and
-//! `AbortSignal.timeout`) is due on the runner's clock: the runner keeps the
-//! answer's continuation back until then, and the timer runs in that turn;
+//! `AbortSignal.timeout`) is due on the runner's clock. Its continuation
+//! wakes when due or when another turn changes its wait (LLP 1162 D3);
 //! the other timers refuse (LLP 1027.000 D1). `scheduler.yield()`
 //! ends an answer's turn: the host asks it again at once, and it goes on in
 //! a new turn with a budget of its own (LLP 1141.001 D10).
@@ -58,9 +58,14 @@
 
 mod abort;
 mod background;
+mod compression;
 mod crypto;
+mod crypto_subtle;
 mod door;
 mod engine;
+#[cfg(all(test, exact_js_engine))]
+mod feed_seam_tests;
+mod launch;
 mod module_work;
 mod native;
 mod native_storage;
@@ -69,6 +74,9 @@ mod paired;
 mod phase_cost_tests;
 mod pure;
 mod reply;
+mod response_body;
+mod resume;
+mod retirement;
 mod secrets;
 mod socket;
 mod source;
@@ -93,18 +101,32 @@ use engine::{Engine, HostFn};
 use exact_plan::{Plan, Value};
 use exact_runner::failure::FailureCode;
 use exact_runner::{
-    Answer, DataError, DataSource, Dispatch, InFlight, Interrupt, Outcome, Request, Store, Target,
-    Work,
+    is_package_handler, Answer, DataError, DataSource, Dispatch, InFlight, Interrupt, Outcome,
+    Request, Store, Target, Work,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 use turn::{TurnClock, TurnTime};
 use watch::{Watch, Watched};
-use wire::outcome_to_json;
 
 type NativeFactory = fn(&str) -> Box<dyn NativeModule>;
+
+/// Who wrote a line of the module's journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writer {
+    /// The runtime itself, through the console among other ways.
+    Runtime,
+    /// The app's `console`, with the method that wrote it (LLP 1027.009 D1).
+    App(exact_runner::Console),
+    /// The runtime, for the platform's log alone: an error event no listener
+    /// cancelled, which a line of the runtime's own journals (LLP 1175 D5).
+    Uncaught,
+}
+
+/// The module's journal lines since the last take, each with who wrote it.
+pub(crate) type Logs = Vec<(Writer, String)>;
 
 /// The seam ABI this executor speaks. ABI 2 adds Canvas 2D's `draw` and
 /// `surfaces` (LLP 1056 D1); a module without them still reports 1, and
@@ -161,9 +183,11 @@ struct Sig {
 }
 
 /// A parked answer's key: the runner's target when it named one, then the
-/// source and its arguments. The runner keeps one request in flight per
+/// source and its arguments. The runner keeps one answer in flight per
 /// target, so two targets asking one source with equal arguments are two
-/// calls; a new call on the same key replaces the old one.
+/// calls; a new call on the same key replaces the old one. Each send of a
+/// parallel mutation is its own target (`Target::Sent`, LLP 1161.000 D5), so
+/// two with equal arguments are two calls too.
 type Key = (Option<Target>, String, Vec<u8>);
 
 /// An answer that awaited a fetch: the prelude's call id, and the fetch
@@ -171,21 +195,19 @@ type Key = (Option<Target>, String, Vec<u8>);
 struct Parked {
     call: u64,
     ticket: u64,
+    more: Option<Request>,
     /// The fetch it awaits may change its server (`Request::has_effects`):
     /// let go, it runs to its end (LLP 1146 D2).
     effects: bool,
     work_taken: bool,
-    /// The module's progress when it parked: an answer waiting on another
-    /// answer's work is asked again once something has landed since.
-    progress: u64,
+    ready: bool,
+    due: Option<u64>,
     /// Asked again with nothing outstanding in the module: its last settle.
     last: bool,
 }
 
-/// The ticket of an answer that awaits another answer's work (a fetch it
-/// shares, a queue behind another's storage): it waits while the module has
-/// work outstanding, and is asked again after each delivery (LLP
-/// 1027.003.000 §13, the module-wide rule; hn-reader F7).
+/// An answer awaiting module work or a live-clock timer: a turn that changes
+/// its wait can wake it before its deadline (LLP 1162 D3).
 const WAITING: u64 = u64::MAX - 1;
 
 /// The ticket of an answer that awaited `scheduler.yield()` (LLP 1141.001
@@ -193,17 +215,20 @@ const WAITING: u64 = u64::MAX - 1;
 /// resolve in that new turn, which has a budget of its own.
 const YIELDED: u64 = u64::MAX - 2;
 
-/// The ticket of an answer that awaits only its own timers (`setTimeout`,
-/// LLP 1027.000 D1): the runner keeps its continuation back until the
-/// earliest is due (`Request::due_ms`), and the timer runs in that turn.
+/// A timer at bake, on a worker, or already due (`Request::due_ms`). Future
+/// timers on main use `WAITING` so another turn can change their wait (LLP 1162 D3).
 const TIMER: u64 = u64::MAX - 3;
 
-/// The prefix of a handler's name as the runner asks for it (LLP 1133.016 D9).
-const TOOL: &str = "tool:";
+/// A module's wait, timer, yield or background round, which the host's
+/// executor resumes: the TypeScript bake reports that the module can hand one
+/// out (`typescriptHostWork`), which links I/O (LLP 1047.001 D12).
+pub(crate) struct ModuleTurn;
+impl exact_runner::HostWork for ModuleTurn {
+    const LOCAL: bool = true;
+}
 
-/// The continuation of a wait on `ticket`: one for the answer's own timer is
-/// kept back until the runner's clock reaches `due`; one for other answers'
-/// work and a timer is released then, if nothing came first.
+/// Bake and worker timers stay with the runner until due. A live-clock wait
+/// reaches the host now so another turn can wake it early (LLP 1162 D3).
 fn timer_due(request: Request, ticket: u64, due: Option<u64>) -> Request {
     match due {
         Some(ms) if ticket == TIMER => request.due(ms),
@@ -226,7 +251,8 @@ fn fetch_timer(request: Request, due: Option<u64>) -> Request {
 fn over_budget(source: &str, why: &str) -> DataError {
     DataError::Overrun(format!(
         "`{source}` {why}; \
-         a long loop can `await scheduler.yield()` every few thousand items to go on in a new turn"
+         a long loop can `await scheduler.yield()` every few thousand items to go on in a new turn; \
+         a large download kept as a file, `fetch(url, {{exactBodyTo: \"app:/cache/…\"}})`, never enters the turn"
     ))
 }
 
@@ -239,6 +265,11 @@ struct HostState {
     secrets: secrets::Shared,
     store: Option<*mut Store>,
     requests: Vec<(u64, Request)>,
+    /// Reports (LLP 1175 D3, op 29): requests an error event's listener
+    /// made, moved out of `requests`, with whose turn it interrupted.
+    reports: Vec<(u64, Request, exact_runner::Reporter)>,
+    /// Whose turn the call into the engine now runs, for a report made in it.
+    turn: Option<exact_runner::Reporter>,
     /// The fetch tickets the app aborted after their requests were handed
     /// out (op 23), until `take_aborted` names their answers to the runner.
     aborted: Vec<u64>,
@@ -250,9 +281,11 @@ struct HostState {
     /// The socket operations a turn of an answer sent as it made them (op
     /// 17; the amendment of 2026-10-18), by the same ticket.
     answer_ops: Vec<(u64, exact_runner::SocketOp)>,
-    /// Each open socket's buffered bytes at the start of this turn, by the
-    /// prelude's ticket for its stream (op 15).
-    socket_buffered: Vec<(u64, u64)>,
+    /// Each open socket's buffered bytes and outbound data-frame count at the
+    /// start of this turn, by the prelude's ticket for its stream (op 15).
+    socket_buffered: Vec<(u64, u64, u32)>,
+    /// Prelude stream tickets whose socket was synchronously latched closed (#3003).
+    socket_closed: Vec<u64>,
     /// The binary message being mapped (a socket's frame, a byte stream's
     /// bytes), which the prelude copies into an ArrayBuffer of its own
     /// through bytes door op 9 rather than decoding base64.
@@ -271,9 +304,35 @@ struct HostState {
     /// Under the agent, the repeatable stream `crypto` draws from instead
     /// of the OS (LLP 1069.005 D2b); this instance's, from its start.
     agent: Option<exact_data::crypto::AgentStream>,
-    /// `CryptoKey`s by handle, never on the heap (LLP 1069.005 D1b).
-    keys: HashMap<u64, exact_data::crypto::EcKey>,
+    /// Isolated `--seed` substreams for `Math.random()` inside answers and at
+    /// module init (LLP 1195.000 D2.3, D2.5) so SDK jitter never shifts crypto draws.
+    agent_random: Option<exact_data::crypto::AgentStream>,
+    agent_random_init: Option<exact_data::crypto::AgentStream>,
+    /// Launch wall-clock epoch at `clock_ms == 0` (LLP 1195.000 D2.1).
+    epoch_at_zero: f64,
+    /// Persistent module-sticky taint latched on any ambient clock or
+    /// `Math.random()` read, even at module init (LLP 1195.000 D2.5).
+    module_tainted_clock: bool,
+    module_tainted_entropy: bool,
+    /// Its seed, until the journal has said the first draw is seeded.
+    agent_unsaid: Option<u64>,
+    /// Launch seed under the agent (`exactProcess().id`), kept across draws.
+    agent_seed: Option<u64>,
+    /// `CryptoKey`s by handle, never on the heap (LLP 1069.005 D1b, LLP 1195.000 D5 P0b).
+    keys: HashMap<u64, crypto_subtle::NativeKey>,
     next_key: u64,
+    bodies: response_body::Bodies,
+    /// `DecompressionStream`s' and `CompressionStream`s' contexts by handle,
+    /// from the keys' counter, and what the last write yielded
+    /// (`compression.rs`).
+    codecs: HashMap<u64, compression::Codec>,
+    codec_out: Vec<u8>,
+    /// This module's heap ceiling, bounding native codec allocations.
+    max_heap: usize,
+    /// This module's interrupt watch, checked by long native codec loops.
+    watch: Option<Arc<Watch>>,
+    /// Kept files in-flight TypeScript `atomicWriteFile` calls are replacing.
+    replacing: storage::Replacing,
     /// `authCallback()`: this native build's, from the grants (LLP 1069.006).
     auth_callback: Option<String>,
     /// The engine has app storage: the host configured directories.
@@ -286,6 +345,13 @@ struct HostState {
     kept: Option<u64>,
     /// The bake's module ([`Module::inspect`]): storage refuses as `bake`.
     baking: bool,
+    /// The settings a launch may give this module: its grants' `env.launch` names (LLP 1153.002).
+    launch: Vec<String>,
+    /// This module renders the web's pages (`render_web`): a formatter given no locale formats in `language`,
+    /// or `en-US` with none, where another module's formats in the platform's.
+    render: bool,
+    /// The plan's base strings table (`bind`), which a render shows (LLP 1060 D4); empty with no table.
+    language: String,
     /// A replacement candidate must answer successfully before it can be installed.
     validating: bool,
     readonly_secrets: bool,
@@ -294,11 +360,29 @@ struct HostState {
     /// Delivering between answers (a background round, a let-go call's
     /// steps): there is no store, and storage is not refused as at bake.
     between_answers: bool,
+    /// Delivering a background storage round, where draws are allowed without a store.
+    in_background: bool,
     storage_changed: bool,
     /// How much of module work may yet settle a waiting answer: kept
     /// requests in flight and live answers' steps they left (op 21,
     /// `module_work.rs`, LLP 1146 D2).
     module_outstanding: usize,
+}
+
+impl HostState {
+    /// No device to answer storage: the bake's module, or a validation pass's.
+    fn deferring(&self) -> bool {
+        self.baking || self.validating
+    }
+
+    /// The heap ceiling in bytes, defaulting when constructed directly in unit tests.
+    fn heap_limit(&self) -> usize {
+        if self.max_heap == 0 {
+            DEFAULT_MAX_HEAP as usize
+        } else {
+            self.max_heap
+        }
+    }
 }
 
 /// A TypeScript data source: bytecode, its bake-time identity, and the
@@ -310,8 +394,11 @@ pub struct Module {
     snapshot_deadline: Option<(Instant, std::time::Duration)>,
     app_id: String,
     grants: String,
+    preloads: &'static [exact_runner::request::Preload],
     revision: std::sync::OnceLock<String>, // the bytecode's SHA-256, when first asked
     engine: Option<Watched>,
+    retirement: retirement::Retirement,
+    identity: exact_runner::ModuleIdentity,
     /// What an interrupt from another thread reaches; a built worker
     /// instance shares its template's.
     watch: Arc<Watch>,
@@ -326,6 +413,8 @@ pub struct Module {
     /// none when placed on main (`keeps_plan`), whose engine is this one.
     plan: Option<Plan>,
     keeps_plan: bool,
+    /// True before binding, then whether the entry reaches application code.
+    reached: bool,
     sigs: HashMap<String, Sig>,
     parked: Vec<(Key, Parked)>,
     /// Module work's let-go calls (`module_work.rs`, LLP 1146 D2).
@@ -339,13 +428,12 @@ pub struct Module {
     streams: Vec<(Key, Parked)>,
     /// Answers waiting on another answer's work whose dispatch was held.
     waiters: Vec<u64>,
-    /// Deliveries and new answers so far: what a waiting answer waits for.
-    progress: u64,
     /// Overlays whose answer was encoded for the module's `exact.overlay`.
     overlays_encoded: u64,
     /// Whether the module had an `exact.overlay` when it loaded.
     has_overlay: bool,
-    budget_ms: f64,
+    budget_ms: Option<f64>,
+    source_budgets: BTreeMap<String, f64>,
     turn_time: TurnTime,
     max_heap: u32,
     /// How long a storage step is waited for: a snapshot's deadline shortens it.
@@ -353,8 +441,9 @@ pub struct Module {
     /// Where a test holds compressions (`Module::hold_compressions`).
     compression_hold: Option<std::sync::Arc<storage::Gate>>,
     document_owner: u64,
-    logs: Vec<String>,
+    logs: Logs,
     overruns: u32,
+    reporting_overrun: bool,
     /// The Canvas 2D roster the bake read (LLP 1056 D1), known before the
     /// engine loads.
     canvas_surfaces: Vec<(String, usize)>,
@@ -365,6 +454,7 @@ pub struct Module {
     /// did not await moves to the background. An instance a worker owner
     /// builds runs one turn to its end, and keeps its answers waiting.
     main_thread: bool,
+    worker_retired: Option<Arc<std::sync::atomic::AtomicBool>>,
     background: background::Background,
 }
 
@@ -403,6 +493,7 @@ impl Module {
     ) -> Module {
         let grants = grants.into();
         let auth_callback = exact_runner::auth::carrier_callback(&grants, None);
+        let launch = (exact_runner::grants::launch_names(&grants).map(str::to_owned)).collect();
         let module = Module {
             revision: std::sync::OnceLock::new(),
             bytecode: bytecode.into(),
@@ -410,28 +501,34 @@ impl Module {
             snapshot_deadline: None,
             app_id: app_id.into(),
             grants,
+            preloads: &[],
             engine: None,
+            retirement: Default::default(),
+            identity: Default::default(),
             watch: Arc::default(),
             storage: None,
             directories: None,
             host: Box::new(HostState {
                 auth_callback,
+                launch,
+                max_heap: DEFAULT_MAX_HEAP as usize,
                 ..HostState::default()
             }),
             native_factory: None,
             native_slot: Default::default(),
             plan: None,
             keeps_plan: true,
+            reached: true,
             sigs: HashMap::new(),
             parked: Vec::new(),
             work: Default::default(),
             retired: std::collections::HashMap::new(),
             streams: Vec::new(),
             waiters: Vec::new(),
-            progress: 0,
             overlays_encoded: 0,
             has_overlay: true,
-            budget_ms: DEFAULT_BUDGET_MS,
+            budget_ms: None,
+            source_budgets: BTreeMap::new(),
             turn_time: TurnTime::default(),
             max_heap: DEFAULT_MAX_HEAP,
             storage_wait: storage::WAIT,
@@ -439,12 +536,20 @@ impl Module {
             document_owner: 0,
             logs: Vec::new(),
             overruns: 0,
+            reporting_overrun: false,
             canvas_surfaces: Vec::new(),
             agent_seed: None,
             main_thread: true,
+            worker_retired: None,
             background: Default::default(),
         };
         module.with_agent_seed(exact_data::crypto::AgentStream::agent_seed())
+    }
+
+    /// Attach the binary's checked process-start requests (LLP 1162.000 D2).
+    pub fn with_preloads(mut self, preloads: &'static [exact_runner::request::Preload]) -> Self {
+        self.preloads = preloads;
+        self
     }
 
     /// This module with `seed` as the agent's launch seed, or `None` for
@@ -454,14 +559,43 @@ impl Module {
     pub fn with_agent_seed(mut self, seed: Option<u64>) -> Module {
         self.agent_seed = seed;
         self.host.agent = seed.map(|s| exact_data::crypto::AgentStream::new(s, "typescript"));
+        self.host.agent_random = seed.map(|s| exact_data::crypto::AgentStream::new(s, "ts-random"));
+        self.host.agent_random_init =
+            seed.map(|s| exact_data::crypto::AgentStream::new(s, "ts-init"));
+        self.host.epoch_at_zero = if self.host.baking {
+            0.0
+        } else if seed.is_some() {
+            std::env::var("EXACT_AGENT_EPOCH")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(1_767_225_600_000.0)
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_millis() as f64)
+        };
+        self.host.agent_unsaid = seed;
+        self.host.agent_seed = seed;
         self
     }
 
     /// This module's Canvas 2D roster, as the bake recorded it beside the
-    /// bytecode (`module.rs`'s `CANVAS_SURFACES`).
-    pub fn with_canvas_surfaces(mut self, surfaces: &[(&str, usize)]) -> Self {
+    /// bytecode (`module.rs`'s `CANVAS_SURFACES`, which a linked bake reads).
+    pub fn with_canvas_surfaces<'a>(mut self, surfaces: impl AsRef<[(&'a str, usize)]>) -> Self {
+        let surfaces = surfaces.as_ref();
         self.canvas_surfaces = surfaces.iter().map(|(n, a)| (n.to_string(), *a)).collect();
         self
+    }
+
+    /// The module's ABI, read by the bake for its receipt.
+    pub fn abi(&mut self) -> Result<u32, String> {
+        self.load()?;
+        let engine = self.engine.as_ref().expect("loaded");
+        engine
+            .string("abi")?
+            .parse()
+            .map_err(|e| format!("exact-js: invalid ABI: {e}"))
     }
 
     /// The Canvas 2D roster: name and arity.
@@ -492,10 +626,14 @@ impl Module {
     /// What an owner thread needs to build this module there (LLP 1027.002
     /// D2): its bytecode, identity, directories, plan and limits — all of it
     /// `Send`; the runtime is created, run and destroyed on the owner.
-    fn build(template: &Module) -> exact_data::placed::Obtain<Module> {
+    fn build(
+        template: &Module,
+        retired: Arc<std::sync::atomic::AtomicBool>,
+    ) -> exact_data::placed::Obtain<Module> {
         let bytecode = template.bytecode.clone();
         let app_id = template.app_id.clone();
         let grants = template.grants.clone();
+        let preloads = template.preloads;
         let directories = template.directories.clone();
         let native_factory = template.native_factory;
         let plan = template.plan.as_ref().map(Plan::encode);
@@ -504,23 +642,34 @@ impl Module {
         let max_heap = template.max_heap;
         let document_owner = template.document_owner;
         let agent_seed = template.agent_seed;
+        let identity = template.identity.clone();
         let watch = template.watch.clone();
         let native_slot = template.native_slot.clone();
         let secrets = template.host.secrets.clone();
+        let launch = template.host.launch.clone();
+        let render = template.host.render;
         Box::new(move || {
-            let mut module = Module::new(bytecode, app_id, grants).with_agent_seed(agent_seed);
+            let mut module = Module::new(bytecode, app_id, grants)
+                .with_agent_seed(agent_seed)
+                .with_preloads(preloads);
+            // A render's template reads no launch's value and no locale of this machine (`render_web`), nor does
+            // its instance.
+            module.host.launch = launch;
+            module.host.render = render;
             // Before `activate`, which loads: a worker's answers wait for
             // their storage (LLP 1097 D6).
             module.main_thread = false;
+            module.worker_retired = Some(retired);
             // The template's interrupt reaches the instance on its owner, and
             // its native handle finds the instance's long-call handler.
             module.watch = watch;
+            module.identity = identity;
             module.host.secrets = secrets;
             module.native_slot = native_slot;
             if let Some(factory) = native_factory {
                 module = module.with_native(factory);
             }
-            module.set_budget_ms(budget_ms);
+            module.budget_ms = budget_ms;
             module.turn_time = turn_time;
             module.set_max_heap(max_heap);
             module.set_document_owner(document_owner);
@@ -574,12 +723,12 @@ impl Module {
         if engine.string("grants")?.trim() != self.grants.trim() {
             return Err("exact-js: the module's grants differ from what the bake recorded".into());
         }
-        self.install(engine);
+        self.install(engine)?;
         let took_ms = started.elapsed().as_secs_f64() * 1e3;
         if took_ms > SLOW_LOAD_MS {
-            self.logs.push(format!(
+            self.logs.push((Writer::Runtime, format!(
                 "the module's top level took {took_ms:.0} ms to evaluate, and every answer waits for it after first pixel: compute what a source needs in that source, or once on its first call"
-            ));
+            )));
         }
         Ok(())
     }
@@ -591,6 +740,7 @@ impl Module {
         // The bake's module never draws the agent's stream (LLP 1069.005 D2b).
         let mut module = Self::new(bytecode, "", "").with_agent_seed(None);
         module.host.baking = true;
+        module.host.epoch_at_zero = 0.0;
         let engine = module.load_engine()?;
         module.app_id = engine.string("appId")?;
         module.grants = engine.string("grants")?;
@@ -616,16 +766,20 @@ impl Module {
         // host that cannot parse the grants holds none of them.
         ibex2::grant::GrantSet::parse(&exact_runner::io_grants(&module.grants))
             .map_err(|e| format!("exact-js: app.ts `grants`: {e}"))?;
-        module.install(engine);
+        module.install(engine)?;
         Ok(module)
     }
 
     /// `load`'s and `inspect`'s last step: the overlay is decided once, here, alike (a failed read keeps it asked).
-    fn install(&mut self, mut engine: Watched) {
-        self.has_overlay = engine
-            .call("__exact_has_overlay", ["", "", ""])
-            .map_or(true, |t| !t.is_empty());
+    fn install(&mut self, mut engine: Watched) -> Result<(), String> {
+        self.source_budgets = turn::source_budgets(&engine.string("turnBudgetsJson")?)?;
+        let overlay = engine.call("__exact_has_overlay", ["", "", ""]);
+        if engine.out_of_memory() {
+            return Err(overlay.expect_err("terminal OOM fails the call"));
+        }
+        self.has_overlay = overlay.map_or(true, |t| !t.is_empty());
         self.engine = Some(engine);
+        Ok(())
     }
 
     fn load_engine(&mut self) -> Result<Watched, String> {
@@ -657,6 +811,9 @@ impl Module {
             self.document_owner,
             self.compression_hold.clone(),
         )?);
+        self.storage.as_mut().unwrap().worker_retired = self.worker_retired.clone();
+        self.host.max_heap = self.max_heap as usize;
+        self.host.watch = Some(self.watch.clone());
         let ctx = &mut *self.host as *mut HostState as *mut c_void;
         let host: HostFn = host_door;
         let bytes: engine::BytesFn = crypto::bytes_door;
@@ -693,8 +850,8 @@ impl Module {
                     .set(later.map(|handler| -> exact_runner::NativeHandler {
                         std::sync::Arc::new(move |body: Vec<u8>, reply| {
                             let reply = NativeReply::new(reply);
-                            match serde_json::from_slice(&body) {
-                                Ok(request) => handler(request, reply),
+                            match exact_js_value::json::parse(&body) {
+                                Ok(request) => handler(request.into(), reply),
                                 Err(e) => reply.send(Err(format!("native.later: {e}"))),
                             }
                         })
@@ -712,19 +869,24 @@ impl Module {
         // The host's app module, when the app links no native module of its
         // own: present in agent mode too, where it substitutes its input
         // (LLP 1067.000 Q7), so it needs no storage directories.
-        if self.host.native.is_none() && self.native_slot.hosted() {
-            self.host.hosted = true;
-            self.host.later = true;
-            self.host.hosted_call = self.native_slot.hosted_call();
+        if self.host.native.is_none() {
+            self.host.hosted = self.native_slot.hosted();
+            self.host.later = self.native_slot.handler().is_some();
         }
+        // Package reads can have a host even when there is no app module.
+        self.host.hosted_call = self.native_slot.hosted_call();
         engine
             .harden()
             .map_err(|e| format!("exact-js: hardening failed: {e}"))?;
-        match &self.bytecode {
+        let loaded = match &self.bytecode {
             Bytecode::Linked(bytes) => engine.load_static(bytes),
             Bytecode::Owned(bytes) => engine.load_shared(bytes.clone()),
+        };
+        if let Err(e) = loaded {
+            // What it said before it threw, its `error` listeners included (LLP 1175 D2), is kept for the journal.
+            self.logs.extend(engine.take_log());
+            return Err(format!("exact-js: the module did not load: {e}"));
         }
-        .map_err(|e| format!("exact-js: the module did not load: {e}"))?;
         let abi = engine.string("abi")?;
         if !abi_supported(&abi) {
             return Err(format!(
@@ -741,14 +903,41 @@ impl Module {
     pub fn unload(&mut self) {
         // A dev restart or a reload replaces the module: what it started
         // and did not await is finished first, within a second (LLP 1097
-        // D10). A worker's answers waited for theirs.
-        if !self.snapshot {
+        // D10). A retired worker drops its queued work without delivering it.
+        if !self.snapshot
+            && !self
+                .worker_retired
+                .as_ref()
+                .is_some_and(|r| r.load(std::sync::atomic::Ordering::Acquire))
+        {
             self.finish_background(std::time::Duration::from_secs(1));
         }
+        self.drop_runtime();
+        self.retirement = Default::default();
+    }
+
+    fn drop_runtime(&mut self) {
         if let Some(mut engine) = self.engine.take() {
             self.logs.extend(engine.take_log());
         }
-        self.host.keys.clear();
+        self.host.keys = HashMap::new();
+        self.host.codecs = HashMap::new();
+        self.host.codec_out = Vec::new();
+        self.host.binary = Vec::new();
+        self.host.replacing.clear();
+        self.host.watch = None;
+        self.host.socket_ops.clear();
+        self.host.answer_ops.clear();
+        self.host.socket_buffered.clear();
+        self.host.socket_closed.clear();
+        self.host.store = None;
+        self.host.canvas = None;
+        self.host.between_answers = false;
+        self.streams.clear();
+        self.waiters.clear();
+        for (_, retired) in self.retired.drain() {
+            retired.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.host.secrets.clear();
         self.storage = None;
         self.host.native = None;
@@ -759,7 +948,8 @@ impl Module {
         self.parked.clear();
         self.work = Default::default();
         self.host.requests.clear();
-        // A fresh engine numbers its fetches from 1 again.
+        self.host.bodies = Default::default();
+        self.host.reports.clear();
         self.host.aborted.clear();
         self.background = Default::default();
         // Module work ends with the engine (LLP 1146 D2).
@@ -777,9 +967,10 @@ impl Module {
     }
 
     /// The per-turn budget in milliseconds (its own time, `turn.rs`); a turn
-    /// over it is `Unavailable` and the resource keeps its last value.
+    /// over it is `DataError::Overrun`, and a resource keeps its last value
+    /// while the runner asks it again (`runner/src/runner/overrun.rs`).
     pub fn set_budget_ms(&mut self, ms: f64) {
-        self.budget_ms = ms;
+        self.budget_ms = Some(ms);
     }
 
     /// Native storage operations started and not yet returned: a test of
@@ -793,6 +984,7 @@ impl Module {
     /// The heap ceiling for the next [`Module::load`].
     pub fn set_max_heap(&mut self, bytes: u32) {
         self.max_heap = bytes;
+        self.host.max_heap = bytes as usize;
     }
 
     /// Calls that ran over the budget so far.
@@ -803,6 +995,16 @@ impl Module {
     /// The module's `console` lines since the last take — for the runner's
     /// `logs` (LLP 1012).
     pub fn take_logs(&mut self) -> Vec<String> {
+        self.take_lines()
+            .into_iter()
+            .filter(|(by, _)| *by != Writer::Uncaught)
+            .map(|(_, line)| line)
+            .collect()
+    }
+
+    /// [`Module::take_logs`], each `console` line with the method that wrote
+    /// it (LLP 1027.009 D1).
+    pub(crate) fn take_lines(&mut self) -> Logs {
         if let Some(engine) = self.engine.as_mut() {
             self.logs.extend(engine.take_log());
         }
@@ -816,7 +1018,12 @@ impl Module {
 
     /// Answers awaiting a fetch the host has yet to fulfil.
     pub fn in_flight(&self) -> usize {
-        self.parked.len() + self.streams.len()
+        self.parked
+            .iter()
+            .chain(&self.streams)
+            .map(|(_, p)| p.call)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
     }
 
     /// How many calls the prelude still tracks, parked or not: a diagnostic
@@ -824,11 +1031,18 @@ impl Module {
     /// §8.4 Q5). `None` when the module is not loaded.
     pub fn calls_open(&mut self) -> Option<usize> {
         let engine = self.engine.as_mut()?;
-        engine
-            .call("__exact_calls_open", ["", "", ""])
-            .ok()?
-            .parse()
-            .ok()
+        let count = engine.call("__exact_calls_open", ["", "", ""]);
+        self.retire_oom();
+        count.ok()?.parse().ok()
+    }
+
+    /// Whose turn a call for `target` runs, for a report made in it (LLP 1175 D3).
+    fn reporter(target: Option<Target>, source: &str) -> exact_runner::Reporter {
+        match target {
+            Some(target) => exact_runner::Reporter::Answer(target),
+            None if is_package_handler(source) => exact_runner::Reporter::Tool,
+            None => exact_runner::Reporter::None,
+        }
     }
 
     fn take_request(&mut self, ticket: u64) -> Option<Request> {
@@ -852,6 +1066,7 @@ impl Module {
         source: &str,
         args: &[Value],
     ) -> Result<Answer, DataError> {
+        self.reload_after_oom()?;
         if self.engine.is_none() {
             return Err(DataError::Unavailable(
                 "exact-js: the engine is not loaded".into(),
@@ -872,36 +1087,39 @@ impl Module {
                 args.len()
             )));
         }
-        let mut json_args = Vec::with_capacity(args.len());
+        let mut args_text = String::with_capacity(2 + args.len() * 16);
+        args_text.push('[');
         for (i, (arg, shape)) in args.iter().zip(&sig.params).enumerate() {
-            json_args.push(
-                to_json(arg, shape)
-                    .map_err(|_| DataError::BadArguments(format!("argument {i}")))?,
-            );
+            if i > 0 {
+                args_text.push(',');
+            }
+            exact_js_value::json::write_value(arg, shape, &mut args_text)
+                .map_err(|_| DataError::BadArguments(format!("argument {i}")))?;
         }
-        let args_text = Json::Array(json_args).to_string();
-        // A new answer's JavaScript may settle what another answer awaits.
-        self.progress += 1;
+        args_text.push(']');
         let mut store = store;
         self.host.store = store.as_mut().map(|s| &mut **s as *mut Store);
         self.host.socket_ops.clear();
         self.host.answer_ops.clear();
         if let Some(store) = store.as_deref() {
             self.host.socket_buffered = socket::snapshot(&self.streams, store);
+            self.host.socket_closed = socket::closed_snapshot(&self.streams, store);
         }
         // A mutation's synchronous source may send on a socket (D7), and so
         // may a resource's answer and a mutation's after its source (the
         // amendment of 2026-10-18); a call for no target sends nothing.
         let mutation = match target {
-            Some(Target::Mutation(_)) if session => "mutation",
-            Some(Target::Resource(_)) if session => "answer",
-            None if session && source.starts_with(TOOL) => "tool",
+            Some(Target::Mutation(_) | Target::Sent(..)) if session => "mutation",
+            Some(Target::Resource(_)) if session => "resource",
+            None if session && is_package_handler(source) => "tool",
             _ => "",
         };
+        self.host.turn = Some(Module::reporter(target, source));
         let started = Instant::now();
-        let budget_ms = self.turn_budget_ms(started);
+        let budget_ms = self.turn_budget_ms(source, started);
         // (its own time on this thread's CPU clock, a wall backstop beside it: turn.rs)
-        let clock = TurnClock::start(&self.turn_time);
+        let mut clock = TurnClock::start(&self.turn_time, &self.native_slot);
+        let mut begun = None;
         let result: Result<Step, DataError> = (|| {
             let engine = self.engine.as_mut().expect("checked above");
             let text = engine
@@ -916,17 +1134,39 @@ impl Module {
                     .ok_or_else(|| {
                         DataError::Unavailable(format!("`{source}`: a call with no id"))
                     })?;
+                begun = Some(call);
+                clock.mark_drain();
                 engine
                     .drain()
                     .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-                let text = engine
-                    .call("__exact_settle", [&call.to_string(), "", ""])
+                let text = Module::settle_reply(engine, &call.to_string(), "")
                     .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
                 reply = Module::decode_reply(sig, engine, source, &text)?;
             }
-            Ok(Module::step(sig, engine, source, reply, self.host.baking))
+            Ok(Module::step(
+                sig,
+                engine,
+                source,
+                reply,
+                self.host.deferring(),
+            ))
         })();
         self.host.store = None;
+        self.host.turn = None;
+        if let Some(error) = self.retire_oom() {
+            return Err(error);
+        }
+        // An interrupt may stop __exact_call before it returns its id.
+        if result.is_err() && begun.is_none() {
+            begun = self
+                .engine
+                .as_mut()
+                .expect("checked above")
+                .call("__exact_call_id", ["", "", ""])
+                .ok()
+                .and_then(|id| id.parse().ok())
+                .filter(|id| *id != 0);
+        }
         let deadline = self.snapshot_deadline.is_some();
         let over = clock.judge(
             budget_ms,
@@ -937,6 +1177,7 @@ impl Module {
         );
         if result.is_err() || over.is_some() {
             self.engine.as_mut().expect("checked above").clear_reply();
+            self.forget_calls(begun.into_iter().collect());
             self.prune_secret_calls();
         }
         // What the turn sent as an answer goes whatever it answers (the
@@ -958,6 +1199,19 @@ impl Module {
                     )))),
                 }
             }
+            (result, Some(store)) if !socket_ops.is_empty() => {
+                // Stage discarded post-send ops so Runner::ask_send sees any
+                // accepted data frames and synchronously latches the socket closed (#3003).
+                for (ticket, op) in socket_ops {
+                    if let Some(owner) = self.streams.iter().find_map(|(key, parked)| match key.0 {
+                        Some(Target::Resource(i)) if parked.ticket == ticket => Some(i),
+                        _ => None,
+                    }) {
+                        store.stage_socket(owner, op);
+                    }
+                }
+                result
+            }
             (result, _) => result,
         };
         if result.is_err() && self.watch.take() {
@@ -968,10 +1222,17 @@ impl Module {
                 "`{source}` was interrupted"
             )));
         }
-        if let Some(why) = over {
+        if let Some(overrun) = over {
+            let overrun = overrun.with_drain(self.foreign_steps());
             self.overruns += 1;
             self.finish_let_go();
-            return Err(over_budget(source, &why));
+            let err = over_budget(source, &overrun.why);
+            if session {
+                if let DataError::Overrun(ref message) = err {
+                    self.report_overrun(target, source, &overrun, message);
+                }
+            }
+            return Err(err);
         }
         let answer = match result {
             Err(e) => Err(e),
@@ -986,7 +1247,7 @@ impl Module {
             }),
             Ok(Step::Pending { call, ticket, due }) => {
                 let request = if matches!(ticket, 0 | WAITING | YIELDED | TIMER | secrets::TICKET) {
-                    timer_due(Request::continuation(call), ticket, due)
+                    timer_due(Request::continuation::<ModuleTurn>(call), ticket, due)
                 } else {
                     let Some(mut request) = self.take_request(ticket) else {
                         self.finish_let_go();
@@ -999,21 +1260,18 @@ impl Module {
                     fetch_timer(request, due)
                 };
                 let key = Module::key(target, source, args);
-                // A new call replaces one parked on its key. Not a targeted
-                // continuation's: the runner names which of two is in flight
-                // by its token (`forgotten`) or drops the new one (`discard`),
-                // and the call it would replace may be the one the runner
-                // keeps (files F18: a re-read dropped by a refused pass).
-                let replaced = if target.is_none() || request.continuation.is_none() {
+                // Tool invocations are independent even with equal arguments.
+                // A targeted continuation also stays until `forgotten` or
+                // `discard` identifies which call the runner kept after commit.
+                let replaced = if !is_package_handler(source)
+                    && (target.is_none() || request.continuation.is_none())
+                {
                     self.replace_on(&key)
                 } else {
                     Vec::new()
                 };
-                // Park first. The let-go delivery below bumps progress after
-                // that, so an answer waiting on the discarded call is asked
-                // again (files F18). Delivering first parks it at the new
-                // progress, and nothing asks it again.
-                self.park(key, call, ticket, &request)?;
+                self.park(key.clone(), call, ticket, &request)?;
+                self.park_more(&key, call)?;
                 self.forget_calls(replaced);
                 Ok(Answer::Later(request))
             }
@@ -1022,7 +1280,7 @@ impl Module {
         // with no store, so its file writes land and its Store writes do not
         // (LLP 1097; a934686a0). Not while this answer's store is installed.
         self.finish_let_go();
-        answer
+        self.after_oom(answer)
     }
 
     /// The module's `overlay` for `source(args)`: `answer` with `writes`
@@ -1046,73 +1304,86 @@ impl Module {
             return Ok(None);
         }
         self.overlays_encoded += 1;
-        let json = |value: &Value, shape: &Shape| {
-            to_json(value, shape)
-                .map_err(|_| DataError::BadArguments(format!("`{source}`'s overlay input")))
-        };
-        let args_json = Json::Array(
-            args.iter()
-                .zip(&sig.params)
-                .map(|(a, shape)| json(a, shape))
-                .collect::<Result<_, _>>()?,
-        );
-        let mut list = Vec::with_capacity(writes.len());
-        for write in writes {
+        let overlay_bad = || DataError::BadArguments(format!("`{source}`'s overlay input"));
+        let mut args_text = String::with_capacity(2 + args.len() * 16);
+        args_text.push('[');
+        for (i, (arg, shape)) in args.iter().zip(&sig.params).enumerate() {
+            if i > 0 {
+                args_text.push(',');
+            }
+            exact_js_value::json::write_value(arg, shape, &mut args_text)
+                .map_err(|_| overlay_bad())?;
+        }
+        args_text.push(']');
+        let mut payload = String::with_capacity(64 + writes.len() * 128);
+        payload.push_str("{\"writes\":[");
+        for (i, write) in writes.iter().enumerate() {
             let Some(wsig) = self.sigs.get(write.source) else {
                 return Err(DataError::UnknownSource(write.source.to_string()));
             };
-            let mut entry = serde_json::Map::new();
-            entry.insert("id".into(), Json::from(write.id));
-            entry.insert("mutation".into(), Json::from(write.mutation));
-            entry.insert("source".into(), Json::from(write.source));
-            entry.insert("answered".into(), Json::from(write.answered));
-            entry.insert(
-                "args".into(),
-                Json::Array(
-                    write
-                        .args
-                        .iter()
-                        .zip(&wsig.params)
-                        .map(|(a, shape)| json(a, shape))
-                        .collect::<Result<_, _>>()?,
-                ),
-            );
-            if let Some(reply) = write.reply {
-                entry.insert("reply".into(), json(reply, &wsig.result)?);
+            if i > 0 {
+                payload.push(',');
             }
-            list.push(Json::Object(entry));
+            payload.push_str("{\"id\":");
+            use std::fmt::Write;
+            let _ = write!(payload, "{}", write.id);
+            payload.push_str(",\"mutation\":");
+            exact_js_value::json::write_str(write.mutation, &mut payload);
+            payload.push_str(",\"source\":");
+            exact_js_value::json::write_str(write.source, &mut payload);
+            payload.push_str(",\"answered\":");
+            payload.push_str(if write.answered { "true" } else { "false" });
+            payload.push_str(",\"args\":[");
+            for (j, (arg, shape)) in write.args.iter().zip(&wsig.params).enumerate() {
+                if j > 0 {
+                    payload.push(',');
+                }
+                exact_js_value::json::write_value(arg, shape, &mut payload)
+                    .map_err(|_| overlay_bad())?;
+            }
+            payload.push(']');
+            if let Some(reply) = write.reply {
+                payload.push_str(",\"reply\":");
+                exact_js_value::json::write_value(reply, &wsig.result, &mut payload)
+                    .map_err(|_| overlay_bad())?;
+            }
+            payload.push('}');
         }
-        let payload = serde_json::json!({ "answer": json(answer, &sig.result)?, "writes": list });
+        payload.push_str("],\"answer\":");
+        exact_js_value::json::write_value(answer, &sig.result, &mut payload)
+            .map_err(|_| overlay_bad())?;
+        payload.push('}');
         let started = Instant::now();
-        let budget_ms = self.turn_budget_ms(started);
+        let budget_ms = self.turn_budget_ms(source, started);
         // (its own time on this thread's CPU clock, a wall backstop beside it: turn.rs)
-        let clock = TurnClock::start(&self.turn_time);
+        let clock = TurnClock::start(&self.turn_time, &self.native_slot);
         let engine = self.engine.as_mut().expect("checked above");
         let text = engine
-            .call(
-                "__exact_overlay",
-                [source, &args_json.to_string(), &payload.to_string()],
-            )
+            .call("__exact_overlay", [source, &args_text, &payload])
             .map_err(|e| DataError::Unavailable(format!("`{source}`'s overlay threw: {e}")))?;
         let deadline = self.snapshot_deadline.is_some();
-        if let Some(why) = clock.judge(
+        if let Some(overrun) = clock.judge(
             budget_ms,
             deadline,
             self.main_thread,
             source,
             &mut self.logs,
         ) {
-            return Err(DataError::Overrun(format!("`{source}`'s overlay {why}")));
+            return Err(DataError::Overrun(format!(
+                "`{source}`'s overlay {}",
+                overrun.why
+            )));
         }
-        let reply: Json = serde_json::from_str(&text)
-            .map_err(|e| DataError::Unavailable(format!("`{source}`'s overlay: {e}")))?;
-        let keep = reply
+        let exact_js_value::Reply { fields, value } =
+            exact_js_value::reply_from_json_text(&text, &sig.result)
+                .map_err(|e| DataError::Unavailable(format!("`{source}`'s overlay: {e}")))?;
+        let keep = fields
             .get("keep")
             .and_then(Json::as_array)
             .map(|ids| ids.iter().filter_map(Json::as_u64).collect())
             .unwrap_or_default();
-        match reply.get("tag").and_then(Json::as_u64) {
-            Some(0) => from_json(reply.get("value").unwrap_or(&Json::Null), &sig.result)
+        match fields.get("tag").and_then(Json::as_u64) {
+            Some(0) => value
                 .map(|value| Some(exact_runner::Overlaid { value, keep }))
                 .map_err(|e| {
                     DataError::Failed(
@@ -1124,297 +1395,48 @@ impl Module {
             Some(4) => Ok(None),
             _ => Err(DataError::Unavailable(format!(
                 "`{source}`'s overlay failed: {}",
-                reply.get("message").and_then(Json::as_str).unwrap_or("")
+                fields.get("message").and_then(Json::as_str).unwrap_or("")
             ))),
         }
     }
 
-    /// Continue an answer: fulfil its fetch, drain, settle. No store at
-    /// bake, where only a timer continues one (`source.rs`, `query`).
-    fn resume(
+    pub(crate) fn foreign_steps(&mut self) -> u64 {
+        self.engine
+            .as_mut()
+            .and_then(|e| e.call("__exact_foreign_steps", ["", "", ""]).ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Dispatch a native turn overrun as an `error` event on the data module's
+    /// global after the refused turn ends (LLP 1175 D2, #2390). Non-recursive,
+    /// carrying source name and timings only (never arguments or values).
+    pub(crate) fn report_overrun(
         &mut self,
-        mut store: Option<&mut Store>,
         target: Option<Target>,
         source: &str,
-        args: &[Value],
-        outcome: Outcome,
-    ) -> Result<Answer, DataError> {
-        if self.engine.is_none() {
-            return Err(DataError::Unavailable(
-                "exact-js: the engine is not loaded".into(),
-            ));
+        overrun: &turn::Overrun,
+        message: &str,
+    ) {
+        if self.host.baking || self.reporting_overrun {
+            return;
         }
-        let key = Module::key(target, source, args);
-        if let (true, Some(store)) = (self.streams.iter().any(|(k, _)| *k == key), &mut store) {
-            return self.message(store, source, key, outcome);
-        }
-        let Some(pos) = self.parked.iter().position(|(k, _)| *k == key) else {
-            return Err(DataError::Unavailable(format!(
-                "`{source}`: a reply for an answer not in flight"
-            )));
+        let Some(engine) = self.engine.as_mut() else {
+            return;
         };
-        let Parked {
-            call, ticket, last, ..
-        } = self.parked.remove(pos).1;
-        self.retired.remove(&call);
-        if matches!(ticket, WAITING | YIELDED | TIMER) {
-            if let Outcome::Failed { message, .. } = &outcome {
-                // The answer ends here: its call is unlinked from the
-                // prelude's bookkeeping, so its pending fetches are dropped
-                // with it (LLP 1041 §8.4, Q5). A continuation the shared
-                // promise still runs is not cancelled by this.
-                let message = message.clone();
-                self.forget_calls(vec![call]);
-                return Err(DataError::Unavailable(message));
-            }
-        }
-        if ticket != WAITING {
-            self.progress += 1; // a delivery: what a waiting answer waits for
-        }
-        let outcome_text = outcome_to_json(&outcome).to_string();
-        let now = store
-            .as_deref()
-            .map_or(String::new(), |s| s.clock_ms().to_string());
-        self.host.store = store.as_mut().map(|s| &mut **s as *mut Store);
-        self.host.answer_ops.clear();
-        if let Some(store) = store.as_deref() {
-            self.host.socket_buffered = socket::snapshot(&self.streams, store);
-        }
-        let started = Instant::now();
-        let budget_ms = self.turn_budget_ms(started);
-        // (its own time on this thread's CPU clock, a wall backstop beside it: turn.rs)
-        let clock = TurnClock::start(&self.turn_time);
-        let result: Result<Step, DataError> = (|| {
-            let engine = self.engine.as_mut().expect("checked above");
-            module_work::begin_turn(engine, call, source)?;
-            if ticket == WAITING || ticket == TIMER {
-                // A timer of its own due by now runs: for a wait on others'
-                // work, any; for one on a timer, the one it waited for.
-                let due = if ticket == TIMER { "due" } else { "" };
-                engine
-                    .call("__exact_timer", [&call.to_string(), &now, due])
-                    .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-            } else if ticket == YIELDED {
-                engine
-                    .call("__exact_yielded", [&call.to_string(), "", ""])
-                    .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-            } else if ticket == secrets::TICKET {
-                let error = self.host.secrets.ready(call, store.as_deref_mut());
-                engine
-                    .call("__exact_secret_ready", [&call.to_string(), &error, ""])
-                    .map_err(DataError::Unavailable)?;
-            } else if ticket == 0 {
-                if matches!(outcome, Outcome::Failed { .. }) {
-                    engine
-                        .call(
-                            "__exact_storage_failed",
-                            [&call.to_string(), &outcome_text, ""],
-                        )
-                        .map_err(DataError::Unavailable)?;
-                } else {
-                    engine
-                        .deliver_storage_one()
-                        .map_err(DataError::Unavailable)?;
-                }
-            } else {
-                engine
-                    .call("__exact_fulfill", [&ticket.to_string(), &outcome_text, ""])
-                    .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-            }
-            engine
-                .drain()
-                .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-            let settle = if last { "final" } else { "" };
-            let text = engine
-                .call("__exact_settle", [&call.to_string(), settle, ""])
-                .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-            let Some(sig) = self.sigs.get(source) else {
-                engine.clear_reply();
-                return Err(DataError::UnknownSource(source.to_string()));
-            };
-            let reply = Module::decode_reply(sig, engine, source, &text)?;
-            Ok(Module::step(sig, engine, source, reply, self.host.baking))
-        })();
-        self.host.store = None;
-        // What this turn of an answer sent (D7, the amendment of 2026-10-18).
-        let answer_ops = std::mem::take(&mut self.host.answer_ops);
-        if let (Some(store), false) = (store, answer_ops.is_empty()) {
-            self.stage_answer(store, source, answer_ops);
-        }
-        let deadline = self.snapshot_deadline.is_some();
-        let over = clock.judge(
-            budget_ms,
-            deadline,
-            self.main_thread,
-            source,
-            &mut self.logs,
-        );
-        if result.is_err() || over.is_some() || matches!(&result, Ok(Step::Done(_))) {
-            self.host.secrets.retire(call);
-        }
-        if result.is_err() || over.is_some() {
-            self.engine.as_mut().expect("checked above").clear_reply();
-            self.forget_calls(vec![call]);
-        }
-        if result.is_err() && self.watch.take() {
-            self.finish_let_go();
-            return Err(DataError::Unavailable(format!(
-                "`{source}` was interrupted"
-            )));
-        }
-        if let Some(why) = over {
-            self.overruns += 1;
-            self.finish_let_go();
-            return Err(over_budget(source, &why));
-        }
-        let answer = match result {
-            Err(e) => Err(e),
-            Ok(Step::Done(r)) => r.map(Answer::Now),
-            Ok(Step::Pending { call, ticket, due }) => {
-                let request = if matches!(ticket, 0 | WAITING | YIELDED | TIMER | secrets::TICKET) {
-                    timer_due(Request::continuation(call), ticket, due)
-                } else {
-                    let Some(mut request) = self.take_request(ticket) else {
-                        self.finish_let_go();
-                        return Err(DataError::Unavailable(format!(
-                            "`{source}` awaits a fetch it never made"
-                        )));
-                    };
-                    request.fetch = Some(ticket);
-                    fetch_timer(request, due)
-                };
-                self.park(key, call, ticket, &request)?;
-                Ok(Answer::Later(request))
-            }
-        };
-        // After the park, so a waiter records this progress and the let-go
-        // delivery is a later one it is asked again for (files F18). No
-        // store: the let-go call's file writes land and its Store writes do
-        // not (LLP 1097; a934686a0).
-        self.finish_let_go();
-        answer
-    }
-
-    /// Park a call on the request it waits for. A stream's call is not
-    /// resumed by its reply: each message is mapped (`__exact_message`).
-    fn park(
-        &mut self,
-        key: Key,
-        call: u64,
-        ticket: u64,
-        request: &Request,
-    ) -> Result<(), DataError> {
-        if request.has_effects() {
-            if let Err(error) = self.host.secrets.begin_effect(call) {
-                self.forget_calls(vec![call]);
-                return Err(DataError::Unavailable(error));
-            }
-        }
-        self.host
-            .secrets
-            .sent(call, request.has_effects().then_some(ticket));
-        let parked = Parked {
-            call,
-            ticket,
-            effects: request.has_effects(),
-            work_taken: false,
-            progress: self.progress,
-            last: false,
-        };
-        if request.stream {
-            self.streams.push((key, parked));
-        } else {
-            self.parked.push((key, parked));
-        }
-        Ok(())
-    }
-
-    /// One message of the stream answer `key` began, or its end: the
-    /// source's `exactStream` maps it to the answer, now (LLP 1016.000 D1).
-    fn message(
-        &mut self,
-        store: &mut Store,
-        source: &str,
-        key: Key,
-        outcome: Outcome,
-    ) -> Result<Answer, DataError> {
-        let Some(at) = self.streams.iter().position(|(k, _)| *k == key) else {
-            return Err(DataError::Unavailable(format!(
-                "`{source}`: a message for a stream not open"
-            )));
-        };
-        let call = self.streams[at].1.call;
-        let ended = !matches!(outcome, Outcome::Message(_));
-        self.progress += 1;
-        let (outcome_text, binary) = wire::message_to_json(outcome);
-        self.host.binary = binary;
-        self.host.socket_buffered = socket::snapshot(&self.streams, store);
-        self.host.socket_ops.clear();
-        self.host.answer_ops.clear();
-        self.host.store = Some(store as *mut Store);
-        let started = Instant::now();
-        let budget_ms = self.turn_budget_ms(started);
-        // (its own time on this thread's CPU clock, a wall backstop beside it: turn.rs)
-        let clock = TurnClock::start(&self.turn_time);
-        let result: Result<Step, DataError> = (|| {
-            let engine = self.engine.as_mut().expect("checked by resume");
-            let text = engine
-                .call("__exact_message", [&call.to_string(), &outcome_text, ""])
-                .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
-            let Some(sig) = self.sigs.get(source) else {
-                engine.clear_reply();
-                return Err(DataError::UnknownSource(source.to_string()));
-            };
-            let reply = Module::decode_reply(sig, engine, source, &text)?;
-            Ok(Module::step(sig, engine, source, reply, self.host.baking))
-        })();
-        self.host.store = None;
-        self.host.binary = Vec::new();
-        // The replies the mapper staged answering this frame (LLP 1016.000
-        // D7), staged on the store however the call ended: the runner sends
-        // them with this frame's commit, or journals them refused.
-        // A socket no resource owns (a mutation's stream) takes none.
-        let ops = std::mem::take(&mut self.host.socket_ops);
-        let staged = self.stage_sockets(store, ops);
-        if let Err(why) = &staged {
-            (self.logs).push(format!(
-                "mapper `{source}` failed: {why}; socket frames were refused"
-            ));
-        }
-        let result = match staged {
-            Err(why) if matches!(result, Ok(Step::Done(Ok(_)))) => Ok(Step::Done(Err(
-                DataError::Failed(FailureCode::Error, why, String::new()),
-            ))),
-            _ => result,
-        };
-        if ended {
-            self.streams.remove(at);
-            self.forget_calls(vec![call]);
-        }
-        let deadline = self.snapshot_deadline.is_some();
-        let over = clock.judge(
-            budget_ms,
-            deadline,
-            self.main_thread,
-            source,
-            &mut self.logs,
-        );
-        if result.is_err() || over.is_some() {
-            self.engine
-                .as_mut()
-                .expect("checked by resume")
-                .clear_reply();
-        }
-        if let Some(why) = over {
-            self.overruns += 1;
-            return Err(DataError::Overrun(format!("`{source}` {why}")));
-        }
-        match result? {
-            Step::Done(r) => r.map(Answer::Now),
-            Step::Pending { .. } => Err(DataError::Unavailable(format!(
-                "`{source}`: exactStream answers each event now"
-            ))),
-        }
+        let payload = serde_json::json!({
+            "ownMs": overrun.own_ms,
+            "wallMs": overrun.wall_ms,
+            "budgetMs": overrun.budget_ms,
+            "message": message,
+        })
+        .to_string();
+        self.reporting_overrun = true;
+        self.host.turn = Some(Module::reporter(target, source));
+        let _ = engine.call("__exact_overrun", [source, &payload, ""]);
+        let _ = engine.drain();
+        self.host.turn = None;
+        self.reporting_overrun = false;
     }
 }
 

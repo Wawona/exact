@@ -9,8 +9,24 @@
 
 use super::{not_booted, Bridge};
 use exact_runner::DataSource;
+use std::ffi::c_void;
 
 impl<D: DataSource> Bridge<D> {
+    /// The modes of subsequent boots (`exact_launch_modes`): bit 0 omits layout-only boxes inside quiet collection
+    /// rows (LLP 1171 D4), bit 1 turns on stage 5's owner layout (`Kernel::set_owner_layout`), bit 2 says the host
+    /// marks the person's acts, so the session keeps the budget of geometry corrections (LLP 1123 D6), and bit 3
+    /// enables binary batch wire encoding (`0xEB 0x01`) for subsequent replies.
+    pub fn set_launch_modes(&mut self, bits: u32) {
+        self.launch_layout.flat_nodes = bits & 1 != 0;
+        self.launch_layout.owner_layout = bits & 2 != 0;
+        self.launch_layout.mark_inputs = bits & 4 != 0;
+        self.binary_wire = bits & 8 != 0;
+    }
+
+    pub(crate) fn binary_wire(&self) -> bool {
+        self.binary_wire
+    }
+
     /// Frame tasks at their presentation target after timer admission.
     pub fn admitted_frame(&mut self, target_ms: f64, wall_ms: f64) -> u32 {
         let out = self
@@ -35,6 +51,16 @@ impl<D: DataSource> Bridge<D> {
             .as_mut()
             .map_or_else(not_booted, |h| h.fire_native_timer(index, generation, now));
         self.emit(out)
+    }
+
+    /// Rebind a retiring list row to the item its list needs next (LLP
+    /// 1078), in the running host and every one booted later. Only a
+    /// presenter that resets what it keeps by view on `renew` turns it on.
+    pub fn set_row_reuse(&mut self, on: bool) {
+        self.row_reuse = on;
+        if let Some(h) = self.host.as_mut() {
+            h.runner_mut().set_row_reuse(on);
+        }
     }
 
     /// Set whether the display drives frame tasks.
@@ -112,15 +138,15 @@ impl<D: DataSource> Bridge<D> {
     }
 
     /// The binding core's answer (LLP 1121 D12, stage 5) to the request in
-    /// the input buffer ([`Host::tamber_json`]), UTF-8 in the output buffer.
+    /// the input buffer ([`Host::forma_json`]), UTF-8 in the output buffer.
     /// Not a batch: nothing changes.
-    pub fn tamber(&mut self, len: usize) -> u32 {
+    pub fn forma(&mut self, len: usize) -> u32 {
         let text = std::str::from_utf8(&self.input[..len.min(self.input.len())])
             .unwrap_or("")
             .to_owned();
         self.output = match self.host.as_mut() {
-            Some(h) => h.tamber_json(&text),
-            None => exact_runner::agent::error("tamber: not booted"),
+            Some(h) => h.forma_json(&text),
+            None => exact_runner::json::error("forma: not booted"),
         }
         .into_bytes();
         self.output.len() as u32
@@ -186,6 +212,63 @@ impl<D: DataSource> Bridge<D> {
         }
     }
 
+    pub(super) fn seed_window_state(&self, snapshot: &mut Vec<(String, Vec<u8>)>) {
+        match &self.host {
+            Some(host) => snapshot.extend(host.runner().window_state().into_iter().map(
+                |(name, text)| {
+                    (
+                        format!("{}{name}", exact_runner::Store::WINDOW_STATE),
+                        text.as_bytes().to_vec(),
+                    )
+                },
+            )),
+            None => snapshot.extend_from_slice(&self.restore_window),
+        }
+    }
+
+    /// The window the session runs in, for every boot from here: its name,
+    /// which the page's `name` reads, and whether the router launches
+    /// rooted at the launch location (LLP 1030.004 D2).
+    pub fn set_launch_window(&mut self, name: usize, rooted: bool, archive: usize) {
+        let Some(bytes) = self.input.get(..name.saturating_add(archive)) else {
+            return;
+        };
+        let (name, state) = bytes.split_at(name);
+        if !state.is_empty() && self.host.is_none() {
+            let values =
+                serde_json::from_slice::<std::collections::BTreeMap<String, String>>(state);
+            self.restore_window = values
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, value)| value.len() <= exact_runner::runner::persist::PERSIST_LIMIT)
+                .map(|(key, value)| {
+                    (
+                        format!("{}{key}", exact_runner::Store::WINDOW_STATE),
+                        value.into_bytes(),
+                    )
+                })
+                .collect();
+        }
+        let name = String::from_utf8_lossy(name).into_owned();
+        self.launch_facts.window_name = Some(name);
+        self.launch_facts.rooted = rooted;
+    }
+
+    /// The platform's layout direction for every boot from here
+    /// (`exact_runner::time::Launch::direction`): 0 left to right, 1 right
+    /// to left, anything else none (the strings table's).
+    pub fn set_launch_direction(&mut self, direction: u32) {
+        self.launch_facts.direction = u8::try_from(direction)
+            .ok()
+            .and_then(exact_kernel::Direction::from_wire);
+    }
+
+    /// Whether unsaid text is natural for every boot from here
+    /// (`exact_runner::time::Launch::natural_text`, LLP 1060.000 D3).
+    pub fn set_launch_natural_text(&mut self, on: bool) {
+        self.launch_facts.natural_text = on;
+    }
+
     /// Where the viewer is, for the next boot's first settle, as
     /// `set_place` reads it from the input buffer (`locale NUL timeZone NUL
     /// seed`); the running host is not told. A fact that does not validate
@@ -202,10 +285,22 @@ impl<D: DataSource> Bridge<D> {
         }
     }
 
-    /// A boot's first viewport: the size, and the preferences last told.
+    /// A boot's first viewport: the size, and the preferences last told. Its
+    /// width is the window's where the host primed one, as a view change
+    /// reads it (`Host::read_size`): a plan that replaces one running in a
+    /// column of its window settles at the width it will keep.
     pub(super) fn boot_viewport(&self, width: f32, height: f32) -> exact_runner::Viewport {
+        let primed = self.launch_layout.geometry.screen;
+        let width = primed.map_or(width, |(w, _)| if w > 0.0 { w } else { width });
         exact_runner::Viewport {
             preferences: self.preferences,
+            fold: self
+                .launch_layout
+                .geometry
+                .fold
+                .as_ref()
+                .map(|(fold, _)| *fold)
+                .unwrap_or_default(),
             ..exact_runner::Viewport::sized(width as f64, height as f64)
         }
     }
@@ -257,14 +352,104 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
 
+    /// The session's app module (LLP 1067.000): `later(ctx, body, len,
+    /// reply, generation)` takes each long native call on the executor's
+    /// thread and answers it once ([`crate::app_module::reply`]); `call`
+    /// answers a `native.call` before it returns ([`crate::app_module::answer`]).
+    pub fn set_app_module(
+        &mut self,
+        later: Option<crate::app_module::LaterFn>,
+        call: Option<crate::app_module::CallFn>,
+        ctx: *mut c_void,
+    ) {
+        let target = call.map(|call| (call as usize, ctx as usize));
+        let changed = target != self.binding_target;
+        if changed {
+            self.clear_view_bindings();
+            self.binding_target = target;
+            self.binding_observer = call.map(|call| crate::app_module::binding_observer(call, ctx));
+        }
+        self.app_module.set(later, ctx);
+        self.app_call = call.map(|call| crate::app_module::caller(call, ctx));
+        self.adopt_app_module();
+        if self.should_hold_modules() {
+            if let Some(host) = &mut self.host {
+                host.runner_mut().hold_modules();
+            }
+        }
+        if changed {
+            self.watch_view_bindings();
+        }
+    }
+
+    /// Whether a runner made now waits for the app's module
+    /// (`Runner::hold_modules`): the session has one, and neither
+    /// `bind_extensions` nor `data_ready` has told the bridge that
+    /// `prepareAppModule` ran (the main-thread turn after first pixel, LLP
+    /// 1067.000 D8).
+    pub(super) fn should_hold_modules(&self) -> bool {
+        !self.data_ready_called
+            && self.bound.is_none()
+            && (self.app_module.installed() || self.app_call.is_some())
+    }
+
+    fn watches_view_bindings(&self) -> bool {
+        self.bound
+            .as_deref()
+            .is_some_and(|s| s.starts_with("view-bindings "))
+    }
+
+    fn watch_view_bindings(&mut self) {
+        let Some(header) = self
+            .bound
+            .as_deref()
+            .and_then(|s| s.lines().next())
+            .and_then(|s| s.strip_prefix("view-bindings "))
+        else {
+            return;
+        };
+        if let Some(host) = &mut self.host {
+            let props: Vec<_> = header
+                .split_whitespace()
+                .filter_map(|pair| pair.split_once('.'))
+                .collect();
+            host.runner_mut()
+                .observe_view_bindings(&props, self.binding_observer.clone());
+        }
+    }
+
+    pub(super) fn clear_view_bindings(&mut self) {
+        if self.watches_view_bindings() {
+            if let Some(host) = &mut self.host {
+                host.runner_mut().observe_view_bindings(&[], None);
+            }
+            if let Some(observer) = &self.binding_observer {
+                observer("{}");
+            }
+        }
+    }
+
     /// The extensions the app's module composes, a name a line; `agent
     /// <name>` for one bound under the agent.
     pub fn bind_extensions(&mut self, len: usize) {
-        let text = std::str::from_utf8(&self.input[..len.min(self.input.len())])
-            .unwrap_or("")
-            .to_owned();
+        let text = std::str::from_utf8(&self.input[..len.min(self.input.len())]).unwrap_or("");
+        let text = text.to_owned();
+        if self.watches_view_bindings() && !text.starts_with("view-bindings ") {
+            self.clear_view_bindings();
+        }
+        self.bound = Some(text);
+        self.rebind();
+    }
+
+    /// The extensions last bound, into the live runner: also a replacement's
+    /// (`commit_plan`), since the app's module, made once a session, does not
+    /// bind them again.
+    pub(super) fn rebind(&mut self) {
+        let Some(text) = self.bound.as_deref() else {
+            return;
+        };
         let (agent, real): (Vec<&str>, Vec<&str>) = (text.lines())
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && !l.starts_with("view-bindings "))
             .partition(|l| l.starts_with("agent "));
         let agent: Vec<&str> = agent.iter().map(|l| &l["agent ".len()..]).collect();
         // Binding tells the module its views' state at once (`retell_views`), which reaches it only through
@@ -273,10 +458,11 @@ impl<D: DataSource> Bridge<D> {
         if let Some(h) = self.host.as_mut() {
             h.runner_mut().bind_extensions(&real, &agent);
         }
+        self.watch_view_bindings();
     }
 
     /// A package picture's admission (`exact_picture`), on this target.
-    pub fn picture(&mut self, len: usize) -> u32 {
+    pub fn picture(&mut self, len: usize, count: bool) -> u32 {
         let source = std::str::from_utf8(&self.input[..len.min(self.input.len())])
             .unwrap_or("")
             .to_owned();
@@ -286,7 +472,13 @@ impl<D: DataSource> Bridge<D> {
             "ios"
         };
         let out = (self.host.as_mut())
-            .and_then(|h| h.runner_mut().admit_picture(&source, target))
+            .and_then(|h| {
+                if count {
+                    h.runner_mut().admit_picture(&source, target)
+                } else {
+                    h.runner_mut().check_picture(&source, target)
+                }
+            })
             .map(|v| v.to_string())
             .unwrap_or_default();
         self.emit(out)
@@ -329,15 +521,18 @@ pub(super) fn sampler(wall: LiveClockFn) -> Box<dyn FnMut() -> f64> {
 #[cfg(test)]
 #[path = "live_clock_tests.rs"]
 mod live_clock_tests;
+#[cfg(test)]
+#[path = "rebind_tests.rs"]
+mod rebind_tests;
 
 impl<D: DataSource> Bridge<D> {
     /// The root font size in points (LLP 1069.000 D3): a relayout.
+    /// The latest valid one is also the next boot's first layout's.
     pub fn set_root_font_size(&mut self, px: f64) -> u32 {
-        if self.host.is_none() {
-            if !px.is_finite() || !(px as f32).is_finite() || px <= 0.0 {
-                return self.refuse("root font size must be finite and positive");
-            }
+        if (px as f32).is_finite() && px as f32 > 0.0 {
             self.launch_layout.root_font_size = Some(px as f32);
+        } else if self.host.is_none() {
+            return self.refuse("root font size must be finite and positive");
         }
         let out = self
             .host
@@ -348,12 +543,12 @@ impl<D: DataSource> Bridge<D> {
 
     /// The display's scale (LLP 1115.000 D10.3): a relayout where a row is a
     /// hairline.
+    /// The latest valid one is also the next boot's first layout's.
     pub fn set_display_scale(&mut self, scale: f64) -> u32 {
-        if self.host.is_none() {
-            if !scale.is_finite() || !(scale as f32).is_finite() || scale <= 0.0 {
-                return self.refuse("display scale must be finite and positive");
-            }
+        if (scale as f32).is_finite() && scale as f32 > 0.0 {
             self.launch_layout.display_scale = Some(scale as f32);
+        } else if self.host.is_none() {
+            return self.refuse("display scale must be finite and positive");
         }
         let out = self
             .host

@@ -2,10 +2,11 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 
-/// A plain UIKit scroller (not `scrollFollowEnd`, not a list) keeps the
-/// reader's content still when a box above the port changes size or is
-/// inserted, as CSS scroll anchoring does in Chrome (#138 X23d).
+/// Plain UIKit scrollers keep the reader's content still when a box above
+/// the port changes size or is inserted, as CSS scroll anchoring does in
+/// Chrome (#138 X23d).
 final class ScrollAnchoringIOSTests: XCTestCase {
     private var window: UIWindow!
 
@@ -40,10 +41,149 @@ final class ScrollAnchoringIOSTests: XCTestCase {
         return ops
     }
 
+    /// A scroller's place along its sideways axis is the reader's, as CSS keeps `scrollLeft` through a layout: a
+    /// frame the batch passes through that leaves it less range (a strip framed wider for a moment as an iPhone Duo
+    /// unfolds) clamps nothing once the batch ends; a shorter range the batch ends with does, and an inset the host
+    /// sets keeps the offset as UIKit does.
+    func testAFrameABatchPassesThroughLeavesASidewaysScrollerItsPlace() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { p.reset(); window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 100.0],
+            ["op": "content", "id": 1, "w": 600.0, "h": 100.0],
+        ]))
+        let sv = try XCTUnwrap(p.views[1]?.scroll)
+        func frame(_ w: Double) -> [String: Any] { ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": w, "h": 100.0] }
+        sv.contentOffset.x = 296
+        sv.frame.size.width = 356
+        XCTAssertEqual(sv.contentOffset.x, 244, accuracy: 0.5, "UIKit clamps the offset to the range a wider frame leaves")
+        sv.frame.size.width = 300
+        sv.contentOffset.x = 296
+        p.apply(wireBatch([frame(356), frame(300)]))
+        XCTAssertEqual(sv.contentOffset.x, 296, accuracy: 0.5, "a width the batch passes through clamps nothing")
+        p.apply(wireBatch([frame(356)]))
+        XCTAssertEqual(sv.contentOffset.x, 244, accuracy: 0.5, "a batch that ends wider clamps it, as CSS does")
+        // The place stays until the scroller shows it: a window turning lays a strip out over several batches
+        p.apply(wireBatch([frame(330)]))
+        XCTAssertEqual(sv.contentOffset.x, 270, accuracy: 0.5, "a later batch shows as much of the place as its range allows")
+        p.apply(wireBatch([frame(300)]))
+        XCTAssertEqual(sv.contentOffset.x, 296, accuracy: 0.5, "and the place once the range gives it back")
+        p.apply(wireBatch([frame(356)]))
+        sv.contentOffset.x = 200
+        p.apply(wireBatch([frame(300)]))
+        XCTAssertEqual(sv.contentOffset.x, 200, accuracy: 0.5, "the reader's scroll after a clamp is a place of its own")
+        // An inset the host sets keeps the offset, as UIKit does (`reachScroll`)
+        let node = try XCTUnwrap(p.views[1])
+        sv.contentOffset.x = 100
+        sv.contentInset.left += 24
+        node.keepScrollLeft()
+        XCTAssertEqual(sv.contentOffset.x, 100, accuracy: 0.5, "an inset the host set leaves the offset where it was")
+        sv.contentInset.left -= 24
+        sv.contentOffset.x = 0
+        sv.contentInset.left += 24
+        sv.contentOffset.x = -24
+        node.keepScrollLeft()
+        XCTAssertEqual(sv.contentOffset.x, -24, accuracy: 0.5, "one at its start stays at its new start")
+        sv.contentInset.left -= 24
+        // A write after a clamp is a place of its own, which stays
+        sv.contentOffset.x = 296
+        sv.frame.size.width = 356
+        sv.frame.size.width = 300
+        sv.contentOffset.x = 270
+        node.keepScrollLeft()
+        XCTAssertEqual(sv.contentOffset.x, 270, accuracy: 0.5, "the host's write after the clamp")
+
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["overflow_x": "hidden", "overflow_y": "auto"]],
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "296"]]]))
+        XCTAssertEqual(sv.contentOffset.x, 296, accuracy: 0.5)
+        p.apply(wireBatch([frame(356), frame(300)]))
+        XCTAssertEqual(sv.contentOffset.x, 296, accuracy: 0.5, "the script's place survives the passed-through width on hidden x")
+    }
+
+    func testScrollLayoutBoxCachesUntilItsAncestryOrDisplayChanges() throws {
+        let (p, _) = fixture(top: 200)
+        defer { p.reset(); window.isHidden = true }
+        let node = try XCTUnwrap(p.views[1])
+        XCTAssertTrue(node.hasLayoutBox)
+        let walks = NodeView.scrollLayoutWalksForTests
+        for _ in 0..<120 { XCTAssertTrue(node.hasLayoutBox) }
+        XCTAssertEqual(NodeView.scrollLayoutWalksForTests, walks)
+        let parent = NodeView(id: 100, kind: "view", presenter: p)
+        parent.style = ["display": .string("none")]
+        parent.addSubview(p.viewport)
+        XCTAssertFalse(node.hasLayoutBox, "moving an ancestor invalidates descendants")
+        parent.style = [:]
+        XCTAssertTrue(node.hasLayoutBox, "a direct ancestor style write invalidates descendants")
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["display": "none"]]]))
+        XCTAssertFalse(node.hasLayoutBox)
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["display": "block"]]]))
+        XCTAssertTrue(node.hasLayoutBox)
+        window.addSubview(p.viewport)
+        XCTAssertTrue(node.hasLayoutBox)
+    }
+
     func testAFoldAboveThePortLeavesTheContentStill() {
         let (p, sv) = fixture(top: 200)
         p.apply(wireBatch([["op": "style", "id": 2, "style": ["height": 0.0]]] + rows(header: 0)))
         XCTAssertEqual(sv.contentOffset.y, 152)
+    }
+
+    func testRetiringNavigationRestoresTheReaderBeforeDeliveringCovers() {
+        for followEnd in [false, true] {
+            let (p, sv) = fixture(top: 200)
+            p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollFollowEnd": String(followEnd)]]]))
+            sv.contentOffset.y = 200
+            // The retired navigation had covered the header before this batch.
+            p.navigationHost.covers = [2: .whole]
+            p.navigationHost.delivered = p.navigationHost.covers
+            var deliveries = 0
+            p.onCovers = { changes in
+                deliveries += 1
+                XCTAssertFalse(p.applying)
+                XCTAssertEqual(changes.count, 1)
+                XCTAssertEqual(changes.first?.0, 2)
+                XCTAssertNil(changes.first?.1)
+                XCTAssertEqual(sv.contentOffset.y, 152, accuracy: 0.5)
+                p.apply(wireBatch(self.rows(header: 0, inserted: 60)))
+            }
+            // Retirement runs while the batch still holds its scroll captures.
+            p.onViewportFit = { p.navigationHost.reset() }
+            defer { p.onViewportFit = nil; p.onCovers = nil; p.reset() }
+            p.apply(wireBatch([["op": "props", "id": 1, "set": ["viewportFit": "cover"]]] + rows(header: 0)))
+            XCTAssertEqual(deliveries, 1)
+            XCTAssertEqual(sv.contentOffset.y, 212, accuracy: 0.5, "followEnd=\(followEnd)")
+        }
+    }
+
+    func testAReplacementCoverWinsOverTheRetiredNavigationsCover() {
+        let (p, _) = fixture(top: 200)
+        let replacement = HostCover.inset(top: 20, bottom: 0)
+        p.navigationHost.covers = [2: .whole]
+        p.navigationHost.delivered = p.navigationHost.covers
+        var deliveries: [[(UInt32, HostCover?)]] = []
+        p.onCovers = { changes in
+            XCTAssertFalse(p.applying)
+            deliveries.append(changes)
+        }
+        p.onViewportFit = {
+            p.navigationHost.reset()
+            p.navigationHost.covers = [2: replacement]
+        }
+        defer { p.onViewportFit = nil; p.onCovers = nil; p.reset() }
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["viewportFit": "cover"]]]))
+        XCTAssertEqual(deliveries.count, 1)
+        XCTAssertEqual(deliveries.first?.count, 1)
+        XCTAssertEqual(deliveries.first?.first?.0, 2)
+        XCTAssertEqual(deliveries.first?.first?.1, replacement)
+        p.navigationHost.reset()
+        XCTAssertEqual(deliveries.count, 2, "outside a batch, retirement delivers immediately")
+        XCTAssertNil(deliveries.last?.first?.1)
     }
 
     func testRowsInsertedAboveThePortLeaveTheContentStill() {
@@ -88,7 +228,7 @@ final class ScrollAnchoringIOSTests: XCTestCase {
     }
 
     func testPresentedTransformsDoNotMoveTheScrollOffset() {
-        for (property, x, y) in [("translate", 0.0, 20.0), ("scale", 1.5, 0.0), ("rotate", 10.0, 0.0)] {
+        for (property, x, y) in [("translate", 0.0, 20.0), ("scale", 1.0, 1.5), ("rotate", 10.0, 0.0)] {
             let (p, sv) = fixture(top: 200)
             p.apply(wireBatch([["op": "present", "id": 15, "property": property, "x": x, "y": y]]))
             XCTAssertEqual(sv.contentOffset.y, 200, "changing the anchor's \(property) suppresses anchoring")
@@ -96,10 +236,10 @@ final class ScrollAnchoringIOSTests: XCTestCase {
     }
 
     func testUnchangedAndUnrelatedPresentationDoesNotSuppressAnchoring() {
-        for (id, property, x) in [(15, "translate", 0.0), (15, "scale", 1.0), (15, "rotate", 0.0),
-                                  (15, "opacity", 0.5), (17, "translate", 20.0)] {
+        for (id, property, x, y) in [(15, "translate", 0.0, 0.0), (15, "scale", 1.0, 1.0), (15, "rotate", 0.0, 0.0),
+                                     (15, "opacity", 0.5, 0.0), (17, "translate", 20.0, 0.0)] {
             let (p, sv) = fixture(top: 200)
-            p.apply(wireBatch([["op": "present", "id": id, "property": property, "x": x],
+            p.apply(wireBatch([["op": "present", "id": id, "property": property, "x": x, "y": y],
                                ["op": "style", "id": 2, "style": ["height": 0.0]]] + rows(header: 0)))
             XCTAssertEqual(sv.contentOffset.y, 152, "\(property) on \(id) leaves the fold above anchored")
         }
@@ -114,5 +254,46 @@ final class ScrollAnchoringIOSTests: XCTestCase {
         XCTAssertEqual(sv.contentOffset.y, 200)
     }
 
+    /// A list's `scrollTop` written outside its mounted rows reports from
+    /// its scroll callback, and the session applies the batch that answers
+    /// at once, inside this batch's restore. Here the first authored scroll
+    /// applies that batch; the follow-end scrollers the restore reaches in
+    /// any order among the authored ones keep where their readers left them.
+    func testABatchAppliedFromAnAuthoredScrollKeepsTheOtherScrollersPlaces() {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        let authored = Array(2..<7), followers = Array(10..<16)
+        var ops: [[String: Any]] = [["op": "create", "id": 1, "kind": "view"]]
+        for id in authored + followers {
+            ops.append(["op": "create", "id": id, "kind": "view", "style": ["overflow_y": "scroll"],
+                        "props": ["scrollFollowEnd": String(followers.contains(id))]])
+        }
+        ops += [
+            ["op": "children", "id": 1, "ids": authored + followers],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+        ]
+        for id in authored + followers {
+            ops.append(["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 400.0, "h": 100.0])
+            ops.append(["op": "content", "id": id, "w": 400.0, "h": 1000.0])
+        }
+        p.apply(wireBatch(ops))
+        defer { p.onScrolled = nil; p.reset() }
+        for id in followers { p.views[UInt32(id)]!.scroll!.contentOffset.y = 200 }
+        var nested = false
+        p.onScrolled = { id, _, top in
+            guard let id, authored.contains(Int(id)), abs(top - 500) < 0.5, !nested else { return }
+            nested = true
+            XCTAssertTrue(p.applying)
+            p.apply(wireBatch([["op": "props", "id": 1, "set": ["id": "root"]]]))
+        }
+        p.apply(wireBatch(authored.map { ["op": "props", "id": $0, "set": ["scrollTop": "500"]] }))
+        XCTAssertTrue(nested)
+        for id in authored { XCTAssertEqual(p.views[UInt32(id)]!.scroll!.contentOffset.y, 500, "authored \(id)") }
+        for id in followers { XCTAssertEqual(p.views[UInt32(id)]!.scroll!.contentOffset.y, 200, "follower \(id)") }
+    }
 }
 #endif

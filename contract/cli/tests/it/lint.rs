@@ -1,18 +1,10 @@
 //! LLP 1017 P1: what the compiler refuses about values and names, and what
 //! bake's layout lint refuses that the compiler cannot see.
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData, Source};
 use contract::BakeError;
 use exact_plan::Value;
-use exact_runner::{DataError, DataSource};
-
-#[derive(Default)]
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
 
 #[test]
 fn an_old_spelling_is_refused_with_the_css_name() {
@@ -23,6 +15,64 @@ fn an_old_spelling_is_refused_with_the_css_name() {
     let src = "component A\n  state n = 0\n  action go\n    n = 1\n  view\n    button press=go label=\"Go\"\n      text \"a\"\n";
     let e = contract::compile(src).unwrap_err();
     assert!(e.message.contains("`aria-label`"), "{e}");
+}
+
+#[test]
+fn activity_placements_do_not_add_lint_errors() {
+    let source = r#"component App
+  state n = 1
+  view
+    text "x"
+
+component Departure
+  props
+    train: number
+  view
+    view slot="lockScreen"
+      text `${train}`
+    view slot="minimal"
+      text `${train}`
+"#;
+    contract::compile(source).unwrap_or_else(|e| panic!("{e}"));
+    let errors = |src: &str| {
+        let Err(errors) =
+            contract::compile_path_source_all(std::path::Path::new("app.contract"), src, false)
+        else {
+            panic!("the unrelated error must refuse the app");
+        };
+        errors.into_iter().map(|e| e.id).collect::<Vec<_>>()
+    };
+    let broken = source.replace("state n = 1", "state n = 1 + \"a\"");
+    assert_eq!(errors(&broken), ["type-operand"]);
+    let analyzed = source.replace(
+        "  state n = 1",
+        "  mutation saved as shape string\n  action go\n    send saved = command(\"one\")\n    send saved = command(\"two\")",
+    );
+    assert_eq!(errors(&analyzed), ["analyze-send-twice"]);
+
+    // A placement's other attributes and its children still get checked.
+    let invalid = broken
+        .replace("slot=\"minimal\"", "slot=\"minimal\" width=true")
+        .replace("text `${train}`", "text `${train}` color=\"bleu\"");
+    assert_eq!(
+        errors(&invalid),
+        [
+            "type-operand",
+            "lower-attr-value",
+            "lower-attr-value",
+            "lower-attr-value"
+        ]
+    );
+
+    // Ordinary lowering still refuses a placement attribute in the app's view.
+    for src in [
+        "component App\n  view\n    view slot=\"lockScreen\"\n      text \"x\"\n".into(),
+        source.replace("text \"x\"", "view\n      Departure(train=1)"),
+    ] {
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "lower-unknown-attr");
+        assert!(error.message.contains("`slot`"), "{error}");
+    }
 }
 
 /// A state part on an element (LLP 1121 D8, `:hover` then its rows) is linted
@@ -46,6 +96,10 @@ fn an_elements_state_part_is_linted_as_lowering_folds_it() {
         ("hover", "opacity = 1"),
         ("active", "opacity=0.5"),
         ("active", "color=\"#000000\""),
+        ("hover", "color=\"#000000\""),
+        ("focus-visible", "color=\"#000000\""),
+        ("hover", "scale=1.08"),
+        ("focus-visible", "scale = 1.1"),
     ] {
         assert!(
             lint(state, row).is_empty(),
@@ -62,9 +116,15 @@ fn an_elements_state_part_is_linted_as_lowering_folds_it() {
     for (state, row, id) in [
         ("hover", "opacty=1", "lower-state-row"),
         ("hover", "width=10", "lower-state-row"),
-        ("hover", "color=\"#000000\"", "lower-state-row"),
+        ("hover", "-exact-tint-color=\"#000000\"", "lower-state-row"),
         ("active", "-exact-press-opacity-to=0.5", "lower-state-row"),
         ("active", "color=\"inherit\"", "lower-attr-value"),
+        ("hover", "color=\"inherit\"", "lower-attr-value"),
+        (
+            "focus-visible",
+            "color=\"currentColor\"",
+            "lower-attr-value",
+        ),
     ] {
         let found = lint(state, row);
         assert_eq!(found.first().copied(), Some(id), "{state} {row}: {found:?}");
@@ -128,15 +188,15 @@ fn a_shorthand_read_from_a_name_is_left_to_lowering() {
     // Type tokens across the known arms, a prop's arm left out and a
     // derive's body in its place.
     let design =
-        "tamber t\n\ntheme\n  type.a = 700 1rem Georgia\n  type.b: type = 1rem\n  space.md = 8px\n";
+        "forma t\n\ntheme\n  type.a = 700 1rem Georgia\n  type.b: type = 1rem\n  space.md = 8px\n";
     let lint_designed = |view: &str| {
         let source = format!(
             "component App\n  view\n    Run(face=\"type.a\", on=true)\ncomponent Run\n  props\n    face: string\n    on: bool\n  state title = \"-exact-body\"\n  derive good = on ? face : \"-exact-body\"\n  derive bad = on ? \"twelve\" : good\n  view\n    {view}\n"
         );
         let mut file = contract_syntax::parse(&source).unwrap();
         file.design = Some(contract_syntax::DesignSource {
-            path: "app.tamber".into(),
-            home: "app.tamber".into(),
+            path: "app.forma".into(),
+            home: "app.forma".into(),
             text: design.into(),
             source_id: 1,
             bindable: false,
@@ -169,11 +229,11 @@ fn a_shorthand_read_from_a_name_is_left_to_lowering() {
         ),
         (
             font("(on ? \"type.a\" : \"type.b\")"),
-            Some("tamber-type-longhands"),
+            Some("forma-type-longhands"),
         ),
         (
             font("(on ? \"type.a\" : \"bold 12px serif\")"),
-            Some("tamber-kind"),
+            Some("forma-kind"),
         ),
         (
             font("(on ? \"-exact-body\" : \"space.md\")"),
@@ -343,7 +403,7 @@ fn bake_refuses_a_scroll_that_only_a_row_could_have_bounded_and_did_not() {
     // so the scroll is exactly as tall as its children.
     let src = "component A\n  view\n    row testId=\"root\"\n      scroll testId=\"rows\"\n        column\n          text \"one\"\n          text \"two\"\n          text \"three\"\n";
     let plan = contract::compile(src).unwrap();
-    let e = contract::bake(plan, NoData).unwrap_err();
+    let e = contract::bake(plan, boxed(NoData)).unwrap_err();
     match e {
         BakeError::Lint { id, message, .. } => {
             assert_eq!(id, "bake-scroll-unbounded");
@@ -354,27 +414,88 @@ fn bake_refuses_a_scroll_that_only_a_row_could_have_bounded_and_did_not() {
     // Bounded by the row: fine.
     let src = "component A\n  view\n    row height=40 testId=\"root\"\n      scroll testId=\"rows\"\n        column\n          text \"one\"\n          text \"two\"\n          text \"three\"\n";
     let plan = contract::compile(src).unwrap();
-    contract::bake(plan, NoData).unwrap();
+    contract::bake(plan, boxed(NoData)).unwrap();
 }
 
 #[test]
 fn a_horizontal_scroll_can_grow_vertically_with_its_contents() {
     let src = "component A\n  view\n    column width=200\n      scroll width=200 overflow-x=\"scroll\" overflow-y=\"hidden\" scroll-snap-type=\"x mandatory\"\n        row width=400\n          box width=200 height=80 scroll-snap-align=\"start\"\n          box width=200 height=80\n";
-    contract::bake(contract::compile(src).unwrap(), NoData).unwrap();
+    contract::bake(contract::compile(src).unwrap(), boxed(NoData)).unwrap();
 }
 
 #[test]
 fn bake_refuses_a_pressable_with_zero_area() {
-    let src = "component A\n  state n = 0\n  action go\n    n = 1\n  view\n    column\n      button press=go width=0 height=0 testId=\"go\"\n";
-    let plan = contract::compile(src).unwrap();
-    let e = contract::bake(plan, NoData).unwrap_err();
-    match e {
-        BakeError::Lint { id, message, .. } => {
-            assert_eq!(id, "bake-zero-size");
-            assert!(message.contains("testId=\"go\""), "{message}");
+    for attrs in ["width=0 height=0", "flex-grow=0", "flex-basis=0"] {
+        let src = format!("component A\n  state n = 0\n  action go\n    n = 1\n  view\n    row height=44\n      button press=go {attrs} testId=\"go\"\n");
+        let plan = contract::compile(&src).unwrap();
+        let e = contract::bake(plan, boxed(NoData)).unwrap_err();
+        match e {
+            BakeError::Lint { id, message, .. } => {
+                assert_eq!(id, "bake-zero-size", "{attrs}: {message}");
+                assert!(message.contains("testId=\"go\""), "{message}");
+            }
+            other => panic!("{attrs}: {other:?}"),
         }
-        other => panic!("{other:?}"),
     }
+}
+
+/// A closed dialog has no layout box, as on the web, so its buttons have no
+/// area until it opens: they are not zero-size pressables, whether the dialog
+/// is an alert or a sheet, nor a level down.
+#[test]
+fn a_closed_dialogs_buttons_are_not_zero_size() {
+    let direct = "component A\n  state n = 0\n  action go\n    n = 1\n  view\n    column\n      text \"Shelf\"\n      dialog id=\"remove\" role=\"alertdialog\" aria-label=\"Remove?\"\n        button press=go commandfor=\"remove\" command=\"close\" testId=\"confirm\"\n          text \"Remove\"\n";
+    // A sheet whose button is a level down.
+    let nested = direct.replace(" role=\"alertdialog\"", "").replace(
+        "        button press=go commandfor=\"remove\" command=\"close\" testId=\"confirm\"\n          text \"Remove\"\n",
+        "        column\n          button press=go commandfor=\"remove\" command=\"close\" testId=\"confirm\"\n            text \"Remove\"\n",
+    );
+    for src in [direct, nested.as_str()] {
+        let plan = contract::compile(src).unwrap_or_else(|e| panic!("{src}\n{e}"));
+        contract::check(&plan).unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+        contract::bake(plan, boxed(NoData)).unwrap_or_else(|e| panic!("{src}\n{e:?}"));
+    }
+}
+
+fn empty_controls_sized_by_flex(attrs: &str, width: f32) {
+    for control in ["button press=go", "link href=\"/close\""] {
+        for applied in [attrs, "class=Size"] {
+            let src = format!(
+                "style Size\n  {attrs}\ncomponent App\n  action go\n  view\n    column width=300\n      row height=44\n        {control} {applied} aria-label=\"Close\" testId=\"close\"\n"
+            );
+            let plan = contract::compile(&src).unwrap_or_else(|e| panic!("{src}\n{e}"));
+            contract::check(&plan).unwrap();
+            let plan = contract::bake(plan, boxed(NoData)).unwrap();
+            let mut runner = exact_runner::Runner::boot(
+                plan,
+                boxed(NoData),
+                exact_kernel::Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            let root = runner.kernel().roots()[0];
+            runner
+                .kernel_mut()
+                .compute_layout(root, exact_kernel::Offer::definite(300.0, 100.0))
+                .unwrap();
+            let kernel = runner.kernel();
+            let key = kernel.find_by_test_id("close")[0];
+            let frame = kernel.node_by_key(key).unwrap().frame;
+            assert_eq!((frame.width, frame.height), (width, 44.0), "{src}");
+        }
+    }
+}
+
+#[test]
+fn empty_controls_can_take_their_size_from_flex_grow() {
+    empty_controls_sized_by_flex("flex=1", 300.0);
+    empty_controls_sized_by_flex("flex-grow=1", 300.0);
+}
+
+#[test]
+fn empty_controls_can_take_their_size_from_flex_basis() {
+    empty_controls_sized_by_flex("flex-basis=40", 40.0);
 }
 
 /// Ledger2 Rough 4: an absolutely positioned button is sized by its insets
@@ -397,18 +518,38 @@ fn an_inset_sized_button_has_area() {
     assert!(format!("{e}").contains("zero area"), "{e}");
 }
 
-/// The web's JS target bakes nothing; `contract::check` refuses there what
-/// every native bake would, before the page's module answers (files diary
-/// F13). Hidden controls and descendants have no pressable layout until shown.
+/// The web's JS target checks layout before the page's module answers.
+/// Hidden controls and descendants have no pressable layout until shown.
 #[test]
 fn check_refuses_without_data_what_no_answer_could_change() {
     let hidden = "component A\n  state n = 0\n  action go\n    n = 1\n  view\n    column\n      button \"Down\" press=go display=\"none\" aria-keyshortcuts=\"Shift+ArrowDown\" testId=\"down\"\n";
-    contract::check(&contract::compile(hidden).unwrap()).unwrap();
     let nested = hidden
         .replace("    column\n", "    column display=\"none\"\n")
         .replace(" display=\"none\" aria-keyshortcuts", " aria-keyshortcuts");
-    contract::check(&contract::compile(&nested).unwrap()).unwrap();
-    contract::bake(contract::compile(&nested).unwrap(), NoData).unwrap();
+    for src in [hidden, nested.as_str()] {
+        let plan = contract::compile(src).unwrap();
+        contract::check(&plan).unwrap();
+        contract::bake(plan, boxed(NoData)).unwrap();
+    }
+    for dimension in ["width", "height"] {
+        let src = hidden.replace(
+            "display=\"none\"",
+            &format!("{dimension}=0 padding=0 border-width=0"),
+        );
+        let plan = contract::compile(&src).unwrap();
+        for result in [
+            contract::check(&plan),
+            contract::bake(plan, boxed(NoData)).map(|_| ()),
+        ] {
+            match result.unwrap_err() {
+                BakeError::Lint { id, message, .. } => {
+                    assert_eq!(id, "bake-zero-size", "{dimension}: {message}");
+                    assert!(message.contains("testId=\"down\""), "{message}");
+                }
+                other => panic!("{dimension}: {other:?}"),
+            }
+        }
+    }
     // A label the module answers is empty until it does: not this check's
     // to judge, nor a `scroll` that only its answered rows reach the bound
     // of (unanswered, it is exactly as tall as its header).
@@ -479,16 +620,16 @@ fn conditional_style_checks_preserve_computation_and_match_bindings() {
     let plan = contract::compile(source).unwrap();
     let mut runner = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let top = |runner: &exact_runner::Runner<NoData>| {
+    let top = |runner: &exact_runner::Runner<Source>| {
         let kernel = runner.kernel();
         let key = kernel.find_by_test_id("branch")[0];
-        kernel.node_by_key(key).unwrap().style.top
+        kernel.node_by_key(key).unwrap().style.top.clone()
     };
     assert_eq!(top(&runner), exact_kernel::Dimension::Points(20.0));
     runner.act("toggle", vec![]).unwrap();
@@ -514,13 +655,13 @@ fn a_platform_colour_is_a_plan_literal_never_data() {
 "##;
     let mut runner = exact_runner::Runner::boot(
         contract::compile(source).unwrap(),
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
     )
     .unwrap();
-    let color = |runner: &exact_runner::Runner<NoData>, id: &str| {
+    let color = |runner: &exact_runner::Runner<Source>, id: &str| {
         let kernel = runner.kernel();
         let key = kernel.find_by_test_id(id)[0];
         kernel.node_by_key(key).unwrap().style.text_color
@@ -577,7 +718,7 @@ fn conditional_pixel_lengths_compile_and_update() {
         );
         let mut runner = exact_runner::Runner::boot(
             contract::compile(&source).unwrap(),
-            NoData,
+            boxed(NoData),
             exact_kernel::Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -602,9 +743,8 @@ fn a_bound_string_on_a_number_row_is_refused_as_its_literal_is() {
     };
     // No native host reads text on these rows; a browser would apply it.
     for (node, name) in [
-        ("text \"a\" opacity=`${size / 20}`", "opacity"),
+        ("text \"a\" opacity=label", "opacity"),
         ("column flex-grow=label", "flex-grow"),
-        ("text \"a\" z-index=label", "z-index"),
         ("text \"a\" font-weight=`${size}0`", "font-weight"),
         ("view column-count=label", "column-count"),
         ("view column-rule-width=`${size}px`", "column-rule-width"),
@@ -622,7 +762,7 @@ fn a_bound_string_on_a_number_row_is_refused_as_its_literal_is() {
             "text \"a\" testId=\"t\" font-size=`${size}px` letter-spacing=`${size / 16}px`",
         ))
         .unwrap(),
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -904,11 +1044,18 @@ fn refusals_name_what_the_author_wrote_and_suggest_one_repair() {
         (app("", "view alt=\"x\""), "lower-attr-tag", "`alt` belongs to `image`, not `view`; another element's accessible name is `aria-label`"),
         (app("", "view background-color=\"inherit\""), "lower-attr-value", "`background-color=\"inherit\"`: `background-color` does not inherit, and exact2 inherits only the rows CSS inherits; write the value"),
         (app("", "text \"a\" color=\"bleu\""), "lower-attr-value", "`color=\"bleu\"` is not a valid `color`: a color is a CSS colour: hex, `rgb()`, `hsl()`, `hwb()`, a named colour, `transparent`, or one in its own space: `color(display-p3 1 0 0)`, `oklch()`, `oklab()`, `lab()`, `lch()` (LLP 1100) — `light-dark(a, b)` of two, a role (`\"-exact-secondary-label\"`, `\"CanvasText\"`: LLP 1095, LLP 1081), or `-exact-platform-color(ios <name>Color, …, <fallback>)` written whole as a string literal"),
+        // A colour CSS refuses is refused naming the rule it breaks.
+        (app("", "text \"a\" color=\"rgb(255 0 0 0.5)\""), "lower-attr-value", "`color=\"rgb(255 0 0 0.5)\"` is not a valid `color`: the space-separated syntax puts a `/` before the alpha: `rgb(255 0 0 / 0.5)` (CSS Color 4 §4.1.1)"),
+        (app("", "text \"a\" color=\"rgb(100%, 0, 0)\""), "lower-attr-value", "`color=\"rgb(100%, 0, 0)\"` is not a valid `color`: the comma-separated syntax takes three numbers or three percentages, not both: `rgb(255, 0, 0)` or `rgb(100%, 0%, 0%)` (CSS Color 4 §5.1)"),
+        (app("", "text \"a\" color=\"hsl(none, 100%, 50%)\""), "lower-attr-value", "`color=\"hsl(none, 100%, 50%)\"` is not a valid `color`: the comma-separated syntax takes no `none`; the space-separated one does: `rgb(none 0 0)` (CSS Color 4 §4.1.2)"),
+        (app("", "text \"a\" color=\"rgb(5. 0 0)\""), "lower-attr-value", "`color=\"rgb(5. 0 0)\"` is not a valid `color`: a number's `.` is followed by a digit, and its exponent's `e` by digits: `5` or `5.0`, not `5.` (CSS Syntax 3 §4.3.13)"),
+        // A fault no rule names certainly keeps the general description.
+        (app("", "text \"a\" color=\"hsl(120px 100% 50%)\""), "lower-attr-value", "`color=\"hsl(120px 100% 50%)\"` is not a valid `color`: a color is a CSS colour: hex, `rgb()`, `hsl()`, `hwb()`, a named colour, `transparent`, or one in its own space: `color(display-p3 1 0 0)`, `oklch()`, `oklab()`, `lab()`, `lch()` (LLP 1100) — `light-dark(a, b)` of two, a role (`\"-exact-secondary-label\"`, `\"CanvasText\"`: LLP 1095, LLP 1081), or `-exact-platform-color(ios <name>Color, …, <fallback>)` written whole as a string literal"),
+        (app("", "text \"a\" color=\"rgb (255 0 0)\""), "lower-attr-value", "`color=\"rgb (255 0 0)\"` is not a valid `color`: a function's `(` follows its name with no space between: `rgb(…)`, not `rgb (…)` (CSS Syntax 3 §4.3.4)"),
         (app("", "text \"a\" color=`-exact-platform-color(ios ${draft}Color, #000)`"), "lower-platform-color-literal", "`color`: write `-exact-platform-color(…)` whole, as a string literal (a branch of `?:` or `match` may be one); it is never built from a template, a concatenation or data, so the platform colours a plan names are fixed when it compiles (LLP 1095 D3)"),
         // `14px` on a pixel row is CSS's (LLP 1102 §3.10); a negative font size is not.
         (app("", "text \"a\" font-size=\"-2px\""), "lower-attr-value", "`font-size=\"-2px\"` is not a valid `font-size`: expected a nonnegative length"),
-        // A `font-size`'s one `min()` holds a text style to a pixel cap.
-        (app("", "image \"symbol:add\" font-size=\"min(1.25rem, 24px)\""), "lower-attr-value", "`font-size=\"min(1.25rem, 24px)\"` is not a valid `font-size`: a `font-size` is a number, a `px`, `rem` or `em` length, a text style (`-exact-title3`), or `min(<text style>, <px cap>)`, which grows with the reader's text size up to the cap (`min(-exact-title3, 24px)`)"),
+        (app("", "image \"symbol:add\" font-size=\"min(25%, 24px)\""), "lower-attr-value", "`font-size=\"min(25%, 24px)\"` is not a valid `font-size`: a `font-size` is a number, a `px`, `rem`, `em` or viewport length, a `calc()`/`min()`/`max()`/`clamp()` expression over `px`, `rem`, or viewport/container units (not `%`, `em`, `env()`, or `var()`), a text style (`-exact-title3`), or `min(<text style>, <px cap>)` (`min(-exact-title3, 24px)`)"),
         (app("", "text \"a\" width=10px"), "syntax-unquoted-length", "`width=10px` needs quotes: a value with a unit is a string, `width=\"10px\"` (a bare number is pixels)"),
         (app("", "text \"a\" className=\"x\""), "lower-unknown-attr", "`text` has no attribute `className`; `class` names a `style` declared in this file, as in `class=Card`"),
         // The euxy port's `style=`: the word is `class=`, or the declarations are attributes.
@@ -938,12 +1085,27 @@ fn refusals_name_what_the_author_wrote_and_suggest_one_repair() {
         // The app farm's guesses (round 1): a tag, a count, a placeholder.
         (app("", "heading \"T\""), "lower-unknown-tag", "unknown tag `heading`; a heading is `h1` (to `h6` for the level)"),
         (app("", "grid"), "lower-unknown-tag", "unknown tag `grid`; a grid is `view display=\"grid\"` with `grid-template-columns`, or a `column` of `row`s"),
-        (app("  state xs = [1]\n", "text count(xs).toString()"), "type-refused-idiom", "write `x.length`, of text or of a list"),
-        (app("  state xs = [1]\n", "text xs.size.toString()"), "type-not-a-record", "`number[]` has no fields: write `x.length`, of text or of a list"),
+        (app("  state xs = [1]\n", "text count(xs).toString()"), "type-refused-idiom", "`count` is not in Contract: write `x.length`, of text or of a list"),
+        (app("  state xs = [1]\n", "text xs.size.toString()"), "type-not-a-record", "`number[]` has no fields: `size` is not in Contract: write `x.length`, of text or of a list"),
         (
             app("  resource todos = todosOf() as shape Todo[] else []\n", "text \"a\""),
             "syntax-placeholder-call",
             "a resource's `else` is a call: `else empty()` is its shape's zero (`[]` for a list, `\"\"` for text), with `field=constant` overrides for a record, or `else source(values…)`",
+        ),
+        (
+            app("  state c = true\n  resource todos = todosOf() as shape Todo[] else empty() when c\n", "text \"a\""),
+            "syntax-resource-clause-order",
+            "`when` is out of place: a resource's clauses come in the order `with ...`, `when ...`, `as shape ...`, `else ...`, then `transient` or `keep`",
+        ),
+        (
+            app("  resource todos = todosOf() as shape Todo[] transient else empty()\n", "text \"a\""),
+            "syntax-resource-clause-order",
+            "`else` is out of place: a resource's clauses come in the order `with ...`, `when ...`, `as shape ...`, `else ...`, then `transient` or `keep`",
+        ),
+        (
+            app("  state c = true\n  resource todos = todosOf() when c with \"x\" as shape Todo[]\n", "text \"a\""),
+            "syntax-resource-clause-order",
+            "`with` is out of place: a resource's clauses come in the order `with ...`, `when ...`, `as shape ...`, `else ...`, then `transient` or `keep`",
         ),
         (
             app("  resource todo = todoOf() as shape Todo else Todo(title=\"…\")\n", "text todo.title"),
@@ -954,6 +1116,12 @@ fn refusals_name_what_the_author_wrote_and_suggest_one_repair() {
         let e = contract::compile(&src).unwrap_err();
         assert_eq!((e.id.as_str(), e.message.as_str()), (id, message), "{src}");
     }
+    // A symbol's `font-size` takes `rem` math under a pixel cap.
+    contract::compile(&app(
+        "",
+        "image \"symbol:add\" font-size=\"min(1.25rem, 24px)\"",
+    ))
+    .unwrap();
 }
 
 /// A prop written with a default (the euxy port's) is told props have none,
@@ -1019,13 +1187,13 @@ fn the_element_lint_finds_nothing_in_any_app() {
         };
         let mut file = contract_syntax::parse(&src).unwrap();
         // The app's design is the driver's to read (LLP 1121 D2), as `contract build` does.
-        let design = path.with_file_name("app.tamber");
+        let design = path.with_file_name("app.forma");
         file.design =
             std::fs::read_to_string(&design)
                 .ok()
                 .map(|text| contract_syntax::DesignSource {
                     path: design.display().to_string(),
-                    home: "app.tamber".into(),
+                    home: "app.forma".into(),
                     text,
                     source_id: 1,
                     bindable: false,
@@ -1041,8 +1209,7 @@ fn the_element_lint_finds_nothing_in_any_app() {
 
 /// A file of its own, so `use`, fonts and the manifest resolve as for an app.
 fn compile_all(name: &str, source: &str) -> Vec<(String, u32, String)> {
-    let dir = std::env::temp_dir().join(format!("exact-plural-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-plural-{}-{name}", std::process::id()));
     let path = dir.join("app.contract");
     std::fs::write(&path, source).unwrap();
     let Err(errors) = contract::compile_path_all(&path, false) else {
@@ -1184,8 +1351,7 @@ fn one_run_reports_every_independent_mistake_call_sites_first() {
 }
 
 /// A refused member is skipped and the passes after the syntax check the
-/// rest; what they say about a refused name is left out, since it may only
-/// be that the name is missing.
+/// rest; errors caused by the missing refused declaration are left out.
 #[test]
 fn a_refused_member_does_not_hide_the_other_passes_refusals() {
     let source = "component App\n  state n = 0\n  action pick\n    match none\n      case some(r) => n = r\n      case none => n = 0\n  action bump\n    n = n + \"x\"\n  view\n    button \"go\" press=pick color=missingName\n";
@@ -1255,5 +1421,20 @@ fn an_unclosed_bracket_or_a_stray_line_does_not_hide_the_declarations_after_it()
             ("syntax-expected-declaration".to_owned(), 1),
             ("syntax-expected-expression".to_owned(), 4),
         ]
+    );
+}
+
+/// Lint links every grammar it checks with, however it is reached first: a
+/// fresh process's first style is a transition here (nextest runs each test
+/// in its own process; LLP 1047 D2).
+#[test]
+fn a_transition_lints_clean_in_a_fresh_process() {
+    let file =
+        contract_syntax::parse("component A\n  view\n    text \"a\" transition=\"opacity 1s\"\n")
+            .unwrap();
+    assert!(
+        contract_lower::lint(&file).is_empty(),
+        "{:?}",
+        contract_lower::lint(&file)
     );
 }

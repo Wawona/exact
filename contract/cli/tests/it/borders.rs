@@ -2,25 +2,16 @@
 //! longhands, `border-color` with one to four values, and `currentcolor`
 //! kept a keyword that follows `color`, never an RGB baked at compile time.
 
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{BorderStyle, Color, ColorValue, Kernel, StyleId, StyleMask, StyleProps};
-use exact_plan::Value;
-use exact_runner::{DataError, DataSource, Event, Runner};
+use exact_runner::{Event, Runner};
 
-#[derive(Default)]
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.into()))
-    }
-}
-
-fn boot(src: &str) -> Runner<NoData> {
+fn boot(src: &str) -> Runner<Source> {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
-    let plan = contract::bake(plan, NoData).unwrap();
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -28,7 +19,7 @@ fn boot(src: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn style_of(r: &Runner<NoData>, id: &str) -> StyleProps {
+fn style_of(r: &Runner<Source>, id: &str) -> StyleProps {
     let k = r.kernel();
     k.node_by_key(k.find_by_test_id(id)[0])
         .unwrap()
@@ -38,7 +29,7 @@ fn style_of(r: &Runner<NoData>, id: &str) -> StyleProps {
 
 /// The four sides as painted: `currentcolor` resolved against the node's
 /// computed `color`, as every host resolves it.
-fn painted(r: &Runner<NoData>, id: &str) -> [ColorValue; 4] {
+fn painted(r: &Runner<Source>, id: &str) -> [ColorValue; 4] {
     let k = r.kernel();
     let node = k.node_by_key(k.find_by_test_id(id)[0]).unwrap();
     let current = node
@@ -259,10 +250,10 @@ fn border_radius_takes_one_to_four_corners() {
     let corners = |id: &str| {
         let s = style_of(&r, id);
         [
-            s.border_radius_top_left,
-            s.border_radius_top_right,
-            s.border_radius_bottom_right,
-            s.border_radius_bottom_left,
+            &s.border_radius_top_left,
+            &s.border_radius_top_right,
+            &s.border_radius_bottom_right,
+            &s.border_radius_bottom_left,
         ]
         .map(|c| format!("{c:?}"))
     };
@@ -349,6 +340,8 @@ fn a_computed_shorthand_list_is_refused_naming_the_longhands() {
         ("padding=`${radii(pad)}`", "write `padding-top`/"),
         // A `fn` choosing among literals, one of them a list (euxy port 14's
         // grouped cells, which drew square corners).
+        ("padding=edge", "write `padding-top`/"),
+        ("padding=indirect", "write `padding-top`/"),
         ("border-radius=corners(on)", "write `border-top-left-radius`/"),
         ("border-radius=(on ? \"4px\" : outer(on))", "write `border-top-left-radius`/"),
         // A call both arms make is bound once by a `let` (review round 1),
@@ -357,7 +350,7 @@ fn a_computed_shorthand_list_is_refused_naming_the_longhands() {
         ("border-radius=`${on ? \"12px 12px 2px 2px\" : \"12px\"}`", "write `border-top-left-radius`/"),
         ("padding=(\"\" + (on ? \"4px\" : \"4px 8px\"))", "write `padding-top`/"),
     ] {
-        let e = contract::compile(&format!("{FNS}component A\n  state pad = 16\n  state on = false\n  view\n    box {attr}\n"))
+        let e = contract::compile(&format!("{FNS}component A\n  state pad = 16\n  state on = false\n  derive edge = on ? \"28px 32px\" : \"22px 24px\"\n  derive indirect = edge\n  view\n    box {attr}\n"))
             .unwrap_err();
         assert_eq!(e.id, "lower-css-shorthand", "{attr}: {e}");
         assert!(e.message.contains(says), "{attr}: {e}");
@@ -365,12 +358,13 @@ fn a_computed_shorthand_list_is_refused_naming_the_longhands() {
     // A `fn`, or an arm, that is one value whichever way it goes is every
     // corner's.
     for attr in [
+        "padding=singleEdge",
         "border-radius=single(on)",
         "border-radius=`${on ? \"12px\" : \"4px\"}`",
         "border-radius=(on ? single(on) : \"2px\")",
     ] {
         let src = format!(
-            "{FNS}component A\n  state pad = 16\n  state on = false\n  view\n    box {attr}\n"
+            "{FNS}component A\n  state pad = 16\n  state on = false\n  derive singleEdge = on ? \"24px\" : \"2px\"\n  view\n    box {attr}\n"
         );
         contract::compile(&src).unwrap_or_else(|e| panic!("{attr}: {e}"));
     }
@@ -386,10 +380,13 @@ fn a_computed_shorthand_list_is_refused_naming_the_longhands() {
     if let Err(e) = contract::compile(&src("padding=`calc(${\"10px + 2px\"})`")) {
         panic!("{e}");
     }
+    contract::compile(&src("padding=`10px ${\"\"} 20px`")).unwrap();
+    let invalid =
+        contract::compile(&src("border-radius=`${\"calc(100%\"} - 10px) auto`")).unwrap_err();
+    let literal = contract::compile(&src("border-radius=\"calc(100% - 10px) auto\"")).unwrap_err();
+    assert_eq!((invalid.id, invalid.message), (literal.id, literal.message));
     for attr in [
         "padding=`calc(${pad}px + 2px) 0`",
-        "padding=`10px ${\"\"} 20px`",
-        "border-radius=`${\"calc(100%\"} - 10px) auto`",
         "padding=`${pad} ${pad}`",
     ] {
         let e = contract::compile(&src(attr)).unwrap_err();
@@ -402,10 +399,10 @@ fn a_computed_shorthand_list_is_refused_naming_the_longhands() {
     let radii = style_of(&r, "radii");
     assert_eq!(
         [
-            radii.border_radius_top_left,
-            radii.border_radius_top_right,
-            radii.border_radius_bottom_right,
-            radii.border_radius_bottom_left,
+            &radii.border_radius_top_left,
+            &radii.border_radius_top_right,
+            &radii.border_radius_bottom_right,
+            &radii.border_radius_bottom_left,
         ]
         .map(|c| format!("{c:?}")),
         [
@@ -500,22 +497,26 @@ fn a_bound_zero_is_a_length_and_a_bound_list_is_refused_by_every_row() {
     );
 }
 
-/// An empty `font-family`, literal, a choice's arm or a component's prop,
-/// declares nothing, as an empty colour does.
+/// An empty family clears its own value and keeps the author's declaration.
 #[test]
-fn an_empty_font_family_declares_nothing() {
+fn an_empty_font_family_keeps_its_written_bit() {
     let mut r = boot(
         "component A\n  state plain = false\n  action flip\n    plain = not plain\n  view\n    column\n      button testId=\"flip\" press=flip width=10 height=10\n      text \"a\" testId=\"empty\" font-family=\"\"\n      text \"b\" testId=\"choice\" font-family=(plain ? \"\" : \"Georgia\")\n      Fam(f=\"\")\n\ncomponent Fam\n  props\n    f: string\n  view\n    text \"c\" testId=\"prop\" font-family=f\n",
     );
-    assert!(!style_of(&r, "empty").mask.has(StyleId::FontFamily));
-    assert!(!style_of(&r, "prop").mask.has(StyleId::FontFamily));
+    for id in ["empty", "prop"] {
+        let style = style_of(&r, id);
+        assert!(!style.mask.has(StyleId::FontFamily));
+        assert!(style.written.has(StyleId::FontFamily), "{id}");
+    }
     assert!(style_of(&r, "choice").mask.has(StyleId::FontFamily));
     let flip = {
         let k = r.kernel();
         k.node_by_key(k.find_by_test_id("flip")[0]).unwrap().id
     };
     r.dispatch(flip, Event::Press).unwrap();
-    assert!(!style_of(&r, "choice").mask.has(StyleId::FontFamily));
+    let style = style_of(&r, "choice");
+    assert!(!style.mask.has(StyleId::FontFamily));
+    assert!(style.written.has(StyleId::FontFamily));
 }
 
 /// A longhand bound to a list is not split: two lengths on a corner are
@@ -562,10 +563,10 @@ fn a_choice_of_corner_lists_sets_each_corner() {
     let corners = |id: &str| {
         let s = style_of(&r, id);
         [
-            s.border_radius_top_left,
-            s.border_radius_top_right,
-            s.border_radius_bottom_right,
-            s.border_radius_bottom_left,
+            &s.border_radius_top_left,
+            &s.border_radius_top_right,
+            &s.border_radius_bottom_right,
+            &s.border_radius_bottom_left,
         ]
         .map(|d| format!("{d:?}"))
     };

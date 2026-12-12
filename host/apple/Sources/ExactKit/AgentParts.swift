@@ -49,9 +49,29 @@ extension Agent {
         var stack = [node]
         while let v = stack.popLast() {
             if v.responds(to: ask), let part = v.perform(ask, with: name)?.takeUnretainedValue() as? PlatformView { return part }
-            stack.append(contentsOf: v.subviews)
+            stack.append(contentsOf: v.committedSubviews)
         }
         return nil
+    }
+
+    /// Declared package parts (LLP 1133.021 §9 item 3), resolved through the
+    /// same view lookup a tap uses; an offscreen part stays listed without a frame.
+    static func packageParts(in node: PlatformView) -> [[String: Any]] {
+        let ask = NSSelectorFromString("exactPartIds")
+        var stack = [node]
+        while let v = stack.popLast() {
+            if v.responds(to: ask), let ids = v.perform(ask)?.takeUnretainedValue() as? [String] {
+                return ids.map { id in
+                    let view = packagePart(id, in: v)
+                    let live = view?.window != nil
+                    var part: [String: Any] = ["id": id, "live": live]
+                    if live, let view { part["frame"] = AgreementReport.rect(view.convert(view.bounds, to: nil)) }
+                    return part
+                }
+            }
+            stack.append(contentsOf: v.committedSubviews)
+        }
+        return []
     }
 
     /// The part a package view hit-tests itself at `point` (in the window):
@@ -75,9 +95,14 @@ extension Agent {
     }
 
     func partTap(_ req: [String: Any]) -> [String: Any] {
+        #if os(iOS)
+        if req["aim"] as? Bool == true, presenter.navigation.holdsAgentTargets {
+            return ["error": "Tap is held by a UIKit transition. Run clock settle first."]
+        }
+        #endif
         let name = req["part"] as? String ?? ""
         guard let id = (req["id"] as? NSNumber)?.uint32Value, let node = presenter.views[id] else { return ["error": "part \(name): no view \(req["id"] ?? "?")"] }
-        guard let view = presenter.elements.regions.part(name, of: id)?.1 ?? Agent.packagePart(name, in: node) else { return ["error": "part \(name): view \(id) has no live part of that id"] }
+        guard let view = presenter.elements.regionPart(name, of: id) ?? Agent.packagePart(name, in: node) else { return ["error": "part \(name): view \(id) has no live part of that id"] }
         guard let window = view.window, node.window === window else { return ["error": "part \(name): it is not in the window"] }
         let middle = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         let inWindow = view.convert(middle, to: nil)

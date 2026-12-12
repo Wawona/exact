@@ -82,6 +82,31 @@ final class AlertMacTests: XCTestCase {
                          characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
     }
 
+    func testCommandPeriodUsesTheCommandLayoutThroughAppKit() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession()
+        defer { session.destroy() }
+        let p = fixture(field: true, session: session)
+        defer { p.alerts.reset() }
+        for (code, ignoring) in [(UInt16(14), "."), (UInt16(47), "v")] {
+            p.press(2)
+            let sheet = try XCTUnwrap(p.alerts.sheet)
+            let field = try XCTUnwrap(p.views[51]?.field)
+            XCTAssertTrue(sheet.makeFirstResponder(field))
+            func send(_ code: UInt16, _ characters: String, _ ignoring: String) {
+                NSApp.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                    context: nil, characters: characters, charactersIgnoringModifiers: ignoring,
+                    isARepeat: false, keyCode: code)!)
+                turn()
+            }
+            send(14, "e", ".")
+            XCTAssertTrue(p.alerts.sheet === sheet, "Dvorak - QWERTY Command-E leaves the alert open")
+            send(code, ".", ignoring)
+            XCTAssertNil(p.alerts.presented, "Command-period presses Cancel in either layout")
+        }
+    }
+
     /// The rule itself is the kernel's, asked through the C ABI
     /// (`exact_confirmation_is_alert`): one rule for lowering, Linux and here.
     func testTheShapeAndItsWordsAreTheRuleIOSFollows() {
@@ -173,6 +198,63 @@ final class AlertMacTests: XCTestCase {
         turn()
         XCTAssertEqual(pressed, [10])
         XCTAssertEqual(closed, [3, 3])
+    }
+
+    /// HTML's close request (Escape, Command-period, the agent's `back`)
+    /// fires `cancel` at a modal dialog, then `close`. A click of its Cancel
+    /// is its `command="close"`, as an action and the page's `close(id)`
+    /// are: `close` alone. A popover hears no `cancel`.
+    func testACloseRequestFiresCancelBeforeCloseAndTheCancelButtonCloseAlone() throws {
+        func keyDown(_ chars: String, _ ignoring: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                             characters: chars, charactersIgnoringModifiers: ignoring, isARepeat: false, keyCode: code)!
+        }
+        // Which keys that press the cancel are a close request: Command-period in either layout too, not Space or Return.
+        XCTAssertTrue(DialogHost.isCloseRequest(keyDown("\u{1b}", "\u{1b}", 53)))
+        XCTAssertTrue(DialogHost.isCloseRequest(keyDown(".", ".", 47, .command)))
+        XCTAssertTrue(DialogHost.isCloseRequest(keyDown(".", "v", 47, .command)), "Dvorak - QWERTY Command")
+        XCTAssertFalse(DialogHost.isCloseRequest(keyDown(" ", " ", 49)))
+        XCTAssertFalse(DialogHost.isCloseRequest(keyDown("\r", "\r", 36)))
+        for popover in [false, true] {
+            let p = fixture(popover: popover)
+            let dialog = try XCTUnwrap(p.views[3])
+            if popover { dialog.props["semanticTag"] = "dialog" }
+            dialog.handlers.formUnion(["close", "cancel"])
+            var events: [String] = []
+            p.onCancel = { events.append("cancel \($0)") }
+            p.onClose = { events.append("close \($0)") }
+            p.onPress = { events.append("press \($0)") }
+            func run(_ end: (AlertHost.Presented) throws -> Void) throws -> [String] {
+                events = []
+                if popover { p.press(2) } else { p.dialogCommand("showModal", "ask") }
+                let owner = try XCTUnwrap(p.alerts.presented)
+                try end(owner)
+                XCTAssertNil(p.alerts.presented)
+                turn()
+                turn()
+                return events
+            }
+            // Through the event queue, as a person's key comes: `NSApp.currentEvent` is then the key.
+            func send(_ chars: String, _ ignoring: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags, to owner: AlertHost.Presented) {
+                let sheet = owner.alert.window
+                sheet.makeKey()
+                NSApp.postEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: sheet.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: ignoring,
+                                                 isARepeat: false, keyCode: code)!, atStart: true)
+                if let event = NSApp.nextEvent(matching: .keyDown, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true) { NSApp.sendEvent(event) }
+            }
+            // A popover's own events are not this test's: only that no `cancel` comes.
+            func heard(_ events: [String]) -> [String] { popover ? events.filter { $0.hasPrefix("cancel") } : events }
+            let request = popover ? [] : ["cancel 3", "close 3"], close = popover ? [] : ["close 3"]
+            XCTAssertEqual(heard(try run { send("\u{1b}", "\u{1b}", 53, [], to: $0) }), request, "Escape (popover: \(popover))")
+            XCTAssertEqual(heard(try run { _ in XCTAssertTrue(p.alerts.key("Escape")) }), request, "the agent's Escape (popover: \(popover))")
+            XCTAssertEqual(heard(try run { $0.alert.buttons[1].performClick(nil) }), close, "a click of Cancel (popover: \(popover))")
+            XCTAssertEqual(heard(try run { _ in XCTAssertEqual(p.alerts.click(try XCTUnwrap(p.views[30])), true) }), close,
+                           "the agent's tap of Cancel (popover: \(popover))")
+            XCTAssertEqual(heard(try run { $0.alert.buttons[0].performClick(nil) }), popover ? [] : ["press 10", "close 3"], "an action (popover: \(popover))")
+            if !popover { XCTAssertEqual(try run { _ in p.dialogCommand("close", "ask") }, close, "the page's close(id)") }
+            window.close()
+        }
     }
 
     func testDismissalStillClosesWhenTheChosenActionChangesBeforeItsTurn() throws {
@@ -284,6 +366,53 @@ final class AlertMacTests: XCTestCase {
         p.press(2)
         p.menus.action("hidePopover", ["ask"])
         XCTAssertNotNil(p.alerts.presented, "popover commands leave it open")
+    }
+
+    /// A non-alert `<dialog popover>` open modally in `DialogHost` ignores popover
+    /// commands invoked from inside itself and never cycles the Tab walk.
+    func testModalDialogPopoverCommandsFromInsideItselfDoNotOpenOrCycle() throws {
+        _ = NSApplication.shared
+        let p = Presenter()
+        p.dialogs.painted = true
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "props": ["commandfor": "d", "command": "show-modal"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["id": "d", "semanticTag": "dialog", "popover": "manual"],
+             "style": ["position_try_fallbacks": "flip-block"]],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "create", "id": 5, "kind": "button", "props": ["id": "b", "popovertarget": "d", "popovertargetaction": "show"]],
+            ["op": "children", "id": 3, "ids": [4, 5]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 500, "h": 400],
+            ["op": "frame", "id": 2, "x": 10, "y": 10, "w": 80, "h": 30],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 240, "h": 160],
+            ["op": "frame", "id": 4, "x": 10, "y": 10, "w": 100, "h": 30],
+            ["op": "frame", "id": 5, "x": 10, "y": 50, "w": 100, "h": 30],
+        ]))
+        defer { p.dialogs.reset(); p.menus.reset() }
+        let dialog = try XCTUnwrap(p.views[3]), inside = try XCTUnwrap(p.views[5])
+        p.press(2)
+        XCTAssertTrue(p.dialogs.owns(dialog))
+        XCTAssertNil(p.alerts.presented)
+        XCTAssertFalse(dialog.isHidden)
+
+        p.press(5)
+        p.menus.action("showPopover", ["d", "b"])
+        p.menus.action("togglePopover", ["d", "b"])
+        p.menus.action("hidePopover", ["d"])
+        p.menus.show(dialog, from: inside)
+        XCTAssertTrue(p.dialogs.owns(dialog))
+        XCTAssertFalse(p.menus.isOpen(dialog))
+        XCTAssertTrue(p.menus.entries.isEmpty)
+
+        p.syncKeyViewLoop()
+        _ = p.dialogs.key(key("\t", 48, in: window))
+        p.menus.sync()
+        XCTAssertFalse(dialog.isHidden, "a modal <dialog popover> stays visible across menu sync")
     }
 
     /// A row closes a dialog in the mode it shows in, as HTML's commands
@@ -555,6 +684,57 @@ final class AlertMacTests: XCTestCase {
         window.close()
     }
 
+    /// A prompt's input whose `type` becomes `password` while its field is
+    /// lent and focused: the accessory view holds a secure field, which
+    /// keeps the editing, its selection and the alert's sizing, and back.
+    func testAPromptsFieldTakesTheClassOfAChangedType() throws {
+        let p = fixture(label: "Rename", lines: [], actions: ["Save"], props: [:], field: true)
+        let node = try XCTUnwrap(p.views[51])
+        var events: [String] = []
+        p.onChange = { id, value in events.append("change \(id) \(value)") }
+        p.onFocus = { events.append("focus \($0)") }
+        p.onBlur = { events.append("blur \($0)") }
+        p.press(2)
+        let owner = try XCTUnwrap(p.alerts.presented)
+        let stack = try XCTUnwrap(owner.alert.accessoryView as? NSStackView)
+        let sheet = owner.alert.window
+        XCTAssertTrue(sheet.makeFirstResponder(try XCTUnwrap(node.field)))
+        XCTAssertNotNil(node.editingEditor)
+        events.removeAll()
+
+        let plain = try XCTUnwrap(node.field)
+        p.apply(wireBatch([["op": "props", "id": 51, "set": ["type": "password", "value": "secret"]]]))
+        p.alerts.sync()
+        let secure = try XCTUnwrap(node.field)
+        XCTAssertTrue(secure is NSSecureTextField, "a password's field is secure: \(type(of: secure))")
+        XCTAssertTrue(stack.arrangedSubviews == [secure], "the accessory view holds the new field alone")
+        XCTAssertNil(plain.superview)
+        XCTAssertTrue(secure.delegate === node)
+        XCTAssertEqual(secure.stringValue, "secret")
+        XCTAssertTrue(sheet.initialFirstResponder === secure, "\(String(describing: sheet.initialFirstResponder)) \(String(describing: secure))")
+        XCTAssertEqual(owner.widths.map { $0.firstItem as? NSTextField }, [secure], "the alert sizes the field it shows")
+        XCTAssertTrue(owner.widths.allSatisfy(\.isActive))
+        let editor = try XCTUnwrap(node.editingEditor, "the new field is being edited")
+        XCTAssertTrue(sheet.firstResponder === editor)
+        XCTAssertTrue(p.alerts.presented === owner, "the alert stays")
+        XCTAssertEqual(events, [], "the input keeps its focus: no blur, change or focus")
+
+        editor.setSelectedRange(NSRange(location: 2, length: 3))
+        p.apply(wireBatch([["op": "props", "id": 51, "set": ["type": "text"]]]))
+        p.alerts.sync()
+        let back = try XCTUnwrap(node.field)
+        XCTAssertFalse(back is NSSecureTextField)
+        XCTAssertTrue(stack.arrangedSubviews == [back])
+        let current = try XCTUnwrap(node.editingEditor)
+        XCTAssertEqual(current.selectedRange(), NSRange(location: 2, length: 3), "its selection kept")
+        XCTAssertEqual(events, [])
+        current.insertText("X", replacementRange: current.selectedRange())
+        p.alerts.reset()
+        XCTAssertEqual(events.first, "change 51 seXt", "typing goes on in the new field, and the alert's end is its change")
+        XCTAssertFalse(node.field === back, "the page has its field again")
+        window.close()
+    }
+
     /// Any other shape is no alert: more than three buttons or no cancel is
     /// the chooser's menu (ChooserMacTests), and a `dialog` holding anything
     /// but text and buttons, or with no text, is a sheet that holds the
@@ -737,6 +917,21 @@ final class AlertMacTests: XCTestCase {
         XCTAssertNil(p.alerts.presented)
         turn()
         XCTAssertEqual(pressed, [10])
+    }
+
+    func testTextWithTwoActionsAndNoCancelIsAnAlertAndRefusesAllDisabledPrompt() throws {
+        let p = fixture(label: "Save Changes?", lines: ["Would you like to save your changes?"],
+                        actions: ["Discard", "Save"], props: [10: ["destructive": "true"]], cancel: false)
+        let plan = try XCTUnwrap(p.alerts.plan(of: try XCTUnwrap(p.views[3]), popover: false))
+        XCTAssertEqual(plan.title, "Save Changes?")
+        XCTAssertEqual(plan.message, "Would you like to save your changes?")
+        XCTAssertEqual(plan.rows.map(\.title), ["Discard", "Save"])
+        XCTAssertEqual(plan.rows.map(\.cancel), [false, false])
+        XCTAssertEqual(plan.destructive, [true, false])
+        // A prompt with no cancel and all actions disabled must not open an undismissible alert.
+        let trapped = fixture(label: "Rename?", lines: ["Choose a name."], actions: ["Keep", "Rename"],
+                              props: [10: ["disabled": "true"], 11: ["disabled": "true"]], cancel: false, field: true)
+        XCTAssertNil(trapped.alerts.plan(of: try XCTUnwrap(trapped.views[3]), popover: false))
     }
 }
 #endif

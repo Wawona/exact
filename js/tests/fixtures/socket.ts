@@ -7,10 +7,11 @@ type Socket = {
   readonly bufferedAmount: number;
   send(data: string | ArrayBuffer | ArrayBufferView): void;
   close(code?: number, reason?: string): void;
+  notifyWhenLow(threshold?: number): void;
 };
 type Event = {
   type: string; data: string | ArrayBuffer; code?: number; reason?: string;
-  wasClean?: boolean; kind?: string; message?: string;
+  wasClean?: boolean; kind?: string; message?: string; bufferedAmount?: number;
 };
 
 const sockets = new Map<string, Socket>();
@@ -31,6 +32,10 @@ function reply(socket: Socket, type: string, data: string): string {
       case "mapper later": Promise.resolve().then(() => socket.send("never")).catch(refused); return "";
       case "mapper fetch": fetch("https://echo.test/x").catch(refused); return "";
       case "mapper too many": for (let i = 0; i <= 256; i++) socket.send("x"); return "";
+      case "mapper too many close":
+        try { for (let i = 0; i <= 256; i++) socket.send("x"); } catch (e) { socket.close(1000, "full"); return ` (${(e as Error).message})`; }
+        return "";
+      case "mapper low": socket.notifyWhenLow(1024); socket.notifyWhenLow(4096); return "";
       case "mapper too big": socket.send("x".repeat(1048577)); return "";
       case "mapper throws": socket.send("never"); throw new Error("the mapper threw");
       case "report": return " " + refusals.join("; ");
@@ -46,6 +51,9 @@ function feed(id: string): unknown {
   const controller = new AbortController();
   controllers.set(id, controller);
   return fetch("wss://echo.test/" + id, {
+    // The side socket asks the host to end it when it goes quiet (LLP 1016.000 D11).
+    exactProtocols: ["chat.v2", "chat.v1"],
+    exactIdleTimeout: id === "side" ? 60000 : undefined,
     signal: controller.signal,
     exactStream(e: Event, socket?: Socket) {
       if (socket) sockets.set(id, socket);
@@ -53,6 +61,7 @@ function feed(id: string): unknown {
       if (e.type === "close" || e.type === "error") try { socket?.send("late"); } catch (x) { late = ` (${(x as Error).message})`; }
       if (e.type === "close") return `close ${e.code} ${e.reason} ${e.wasClean}${late}`;
       if (e.type === "error") return `error ${e.kind}: ${e.message}${late}`;
+      if (e.type === "bufferedamountlow") { socket?.send(`flushed:${e.bufferedAmount}`); return `low ${e.bufferedAmount} ${socket?.readyState}`; }
       const data = typeof e.data === "string" ? e.data : "bytes " + Array.from(new Uint8Array(e.data)).join(",");
       // A server's reply to an answer's request, settled by `deliver`'s turn, or (`direct`) by this mapper.
       if (data.startsWith("reply ")) { const [, n, ...rest] = data.split(" "); queue.push(() => waiters.get(n)?.(rest.join(" "))); }
@@ -88,6 +97,9 @@ function say(id: string, what: string): unknown {
       case "after close": socket.close(); socket.send("x"); return "sent";
       case "bad code": socket.close(1001); return "closed";
       case "too many": for (let i = 0; i <= 256; i++) socket.send("x"); return "sent";
+      case "low": socket.notifyWhenLow(2048); return "armed";
+      case "low bad": socket.notifyWhenLow(1048577); return "armed";
+      case "state": return `state:${socket.readyState}`;
       case "too big": socket.send("x".repeat(1048577)); return "sent";
       case "throws": socket.send("never"); throw new Error("the source threw");
       case "async": socket.send("early"); return Promise.resolve("later");
@@ -101,12 +113,21 @@ function say(id: string, what: string): unknown {
   }
 }
 
-// A resource's answer (the amendment of 2026-10-18): it sends a request and
-// awaits the reply; what its code sends after an await is the turn's that
-// settled it.
+// An async step keeps its answer's context; a plain callback uses the
+// draining turn's. Both use the same send to expose that difference.
 const waiters = new Map<string, (data: string) => void>();
 const queue: Array<() => void> = [];
 const waitFor = (n: string) => new Promise<string>(resolve => waiters.set(n, resolve));
+
+function thank(socket: Socket, n: string, got: string): string {
+  try {
+    socket.send("thanks " + n);
+    return "chained " + got;
+  } catch (x) {
+    refused(x);
+    return "refused";
+  }
+}
 
 async function ask(id: string, q: string): Promise<string> {
   if (!q) return "";
@@ -114,7 +135,14 @@ async function ask(id: string, q: string): Promise<string> {
   try {
     switch (what) {
       case "sync": socket.send("request " + n); return "got " + await waitFor(n);
-      case "chain": { socket.send("request " + n); const got = await waitFor(n); socket.send("thanks " + n); return "chained " + got; }
+      case "chain": {
+        socket.send("request " + n);
+        const got = await waitFor(n);
+        return thank(socket, n, got);
+      }
+      case "then":
+        socket.send("request " + n);
+        return waitFor(n).then(got => thank(socket, n, got));
       case "fetch": socket.send("request " + n); await fetch("https://echo.test/x"); socket.send("after fetch " + n); return "fetched";
       case "abandon":
         socket.send("request " + n);
@@ -140,8 +168,8 @@ async function ask(id: string, q: string): Promise<string> {
   }
 }
 
-// Runs the replies the mapper queued, in this answer's turn: the code that
-// awaited them resumes here, as the T3 Code clone's transport does.
+// Settles queued replies in another answer's turn, so native batches name
+// `deliver` even when the async helper restores the waiting answer.
 function deliver(side: string): string {
   for (const work of queue.splice(0)) work();
   return side;

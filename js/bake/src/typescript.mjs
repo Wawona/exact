@@ -7,17 +7,21 @@
 // It reads only captured configuration; the producer owns the stage.
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { builtinModules, createRequire } from 'node:module';
+import { createRequire } from 'node:module';
 import { resolve, relative, dirname, basename, join, sep, isAbsolute, toNamespacedPath } from 'node:path';
 // The bake writes the binding's generator beside this file in its stage (js/bake/src/resident.rs `BINDING`).
-import { moduleBinding } from './__exact_binding.mjs';
+import { moduleBinding, languageModelToolCheck, languageModelToolNote, languageModelTools, languageModelToolSources, TOOL_CHECK, unownedTools } from './__exact_binding.mjs';
 // And the settings' reader beside it (resident.rs `ENV`).
-import { envReads, inlineSettings } from './__exact_env.mjs';
+import { checkPreloadBackend, checkerOutput, declaredSettings, envReads, inlineSettings, invalidatePackageOriginCache, moduleResolution, orderImportEdges, packageOrigin, productionManifest, recordSourceInputs, redactSettings, resolutionCandidates, settingSources, stagedSourceFiles } from './__exact_env.mjs';
+import { grantsDeclaration, launchGrants as grantsWithLaunches, launchModule, launchSource } from './__exact_launch_setting.mjs';
+export { launchModule, launchSource };
 // And the check of what package code may use (resident.rs `PORTABLE`).
-import { bare, lineColumn, packageRefusals, propertyName } from './__exact_portable.mjs';
+import { compilerOptions, builtin, nodeNote, mountNote, bare, lineColumn, packageRefusals, propertyName, walkRuntime, moduleSpecifiers, virtualBuiltinModule, applyPackageMarkers, settlePackageMarkers } from './__exact_portable.mjs';
 
-export { moduleBinding };
+import { freezeGrants, grantsInitializer, moduleMetadata, nativeModuleEntry, recordedConstants, staticFacts } from './__exact_facts.mjs';
+export { moduleBinding, compilerOptions, nodeNote, mountNote, staticFacts };
 
 function httpOrigin(value, label) {
   let url; try { url=new URL(value); } catch { throw new Error(`${label}: expected an http(s) origin`); }
@@ -26,17 +30,28 @@ function httpOrigin(value, label) {
   return url.origin;
 }
 
+/** Carry a drive flag's selection into its child builds. */
+export function selectBackendOrigin(value, env=process.env) {
+  if (!value || value.startsWith('--')) throw new Error('--backend <url>: name the backend origin');
+  env.EXACT_BACKEND_ORIGIN=value;
+  env.EXACT_BACKEND_PROVENANCE=JSON.stringify({origin:value,source:'--backend'});
+}
+
 /** Explicit backend, saved development selection, then the checkout's declared fixture default. */
-export function backendOriginSelection(app, env=process.env) {
+export function backendOriginSelection(app, env=process.env, parse) {
   const file=resolve(app,'.exact/backend-origin');
   const value=env.EXACT_BACKEND_ORIGIN ?? (existsSync(file) ? readFileSync(file,'utf8').trim() : null);
-  if (value===null) return fixtureBackendSelection(app,env);
-  return { origin: httpOrigin(value,'EXACT_BACKEND_ORIGIN'), source: env.EXACT_BACKEND_ORIGIN != null ? 'EXACT_BACKEND_ORIGIN' : '.exact/backend-origin' };
+  if (value===null) return fixtureBackendSelection(app,env,parse);
+  // A child build keeps the flag's provenance only while it names that exact selection.
+  let flag; try { flag=JSON.parse(env.EXACT_BACKEND_PROVENANCE ?? 'null'); } catch { /* no flag provenance */ }
+  const source=env.EXACT_BACKEND_ORIGIN != null ? (flag?.origin===value && flag?.source==='--backend' ? '--backend' : 'EXACT_BACKEND_ORIGIN') : '.exact/backend-origin';
+  try { return { origin: httpOrigin(value,source), source }; }
+  catch (error) { throw Object.assign(error,{code:'backend-selection'}); }
 }
 export const backendOrigin = (app, env=process.env) => backendOriginSelection(app, env)?.origin ?? null;
 
 /** A declared fixture gets a stable development port from its app directory, shared by builds and drives. */
-export function fixtureBackendSelection(app, env=process.env) {
+export function fixtureBackendSelection(app, env=process.env, parse) {
   if (!developmentTrust(env)) return null;
   let manifest, code;
   try { manifest=JSON.parse(readFileSync(resolve(app,'app.json'),'utf8')); code=readFileSync(resolve(app,'app.ts'),'utf8'); } catch { return null; }
@@ -44,7 +59,7 @@ export function fixtureBackendSelection(app, env=process.env) {
   if (!Array.isArray(argv) || !/(^|\/)bun$/.test(argv[0])) return null;
   const entry=argv.findIndex((a,i)=>i>0 && !a.startsWith('-'));
   if (entry<0 || !/(^|[/\\])fixtures?[/\\]/.test(argv[entry])) return null;
-  const literal=/\bconst\s+origin\s*=\s*['"`](https?:\/\/[^'"`]+)['"`]/.exec(code)?.[1];
+  const literal=literalBackendOrigin(code,parse ?? createRequire(import.meta.url)('rolldown/utils').parseSync);
   if (!literal || !loopback(literal)) return null;
   const args=argv.slice(entry+1), at=args.indexOf('--port'), given=at<0 ? env.PORT : args[at+1];
   // Rust canonicalizes Windows paths with a namespace prefix; server drives must hash the same spelling.
@@ -57,7 +72,7 @@ export function fixtureBackendSelection(app, env=process.env) {
 // The bound on a type check that never ends (the design tool's `build.mjs --check` spun 4.7 days, found 2026-10-26):
 // 10 minutes, a bound for "never", not a target (the clone's check takes seconds). A test may shorten it
 // (EXACT_CHECK_BOUND_MS), read only under EXACT_TEST_TIMING=1, as the design server's clocks are
-// (scripts/tamber-timing.mjs); a value not shorter, not a whole number of ms from 50, or set without the switch is
+// (scripts/forma-timing.mjs); a value not shorter, not a whole number of ms from 50, or set without the switch is
 // ignored. Here, not in a module of its own: the native bake copies this file alone into its stage.
 export const CHECK_BOUND_MS = 10 * 60_000;
 
@@ -73,14 +88,25 @@ export const boundWords = ms => (ms >= 60_000 ? `${ms / 60_000} min` : `${ms / 1
 /** Explain when an app-local selection takes precedence over the authored origin. */
 export function backendOriginWarning(code, selection, parse) {
   if (selection?.source !== '.exact/backend-origin') return null;
+  const literal=literalBackendOrigin(code,parse);
+  if (!literal || literal===selection.origin) return null;
+  return `.exact/backend-origin selects ${selection.origin}, overriding the app.ts origin literal ${JSON.stringify(literal)}. Edit or remove .exact/backend-origin to use the changed literal; EXACT_BACKEND_ORIGIN overrides both.`;
+}
+
+/** The top-level const origin the backend selection can replace, canonicalized as an http(s) origin. */
+export function literalBackendOrigin(code, parse) {
   const parsed=parse('app.ts',code);
   if (parsed.errors.length) return null;
-  const declarations=parsed.program.body.flatMap(s=>(s.type==='ExportNamedDeclaration' ? s.declaration : s)?.declarations ?? []);
-  const init=declarations.find(d=>d.id.type==='Identifier' && d.id.name==='origin')?.init;
+  const declarations=parsed.program.body.map(s=>s.type==='ExportNamedDeclaration' ? s.declaration : s)
+    .filter(s=>s?.kind==='const').flatMap(s=>s.declarations);
+  const init=bare(declarations.find(d=>d.id.type==='Identifier' && d.id.name==='origin')?.init);
   const literal=init?.type==='Literal' && typeof init.value==='string' ? init.value
     : init?.type==='TemplateLiteral' && !init.expressions.length ? init.quasis[0].value.cooked : null;
-  if (!literal || literal.replace(/\/+$/,'')===selection.origin) return null;
-  return `.exact/backend-origin selects ${selection.origin}, overriding the app.ts origin literal ${JSON.stringify(literal)}. Edit or remove .exact/backend-origin to use the changed literal; EXACT_BACKEND_ORIGIN overrides both.`;
+  if (!literal) return null;
+  try {
+    const url=new URL(literal);
+    return ['http:','https:'].includes(url.protocol) && !url.username && !url.password ? url.origin : null;
+  } catch { return null; }
 }
 /** The socket origin at an http(s) origin's host: ws for http, wss for https. */
 const socketOrigin = (origin) => origin.replace(/^http/, 'ws');
@@ -91,7 +117,7 @@ const socketOrigin = (origin) => origin.replace(/^http/, 'ws');
 // of the server at loopback, its fetch and socket
 // lines moved to that address: a phone reaching the fixture on this Mac's LAN.
 // A production build refuses it as any missing entry.
-function keyedGrants(node, origin, at, development) {
+function keyedGrants(node, origin, at, development, authored = node, sourceAt = at) {
   const entries=new Map();
   const refuse=(node, why)=>{ throw new Error(`app.ts:${at(node.start)}: grants: ${why}`); };
   const line=(node, place)=>{
@@ -100,7 +126,7 @@ function keyedGrants(node, origin, at, development) {
     if (/[\r\n\u2028\u2029]/.test(node.value)) refuse(node,'each string literal must contain one grant line');
     return node.value;
   };
-  for (const property of node.properties) {
+  for (const [index, property] of node.properties.entries()) {
     if (property.type==='SpreadElement') refuse(property,'spread entries are not allowed');
     if (property.computed) refuse(property.key,'computed keys are not allowed');
     if (property.method || property.kind!=='init') refuse(property,'methods and accessors are not allowed');
@@ -111,7 +137,13 @@ function keyedGrants(node, origin, at, development) {
     if (canonical!==key.value) refuse(key,`write the origin key ${JSON.stringify(key.value)} as ${JSON.stringify(canonical)}`);
     if (entries.has(key.value)) refuse(key,`duplicate key ${JSON.stringify(key.value)}`);
     const value=property.value;
-    entries.set(key.value,value.type==='ArrayExpression' ? value.elements.map(n=>line(n,value)).join('\n') : line(value,value));
+    const literals=value.type==='ArrayExpression' ? value.elements : [value];
+    const original=authored.properties[index].value;
+    entries.set(key.value,literals.map((n,i)=>{
+      const grant=line(n,value);
+      const [row,column]=sourceAt((original.type==='ArrayExpression' ? original.elements[i] : original).start).split(':').map(Number);
+      return {grant,file:'app.ts',line:row,column};
+    }));
   }
   const wanted=new URL(origin).origin;
   if (entries.has(wanted)) return entries.get(wanted);
@@ -120,7 +152,7 @@ function keyedGrants(node, origin, at, development) {
   if (!local.length) local.push(...candidates);
   if (local.length>1) refuse(node,`origin ${JSON.stringify(wanted)} is the server of more than one loopback key: ${local.map(k=>JSON.stringify(k)).join(', ')}`);
   if (!local.length) refuse(node,`no entry for origin ${JSON.stringify(wanted)}; keys: ${[...entries.keys()].map(k=>JSON.stringify(k)).join(', ') || '(none)'}`);
-  return movedLines(entries.get(local[0]),local[0],wanted);
+  return entries.get(local[0]).map(s=>({...s,grant:movedLines(s.grant,local[0],wanted)}));
 }
 
 /** A build that is not production (`EXACT_UPDATE_TRUST` unset or `development`, as `bake/src/compat.rs` reads it). */
@@ -171,7 +203,7 @@ function movedLines(lines, from, to) {
 
 /** Select literal keyed grants, or move the plain form's matching fetch and
  * socket grant lines with the origin. Only the captured copy is rewritten. */
-export function injectBackendOrigin(code, origin, parse, env=process.env) {
+export function injectBackendOrigin(code, origin, parse, env=process.env, { source=code, load, onKeyed=()=>{} }={}) {
   const parsed=parse('app.ts',code);
   if (parsed.errors.length) {
     if (origin===null) return code;
@@ -179,29 +211,32 @@ export function injectBackendOrigin(code, origin, parse, env=process.env) {
   }
   const statements=parsed.program.body.map(s=>s.type==='ExportNamedDeclaration' ? s.declaration : s);
   const declarations=statements.flatMap(s=>s?.declarations ?? []);
-  const grants=declarations.filter(d=>d.id.type==='Identifier' && d.id.name==='grants');
+  const selected=grantsInitializer(code,parse,{source,load});
+  const grants=selected?.file==='app.ts' ? declarations.filter(d=>d.init?.start===selected.node?.start) : [];
   const keyed=grants.filter(d=>bare(d.init)?.type==='ObjectExpression');
   if (origin===null && !keyed.length) return code;
   const targets=declarations.filter(d=>d.id.type==='Identifier' && d.id.name==='origin');
-  const init=targets[0]?.init;
+  const init=bare(targets[0]?.init);
   const literal=init?.type==='Literal' && typeof init.value==='string' ? init.value
     : init?.type==='TemplateLiteral' && !init.expressions.length ? init.quasis[0].value.cooked : null;
   if (targets.length!==1 || !literal || !/^https?:\/\//.test(literal))
     throw new Error(keyed.length ? `app.ts:${lineColumn(code)(init?.start ?? keyed[0].start)}: grants keyed by origin need one top-level literal const origin`
-      : 'EXACT_BACKEND_ORIGIN: app.ts needs one top-level literal const origin; use it in net.fetch ${origin}');
+      : "EXACT_BACKEND_ORIGIN: app.ts needs one top-level const origin, set to a literal http(s) string or import.meta.env.NAME ?? '<literal>'; use it in net.fetch ${origin}");
   const edits=origin===null ? [] : [[init.start,init.end,JSON.stringify(origin)]];
   const at=lineColumn(code);
   if (keyed.length) {
     for (const d of [...targets,...keyed]) if (!statements.some(s=>s?.kind==='const' && s.declarations.includes(d)))
       throw new Error(`app.ts:${at(d.start)}: grants keyed by origin require const ${d.id.name}`);
     httpOrigin(origin ?? literal,`app.ts:${at(init.start)}: grants origin`);
-    for (const d of keyed) edits.push([d.init.start,d.init.end,JSON.stringify(keyedGrants(bare(d.init),origin ?? literal,at,developmentTrust(env)))]);
+    const authored=selected.authored;
+    for (const d of keyed) {
+      const sources=keyedGrants(bare(d.init),origin ?? literal,at,developmentTrust(env),bare(authored) ?? bare(d.init),lineColumn(source));
+      onKeyed(sources.filter(s=>s.grant.trim()).map(s=>({...s,grant:s.grant.trim()})));
+      edits.push([d.init.start,d.init.end,JSON.stringify(sources.map(s=>s.grant).join('\n'))]);
+    }
   }
   const previous=literal.replace(/\/+$/,'');
-  // A development build's only line (`developmentGrants`) keeps its marker and moves too.
-  const moved=line=>line===`net.fetch ${previous}` || line===`net.fetch ${previous}/` ? `net.fetch ${origin}`
-    : line===`net.websocket ${socketOrigin(previous)}` || line===`net.websocket ${socketOrigin(previous)}/` ? `net.websocket ${socketOrigin(origin)}` : line;
-  const replace=value=>value.split('\n').map(line=>{ const [,mark,rest]=line.match(/^([ \t]*development[ \t]+|)(.*)$/s); return mark+moved(rest); }).join('\n');
+  const replace=value=>moveBackendGrants(value,previous,origin);
   const walk=node=>{
     if (!node || typeof node!=='object') return;
     if (node.type==='Literal' && typeof node.value==='string') { const next=replace(node.value); if(next!==node.value) edits.push([node.start,node.end,JSON.stringify(next)]); return; }
@@ -213,6 +248,23 @@ export function injectBackendOrigin(code, origin, parse, env=process.env) {
   for(const [start,end,value] of edits.sort((a,b)=>b[0]-a[0])) code=code.slice(0,start)+value+code.slice(end);
   return code;
 }
+
+/** Move the plain form's resolved origin lines, including imported literals. */
+function moveBackendGrants(spec, from, to) {
+  const moved=line=>{
+    const match=line.match(/^(net\.fetch|net\.websocket) (\S+)$/);
+    if (!match) return line;
+    const [,kind,target]=match;
+    const [previous,next]=kind==='net.fetch' ? [from,to] : [socketOrigin(from),socketOrigin(to)];
+    try { return new URL(target).href===new URL(previous).href ? `${kind} ${next}` : line; }
+    catch { return line; }
+  };
+  return spec.split('\n').map(line=>{ const [,mark,rest]=line.match(/^([ \t]*development[ \t]+|)(.*)$/s); return mark+moved(rest); }).join('\n');
+}
+
+const DEVELOPMENT_GRANT=/^([ \t]*)development[ \t]+(?=\S)/;
+const developmentLine=(line,env=process.env)=>!DEVELOPMENT_GRANT.test(line) ? [line]
+  : developmentTrust(env) ? [line.replace(DEVELOPMENT_GRANT,'$1')] : [];
 
 /** A grant line that begins with the word `development` is a development
  * build's only: a production bake leaves it out, any other build keeps it
@@ -226,20 +278,15 @@ export function injectBackendOrigin(code, origin, parse, env=process.env) {
 export function developmentGrants(code, parse, env=process.env) {
   const parsed=parse('app.ts',code);
   if (parsed.errors.length) return code;
-  const marker=/^([ \t]*)development[ \t]+(?=\S)/;
   const grants=staticFacts(code,parse).grants;
-  if (grants===undefined || !grants.split('\n').some(line=>marker.test(line))) return code;
-  // The binding exported as `grants`, as `staticFacts` reads it.
-  const body=parsed.program.body;
-  const local=body.flatMap(s=>s.type==='ExportNamedDeclaration' && !s.source ? (s.specifiers ?? []) : [])
-    .find(x=>(x.exported.name ?? x.exported.value)==='grants')?.local;
-  const name=local ? local.name ?? local.value : 'grants';
-  const declaration=body.map(s=>s.type==='ExportNamedDeclaration' ? s.declaration : s)
-    .flatMap(s=>s?.type==='VariableDeclaration' ? s.declarations : []).find(d=>d.id.type==='Identifier' && d.id.name===name);
-  const development=developmentTrust(env);
-  const lines=grants.split('\n').flatMap(line=>!marker.test(line) ? [line] : development ? [line.replace(marker,'$1')] : []);
+  if (grants===undefined || !grants.split('\n').some(line=>DEVELOPMENT_GRANT.test(line))) return code;
+  const declaration=grantsDeclaration(parsed.program.body);
+  const lines=grants.split('\n').flatMap(line=>developmentLine(line,env));
   return code.slice(0,declaration.init.start)+JSON.stringify(lines.join('\n'))+code.slice(declaration.init.end);
 }
+
+/** `launchGrants` (__exact_launch_setting.mjs) over the grants as `staticFacts` evaluates them. */
+export const launchGrants=(code,parse,names)=>grantsWithLaunches(code,parse,names,staticFacts);
 
 // Rolldown IDs are file paths, not URL or slash-normalized strings. Both
 // producers enforce the same captured-file boundary (LLP 1027 D5). A
@@ -265,8 +312,28 @@ export function assertCapturedModule(stage, id) {
 const DECLARATION=/\.d\.[cm]?ts$/;
 // A string after `from`, `import`, `import(`, `require(`, `declare module` or
 // `<reference types=`, comments between included. Matching more than an
-// import costs at most a package's declarations, staged and unread.
+// import only stages unread declarations; peer requirements use syntax below.
 const SPECIFIER=/(?:\bfrom|\bimport|\brequire|\bmodule|\btypes\s*=)(?:\s|\(|\/\*[\s\S]*?\*\/|\/\/[^\n]*)*(['"])([^'"\r\n]+)\1/g;
+// A peer requirement must come from an import, including import types and
+// leading triple-slash references, rather than an example in prose or a string.
+function declarationImports(text, parse) {
+  parse ??= createRequire(import.meta.url)('rolldown/utils').parseSync;
+  const {program,comments}=parse('package.d.ts',text), imports=new Set();
+  const visit=node=>{
+    if (Array.isArray(node)) { for (const child of node) visit(child); return; }
+    if (!node || typeof node!=='object') return;
+    if (/^(Import|ExportNamed|ExportAll)Declaration$|^(ImportExpression|TSImportType)$/.test(node.type) && typeof node.source?.value==='string') imports.add(node.source.value);
+    if (node.type==='TSExternalModuleReference' && typeof node.expression?.value==='string') imports.add(node.expression.value);
+    for (const key in node) visit(node[key]);
+  };
+  visit(program);
+  for (const comment of comments) {
+    if (comment.start>=(program.body[0]?.start ?? text.length)) break;
+    const types=/^\/\/\/\s*<reference\s(?:[^>]*?\s)?types\s*=\s*(['"])([^'"]*)\1/.exec(text.slice(comment.start,comment.end));
+    if (types) imports.add(types[2]);
+  }
+  return imports;
+}
 const PACKAGES='__exact_declarations.json';
 // A package's `/// <reference lib="esnext.disposable" />` to an ES library the
 // configuration leaves out is staged as a plain comment, so it loads nothing:
@@ -299,16 +366,6 @@ export function packageName(spec) {
   const parts=spec.split('/'), name=spec.startsWith('@') ? parts.slice(0,2).join('/') : parts[0];
   return /^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) && !/^\.+$/.test(name.split('/').at(-1)) ? name : null;
 }
-// Where a staged package file came from (`__exact_declarations.json`).
-function packageOrigin(stage, file) {
-  try {
-    const { packages }=JSON.parse(readFileSync(resolve(stage,PACKAGES),'utf8'));
-    const match=packages.map(([at,from])=>[resolve(stage,at),from]).sort((a,b)=>b[0].length-a[0].length)
-      .find(([at])=>file===at || file.startsWith(at+sep));
-    if (match) return resolve(match[1],relative(match[0],file));
-  } catch { /* no packages staged */ }
-  return file;
-}
 // The captured app's places: the app at the stage's root and each mount
 // under its name, each with the directory it was captured from.
 function capturedOrigins(stage) {
@@ -324,17 +381,25 @@ const physicalId=id=>{ if (!isAbsolute(id)) return id; try { return realpathSync
  * TypeScript names, and of the packages those declarations name: each found
  * from where its file was captured, as Node and TypeScript find it (the
  * nearest `node_modules` upward; a package's `@types` companion too), and
- * placed where the checker, walking up from the staged file, finds it. A
+ * placed where the checker, walking up from the staged file, finds it.
+ * A linked package's declared peers come from the app, beside their consumer. A
  * `node_modules` inside a captured root is mirrored at its place; one above
  * it is placed at the root (the app's at the stage's top, a mount's under its
  * name); a package's dependency sits beside it unless nested inside it.
  * Writes `__exact_declarations.json`: each staged package, where it is
  * installed and the directory that is, and every file read where it is
  * installed, so a producer can watch them. */
-export function stagePackages(stage) {
-  const roots=capturedOrigins(stage);
-  const staged=new Map(), files=new Map(), queue=[];
+export function stagePackages(stage, parse) {
+  const roots=capturedOrigins(stage), app=roots.at(-1);
+  const staged=new Map(), files=new Map(), sourceDigests=new Map(), queue=[], peers=[], peerRefusals=[];
   let total=0;
+  // Over the cap, the error names the largest packages, each with the captured file whose imports reached it.
+  const tooLarge=()=>{
+    const mib=bytes=>`${(bytes/(1<<20)).toFixed(1)} MiB`;
+    const largest=[...staged.values()].sort((a,b)=>b.bytes-a.bytes).slice(0,3)
+      .map(p=>`${p.name} ${mib(p.bytes)} (${p.via ? `through ${p.via}, ` : ''}from ${p.source})`);
+    return new Error(`package declarations exceed 64 MiB: ${largest.join(', ')}. The type check stages the declarations of every package a .ts or .js file in the app folder imports, whether or not app.ts reaches the file; a folder that is not the app's (a web page's source) belongs outside the app folder, or in a folder at its root whose name starts with a dot`);
+  };
   // Where `name`, needed by a file in `dir` on disk, is found and placed.
   const find=(name,dir,root,owner)=>{
     for (let at=dir;;) {
@@ -349,18 +414,36 @@ export function stagePackages(stage) {
       at=up;
     }
   };
-  const need=(text,dir,root,owner)=>{
+  // `source`: the captured file whose imports led here, as the app names it.
+  const need=(text,dir,root,owner,source,place)=>{
+    const declared=owner?.pkg?.json.peerDependencies ?? {};
+    const imports=Object.keys(declared).length ? declarationImports(text,parse) : null;
     for (const [, , spec] of text.matchAll(SPECIFIER)) {
       const name=packageName(spec);
       if (!name) continue;
+      if (Object.hasOwn(declared,name) && !imports.has(spec)) continue;
+      let peer;
+      try { peer=appPeer(app[1],owner?.pkg,name); }
+      catch (error) {
+        // Copying every declaration does not make it reachable. The checker
+        // enforces this requirement only if it reads the importing file.
+        peerRefusals.push([relative(stage,place),error.message]);
+        continue;
+      }
       for (const wanted of [name,'@types/'+name.replace(/^@/,'').replace('/','__')]) {
-        const found=find(wanted,dir,root,owner);
+        const found=peer ? find(wanted,app[1],app,null) : find(wanted,dir,root,owner);
         if (!found) continue;
+        if (peer) {
+          found.modules=owner.modules;
+          found.place=join(found.modules,wanted);
+          peers.push([dirname(place),wanted,found.real]);
+        }
         const known=staged.get(found.place)?.real;
         if (known && known!==found.real) throw new Error(`package declarations: two copies of ${wanted} (${known}, ${found.real}); install one`);
         if (known) continue;
-        staged.set(found.place,found);
-        copy(found.real,found.place,{at:found.place,from:found.real,installed:found.installed,modules:found.modules});
+        staged.set(found.place,Object.assign(found,{name:wanted,via:owner?.name,source,bytes:0}));
+        copy(found.real,found.place,{at:found.place,from:found.real,installed:found.installed,modules:found.modules,
+          name:wanted,source,staged:found,pkg:packageOf(join(found.real,'package.json'),found.installed)});
       }
     }
   };
@@ -371,31 +454,35 @@ export function stagePackages(stage) {
       const kind=entry.isSymbolicLink() ? statSync(path,{throwIfNoEntry:false}) : entry;
       if (kind?.isDirectory()) copy(path,join(place,name),owner);
       else if (kind?.isFile() && (name==='package.json' || DECLARATION.test(name))) {
-        const bytes=DECLARATION.test(name) ? unreferenced(readFileSync(path)) : readFileSync(path);
+        const raw=readFileSync(path), bytes=DECLARATION.test(name) ? unreferenced(raw) : raw;
+        sourceDigests.set(join(owner.installed,relative(owner.from,path)),createHash('sha256').update(raw).digest('hex'));
         total+=bytes.length;
-        if (total>64<<20) throw new Error('package declarations exceed 64 MiB');
+        owner.staged.bytes+=bytes.length;
+        if (total>64<<20) throw tooLarge();
         // Recorded where it is installed: a link retargeted is a change there.
         files.set(join(place,name),[join(owner.installed,relative(owner.from,path)),bytes]);
-        if (DECLARATION.test(name)) queue.push([bytes.toString('utf8'),dirname(realpathSync(path)),null,owner]);
+        if (DECLARATION.test(name)) queue.push([bytes.toString('utf8'),dirname(realpathSync(path)),null,owner,owner.source,join(place,name)]);
       }
     }
   };
-  // The captured sources, from where each was captured, and every staged
-  // `node_modules` (the app's capture holds none).
-  const mirrors=[];
-  const sources=(dir)=>{
-    for (const entry of readdirSync(dir,{withFileTypes:true})) {
-      const path=join(dir,entry.name);
-      if (entry.isDirectory() && entry.name==='node_modules') mirrors.push(path);
-      else if (entry.isDirectory()) sources(path);
-      else if (entry.isFile() && /\.[cm]?[jt]sx?$/.test(entry.name) && !entry.name.startsWith('__exact_') && path!==resolve(stage,'app.js')) {
-        const root=roots.find(([at])=>within(path,at));
-        need(readFileSync(path,'utf8'),dirname(resolve(root[1],relative(root[0],path))),root,null);
-      }
-    }
-  };
-  sources(stage);
+  // The reachable captured sources, from where each was captured, and every
+  // staged `node_modules` (the app's capture holds none).
+  const { mirrors, files: capturedFiles } = stagedSourceFiles(stage);
+  for (const path of capturedFiles) {
+    const root = roots.find(([at]) => within(path, at));
+    need(readFileSync(path, 'utf8'), dirname(resolve(root[1], relative(root[0], path))), root, null, slash(relative(stage, path)));
+  }
   while (queue.length) need(...queue.shift());
+  // A later ordinary dependency may have occupied a nearer slot. The checker
+  // must not silently read that copy for an app-owned peer.
+  for (const [from,name,real] of peers) {
+    for (let at=from; within(at,stage); at=dirname(at)) {
+      const found=staged.get(join(at,'node_modules',name));
+      if (!found) continue;
+      if (found.real!==real) throw new Error(`package declarations: two copies of ${name} (${real}, ${found.real}); install one`);
+      break;
+    }
+  }
   // The staged trees are exactly this capture: a package no longer named,
   // or no longer installed, goes.
   const prune=(dir)=>{
@@ -414,16 +501,18 @@ export function stagePackages(stage) {
   const record=JSON.stringify({
     packages:[...staged].map(([at,{installed,real}])=>[relative(stage,at),installed,real]).sort(),
     files:[...files.values()].map(([path])=>path).sort(),
+    digests:Object.fromEntries(sourceDigests),
+    peerRefusals:peerRefusals.sort(),
   });
   const recordPath=resolve(stage,PACKAGES);
-  if (!existsSync(recordPath) || readFileSync(recordPath,'utf8')!==record) writeFileSync(recordPath,record);
+  if (!existsSync(recordPath) || readFileSync(recordPath,'utf8')!==record) { writeFileSync(recordPath,record); invalidatePackageOriginCache(recordPath); }
 }
 
 // Package code (LLP 1027 D5, "Package code"). A package's JavaScript is
 // captured file by file as the bundle reaches it: each import is resolved
-// from where its importer really is (Node's lookup, a package's `exports`,
-// `main` and `browser` fields, as a browser bundle resolves them), and the
-// file it leads to is copied into the stage under `node_modules/.packages/
+// from where its importer really is, or from the app for a linked package's peer
+// (Node's lookup, a package's `exports`, `main` and `browser` fields, as a
+// browser bundle resolves them), and the file it leads to is copied into the stage under `node_modules/.packages/
 // <name>@<version>/`, with every `package.json` between it and the package's
 // root (their `type` and `sideEffects`). The bundle loads only those copies.
 // `__exact_packages.json` records each file by where it was read and its
@@ -434,24 +523,33 @@ export function stagePackages(stage) {
 // unguarded use of the DOM or of Node's globals are refused by package and
 // file: no executor has them.
 const RECORD='__exact_packages.json';
-const BUILTIN=new Set(builtinModules);
-const builtin=(spec)=>spec.startsWith('node:') || BUILTIN.has(spec) || BUILTIN.has(spec.split('/')[0]);
+/** The bundle's sites that run code from a string, a JSON list of warnings each producer says (the web build,
+ * js/bake/src/lib.rs `bake_in`). */
+export const CODE_WARNINGS='__exact_code_warnings.json';
 // npm's package names (with the old capitals) and versions: a place in the
 // stage is made of them, so nothing else is taken.
 const NAME=/^(?:@[a-z0-9~][\w.~-]*\/)?[a-z0-9~][\w.~-]*$/i, VERSION=/^(?:[0-9a-z][\w.+-]*)?$/i;
-// The package a file belongs to: the nearest `package.json` that names one
-// (a nested `{"type":"module"}` names none).
-function packageOf(file) {
+// The package a file belongs to: the nearest `package.json` that names one. For the type check's advice
+// (`checkFiles`, `entries`), a nameless or subpath-named entry manifest ends the walk, so its source is not called the
+// enclosing package's; the capture walks past it (zod's nameless `v4/classic/package.json`, Apollo Client 3's
+// versionless `"name": "@apollo/client/core"`), attributing its files to the enclosing package and still refusing a
+// standalone invalid manifest with no enclosing package. A nested `{"type":"module"}` ends neither.
+function packageOf(file, installed, entries=false) {
+  let bad=null;
   for (let dir=dirname(file);;) {
     let json=null;
     try { json=JSON.parse(readFileSync(join(dir,'package.json'),'utf8')); } catch { /* none here, or not JSON */ }
     if (typeof json?.name==='string' && json.name) {
       const version=typeof json.version==='string' ? json.version : '';
-      if (!NAME.test(json.name) || !VERSION.test(version)) throw new Error(`${join(dir,'package.json')}: not an npm package name and version (${JSON.stringify(json.name)}, ${JSON.stringify(version)})`);
-      return {root:dir,key:json.name+'@'+version,name:json.name,json,installed:new Set()};
+      if (!NAME.test(json.name) || !VERSION.test(version)) {
+        const err=`${join(dir,'package.json')}: not an npm package name and version (${JSON.stringify(json.name)}, ${JSON.stringify(version)})`;
+        if (json.version!==undefined || NAME.test(json.name)) throw new Error(err);
+        bad??=err;
+      } else return {root:dir,key:json.name+'@'+version,name:json.name,json,installed:new Set(installed ? [installed] : [])};
     }
+    if (entries && json && ['exports','main','types'].some(key=>Object.hasOwn(json,key))) return null;
     const up=dirname(dir);
-    if (up===dir) return null;
+    if (up===dir) { if (bad) throw new Error(bad); return null; }
     dir=up;
   }
 }
@@ -466,13 +564,33 @@ function installedAt(name, dir) {
     at=up;
   }
 }
+// Linked consumers (a workspace or `link:` package: a link to a directory that
+// is not an entry of a `node_modules`) use the app's peers despite their
+// development install. Installed packages keep Node's ancestor lookup, including
+// those an isolated install (pnpm, Bun) links from its store, which places each
+// peer beside its consumer.
+const storeEntry=(root)=>{
+  const parent=dirname(root);
+  return basename(parent)==='node_modules' || basename(parent).startsWith('@') && basename(dirname(parent))==='node_modules';
+};
+function appPeer(app, pkg, name) {
+  if (!Object.hasOwn(pkg?.json.peerDependencies ?? {},name)) return null;
+  if (storeEntry(pkg.root) || ![...pkg.installed].some(path=>resolve(path)!==pkg.root)) return null;
+  const range=pkg.json.peerDependencies[name], installed=installedAt(name,app);
+  const who=`${pkg.key} requires peer ${name}@${range}`;
+  if (!installed || !existsSync(join(installed,'package.json'))) throw new Error(`${who}, which is not installed in the app; install a compatible version`);
+  const json=JSON.parse(readFileSync(join(installed,'package.json'),'utf8'));
+  if (typeof range!=='string' || typeof json.version!=='string' || !Bun.semver.satisfies(json.version,range))
+    throw new Error(`${who}, but the app has ${name}@${json.version ?? '(no version)'}; install a compatible version`);
+  return {installed};
+}
 const slash=(path)=>path.split(sep).join('/');
 const kindOf=(options)=>options?.kind==='require-call' ? 'require' : 'import';
 // Every bundle of the module resolves packages as a browser bundle does (the
 // `browser` condition and field first), as the page's own bundle does, so
 // the page and Hermes run the same file of a package; `process.env.NODE_ENV`
 // is the constant packages test.
-export const bundleOptions={platform:'browser',transform:{define:{'process.env.NODE_ENV':'"production"'}}};
+export const bundleOptions={platform:'browser',resolve:moduleResolution,transform:{define:{'process.env.NODE_ENV':'"production"'}}};
 // An async function resumes under the answer it began in (LLP 1133.002 D14),
 // so a call it makes after an `await` is that answer's, even when it awaited
 // a promise another answer made. No engine carries context across a native
@@ -481,13 +599,15 @@ export const bundleOptions={platform:'browser',transform:{define:{'process.env.N
 // back the answer current when the function was called and restores the one
 // before after the step. The runtime that runs the module owns
 // `__exact_async_context` (js/src/prelude.js, host/web-js/ts-data.js); a
-// realm without one runs the steps as the stock helper would.
+// realm without one runs the steps as the stock helper would. The web hook also supplies the source's Promise,
+// so reactions on an async helper's result retain their entropy owner.
 export const lowered={target:'es2016'};
 const ASYNC_HELPER=/@oxc-project\+runtime@[^/]*\/helpers\/esm\/asyncToGenerator\.js$/;
 export const asyncContextHelper=`export default function _asyncToGenerator(fn) {
   return function () {
     var self = this, args = arguments, context = globalThis.__exact_async_context, at = context ? context.current() : undefined;
-    return new Promise(function (resolve, reject) {
+    var P = context && context.Promise || Promise;
+    return new P(function (resolve, reject) {
       var gen = fn.apply(self, args);
       function step(key, arg) {
         // A live answer's step that a module turn settled runs in that answer's own turn (LLP 1146 D2)
@@ -512,21 +632,32 @@ export function asyncContext() {
 /** The native bundle of a data module, the same for the one-shot producer
  * and the resident compiler. */
 export const dataBundle=(stage)=>({...bundleOptions, transform:{...bundleOptions.transform, ...lowered},
-  plugins:[asyncContext(), capturedSources(stage)]});
+  plugins:[launchSource(stage), asyncContext(), capturedSources(stage)]});
 /** The captured graph's Rolldown plugin, the same in every producer: app
  * files load only from the stage, package code only from its capture, and
  * the clock (`ambientRefusals`) or what no executor has (`packageRefusals`)
  * is refused by file and line, into `refusals` when given, else thrown. */
-export function capturedSources(stage, refusals=null) {
+export function capturedSources(stage, refusals=null, discovery=false) {
   stage=realpathSync.native(stage);
-  const files=new Map(), roots=new Map(), edges=new Map(), stray=new Map(), area=join(stage,'node_modules','.packages');
+  const files=new Map(), roots=new Map(), edges=new Map(), stray=new Map(), pkgSites=new Map(), nodeBuiltins=new Map(), builtinIds=new Map(), area=join(stage,'node_modules','.packages');
+  const nodeRequire=createRequire(import.meta.url);
+  // Each site that runs code from a string or surviving package DOM/Node global: written beside the stage.
+  const warned=new Set();
   let total=0;
+  const resolution=new Map();
+  const config=resolve(stage,'__exact_tsconfig.json');
+  const aliases={base:stage,paths:existsSync(config) ? JSON.parse(readFileSync(config,'utf8')).compilerOptions.paths : {}};
   // Staged declarations and captured package code sit under a `node_modules` in the stage.
   const staged=(id)=>within(id,stage) && relative(stage,id).split(sep).includes('node_modules');
   const label=(id,at='')=>{
     const file=files.get(id);
     if (!file) return slash(relative(stage,id))+at;
     return `${file.package.key} (${slash(relative(file.package.root,file.real))}${at})`;
+  };
+  // A diagnostic's file: the app's path, or the package's name, version and path in it (`zod@4.6.7/v4/core/util.js`).
+  const place=(id,at='')=>{
+    const file=files.get(id);
+    return (file ? `${file.package.key}/${slash(relative(file.package.root,file.real))}` : slash(relative(stage,id)))+at;
   };
   const copy=(from,to,pkg)=>{
     if (files.has(to)) return;
@@ -555,7 +686,7 @@ export function capturedSources(stage, refusals=null) {
     }
   };
   const capture=(real,who,installed)=>{
-    const found=packageOf(real);
+    const found=packageOf(real,installed);
     if (!found) throw new Error('module outside captured app: '+real);
     const pkg=roots.get(found.key) ?? found;
     if (pkg.root!==found.root) throw new Error(`two copies of ${found.key} (${pkg.root}, ${found.root}); install one`);
@@ -579,12 +710,17 @@ export function capturedSources(stage, refusals=null) {
       if (!importer || importer.startsWith('\0')) return null;
       importer=physicalId(importer);
       const from=files.get(importer), name=packageName(source), kind=kindOf(options);
+      const resolving=async (place)=>{
+        const result=await this.resolve(source, place, { ...options, skipSelf: true });
+        for (const name of resolutionCandidates(source,place,result?.id,result?.packageJsonPath,aliases)) resolution.set(name,packageOrigin(stage,name));
+        return result;
+      };
       const record=(id)=>edges.set([slash(relative(stage,importer)),source,kind].join('\0'),[slash(relative(stage,importer)),source,kind,id ? slash(relative(stage,id)) : '']);
       // The app's own imports (a relative or absolute path) resolve as they
       // would, and are recorded, so a later bundle replays every one.
       if (!from && !name && !builtin(source)) {
         if (!within(importer,stage)) return null;
-        const result=await this.resolve(source, importer, { ...options, skipSelf: true });
+        const result=await resolving(importer);
         const resolved=result && !result.external ? {...result,id:physicalId(result.id)} : result;
         if (resolved && !resolved.external && !resolved.id.startsWith('\0')) record(resolved.id);
         return resolved;
@@ -594,55 +730,72 @@ export function capturedSources(stage, refusals=null) {
         // place that differs between the stage and the app's own directory.
         if (source.split(/[\\/]/).some(part => part === '.' || part === '..')) throw new Error('module outside captured app: '+source);
         // A path mapping into the capture.
-        const result=await this.resolve(source, importer, { ...options, skipSelf: true });
+        const result=await resolving(importer);
         const resolved=result && !result.external ? {...result,id:physicalId(result.id)} : result;
         if (resolved && !resolved.external && within(resolved.id,stage) && !staged(resolved.id)) { record(resolved.id); return resolved; }
       }
-      // Where the import leads from the importer's own place.
-      const [at,origin]=capturedOrigins(stage).find(([at])=>within(importer,at)) ?? [stage,stage];
-      const place=from ? from.real : resolve(origin,relative(at,importer));
-      const real=await this.resolve(source, place, { ...options, skipSelf: true }).catch(() => null);
+      // Linked consumers' peers belong to the app; other imports keep their own place.
+      const origins=capturedOrigins(stage), [at,origin]=origins.find(([at])=>within(importer,at)) ?? [stage,stage];
+      const app=origins.at(-1)[1], peer=name && appPeer(app,from?.package,name);
+      const place=peer ? join(app,'app.ts') : from ? from.real : resolve(origin,relative(at,importer));
+      const real=await resolving(place).catch(() => null);
       const who=label(importer);
       if (!real || real.external) {
-        if (builtin(source)) throw new Error(`${who} imports Node's built-in '${source}': a data module runs on Hermes and in the browser, which have no Node modules; import a part of the package that needs none, or another package`);
+        if (builtin(source)) {
+          const why=`${who} imports Node's built-in '${source}': a data module runs on Hermes and in the browser, which have no Node modules; import a part of the package that needs none, or another package`;
+          if (!from) throw new Error(why);
+          // Defer unresolved Node built-ins in packages past tree-shaking (LLP 1195.000 D1.2).
+          const marker=`__exact_node${nodeBuiltins.size.toString(36)}`, vid=`\0exact-builtin:${nodeBuiltins.size}:${kind}:${source}`;
+          nodeBuiltins.set(marker,why);
+          builtinIds.set(vid,{source,marker,isRequire:kind==='require'});
+          record(null);
+          return { id:vid, moduleSideEffects:false };
+        }
         throw new Error(`${who} imports '${source}', which is not installed`);
       }
       // A `browser` field's `false`: Rolldown's empty module.
       if (real.id.startsWith('\0')) { record(null); return real; }
-      const id=capture(physicalId(real.id), who, name && installedAt(name, dirname(place)));
+      const id=capture(physicalId(real.id), who, peer?.installed ?? (name && installedAt(name, dirname(place))));
       record(id);
       return { ...real, id };
     },
     load(id) {
+      const stub=builtinIds.get(id);
+      if (stub) return virtualBuiltinModule(stub.source,stub.marker,stub.isRequire,nodeRequire);
       id=physicalId(id);
       if (!files.has(id) && !id.startsWith('\0rolldown/empty.js')) assertCapturedModule(stage, id);
       return null;
     },
     transform(code, id) {
+      if (discovery || builtinIds.has(id)) return null;
       id=physicalId(id);
       const parse=(c,o)=>this.parse(c,o), js=/\.[cm]?js$/.test(id) && within(id,stage), inPackage=files.has(id);
       const reads=envReads(id,code,parse,(at)=>label(id,at),inPackage);
-      // The app's own JavaScript is checked as package code is, and for the clock as the app's TypeScript is.
-      report([...(inPackage ? [] : ambientRefusals(stage,id,code,parse)), ...(inPackage ? [] : reads.map(r=>r.why)), ...(js ? packageRefusals(code,(at)=>label(id,at),parse) : [])]);
-      if (!inPackage || !reads.length) return null;
-      // A package's read of a setting is a read only if the bundle keeps it: each becomes a global of the same length,
-      // which tree-shaking drops with the code around it, and `renderChunk` refuses any the output still holds. A
-      // global's read may throw, so the bundle keeps at least the code the read would have kept.
-      for (const {start,end,why} of reads) {
-        const marker=`__exact_env${stray.size.toString(36)}`;
-        stray.set(marker,why);
-        code=code.slice(0,start)+marker.padEnd(end-start)+code.slice(end);
-      }
-      return {code,map:null};
+      const fromStrings=[], sites=[], other=!js && within(id,stage) && /\.[cm]?[jt]sx?$/.test(id) && !/\.d\.[cm]?ts$/.test(id);
+      if (other) packageRefusals(code,(at)=>label(id,at),parse,fromStrings,/\.[cm]?tsx$/.test(id) ? 'tsx' : /\.jsx$/.test(id) ? 'jsx' : 'ts',(at)=>place(id,at));
+      const pkgRefused=js ? packageRefusals(code,(at)=>label(id,at),parse,fromStrings,'js',(at)=>place(id,at),inPackage ? sites : null) : [];
+      report([...(inPackage ? [] : ambientRefusals(stage,id,code,parse)), ...(inPackage ? [] : reads.map(r=>r.why)), ...(inPackage ? [] : pkgRefused)]);
+      for (const why of fromStrings) warned.add(why);
+      if (!inPackage) return null;
+      const patched=applyPackageMarkers(code,reads,sites,stray,pkgSites);
+      return patched===null ? null : {code:patched,map:null};
     },
     renderChunk(code) {
-      report([...stray].filter(([marker])=>new RegExp(`\\b${marker}\\b`).test(code)).map(([,why])=>why));
-      return null;
+      const settled=settlePackageMarkers(code,stray,pkgSites,nodeBuiltins,warned);
+      writeFileSync(resolve(stage,CODE_WARNINGS),JSON.stringify([...warned].sort()));
+      report(settled.refusals);
+      return settled.code===null ? null : {code:settled.code,map:null};
     },
     buildEnd() {
       const listed=[...files.values()].map(({real,package:{key,root},sha256})=>[key,slash(relative(root,real)),real,sha256])
         .sort((a,b)=>a[0]+'\0'+a[1]<b[0]+'\0'+b[1] ? -1 : 1);
-      const resolved=[...edges.values()].sort((a,b)=>a.join('\0')<b.join('\0') ? -1 : 1);
+      const imports=new Map([...this.getModuleIds()].map(id=>{
+        const info=this.getModuleInfo(id);
+        return [slash(relative(stage,physicalId(id))),[...info.importedIds,...info.dynamicallyImportedIds].map(id=>slash(relative(stage,physicalId(id))))];
+      }));
+      const resolved=orderImportEdges([...edges.values()],imports);
+      recordSourceInputs(stage,'modules',[...this.getModuleIds()].filter(id=>!files.has(id)),resolved);
+      recordSourceInputs(stage,'resolution',[...resolution]);
       // A package's digest: its files' paths and bytes, and every import that reached it.
       const digests={};
       for (const key of [...roots.keys()].sort()) {
@@ -655,7 +808,8 @@ export function capturedSources(stage, refusals=null) {
         files:listed, edges:resolved, digests,
       });
       const path=resolve(stage,RECORD);
-      if (!existsSync(path) || readFileSync(path,'utf8')!==record) writeFileSync(path,record);
+      if (!existsSync(path) || readFileSync(path,'utf8')!==record) { writeFileSync(path,record); invalidatePackageOriginCache(path); }
+      writeFileSync(resolve(stage,CODE_WARNINGS),JSON.stringify([...warned].sort()));
     },
   };
 }
@@ -706,84 +860,26 @@ export function replayCaptured(stage, allowed=[]) {
   };
 }
 
-// Time and seeds are source arguments (LLP 1027.000): every executor refuses the clock, randomness and every
-// timer but an answer's own `setTimeout` (D1) when they are used, with these words (js/src/prelude.js,
-// js/src/binary.js, host/web-js/ts-fetch.js). A direct use in the app's own code is refused here too, at
-// build, by file and line, so a test that runs the module under Bun, which has no such guard, cannot hide it.
-const ambient=(api)=>api+' is unavailable in data sources; pass time or a random seed as an argument';
+// Non-answer timers (`setInterval`, `requestAnimationFrame`, `requestIdleCallback`) stay refused in Exact2
+// (LLP 1195.000 D2.8, D6); clock and `Math.random()` refusals are retired in favor of virtualized builtins.
 const timers=(api)=>api+' is unavailable in data sources: an answer waits with setTimeout; pass time as an argument';
 const TIMERS=['setInterval','requestAnimationFrame','requestIdleCallback'];
 const GLOBALS=['globalThis','self','window','global'];
-// The global `name`: the bare identifier, or a global object's property.
 const ambientGlobal=(node,name,local)=>{
   node=bare(node);
   if (node?.type==='Identifier') return node.name===name && !local.has(name);
   return propertyName(node)===name
     && bare(node.object)?.type==='Identifier' && GLOBALS.includes(bare(node.object).name) && !local.has(bare(node.object).name);
 };
-const member=(node,object,property,local)=>{ node=bare(node); return propertyName(node)===property && ambientGlobal(node.object,object,local); };
 function refusal(node,local) {
   if (node.type==='CallExpression') {
-    const callee=node.callee;
-    if (member(callee,'Date','now',local)) return ambient('Date.now()');
-    if (member(callee,'performance','now',local)) return ambient('performance.now()');
-    if (member(callee,'Math','random',local)) return 'Math.random() is unavailable in data sources; seed from crypto.getRandomValues in a source (docs/recipes/random-and-shuffle.md), or pass a seed as an argument; a roll in the view needs no source (docs/recipes/random-rolls.md)';
-    if (ambientGlobal(callee,'Date',local)) return ambient('Date()');
-    const timer=TIMERS.find(name=>ambientGlobal(callee,name,local));
+    const timer=TIMERS.find(name=>ambientGlobal(node.callee,name,local));
     if (timer) return timers(timer+'()');
   }
-  if (node.type==='NewExpression' && ambientGlobal(node.callee,'Date',local) && !node.arguments.length) return ambient('new Date()');
   return null;
 }
-const VALUES=['FunctionDeclaration','VariableDeclaration','ClassDeclaration','ExpressionStatement','TSEnumDeclaration','TSImportEqualsDeclaration'];
-function instantiated(ns) {
-  const body=ns.body;
-  if (!body) return false;
-  if (body.type==='TSModuleDeclaration') return instantiated(body);
-  return (body.body ?? []).some(statement=>{
-    const s=['ExportNamedDeclaration','ExportDefaultDeclaration'].includes(statement.type) ? statement.declaration : statement;
-    if (!s || s.declare || (s.type==='TSEnumDeclaration' && s.const)) return false;
-    return VALUES.includes(s.type) || (s.type==='TSModuleDeclaration' && instantiated(s));
-  });
-}
-// The names the module binds itself, anywhere (a parameter, a variable, a
-// function, class or import): such a `Date` is not the guarded global, so
-// it is left alone; the runtime's refusal still guards the global behind it.
-function bound(ast) {
-  const names=new Set();
-  const pattern=(p)=>{
-    p=bare(p);
-    if (!p) return;
-    if (p.type==='Identifier') names.add(p.name);
-    else if (p.type==='ObjectPattern') p.properties.forEach(q=>pattern(q.type==='RestElement' ? q.argument : q.value));
-    else if (p.type==='ArrayPattern') p.elements.forEach(pattern);
-    else if (p.type==='AssignmentPattern') pattern(p.left);
-    else if (p.type==='RestElement') pattern(p.argument);
-    else if (p.type==='TSParameterProperty') pattern(p.parameter);
-  };
-  // Only bindings that exist at run time: a `declare` or type-only one is
-  // erased, and the global is what runs.
-  const walk=(node,typeOnly)=>{
-    if (!node || typeof node!=='object') return;
-    if (Array.isArray(node)) { node.forEach(n=>walk(n,typeOnly)); return; }
-    if (node.declare) return;
-    if (node.type==='VariableDeclarator') pattern(node.id);
-    if (['FunctionDeclaration','FunctionExpression','ClassDeclaration','ClassExpression'].includes(node.type) && node.id) names.add(node.id.name);
-    if (['FunctionDeclaration','FunctionExpression','ArrowFunctionExpression'].includes(node.type)) node.params?.forEach(pattern);
-    if (node.type==='CatchClause') pattern(node.param);
-    // A namespace emits a value only when it holds one (an empty or
-    // type-only one is erased, and the global runs).
-    if (node.type==='TSModuleDeclaration' && node.id?.type==='Identifier' && instantiated(node)) names.add(node.id.name);
-    if (node.type==='TSImportEqualsDeclaration' && node.importKind!=='type') names.add(node.id.name);
-    if (node.type==='ImportDeclaration') typeOnly=node.importKind==='type';
-    if (['ImportSpecifier','ImportDefaultSpecifier','ImportNamespaceSpecifier'].includes(node.type) && !typeOnly && node.importKind!=='type') names.add(node.local.name);
-    for (const key in node) if (key!=='parent') walk(node[key],typeOnly);
-  };
-  walk(ast,false);
-  return names;
-}
-/** The direct uses of the clock, randomness and timers in the captured
- * module `file`, as `path:line:col: why` with its path in the app: `parse`
+/** The direct uses of the global clock, randomness and timers where no enclosing
+ * scope binds them at run time, as `path:line:col: why` with `file`'s path in the app: `parse`
  * is Rolldown's (a plugin's `this.parse`, or `parseAst`), given TypeScript.
  * An early warning a Bun test cannot give, not the guard: an alias still
  * reaches the runtime's refusal. */
@@ -791,42 +887,12 @@ export function ambientRefusals(stage, file, code, parse) {
   if (!isAbsolute(file) || /\.d\.[cm]?ts$/.test(file) || !/\.[cm]?[jt]sx?$/.test(file)) return [];
   const lang=/\.[cm]?tsx?$/.test(file) ? (file.endsWith('x') ? 'tsx' : 'ts') : 'js';
   const label=relative(stage,file).split(sep).join('/'), found=[], at=lineColumn(code);
-  const ast=parse(code,{lang}), local=bound(ast);
-  const walk=(node)=>{
-    if (!node || typeof node!=='object') return;
-    if (Array.isArray(node)) { node.forEach(walk); return; }
+  walkRuntime(parse(code,{lang}),(node,local)=>{
     if (typeof node.type==='string') { const why=refusal(node,local); if (why) found.push(label+':'+at(node.start)+': '+why); }
-    for (const key in node) if (key!=='parent') walk(node[key]);
-  };
-  walk(ast);
+  });
   return found;
 }
 
-// The standard library is what every executor runs: the browser, and Hermes
-// natively (js/src/standard.js fills what it lacks of ES2023). ES2024's
-// ArrayBuffer resizing, shared memory and the RegExp `v` flag are not in
-// Hermes, so they are not in the library. `WebWorker` is the web APIs a data
-// module may name, not the DOM's UI types; docs/reference.md lists which of
-// them each executor has. `.ts` import paths are the web's own (Bun, Deno,
-// TypeScript 5 all take them), and Rolldown resolves them.
-export const compilerOptions = {
-  noEmit: true,
-  strict: true,
-  // Installed declaration internals belong to their package; app sources stay strict.
-  skipLibCheck: true,
-  target: 'ES2023',
-  module: 'ESNext',
-  moduleResolution: 'bundler',
-  allowImportingTsExtensions: true,
-  // The app's own `.js` files are typed from their code, not checked; a
-  // package's JavaScript is never read for types (`maxNodeModuleJsDepth` 0).
-  allowJs: true,
-  lib: ['ES2023', 'ES2024.Object', 'ES2024.Collection', 'ES2024.Promise', 'ES2024.String', 'WebWorker'],
-  // No package's types are global unless a file names it: an installed
-  // `@types/node` or `@types/bun` would declare Node's timers and `process`, which
-  // no executor has.
-  types: [],
-};
 // The library files that configuration loads (ES2023 is ES5 through ES2023,
 // with their parts and the decorators). A package's `/// <reference lib>`
 // would add others, such as the DOM's, which native hosts cannot support.
@@ -852,65 +918,10 @@ export function snapbackMutationTypes(declarations) {
     "export type Result<S extends Source> = S extends MutationSource ? SnapbackMutationSuccess<SourceMap[S]['result']> : SourceMap[S]['result'];");
 }
 
-/** `appId`, `grants` and the export names of the module `code` (app.ts),
- * read from its syntax: no build runs app or package code to learn them. Each
- * of `appId` and `grants` is a constant: a string, a template, `+` or an
- * array's `.join(…)` of constants, or a top-level `const` holding one; any
- * other is refused by name and place. Keyed grants have already become a
- * string in `injectBackendOrigin`. An absent one is `undefined`. */
-export function staticFacts(code, parse) {
-  const parsed=parse('app.ts',code);
-  if (parsed.errors?.length) return { appId: undefined, grants: undefined, exported: [] };
-  const body=parsed.program.body, at=lineColumn(code), consts=new Map(), exported=new Map();
-  for (const statement of body) {
-    const s=['ExportNamedDeclaration','ExportDefaultDeclaration'].includes(statement.type) ? statement.declaration ?? statement : statement;
-    if (s.type==='VariableDeclaration') for (const d of s.declarations) {
-      if (d.id.type!=='Identifier') continue;
-      if (s.kind==='const') consts.set(d.id.name,d.init);
-      if (statement.type==='ExportNamedDeclaration') exported.set(d.id.name,d.id.name);
-    }
-    if (statement.type==='ExportNamedDeclaration' && s.id?.name) exported.set(s.id.name,s.id.name);
-    if (statement.type==='ExportNamedDeclaration' && !statement.source) for (const x of statement.specifiers ?? []) exported.set(x.exported.name ?? x.exported.value,x.local.name ?? x.local.value);
-    if (statement.type==='ExportDefaultDeclaration') exported.set('default','default');
-  }
-  const value=(name)=>{
-    if (!exported.has(name)) return undefined;
-    const seen=new Set();
-    const constant=(node)=>{
-      node=bare(node);
-      const refuse=()=>{ throw new Error(`app.ts:${at(node?.start ?? 0)}: ${name} must be a constant the build reads without running the module: a string, a template or + of constants, an array of them .join('\\n'), or a top-level const holding one`); };
-      if (!node) refuse();
-      if (node.type==='Literal' && ['string','number'].includes(typeof node.value)) return node.value;
-      if (node.type==='TemplateLiteral') return node.quasis.map((q,i)=>q.value.cooked+(i<node.expressions.length ? constant(node.expressions[i]) : '')).join('');
-      if (node.type==='BinaryExpression' && node.operator==='+') return constant(node.left)+constant(node.right);
-      if (node.type==='Identifier' && consts.has(node.name) && !seen.has(node.name)) { seen.add(node.name); const v=constant(consts.get(node.name)); seen.delete(node.name); return v; }
-      if (node.type==='CallExpression' && node.arguments.length<=1 && propertyName(bare(node.callee))==='join' && bare(bare(node.callee).object)?.type==='ArrayExpression')
-        return bare(bare(node.callee).object).elements.map(constant).join(node.arguments.length ? constant(node.arguments[0]) : ',');
-      return refuse();
-    };
-    // A number is refused: native evaluation reads `grants: string`, and an app id is a string too.
-    const v=constant(consts.get(exported.get(name)) ?? null);
-    if (typeof v!=="string") throw new Error(`app.ts: ${name} must be a string; it is the number ${v}`);
-    return v;
-  };
-  return { appId: value('appId'), grants: value('grants'), exported: [...exported.keys()] };
-}
-
-export function configure(stage, incremental=false, parse) {
-  const app=capturedOrigins(stage).at(-1)[1], modulePath=resolve(stage,'app.ts');
-  if (existsSync(modulePath)) {
-    const before=readFileSync(modulePath,'utf8'), original=resolve(stage,'__exact_backend_source.json');
-    const authored=existsSync(original) ? JSON.parse(readFileSync(original,'utf8')) : before;
-    const selection=backendOriginSelection(app), warning=backendOriginWarning(authored,selection,parse);
-    writeFileSync(resolve(stage,'__exact_backend_warning.json'), JSON.stringify(warning));
-    // `import.meta.env` first: a `const origin` it sets is a literal the backend selection may then override.
-    const settings=inlineSettings(authored,app,parse);
-    writeFileSync(resolve(stage,'__exact_env.json'), JSON.stringify(settings.record));
-    const after=developmentGrants(injectBackendOrigin(settings.code,selection?.origin ?? null,parse),parse);
-    if (before!==after) writeFileSync(modulePath,after);
-    // Every producer refuses alike what the web build cannot read without running it.
-    if (parse) staticFacts(after,parse);
-  }
+/** With `web`, for the web's bundles: a setting a launch may give is inlined as any other, as no launch gives one
+ * there (LLP 1153.002 D2). */
+export async function configure(stage, incremental=false, parse, web=false, build, discoveryEntry='app.ts', production=!developmentTrust(process.env)) {
+  const app=capturedOrigins(stage).at(-1)[1];
   const inside = (path) => {
     if (path !== stage && !path.startsWith(stage+sep)) throw new Error('tsconfig: path outside captured app: '+path);
     return path;
@@ -930,9 +941,10 @@ export function configure(stage, incremental=false, parse) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('tsconfig: '+label+' must be an object');
     return value;
   };
-  const chain = new Set();
+  const chain = new Set(), configs = new Set();
   function read(path) {
     inside(path);
+    configs.add(path);
     if (chain.has(path)) throw new Error('tsconfig: cyclic extends: '+path);
     chain.add(path);
     const json=object(Bun.JSONC.parse(readFileSync(path,'utf8')),path), dir=source(dirname(path));
@@ -974,35 +986,129 @@ export function configure(stage, incremental=false, parse) {
     include:['**/*.d.ts'],exclude:['**/node_modules']};
   const path=resolve(stage,'__exact_tsconfig.json'), bytes=JSON.stringify(config);
   if (!existsSync(path) || readFileSync(path,'utf8')!==bytes) writeFileSync(path,bytes);
+  writeFileSync(resolve(stage,'__exact_env.d.ts'), `interface ImportMeta { readonly env: {\n${declaredSettings(app).filter(name=>typeof name==='string' && /^[A-Z][A-Z0-9_]*$/.test(name)).map(name=>`  readonly ${name}: string;`).join('\n')}\n}; }\n`);
   if(capturedOrigins(stage).slice(0,-1).some(([,from])=>/(?:^|[/\\])snapback4[/\\](?:ts|online)$/.test(from))) {
     const declaration=resolve(stage,'app.contract.d.ts');
     const before=readFileSync(declaration,'utf8'), after=snapbackMutationTypes(before);
     if(before!==after) writeFileSync(declaration,after);
   }
-  stagePackages(stage);
+  writeFileSync(resolve(stage,'__exact_inputs.json'), '{}');
+  let inspectMetadata;
+  const modulePath=resolve(stage,'app.ts');
+  if (existsSync(modulePath)) {
+    const original=resolve(stage,'__exact_backend_source.json');
+    const modules=existsSync(original) ? new Map(Object.entries(JSON.parse(readFileSync(original,'utf8')))) : settingSources(stage);
+    // Check and bundle the same JSON. A whole-manifest import must not carry development values into the app.
+    if (production) for (const file of ['app.json', '.shells/app.json']) {
+      const path = resolve(stage, file);
+      if (existsSync(path)) modules.set(file, productionManifest(modules.get(file) ?? readFileSync(path, 'utf8')));
+    }
+    for (const [file,code] of modules) if (readFileSync(resolve(stage,file),'utf8')!==code) writeFileSync(resolve(stage,file),code);
+    build ??= createRequire(import.meta.url)('rolldown').rolldown;
+    try {
+      const bundle=await build({...bundleOptions,cwd:stage,input:resolve(stage,discoveryEntry),tsconfig:path,logLevel:'silent',plugins:[capturedSources(stage,null,true)]});
+      try {
+        await bundle.generate({format:'esm'});
+        recordSourceInputs(stage,'resolution',[...await bundle.watchFiles,...configs].map(file=>[file,packageOrigin(stage,file)]));
+      } finally { await bundle.close(); }
+    } catch { /* The normal bundle and checker report resolution and syntax errors. */ }
+    const inputs=JSON.parse(readFileSync(resolve(stage,'__exact_inputs.json'),'utf8'));
+    const edges=new Map(inputs.edges.map(([file,source,kind,next])=>[[file,source,kind].join('\0'),next]));
+    const resolveImport=(file,source,kind='import')=>edges.get([file,source,kind].join('\0')) ?? null;
+    const reached=new Set(inputs.modules.map(([file])=>file));
+    for (const file of modules.keys()) if (!reached.has(file)) modules.delete(file);
+    const authored=modules.get('app.ts') ?? readFileSync(modulePath,'utf8'), authoredModules=new Map(modules);
+    const syntaxError=[...modules].some(([file,code])=>!file.endsWith('.json') && parse(file,code).errors?.length);
+    const selection=backendOriginSelection(app,process.env,parse), warning=backendOriginWarning(authored,selection,parse);
+    // `import.meta.env` first: a `const origin` it sets is a literal the backend selection may then override.
+    const settings=inlineSettings(authored,app,parse,process.env,{launches:!web,modules,resolveImport,syntaxError});
+    for (const [file,code] of modules) if (file!=='app.ts' && readFileSync(resolve(stage,file),'utf8')!==code) writeFileSync(resolve(stage,file),code);
+    writeFileSync(resolve(stage,'__exact_env.json'), JSON.stringify(redactSettings(settings.record)));
+    if (!web && Object.keys(settings.record).length) writeFileSync(resolve(stage,'__exact_env_values.json'), JSON.stringify(settings.record));
+    // Grants fold the imported constants as inlined, over the graph the settings were read from; locations name the authored text.
+    const staged=file=>{ try { return readFileSync(resolve(stage,file),'utf8'); } catch { return undefined; } };
+    const load=recordedConstants(resolveImport,file=>modules.get(file) ?? staged(file),file=>authoredModules.get(file));
+    let injected, keyedSources;
+    try { injected=injectBackendOrigin(settings.code,selection?.origin ?? null,parse,process.env,{source:authored,load,onKeyed:sources=>{keyedSources=sources;}}); }
+    catch (error) {
+      if (!selection) throw error;
+      throw Object.assign(new Error(`${selection.source}: ${error.message.replace(/^EXACT_BACKEND_ORIGIN: /,'')}`),{code:'backend-selection'});
+    }
+    checkPreloadBackend(app,settings.record,literalBackendOrigin(settings.code,parse),selection);
+    const facts=staticFacts(injected,parse,{load,locations:true,source:authored});
+    inspectMetadata=moduleMetadata(injected,parse,{load,source:authored,appId:facts.appId,unread:syntaxError},resolve(stage,'app.contract.d.ts'));
+    const declaration=grantsDeclaration(parse('app.ts',injected).program.body);
+    const launched=Object.keys(settings.record).filter(name=>settings.record[name].launch);
+    if (launched.length && !declaration) launchGrants(injected,parse,launched);
+    if (keyedSources) facts.grantSources=keyedSources;
+    const previous=literalBackendOrigin(settings.code,parse);
+    if (!keyedSources && previous && selection && facts.grants!==undefined) {
+      facts.grants=moveBackendGrants(facts.grants,previous,selection.origin);
+      const lines=facts.grants.split('\n').map(line=>line.trim()).filter(Boolean);
+      facts.grantSources=facts.grantSources.map((s,i)=>({...s,grant:lines[i]}));
+    }
+    if (facts.grants!==undefined) injected=freezeGrants(injected,parse,facts.grants);
+    launchModule(stage,web ? [] : launched);
+    const after=developmentGrants(launchGrants(injected,parse,launched),parse);
+    const grantSources=facts.grantSources.flatMap(source=>developmentLine(source.grant).map(grant=>({...source,grant})));
+    const manifest=resolve(app,existsSync(resolve(app,'.shells/app.json')) ? '.shells/app.json' : 'app.json'), manifestCode=existsSync(manifest) ? readFileSync(manifest,'utf8') : '{}';
+    for (const setting of launched) {
+      const [row,column]=lineColumn(manifestCode)(Math.max(0,manifestCode.indexOf(JSON.stringify(setting)))).split(':').map(Number);
+      grantSources.push({grant:`env.launch ${setting}`,file:'app.json',line:row,column,setting});
+    }
+    writeFileSync(resolve(stage,'__exact_grants.json'),JSON.stringify(grantSources));
+    writeFileSync(resolve(stage,'__exact_backend.json'), JSON.stringify({origin:literalBackendOrigin(after,parse),warning}));
+    if (readFileSync(modulePath,'utf8')!==after) writeFileSync(modulePath,after);
+    // Every producer refuses alike what the web build cannot read without running it.
+    if (parse) staticFacts(after,parse);
+  }
+  stagePackages(stage,parse);
+  return inspectMetadata;
 }
 
 // A native module's names in data code (LLP 1133.002 D13): an `import … from
 // "@exact/geolocation"` reaches a binding generated here from the package's
 // `exact.json`, never committed, so a published package and a `file:` one
 // read alike. Each interface installed above the app, the nearest first, is
-// written into the stage as `__exact_modules/<name>.ts` and mapped by
+// and its implementations are written as `__exact_modules/<name>.ts`, mapped by
 // `paths`, which the checker and Rolldown share. A call goes through the
 // runner's admission: the web runtime's `__exact_module`, else a native
 // request (`exact-native:`), whose answer the runner gives as the module's
 // declaration says, an error as `{code, message}` (D1).
 // Members other interfaces declare on `name`'s names, by name, with their interface's shapes (LLP 1133.014 D10 item 1).
 const membersOf=(name, interfaces)=>interfaces.flatMap(i=>Object.entries(i.declaration.members ?? {}).filter(([o])=>o.split('#')[0]===name).flatMap(([o,m])=>Object.entries(m ?? {}).map(([option,spec])=>[o.split('#')[1],{ option, type: spec.type, answers: spec.answers, shapes: i.declaration.shapes ?? {} }]))).reduce((out,[fn,m])=>((out[fn] ??= []).push(m), out),{});
+// Resolve type-only records from the declaring package's installation. A Bun file:
+// dependency can link each file separately, so start at the real manifest.
+function importedRecords(root, imports) {
+  const records = {};
+  for (const [source, names] of Object.entries(imports ?? {})) {
+    const require = createRequire(realpathSync(join(root, 'package.json')));
+    const file = require.resolve(source), declaration = JSON.parse(readFileSync(file, 'utf8'));
+    for (const name of names) {
+      const fields = declaration.shapes?.[name];
+      if (basename(file) !== 'exact.json' || declaration.kind !== 'interface' || !fields
+          || !Object.values(fields).every(type => ['number', 'string', 'bool'].includes(type)))
+        throw new Error(`${source}'s ${name} must be a record of numbers, strings or booleans`);
+      records[name] = fields;
+    }
+  }
+  return records;
+}
 function moduleBindings(stage, app) {
   // The target the build compiles, as an implementation's `targets` names it, or none (a loop serving several).
   const mapping=resolve(stage,'__exact_paths.json'), named=existsSync(mapping) ? JSON.parse(readFileSync(mapping,'utf8')).target : null;
   const target=['web','ios','macos','tvos','android','windows','linux'].includes(named) ? named : null, out=new Map();
-  const interfaces=moduleInterfaces(app); for (const {name,root,declaration,implementations} of interfaces) {
+  const packages=modulePackages(app), interfaces=packages.filter(i=>i.declaration.kind==='interface');
+  const declarations=[...packages, ...interfaces.flatMap(i=>i.implementations.map(impl=>({name:impl.name,root:impl.dir,declaration:impl.json,implementations:[impl]})))];
+  for (const {name,root,declaration,implementations} of declarations) {
     const file='__exact_modules/'+name.replace(/^@/,'').replace(/\//g,'__')+'.ts';
     mkdirSync(resolve(stage,'__exact_modules'),{recursive:true});
     // An interface the executor implements carries its own binding (LLP 1133.007 D12).
     const own=Array.isArray(declaration.executor) && typeof declaration.binding==='string' ? readFileSync(resolve(root,declaration.binding),'utf8') : null;
-    const text=own ?? moduleBinding(name,declaration,implementations.map(i=>i.json),names=>domDeclarations(app,names),membersOf(name,interfaces),target), at=resolve(stage,file);
+    const iface=declaration.kind==='implementation' ? interfaces.find(i=>i.name===String(declaration.implements).replace(/@[^@]*$/,'')) : null;
+    const spec=iface ? {...declaration,shapes:Object.assign({},iface.declaration.shapes,...iface.implementations.map(i=>i.json.shapes),declaration.shapes)} : declaration;
+    const imported=importedRecords(iface?.root ?? root, (iface?.declaration ?? declaration).shapeImports);
+    const text=own ?? moduleBinding(name,{...spec,shapes:{...imported,...spec.shapes}},declaration.kind==='implementation' ? [declaration] : implementations.map(i=>i.json),names=>domDeclarations(app,names),membersOf(name,interfaces),target), at=resolve(stage,file);
     if (!existsSync(at) || readFileSync(at,'utf8')!==text) writeFileSync(at,text);
     out.set(name,'./'+file);
   }
@@ -1014,6 +1120,10 @@ function moduleBindings(stage, app) {
  * its package carries (`exports` subpaths whose target is an
  * implementation's `exact.json`). */
 export function moduleInterfaces(app) {
+  return modulePackages(app).filter(i=>i.declaration.kind==='interface');
+}
+
+function modulePackages(app) {
   const out=new Map(), read=(path)=>{ try { return JSON.parse(readFileSync(path,'utf8')); } catch { return null; } };
   const entry=(exports, key)=>{
     const t=exports && typeof exports==='object' ? (Object.keys(exports).some(k=>k.startsWith('.')) ? exports[key] : key==='.' ? exports : null) : key==='.' ? exports : null;
@@ -1028,9 +1138,9 @@ export function moduleInterfaces(app) {
         const root=join(modules,name), pkg=read(join(root,'package.json')), main=entry(pkg?.exports,'.');
         if (!pkg || !main || !/(^|\/)exact\.json$/.test(main)) continue;
         const declaration=read(resolve(root,main));
-        if (declaration?.kind!=='interface') continue;
-        const implementations=Object.keys(pkg.exports).filter(k=>k!=='.').map(k=>entry(pkg.exports,k))
-          .filter(t=>t && /\/exact\.json$/.test(t)).map(t=>({dir:dirname(resolve(root,t)),json:read(resolve(root,t))})).filter(d=>d.json?.kind==='implementation');
+        if (!['interface','implementation'].includes(declaration?.kind)) continue;
+        const implementations=Object.keys(pkg.exports).filter(k=>k.startsWith('./')).map(k=>({name:name+k.slice(1),file:entry(pkg.exports,k)}))
+          .filter(i=>i.file && /\/exact\.json$/.test(i.file)).map(i=>({name:i.name,root,dir:dirname(resolve(root,i.file)),json:read(resolve(root,i.file))})).filter(d=>d.json?.kind==='implementation');
         out.set(name,{name,root,declaration,implementations});
       }
     }
@@ -1046,11 +1156,14 @@ export function moduleInterfaces(app) {
 export function implementationFor(app, iface, target) {
   const read=(path)=>{ try { return JSON.parse(readFileSync(path,'utf8')); } catch { return null; } };
   const located=(name)=>{
+    const parts=name.split('/'), take=name.startsWith('@') ? 2 : 1;
+    const packageName=parts.slice(0,take).join('/'), subpath=parts.slice(take).join('/');
+    const key=subpath ? `./${subpath}` : '.';
     for (let dir=app; ; dir=dirname(dir)) {
-      const root=join(dir,'node_modules',name), pkg=read(join(root,'package.json'));
-      const main=typeof pkg?.exports==='string' ? pkg.exports : pkg?.exports?.['.'];
+      const root=join(dir,'node_modules',packageName), pkg=read(join(root,'package.json'));
+      const main=typeof pkg?.exports==='string' && key==='.' ? pkg.exports : pkg?.exports?.[key];
       const at=typeof main==='string' ? main : main?.contract ?? main?.default;
-      if (pkg && typeof at==='string' && /(^|\/)exact\.json$/.test(at)) { const json=read(resolve(root,at)); return json && {name,dir:dirname(resolve(root,at)),json}; }
+      if (pkg && typeof at==='string' && /(^|\/)exact\.json$/.test(at)) { const json=read(resolve(root,at)); return json && {name,root,dir:dirname(resolve(root,at)),json}; }
       if (dirname(dir)===dir) return null;
     }
   };
@@ -1066,7 +1179,16 @@ export function implementationFor(app, iface, target) {
     if (!covers(i)) throw new Error(`bake-implementation-missing: app.json names ${named} for ${iface.name} on ${target}, and ${i ? `it does not implement it for ${target}` : 'it is not installed'}`);
     return checked(i);
   }
-  const deps=Object.keys(read(join(app,'package.json'))?.dependencies ?? {}).filter(n=>n!==iface.name).map(located).filter(covers);
+  let dependencies = {};
+  for (let dir = app; ; dir = dirname(dir)) {
+    const manifest = join(dir, 'package.json');
+    if (existsSync(manifest)) {
+      dependencies = read(manifest)?.dependencies ?? {};
+      break;
+    }
+    if (dirname(dir) === dir) break;
+  }
+  const deps=Object.keys(dependencies).filter(n=>n!==iface.name).map(located).filter(covers);
   if (deps.length>1) throw new Error(`bake-implementation-ambiguous: ${deps.map(d=>d.name).join(' and ')} each implement ${iface.name} for ${target}; name one in app.json: "implementations": { "${iface.name}": { "${target}": "${deps[0].name}" } }`);
   if (deps.length) return checked(deps[0]);
   const carried=iface.implementations.find(i=>(i.json.targets ?? []).includes(target));
@@ -1104,12 +1226,10 @@ export function usedPackages(app) {
     let text='';
     try { text=readFileSync(file,'utf8'); } catch { return; }
     texts.push(text);
-    // Comments name nothing, and a type-only import links nothing.
-    const code=text.replace(/\/\*[\s\S]*?\*\//g,'').replace(/(^|[^:'"\\])\/\/.*$/gm,'$1');
+    // A Contract file's `use` lines, its comments left out.
     const specs=contract
-      ? [...code.matchAll(/^\s*use\b[^\n]*?\bfrom\s+"([^"]+)"/gm)].map(m=>m[1])
-      : [...code.matchAll(/\b(import|export)(\s+type\b)?[^'";]*?\bfrom\s*(['"])([^'"\n]+)\3|\bimport\s*\(?\s*(['"])([^'"\n]+)\5/g)]
-          .filter(m=>!m[2]).map(m=>m[4] ?? m[6]);
+      ? [...text.replace(/\/\*[\s\S]*?\*\//g,'').replace(/(^|[^:'"\\])\/\/.*$/gm,'$1').matchAll(/^\s*use\b[^\n]*?\bfrom\s+"([^"]+)"/gm)].map(m=>m[1])
+      : moduleSpecifiers(file, text, createRequire(import.meta.url)('rolldown/utils').parseSync);
     for (const spec of specs) {
       if (spec.startsWith('.')) visit(contract ? resolve(dirname(file),spec) : tsFile(resolve(dirname(file),spec)), contract);
       else if (!spec.startsWith('exact:') && !spec.startsWith('node:')) names.add(packageName(spec));
@@ -1117,23 +1237,34 @@ export function usedPackages(app) {
   };
   visit(join(app,'app.contract'), true);
   visit(tsFile(join(app,'app')), false);
+  try {
+    const resolved = join(app, '.shells/app.json'), file = statSync(resolved, { throwIfNoEntry: false })?.isFile() ? resolved : join(app, 'app.json');
+    const pkgs = JSON.parse(readFileSync(file, 'utf8'))?.rust?.data?.packages;
+    if (Array.isArray(pkgs)) for (const spec of pkgs) if (typeof spec === 'string' && spec && !spec.startsWith('.') && !spec.startsWith('exact:') && !spec.startsWith('node:')) names.add(packageName(spec));
+  } catch {}
   return { names, text: texts.join('\n') };
 }
 
 /** The Swift implementations the app's interfaces carry for `target` (`ios`,
- * `macos`, `tvos`), of the interfaces the app names in `app.contract` or
- * `app.ts` (LLP 1133.001 D4): each extension, its own Swift module's name,
- * its class, its source files, and the system frameworks it needs from an OS
- * version (`frameworks`, LLP 1133.016 D15). */
-export function appleImplementations(app, target) {
-  const { names: used, text } = usedPackages(app), named = `${text}\n${appText(app)}`;
-  return moduleInterfaces(app).filter(i=>used.has(i.name) || usesInterface(i,named)).flatMap(i=>{
+ * `macos`, `tvos`), of the `extensions` in the compiled plan (LLP 1133.001
+ * D4): each extension, its own Swift module's name,
+ * its class, its source files, what it adds to Info.plist (`plist`,
+ * `plistKeys`), the host events it takes (`hostEvents`, LLP 1133.001.000
+ * D2), and the system frameworks it needs from an OS version
+ * (`frameworks`, LLP 1133.016 D15). */
+export function appleImplementations(app, target, extensions, contractSources = []) {
+  const { text } = usedPackages(app), named = `${text}\n${appText(app)}\n${contractSources.map(path => readFileSync(path, 'utf8')).join('\n')}`;
+  return moduleInterfaces(app).filter(i=>extensions[i.name.split('/').at(-1)] === i.name).flatMap(i=>{
     const impl=implementationFor(app,i,target);
     const files=impl?.json.platform==='apple' && impl.json.sources?.swift;
     if (!impl || !files?.length || !impl.json.class) return [];
     const extension=i.name.split('/').at(-1);
     // An Info.plist dictionary keyed by each literal strings key the app passes at `name.option` (LLP 1133.002 D10).
-    const plist=Object.entries(impl.json.plist ?? {}).map(([key,at])=>{
+    // A literal value is `plistKeys`', which host/apple checks against its allow-list.
+    const declared=impl.json.plist ?? {};
+    if (typeof declared!=='object' || Array.isArray(declared)) throw new Error(`${extension}'s Apple implementation: its plist is not an object`);
+    const plist=Object.entries(declared).map(([key,at])=>{
+      if (typeof at!=='string' || !/^\w+\.\w+$/.test(at)) throw new Error(`${extension}'s Apple implementation: its plist gives ${key} ${JSON.stringify(at)}, not "<call>.<option>" (a literal value is plistKeys')`);
       const [name,option]=at.split('.'), keys=new Set();
       for (const [,inside] of named.matchAll(new RegExp(`\\b${name}\\s*\\(([^)]*)\\)`,'g')))
         for (const [,,value] of inside.matchAll(new RegExp(`\\b${option}\\s*[=:]\\s*(["'])([^"']+)\\1`,'g'))) keys.add(value);
@@ -1145,7 +1276,27 @@ export function appleImplementations(app, target) {
     // An interface that declares an authenticator entry (LLP 1133.010 D13): its class serves it in process.
     const authenticator=!!i.declaration?.authenticator?.apple;
     const events=(i.declaration.names ?? []).some(n=>n.event);
-    return [{extension,module:'ExactPkg_'+extension.replace(/\W/g,'_'),className:impl.json.class,sources:files.map(f=>resolve(impl.dir,f)),plist,views:packageViewTags(i,impl),authenticator,start:i.declaration?.start==='load',frameworks:impl.json.frameworks??{},activity:impl.json.apple?.activity??null}];
+    const credentialMembers = Object.entries(i.declaration.members ?? {}).flatMap(([owner, members]) =>
+      Object.keys(members).map(option => `${owner.split('/').at(-1)}.${option}`));
+    const views = packageViewTags(i, impl);
+    const trackProps = Object.fromEntries(views.map(tag => {
+      const view = i.declaration.views?.[tag] ?? impl.json.views?.[tag];
+      return [tag, Object.entries(view?.props ?? {}).filter(([, prop]) =>
+        prop?.binds === true && ['handle<track>', 'option<handle<track>>'].includes(prop.type)).map(([name]) => name)];
+    }));
+    const objc = (impl.json.sources?.objc ?? []).map(f => resolve(impl.dir, f));
+    // A header that is no path stays as written, for the build to refuse by name (host/apple/package-sources.mjs).
+    const bridge = impl.json.sources?.objcModule, header = bridge?.header;
+    const objcModule = bridge ? { name: bridge.name, header: typeof header === 'string' && header ? resolve(impl.dir, header) : header } : null;
+    return [{
+      swiftPackages: impl.json.swiftPackages, swiftPackagesSource: resolve(impl.dir, 'exact.json'), swiftPackageRoot: impl.root, swiftPackageInterface: i.name, swiftPackageTarget: target,
+      privacyManifest: resolve(impl.dir, 'PrivacyInfo.xcprivacy'), extension,
+      module: 'ExactPkg_' + extension.replace(/\W/g, '_'), className: impl.json.class,
+      sources: files.map(f => resolve(impl.dir, f)), objc, objcModule, plist, plistKeys: impl.json.plistKeys ?? null,
+      hostEvents: impl.json.hostEvents ?? null, views, trackProps, authenticator,
+      start: i.declaration?.start === 'load', credentialMembers, frameworks: impl.json.frameworks ?? {},
+      activity: impl.json.apple?.activity ?? null,
+    }];
   });
 }
 
@@ -1155,57 +1306,22 @@ function packageViewTags(iface, impl) {
   return [...new Set([...tags(iface.declaration.views), ...tags(impl?.json.views)])].sort();
 }
 
-/** Whether `app` uses interface `i`: names it in a `use` or an import, or places a view it declares. */
-function usesInterface(i, named) {
-  if (named.includes(`"${i.name}"`) || named.includes(`'${i.name}'`)) return true;
-  return packageViewTags(i, null).some(tag => new RegExp(`(^|[^\\w-])${tag}([^\\w-]|$)`).test(named));
-}
-
-/** The Kotlin implementations bound for Android (LLP 1133.001 D4) of the interfaces the app names: each extension,
+/** The Kotlin implementations bound for Android (LLP 1133.001 D4) of the compiled plan's `extensions`: each extension,
  * its class, its source directories, which join the APK's Kotlin, and the Maven coordinates it names, which join the
  * one locked Gradle graph (LLP 1133.008 D8 item 5). */
-export function androidImplementations(app) {
-  const { names: used, text } = usedPackages(app), named = `${text}\n${appText(app)}`;
-  return moduleInterfaces(app).filter(i=>used.has(i.name) || usesInterface(i,named)).flatMap(i=>{
+export function androidImplementations(app, extensions) {
+  return moduleInterfaces(app).filter(i=>extensions[i.name.split('/').at(-1)] === i.name).flatMap(i=>{
     const impl=implementationFor(app,i,'android'), dirs=impl?.json.platform==='android' && impl.json.sources?.kotlin;
     if (!impl || !dirs?.length || !impl.json.class) return [];
-    return [{extension:i.name.split('/').at(-1),className:impl.json.class,dirs:dirs.map(d=>resolve(impl.dir,d)),views:packageViewTags(i,impl),maven:Array.isArray(impl.json.maven) ? impl.json.maven : [],manifest:impl.json.manifest ?? null,start:i.declaration?.start==='load'}];
+    return [{extension:i.name.split('/').at(-1),className:impl.json.class,reader:impl.json.reader === true,dirs:dirs.map(d=>resolve(impl.dir,d)),views:packageViewTags(i,impl),mavenSource:resolve(impl.dir,'exact.json'),maven:impl.json.maven === undefined ? [] : impl.json.maven,mavenRepositories:impl.json.mavenRepositories === undefined ? [] : impl.json.mavenRepositories,manifest:impl.json.manifest ?? null,start:i.declaration?.start==='load'}];
   });
-}
-
-/** Each used interface's package configuration for `target` (LLP 1133.021 §9 item 7): extension name to the
- * values `app.json` gives under `packages.<interface>.<target>`, for the keys the interface's `config` declares. A
- * key typed `env` names a variable (`{"env": "NAME"}`) whose value is read here and never written to the repo. A
- * required key that is absent throws its declared code; one required only at `release` throws only for a release. */
-export function packageConfig(app, target, { release = false } = {}) {
-  const { names: used, text } = usedPackages(app), named = `${text}\n${appText(app)}`;
-  let manifest = {};
-  try { manifest = JSON.parse(readFileSync(resolve(app, 'app.json'), 'utf8')); } catch { /* a plain Contract directory */ }
-  const out = new Map();
-  for (const i of moduleInterfaces(app).filter(i => used.has(i.name) || usesInterface(i, named))) {
-    const declared = i.declaration?.config?.[target];
-    if (!declared) continue;
-    const given = manifest.packages?.[i.name]?.[target] ?? {}, config = {};
-    for (const [key, d] of Object.entries(declared)) {
-      let value = given[key];
-      if (d.type === 'env' && value !== undefined) value = typeof value?.env === 'string' ? process.env[value.env] : undefined;
-      const required = d.required === true || (d.required === 'release' && release);
-      if ((value === undefined || value === '') && required) {
-        const how = d.type === 'env' ? `{"env": "<VARIABLE>"} naming a variable that is set` : `a ${d.type}`;
-        throw new Error(`${d.missing ?? 'bake-config-missing'}: app.json "packages": {"${i.name}": {"${target}": {"${key}": …}}} needs ${how}`);
-      }
-      if (value !== undefined && value !== '') config[key] = value;
-    }
-    out.set(i.name.split('/').at(-1), config);
-  }
-  return out;
 }
 
 /** Each extension's web implementation, as bound (LLP 1133.001 D4):
  * extension name to the implementation's JavaScript entry. */
-export function webImplementations(app) {
+export function webImplementations(app, extensions) {
   const out=new Map();
-  for (const iface of moduleInterfaces(app)) {
+  for (const iface of moduleInterfaces(app).filter(i => extensions[i.name.split('/').at(-1)] === i.name)) {
     const web=implementationFor(app,iface,'web'), file=web?.json.sources?.javascript?.[0];
     if (file) out.set(iface.name.split('/').at(-1),resolve(web.dir,file));
   }
@@ -1216,7 +1332,7 @@ export function webImplementations(app) {
  * 1133.011 D10), and of each type they name, copied from the TypeScript
  * compiler's own `lib.dom.d.ts`, which the data module's libraries leave
  * out: the binding is in the stage, so the check reads them there. A name
- * the library lacks is an opaque object. */
+ * the library lacks is an opaque JSON value, narrowed by the caller. */
 function domDeclarations(app, names) {
   let text='';
   // The compiler above the app, else exact2's own (an app outside the repo installs none).
@@ -1233,7 +1349,7 @@ function domDeclarations(app, names) {
     const n=queue.shift();
     if (found.has(n)) continue;
     const decl=declared(n);
-    found.set(n, decl ? 'export '+decl : `export type ${n} = Record<string, unknown>;`);
+    found.set(n, decl ? 'export '+decl : `export type ${n} = unknown;`);
     if (decl) for (const [ref] of decl.slice(decl.indexOf(n)+n.length).matchAll(/\b[A-Z][A-Za-z0-9]*\b/g)) if (!found.has(ref) && declared(ref)) queue.push(ref);
   }
   return [...found.values()];
@@ -1255,39 +1371,103 @@ function sourceNames(stage,diagnostics) {
 // (not an RSS cap); explicit user settings always win.
 const checkEnv={GOGC:'300',GOMEMLIMIT:'128MiB',GOMAXPROCS:'4',...process.env};
 
-/** Type-check a configured stage with the native compiler `tsc` (whose
- * standard libraries are in `libraries`): its diagnostics, or the compiler's
- * actual resolved graph, type-only imports included, must stay inside the
- * stage (a package's declarations are in it: `stagePackages`) and the
- * configured libraries. An external declaration must not influence an
- * accepted app artifact. */
-export function check(stage, tsc, libraries) {
+/** Value exports of the configured module namespace, including CommonJS re-exports; or what `inspect`, given the
+ * checker, the namespace's type and the checker API, makes of them. */
+export async function valueExports(stage, libraries, inspect) {
+  const module = resolve(stage, 'app.ts');
+  const compiler = createRequire(resolve(libraries, 'tsc')).resolve('typescript/unstable/async');
+  const checking = await import(pathToFileURL(compiler).href), api = new checking.API({ cwd: stage });
+  try {
+    const config = resolve(stage, '__exact_tsconfig.json');
+    const snapshot = await api.updateSnapshot({ openProjects: [config] });
+    try {
+      const { program, checker } = snapshot.getProject(config);
+      checkFiles(stage, libraries, await program.getSourceFileNames());
+      const file = await program.getSourceFile(module);
+      const type = await checker.getTypeAtLocation(file);
+      if (inspect) return await inspect(checker, type, checking, program);
+      return (await checker.getPropertiesOfType(type)).map(symbol => symbol.name);
+    } finally { await snapshot.dispose(); }
+  } finally { await api.close(); }
+}
+
+/** Select the native canvas seam before checking or bundling, so CommonJS namespaces cannot retain an unused recorder. */
+export async function prepareNativeEntry(stage, libraries, inspectMetadata) {
+  const path = resolve(stage, '__exact_entry.ts'), before = readFileSync(path, 'utf8');
+  const marker = '// __exact_canvas_entry\n';
+  if (!before.includes(marker)) return;
+  const metadata = await valueExports(stage, libraries, inspectMetadata);
+  writeFileSync(path, before.replace(marker, nativeModuleEntry(metadata)));
+}
+
+function checkFiles(stage, libraries, files) {
+  stage = realpathSync.native(stage);
+  libraries = realpathSync.native(libraries);
+  const allowed = path => within(path, stage) || (within(path, libraries) && configuredLibrary(relative(libraries, path)));
+  for (const path of files) {
+    if (!path || allowed(realpathSync.native(path))) continue;
+    let pkg;
+    if (/\.[cm]?tsx?$/.test(path) && !DECLARATION.test(path)) {
+      try { pkg=packageOf(path,undefined,true); } catch { /* keep the capture refusal if package metadata is invalid */ }
+    }
+    const note=pkg && pkg.root!==physicalId(capturedOrigins(stage).at(-1)[1]) ? `: TypeScript source in package ${pkg.name} (${join(pkg.root,'package.json')}). The type check stages package declarations, not source. Export a declaration file for this entry (for example, a "types" condition before "default") and keep its imports within the staged declarations.` : '';
+    throw new Error('module outside captured app: ' + path + note);
+  }
+  checkPeers(stage,files);
+}
+
+// Use the compiler's graph, including relative declaration imports and exports,
+// rather than requiring peers from every subpath the package happens to ship.
+function checkPeers(stage, files) {
+  const record=resolve(stage,PACKAGES);
+  if (!existsSync(record)) return;
+  const {peerRefusals=[]}=JSON.parse(readFileSync(record,'utf8'));
+  if (!peerRefusals.length) return;
+  const used=new Set(files.filter(isAbsolute).map(physicalId));
+  for (const [file,why] of peerRefusals) if (used.has(physicalId(resolve(stage,file)))) throw new Error(why);
+}
+
+/** Type-check a configured stage with native `tsc`: diagnostics and resolved files, including type-only imports,
+ * must stay inside the stage (`stagePackages` captures package declarations) and the configured `libraries`.
+ * An external declaration must not influence an accepted app artifact. */
+export async function check(stage, tsc, libraries) {
   // TypeScript expands Windows short paths; compare the same physical names
   // for the capture, libraries and files, including directory junctions.
   stage=realpathSync.native(stage);
-  libraries=realpathSync.native(libraries);
-  const allowed = path => within(path,stage) || (within(path,libraries) && configuredLibrary(relative(libraries,path)));
+  const entry=resolve(stage,'__exact_entry.ts'), declaration=resolve(stage,'app.contract.d.ts');
+  if (existsSync(declaration) && readFileSync(declaration,'utf8').includes('export type LanguageModelToolSchemas =')) {
+    const before=readFileSync(entry,'utf8').split(TOOL_CHECK)[0];
+    const tools=languageModelTools(readFileSync(declaration,'utf8'),await languageModelToolSources(stage,bundleOptions),(...a)=>createRequire(import.meta.url)('rolldown/utils').parseSync(...a));
+    const unowned=tools.length ? await valueExports(stage,libraries,(checker,type,api)=>unownedTools(checker,type,[...new Set(tools.map(t=>t.name))],api)) : [];
+    const after=before+languageModelToolCheck(tools,unowned);
+    if (readFileSync(entry,'utf8')!==after) writeFileSync(entry,after);
+  }
   // A package's JavaScript entry (`typescript/bin/tsc`, an `EXACT_TSC`
   // override) keeps its Node shebang: run it through Bun, as the one-shot
   // producer runs its tools (js/bake/src/lib.rs `run`).
   let head='';
   try { const fd=openSync(tsc,'r'), bytes=Buffer.alloc(128); head=bytes.toString('utf8',0,readSync(fd,bytes,0,128,0)).split('\n')[0]; closeSync(fd); } catch { /* not readable: execFile says so */ }
   const script=head.startsWith('#!') && head.split(/\s+/).some(word=>['node','bun'].includes(word.split('/').at(-1)));
-  const args=['--project',resolve(stage,'__exact_tsconfig.json'),'--pretty','false','--listFiles'];
+  const args=['--project',resolve(stage,'__exact_tsconfig.json'),'--pretty','false','--listFiles','--traceResolution'];
   return new Promise((done, fail) => execFile(script ? process.execPath : tsc,script ? [tsc,...args] : args,
-    {cwd:stage,env:checkEnv,encoding:'utf8',maxBuffer:4*1024*1024,timeout:checkBound(),killSignal:'SIGKILL'}, (error, stdout, stderr) => {
+    {cwd:stage,env:checkEnv,encoding:'utf8',maxBuffer:64*1024*1024,timeout:checkBound(),killSignal:'SIGKILL'}, (error, stdout, stderr) => {
       // (A tsc that never returns is stopped at the bound: checkBound above.)
       if (error?.killed && error.signal === 'SIGKILL') return fail(new Error(`the TypeScript check did not finish in ${boundWords(checkBound())} (tsc stopped)`));
+      const {files,resolution,diagnostics}=checkerOutput(stdout);
       if (error) {
-        const diagnostics=String(stdout??'').split(/\r?\n/).filter(line=>! /^(?:\/|[A-Za-z]:[\\/]).*\.[cm]?[jt]sx?$/.test(line)).join('\n');
+        try { checkPeers(stage,files); }
+        catch (refusal) { return fail(refusal); }
         const mutationFailure=/Type '(?:false|boolean)' is not assignable to type 'true'|SnapbackMutationSuccess/.test(diagnostics)
           && readFileSync(resolve(stage,'app.contract.d.ts'),'utf8').includes('type SnapbackMutationSuccess<');
         const refusal=mutationFailure ? "\nnote: a Snapback mutation returning {ok:false} leaves failure(slot) empty; throw refused({code: 'YOUR_CODE', message: 'Explain the refusal'}) instead. Annotate successful helpers with Result<'source'>, or keep ok:true literal with `as const`.\n" : '';
-        return fail(new Error(diagnostics+sourceNames(stage,diagnostics)+refusal+String(stderr??'') || String(error.message)));
+        return fail(new Error(diagnostics+languageModelToolNote(readFileSync(entry,'utf8'),diagnostics)+sourceNames(stage,diagnostics)+refusal+nodeNote(diagnostics)+mountNote(diagnostics)+String(stderr??'') || String(error.message)));
       }
-      for(const path of stdout.trim().split(/\r?\n/)) {
-        if(path && !allowed(realpathSync.native(path)))return fail(new Error('module outside captured app: '+path));
+      try {
+        checkFiles(stage, libraries, files);
+        recordSourceInputs(stage,'types',files.map(file=>[file,packageOrigin(stage,file)]));
+        recordSourceInputs(stage,'resolution',resolution.map(file=>[file,packageOrigin(stage,file)]));
       }
+      catch (error) { return fail(error); }
       done();
     }));
 }
@@ -1298,7 +1478,8 @@ export async function ambientDiagnostics(app) {
   const found=[];
   let mounts={};
   try { mounts=JSON.parse(readFileSync(resolve(app,'app.json'),'utf8')).typescript?.sources ?? {}; } catch { /* plain Contract directory */ }
-  const bundle=await rolldown({input:resolve(app,'app.ts'), logLevel:'silent', external:source=>!!packageName(source),
+  const ownTsconfig=resolve(app,'tsconfig.json');
+  const bundle=await rolldown({input:resolve(app,'app.ts'), tsconfig:existsSync(ownTsconfig) ? ownTsconfig : false, logLevel:'silent', external:source=>!!packageName(source),
     plugins:[{name:'contract-ambient', async resolveId(source,importer) {
       if (!importer || !source.startsWith('.')) return null;
       const path=resolve(dirname(importer),source), child=relative(app,path).split(sep);

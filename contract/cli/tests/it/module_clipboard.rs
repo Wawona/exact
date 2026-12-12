@@ -5,6 +5,7 @@
 //! under the agent, and each item's `app:/` path admitted against the
 //! app's `fs.read` lines.
 
+use crate::source::{boxed, Source};
 use exact_runner::{Dispatch, Outcome, Reply, Response, Runner, Work};
 use serde_json::{json, Value as Json};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,10 @@ impl App {
         for file in [
             "package.json",
             "exact.json",
+            "android/exact.json",
             "apple/exact.json",
             "web/exact.json",
+            "windows/exact.json",
         ] {
             std::fs::create_dir_all(package.join(file).parent().unwrap()).unwrap();
             std::fs::copy(source.join(file), package.join(file)).unwrap();
@@ -44,7 +47,7 @@ impl Drop for App {
     }
 }
 
-struct Granted;
+struct Granted(&'static str);
 impl exact_runner::DataSource for Granted {
     fn query(
         &mut self,
@@ -54,21 +57,20 @@ impl exact_runner::DataSource for Granted {
         Err(exact_runner::DataError::UnknownSource(source.into()))
     }
     fn grants(&self) -> &str {
-        "fs.read app:/tmp/copy\n"
+        self.0
     }
 }
 
 type Calls = Arc<Mutex<Vec<Json>>>;
 
-/// A runner whose native slot answers each write as the implementation
-/// does: with nothing.
-fn boot(name: &str) -> (App, Runner<Granted>, Calls) {
+/// A runner whose native slot records every call to the implementation.
+fn boot(name: &str, grants: &'static str) -> (App, Runner<Source>, Calls) {
     let app = App::new(name);
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = Runner::boot(
         plan,
-        Granted,
+        boxed(Granted(grants)),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -99,13 +101,14 @@ fn boot(name: &str) -> (App, Runner<Granted>, Calls) {
     (app, r, calls)
 }
 
-/// A data-code call of `body`, and its answer.
-fn data_call(r: &mut Runner<Granted>, body: Json) -> Json {
+/// A data-code call with the app's authority and no mutation ticket carrying input.
+fn data_call(r: &mut Runner<Source>, body: Json) -> Json {
     let request = exact_runner::Request::native(body.to_string().into_bytes());
-    let Dispatch::Run(work) = r.native_work(&request) else {
+    let Dispatch::Run(work) = r.as_person(|r| r.native_work(&request)) else {
         panic!("a module call is work");
     };
     let outcome = match work {
+        Work::HttpResponse(_) => panic!("HTTP fixtures require the HTTP executor"),
         Work::Now(work) => work(),
         Work::Later(work) => {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -128,7 +131,7 @@ fn write(items: Json) -> Json {
 /// substitute.
 #[test]
 fn a_write_reaches_the_implementation_under_the_agent() {
-    let (_app, mut r, calls) = boot("agent");
+    let (_app, mut r, calls) = boot("agent", "fs.read app:/tmp/copy");
     let _ = data_call(&mut r, write(json!([{ "text/plain": "hello" }])));
     let sent = calls.lock().unwrap().clone();
     assert_eq!(sent.len(), 1, "{sent:?}");
@@ -145,7 +148,7 @@ fn a_write_reaches_the_implementation_under_the_agent() {
 /// implementation hears of it; text is not a path.
 #[test]
 fn an_item_s_path_is_admitted_against_the_app_s_fs_read_lines() {
-    let (_app, mut r, calls) = boot("paths");
+    let (_app, mut r, calls) = boot("paths", "fs.read app:/tmp/copy");
     let ok = data_call(
         &mut r,
         write(json!([{ "image/png": "app:/tmp/copy/a.png", "text/plain": "app:/elsewhere" }])),
@@ -157,4 +160,40 @@ fn an_item_s_path_is_admitted_against_the_app_s_fs_read_lines() {
         assert_eq!(refused["error"], "NotAllowedError", "{outside}: {refused}");
     }
     assert_eq!(calls.lock().unwrap().len(), 1, "no refused path reaches it");
+}
+
+#[test]
+fn probes_use_their_own_foreground_grant_without_input() {
+    let (_app, mut r, calls) = boot("probe", "clipboard.probe");
+    let has = json!({ "extension": "clipboard", "send": "has", "args": { "type": "image/png" } });
+    let count = json!({ "extension": "clipboard", "send": "changeCount", "args": {} });
+    let read = json!({ "extension": "clipboard", "send": "read", "args": {} });
+    for target in ["macos", "ios", "web", "android", "windows", "linux", "tvos"] {
+        r.set_module_target(target);
+        for probe in [&has, &count] {
+            let answer = data_call(&mut r, probe.clone());
+            if matches!(target, "macos" | "ios") {
+                assert!(answer["error"].is_null(), "{target}: {answer}");
+            } else {
+                assert_eq!(answer["error"], "NotSupportedError", "{target}: {answer}");
+            }
+        }
+    }
+    r.set_module_target("macos");
+    r.set_page(exact_runner::Page {
+        hidden: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(data_call(&mut r, has.clone())["error"], "NotAllowedError");
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        4,
+        "only the supported, foreground probes reach the host"
+    );
+
+    let (_app, mut r, calls) = boot("read", "clipboard.read");
+    assert_eq!(data_call(&mut r, read)["message"], "person-required");
+    assert_eq!(data_call(&mut r, has)["error"], "NotAllowedError");
+    assert!(calls.lock().unwrap().is_empty());
 }

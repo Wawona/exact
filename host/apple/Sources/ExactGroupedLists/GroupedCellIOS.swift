@@ -1,15 +1,134 @@
 import ExactKit
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 // Keep the detail button while UIKit refreshes the cell for accessibility.
 final class GroupedCell: UICollectionViewListCell {
+    /// The row's content margins and background insets (LLP 1123 D15), given to the content and
+    /// background configurations the cell holds after each of its configuration updates, Exact's
+    /// and UIKit's for its state; `nil` keeps UIKit's.
+    var listInsets: (margins: NSDirectionalEdgeInsets?, background: NSDirectionalEdgeInsets?) = (nil, nil) {
+        didSet { if listInsets != oldValue { setNeedsUpdateConfiguration() } }
+    }
+    /// How far a plain list's cell paints past its frame at its left and right, over the side safe area UIKit does not
+    /// give the list (`GroupedCollectionView.sideBand`): its pressed and selected ground goes there, as a plain list's
+    /// cell runs under the safe area UIKit gives it, while its content, its accessories and its touches stay where the
+    /// list lays them out (LLP 1123 D13, D15). UIKit draws a background configuration only inside the cell, a negative
+    /// inset included, so the ground past the frame is a strip of the cell's own at each side (`paintGroundReach`).
+    /// Interim, until the kernel's reach (stage 5) lays the collection across the band, as `GroupedListView.sideReach`
+    /// and `SideReachIOS.swift` are.
+    var sideReach: (left: CGFloat, right: CGFloat) = (0, 0) {
+        didSet { if sideReach != oldValue { paintGroundReach() } }
+    }
+    private var groundReach: (left: UIView?, right: UIView?) = (nil, nil)
+    /// The cell's background configuration, which Exact sets only through here so the strips past its frame follow it
+    /// (`sideReach`): UIKit gives no hook on `backgroundConfiguration`, and a configuration update handler sets it after
+    /// `updateConfiguration(using:)` returns. UIKit's own update of the ground for the state, where no handler sets it,
+    /// is in place as `updateConfiguration(using:)` runs, which paints the strips after it.
+    var ground: UIBackgroundConfiguration? {
+        get { backgroundConfiguration }
+        set {
+            backgroundConfiguration = newValue
+            paintGroundReach()
+        }
+    }
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        paintGroundReach()
+    }
+    override func updateConfiguration(using state: UICellConfigurationState) {
+        super.updateConfiguration(using: state)
+        if let margins = listInsets.margins, var c = contentConfiguration as? UIListContentConfiguration, c.directionalLayoutMargins != margins {
+            c.directionalLayoutMargins = margins
+            contentConfiguration = c
+        }
+        if let insets = listInsets.background, var b = backgroundConfiguration, b.backgroundInsets != insets {
+            b.backgroundInsets = insets
+            ground = b
+        }
+        paintGroundReach()
+    }
+    /// Continues the ground past the frame at each side the list's band reaches (`sideReach`) where the ground meets that
+    /// edge, with no inset there and square corners, in the color it resolves to now (clear at rest). A strip moves with
+    /// the cell in any animation this runs in, as `layoutSubviews` moves it: one made now starts where the last frame
+    /// showed the cell's edge, never at an edge no frame showed. A ground inset from that edge stays inside the cell,
+    /// measured from the cell's edge rather than the band's, until the kernel's reach lays the cell across the band (LLP
+    /// 1123 D13).
+    private func paintGroundReach() {
+        let ground = backgroundConfiguration
+        let color = ground.flatMap { $0.cornerRadius > 0 ? nil : $0.resolvedBackgroundColor(for: tintColor) }
+        let insets = ground?.backgroundInsets ?? .zero
+        let rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let meets = (left: (rtl ? insets.trailing : insets.leading) <= 0, right: (rtl ? insets.leading : insets.trailing) <= 0)
+        let held = (left: groundReach.left, right: groundReach.right)
+        groundReach.left = strip(groundReach.left, color: sideReach.left > 0 && meets.left ? color : nil)
+        groundReach.right = strip(groundReach.right, color: sideReach.right > 0 && meets.right ? color : nil)
+        // Only the strips made now: one already shown moves from where it shows, and laid out there again it would take
+        // a second animation of the same change
+        let shown = UIView.inheritedAnimationDuration > 0 ? layer.presentation()?.bounds : nil
+        let start = groundReachFrames(in: shown ?? bounds)
+        UIView.performWithoutAnimation {
+            if held.left == nil { groundReach.left?.frame = start.left }
+            if held.right == nil { groundReach.right?.frame = start.right }
+        }
+        layoutGroundReach()
+    }
+    private func strip(_ view: UIView?, color: UIColor?) -> UIView? {
+        guard let color else {
+            view?.removeFromSuperview()
+            return nil
+        }
+        let strip = view ?? UIView()
+        if view == nil {
+            strip.isUserInteractionEnabled = false
+            strip.accessibilityElementsHidden = true
+            insertSubview(strip, at: 0)
+        }
+        strip.backgroundColor = color
+        return strip
+    }
+    /// Where the cell's ground may show, in its own coordinates: its bounds and the strips past them (`sideReach`).
+    var reachedBounds: CGRect {
+        [groundReach.left, groundReach.right].compactMap { $0?.frame }.reduce(bounds) { $0.union($1) }
+    }
+    /// The outline a context menu lifts the row in while a strip shows a ground past the cell, as UIKit lifts a cell
+    /// that runs under the safe area: the cell's bounds and each strip with a color; nil while none has one.
+    var groundPath: UIBezierPath? {
+        let shown = [groundReach.left, groundReach.right].compactMap { $0 }
+            .filter { !$0.frame.isEmpty && ($0.backgroundColor?.resolvedColor(with: traitCollection).cgColor.alpha ?? 0) > 0 }
+        guard !shown.isEmpty else { return nil }
+        let path = UIBezierPath(rect: bounds)
+        for strip in shown { path.append(UIBezierPath(rect: strip.frame)) }
+        return path
+    }
+    private func layoutGroundReach() {
+        let frames = groundReachFrames(in: bounds)
+        if let left = groundReach.left, left.frame != frames.left { left.frame = frames.left }
+        if let right = groundReach.right, right.frame != frames.right { right.frame = frames.right }
+    }
+    /// The strips' frames beside `box`, the cell's bounds or where a frame shows them.
+    private func groundReachFrames(in box: CGRect) -> (left: CGRect, right: CGRect) {
+        let insets = backgroundConfiguration?.backgroundInsets ?? .zero
+        // The ground's span down the cell, none where its insets meet or cross (a negative height would draw)
+        let top = max(0, insets.top), height = max(0, box.height - top - max(0, insets.bottom))
+        return (CGRect(x: box.minX - sideReach.left, y: box.minY + top, width: sideReach.left, height: height),
+                CGRect(x: box.maxX, y: box.minY + top, width: sideReach.right, height: height))
+    }
     private var activeBounds = CGRect.null
+    var refreshActiveOnLayout = false
     override func layoutSubviews() {
         super.layoutSubviews()
+        layoutGroundReach()
+        #if os(iOS)
+        updateGripActions()
+        #endif
         guard bounds != activeBounds else { return }
         activeBounds = bounds
-        if layer.animation(forKey: "nativeActiveScale") != nil { setNeedsUpdateConfiguration() }
+        if refreshActiveOnLayout { setNeedsUpdateConfiguration() }
+    }
+    override func layoutMarginsDidChange() {
+        super.layoutMarginsDidChange()
+        (superview as? GroupedCollectionView)?.marginsChanged()
     }
     var forcedPressed = false { didSet { if forcedPressed != oldValue { setNeedsUpdateConfiguration() } } }
     override var configurationState: UICellConfigurationState {
@@ -18,7 +137,60 @@ final class GroupedCell: UICollectionViewListCell {
         return state
     }
     #if os(iOS)
+    weak var grip: NodeView?
+    private var takesReorderKeys: Bool { grip.map { $0.presenter?.reorders.takesKeys($0) == true } ?? false }
+    override var canBecomeFocused: Bool { takesReorderKeys || super.canBecomeFocused }
+    override var canBecomeFirstResponder: Bool { takesReorderKeys || super.canBecomeFirstResponder }
+    private weak var actionGrip: NodeView?
+    private(set) weak var reorderControl: UIView?
+    private var moveActions: [UIAccessibilityCustomAction] = []
+
+    /// UIKit may replace its reorder button on layout. The content, switch and detail
+    /// button have their own actions. Only the remaining accessory button moves the row.
+    private func updateGripActions() {
+        guard grip != nil || reorderControl != nil else { return }
+        let control: UIView? = grip == nil ? nil : firstInTree({ view in
+            view !== self && view.isAccessibilityElement && view.accessibilityTraits.contains(.button) ? view : nil
+        }, prune: { $0 === self.contentView || $0 === self.toggle || $0 === self.detailButton || $0.isHidden })
+        guard control !== reorderControl || grip !== actionGrip else { return }
+        if let old = reorderControl {
+            NodeView.clearReferencedActions(from: old)
+            old.accessibilityCustomActions = old.accessibilityCustomActions?.filter { action in !moveActions.contains { $0 === action } }
+        }
+        actionGrip = nil
+        reorderControl = nil
+        moveActions = []
+        guard let control, let grip, let actions = grip.presenter?.reorders.actions(grip) else { return }
+        actionGrip = grip
+        reorderControl = control
+        moveActions = actions
+        control.accessibilityCustomActions = (control.accessibilityCustomActions ?? []) + actions
+        grip.syncProjectedActions(control)
+    }
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard let grip, isFocused || isFirstResponder, let reorders = grip.presenter?.reorders else {
+            return super.pressesBegan(presses, with: event)
+        }
+        let rest = presses.filter { press in
+            guard let key = press.key, key.modifierFlags.intersection([.shift, .control, .alternate, .command]).isEmpty else { return true }
+            let name: String
+            switch key.keyCode {
+            case .keyboardSpacebar: name = " "
+            case .keyboardUpArrow: name = "ArrowUp"
+            case .keyboardDownArrow: name = "ArrowDown"
+            case .keyboardReturnOrEnter: name = "Enter"
+            case .keyboardEscape: name = "Escape"
+            default: return true
+            }
+            return !reorders.key(grip, name)
+        }
+        if !rest.isEmpty { super.pressesBegan(Set(rest), with: event) }
+    }
     weak var menuSource: NodeView?
+    weak var ownerList: GroupedListView?
+    var springLoadInteraction: UISpringLoadedInteraction?
+    var springLoadOwner: (id: UInt32, incarnation: UInt64)?
+    weak var springLoadList: GroupedListView?
     private var detailButton: UIButton?
     private var detailAction: (() -> Void)?
 
@@ -35,11 +207,76 @@ final class GroupedCell: UICollectionViewListCell {
         button.removeFromSuperview()
         return .customView(configuration: .init(customView: button, placement: .trailing(displayed: .always)))
     }
+    /// Whether its detail button takes a press (`GroupedListView.detailTarget`).
+    var detailEnabled: Bool {
+        get { detailButton?.isEnabled ?? false }
+        set { if let detailButton, detailButton.isEnabled != newValue { detailButton.isEnabled = newValue } }
+    }
 
+    /// Whether the cell is the row's single accessibility element (`GroupedAccessoriesIOS.swift`).
+    /// UIKit may expose a custom accessory separately (iOS 17 spoke an unnamed switch after its row).
+    /// A cell that carries a plain row's labels also speaks for those labels together.
+    var speaksForRow = false
+    /// Its row's switch: the cell has its value and traits, and activating the cell flips it.
+    /// One its author hid (`aria-hidden`) adds nothing, and the cell is activated as a touch on
+    /// the row is. UIKit hides only the switch's own element: it still reads the switch's value
+    /// and traits into the cell and activates the cell at the switch (iOS 27).
+    weak var toggle: UISwitch?
+    /// Checks its row's radio, where the row has one in the accessibility tree.
+    var checkRadio: (() -> Bool)?
+    private var hidesToggle: Bool { toggle?.accessibilityElementsHidden == true }
+    private var accessibleToggle: UISwitch? { hidesToggle ? nil : toggle }
+    override var isAccessibilityElement: Bool {
+        get { speaksForRow || super.isAccessibilityElement }
+        set { super.isAccessibilityElement = newValue }
+    }
+    override var accessibilityValue: String? {
+        get { hidesToggle ? nil : toggle?.accessibilityValue ?? super.accessibilityValue }
+        set { super.accessibilityValue = newValue }
+    }
+    override var accessibilityActivationPoint: CGPoint {
+        get {
+            guard hidesToggle else { return super.accessibilityActivationPoint }
+            let frame = accessibilityFrame
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+        set { super.accessibilityActivationPoint = newValue }
+    }
+    override func accessibilityActivate() -> Bool {
+        ExactSession.personAct(at: self) {
+            guard let toggle = accessibleToggle else { return checkRadio?() ?? super.accessibilityActivate() }
+            if toggle.isEnabled {
+                toggle.setOn(!toggle.isOn, animated: true)
+                toggle.sendActions(for: .valueChanged)
+            }
+            return true
+        }
+    }
+    private var switchTraits: UIAccessibilityTraits { accessibleToggle?.accessibilityTraits ?? [] }
+    #else
+    private var switchTraits: UIAccessibilityTraits { [] }
+    /// Whether its detail accessory is drawn as one that takes a press (`GroupedListView.detailTarget`).
+    var detailEnabled = true
     #endif
 
+    /// Its traits, which the host sets (`GroupedListView.accessibility`, `interact`), with its
+    /// switch's. UIKit's accessibility answers a list cell's traits from its subviews: it reads a
+    /// checkmark-like symbol (`checkmark.circle`) as `.selected`, and a switch's traits in, so an
+    /// insert or remove would write them back, and they would outlast the row.
+    private var own: UIAccessibilityTraits = []
+    override var accessibilityTraits: UIAccessibilityTraits {
+        get { own.union(switchTraits) }
+        // An insert or remove reads the union first: what only the switch says stays the switch's,
+        // except the `.notEnabled` that `interact` marks the cell with itself.
+        set {
+            var switchOnly = switchTraits.subtracting(own)
+            if markedNotEnabled { switchOnly.remove(.notEnabled) }
+            own = newValue.subtracting(switchOnly)
+        }
+    }
+
     var row: UInt32?
-    /// Whether `interact` put `.notEnabled` in its traits.
+    /// Whether `interact` put `.notEnabled` in its traits, set before it does.
     var markedNotEnabled = false
     /// The node of its row's switch or detail button.
     var target: UInt32?
@@ -66,10 +303,10 @@ final class GroupedCell: UICollectionViewListCell {
         c.image = inked(FaceSymbol.image(pathSymbol, points: Self.pathPoints(traitCollection)))
         contentConfiguration = c
     }
-    /// The colour of its own its standard row's image is drawn in, nil for the cell's tint, which
+    /// The color of its own its standard row's image is drawn in, nil for the cell's tint, which
     /// UIKit draws a cell's image in and greys behind a sheet or an alert
     var imageInk: UIColor?
-    /// `image` drawn in `imageInk`, which UIKit draws as it is (`.alwaysOriginal`), dynamic colours
+    /// `image` drawn in `imageInk`, which UIKit draws as it is (`.alwaysOriginal`), dynamic colors
     /// per trait; else as it is, for the cell's tint
     func inked(_ image: UIImage?) -> UIImage? {
         imageInk.flatMap { ink in image?.withTintColor(ink, renderingMode: .alwaysOriginal) } ?? image
@@ -86,13 +323,21 @@ final class GroupedCell: UICollectionViewListCell {
         }
         contentConfiguration = c
     }
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// A touch its row leaves to no control goes to the row's one field: the
     /// cell is the field (LLP 1116.005 D2).
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         NodeView.cellField(in: self, hit: super.hitTest(point, with: event))
     }
     #endif
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        ownerList = nil
+        #if os(iOS)
+        detachSpringLoad()
+        #endif
+    }
+
     override func preferredLayoutAttributesFitting(_ attributes: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
         if let height {
             let fitted = attributes.copy() as! UICollectionViewLayoutAttributes
@@ -123,5 +368,12 @@ extension UICollectionViewListCell {
 #endif
 
 #if os(iOS)
-extension GroupedCell: GroupedMenuSurface {}
+extension GroupedCell: GroupedMenuSurface {
+    var liftOutline: UIBezierPath? { groundPath }
+}
+
+extension GroupedCell: InspectionOwned {
+    /// A toggle row's element is its switch's: `tree --ax` joins it to the control.
+    package var inspectionViewId: UInt32? { accessibleToggle == nil ? nil : target }
+}
 #endif

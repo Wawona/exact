@@ -9,20 +9,46 @@
 #![deny(missing_docs)]
 
 mod atom_faces;
+mod channels;
 pub mod colors;
 pub mod compat;
+mod controls;
+pub mod host;
 mod icon_rules;
 mod link;
+mod links;
+mod path_crates;
+mod preload;
 mod reach;
 mod receipt;
+mod sandbox;
 mod widgets;
+mod windows_resources;
 
 pub use compat::{
     compatibility_id, compatibility_id_pinned, compatibility_id_sources,
-    compatibility_id_sources_with_entries, stored_module, Compat,
+    compatibility_id_sources_with_entries, Compat,
 };
+/// Whether a source's type declares the host work it hands out (LLP 1047.001
+/// D12), for a build script's call of [`compatibility_id`].
+pub use exact_runner::hands_out_work;
 pub use link::{ahead, apple_link, take_linked};
-pub use receipt::{plan_graph, write_development_artifacts};
+pub use receipt::{plan_graph, plan_graph_entry, write_development_artifacts};
+pub use windows_resources::link_windows_resources;
+
+/// Pair a `DataSource` expression with its Rust type path, checked at compile time against the external crate root
+/// (`::crate_name::…`), so [`host::app`] and `exact_js_bake::build_mixed_with` accept `pub use` re-exports and type
+/// aliases in `app.json`'s `rust.data.type` while still verifying type identity.
+#[macro_export]
+macro_rules! named {
+    ($head:ident :: $($tail:ident)::+, $value:expr) => {{
+        let value: ::$head::$($tail)::+ = $value;
+        $crate::host::Named::new(
+            concat!(stringify!($head), $("::", stringify!($tail)),+),
+            value,
+        )
+    }};
+}
 
 /// The Bun a bake spawns: an explicit `BUN`, the versioned home install,
 /// then PATH. Refuse an older executable before it can compile the app.
@@ -113,6 +139,33 @@ pub fn bun_error(e: std::io::Error) -> String {
         format!("{bun}: not found; the bake runs Bun (install it, put ~/.bun/bin on PATH, or name it with BUN)")
     } else {
         format!("{bun}: {e}")
+    }
+}
+
+/// A test's directory, removed when dropped, so a test that fails or panics
+/// leaves nothing in the system temp directory.
+#[cfg(test)]
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
+
+#[cfg(test)]
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

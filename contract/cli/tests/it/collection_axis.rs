@@ -1,5 +1,6 @@
 //! LLP 1070 H1–H4: a virtualized flex row scrolls horizontally, on the same
 //! engine; the compiler refuses what would move its items' starts.
+use crate::source::{boxed, Source};
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_runner::{CollectionFeedback, DataError, DataSource, ListAxis, RowMeasurement, Runner};
@@ -18,6 +19,12 @@ fn a_flex_row_compiles_and_the_other_shapes_are_refused_by_name() {
         "list virtualized=true display=\"flex\" height=132 padding-top=8 padding-bottom=8 justify-content=\"flex-start\" flex-wrap=\"nowrap\"",
         "list virtualized=true display=\"flex\" height=132 padding-left=16 padding-right=\"env(safe-area-inset-right)\"",
         "list virtualized=true display=\"block\" height=132 estimated-item-height=40",
+        // CSS's gap between the cards, a computed height and a computed
+        // estimate (LLP 1070, as amended for #226).
+        "list virtualized=true display=\"flex\" height=132 gap=8",
+        "list virtualized=true display=\"flex\" height=132 column-gap=8 row-gap=0",
+        "list virtualized=true display=\"flex\" height=(66 * 2) estimated-item-width=(50 + 50) gap=(4 * 2)",
+        "list virtualized=true display=\"block\" height=132 gap=0",
     ] {
         contract::compile(&source(list)).unwrap_or_else(|e| panic!("{list}: {e}"));
     }
@@ -55,8 +62,20 @@ fn a_flex_row_compiles_and_the_other_shapes_are_refused_by_name() {
             "lower-collection-flow",
         ),
         (
-            "list virtualized=true display=\"flex\" height=132 gap=8",
+            "list virtualized=true display=\"block\" height=132 gap=8",
             "lower-collection-flow",
+        ),
+        (
+            "list virtualized=true display=\"flex\" height=132 gap=\"8px\"",
+            "lower-collection-flow",
+        ),
+        (
+            "list virtualized=true display=\"flex\" height=(true ? \"132\" : \"auto\")",
+            "lower-collection-cross",
+        ),
+        (
+            "list virtualized=true display=\"flex\" height=132 estimated-item-width=\"40\"",
+            "lower-list-height",
         ),
         (
             "list virtualized=true display=\"flex\" height=132 direction=\"rtl\"",
@@ -107,10 +126,10 @@ impl DataSource for Rows {
         ))
     }
 }
-fn boot(list: &str) -> Runner<Rows> {
+fn boot(list: &str) -> Runner<Source> {
     Runner::boot(
         contract::compile(&source(list)).unwrap(),
-        Rows,
+        boxed(Rows),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -119,7 +138,7 @@ fn boot(list: &str) -> Runner<Rows> {
 }
 /// A report at `offset` along the main axis, measuring each mounted row
 /// at `size(index)`.
-fn report(r: &mut Runner<Rows>, offset: f64, size: impl Fn(usize) -> f64) {
+fn report(r: &mut Runner<Source>, offset: f64, size: impl Fn(usize) -> f64) {
     let c = r.collections().pop().unwrap();
     let measurements = c
         .rows
@@ -146,7 +165,7 @@ fn report(r: &mut Runner<Rows>, offset: f64, size: impl Fn(usize) -> f64) {
     .unwrap();
 }
 
-fn report_bare(r: &mut Runner<Rows>, offset: f64) {
+fn report_bare(r: &mut Runner<Source>, offset: f64) {
     let c = r.collections().pop().unwrap();
     r.collection_feedback(CollectionFeedback {
         view: c.view,
@@ -221,7 +240,7 @@ fn a_row_list_is_horizontal_its_wrappers_are_flex_items_and_its_spacers_widths()
 #[test]
 fn a_row_list_anchors_first_measurements_and_lets_a_remeasured_card_move_the_strip() {
     // @ref LLP 1070 Q3 (a).
-    let left_of_view = |r: &Runner<Rows>, offset: f64| {
+    let left_of_view = |r: &Runner<Source>, offset: f64| {
         let c = r.collections().pop().unwrap();
         c.rows
             .iter()
@@ -256,4 +275,97 @@ fn a_row_list_anchors_first_measurements_and_lets_a_remeasured_card_move_the_str
             assert_eq!(corrected, Some(50_100.0), "{list}");
         }
     }
+}
+
+#[test]
+fn virtualized_list_alignment_refuses_ignored_values_and_admits_safe_end() {
+    for list in [
+        "list virtualized=true height=300 align-content=\"normal\"",
+        "list virtualized=true height=300 align-content=\"start\"",
+        "list virtualized=true height=300 align-content=\"flex-start\"",
+        "list virtualized=true height=300 align-content=\"end\"",
+        "list virtualized=true height=300 align-content=\"flex-end\"",
+        "list virtualized=true height=300 align-content=\"end\" scroll-start=\"end\" scrollFollowEnd=true",
+        "list virtualized=true display=\"flex\" height=132 align-content=\"normal\"",
+    ] {
+        contract::compile(&source(list)).unwrap_or_else(|e| panic!("{list}: {e}"));
+    }
+
+    // Class-supplied and ternary valid `align-content` compile.
+    let classed_ok = r#"style Bottom
+  align-content="end"
+component App
+  state pin = true
+  resource rows = rows() as shape number[]
+  view
+    list virtualized=true height=300 class=Bottom
+      for x in rows key=x
+        text `${x}`
+"#;
+    contract::compile(classed_ok).unwrap();
+    let ternary_ok = r#"component App
+  state pin = true
+  resource rows = rows() as shape number[]
+  view
+    list virtualized=true height=300 align-content=(pin ? "end" : "start")
+      for x in rows key=x
+        text `${x}`
+"#;
+    contract::compile(ternary_ok).unwrap();
+
+    // Vertical virtualized lists refuse `justify-content` (pointing to `align-content="end"`)
+    // and unsupported `align-content` values; horizontal lists refuse non-normal `align-content`.
+    for (list, needle) in [
+        (
+            "list virtualized=true height=300 justify-content=\"flex-end\"",
+            "align-content=\"end\"",
+        ),
+        (
+            "list virtualized=true height=300 justify-content=\"center\"",
+            "align-content=\"end\"",
+        ),
+        (
+            "list virtualized=true height=300 align-content=\"center\"",
+            "lower-collection-flow",
+        ),
+        (
+            "list virtualized=true height=300 align-content=\"space-between\"",
+            "lower-collection-flow",
+        ),
+        (
+            "list virtualized=true height=300 align-content=\"stretch\"",
+            "lower-collection-flow",
+        ),
+        (
+            "list virtualized=true display=\"flex\" height=132 align-content=\"end\"",
+            "align-items",
+        ),
+    ] {
+        let err = contract::compile(&source(list)).unwrap_err().to_string();
+        assert!(err.contains(needle), "{list}: {err}: expected {needle}");
+    }
+
+    // Class-supplied `justify-content` and unsupported `align-content` are refused too.
+    let classed_justify = r#"style Bad
+  justify-content="flex-end"
+component App
+  resource rows = rows() as shape number[]
+  view
+    list virtualized=true height=300 class=Bad
+      for x in rows key=x
+        text `${x}`
+"#;
+    let err = contract::compile(classed_justify).unwrap_err().to_string();
+    assert!(err.contains("align-content=\"end\""), "{err}");
+
+    let dynamic_align = r#"component App
+  state mode = "end"
+  resource rows = rows() as shape number[]
+  view
+    list virtualized=true height=300 align-content=mode
+      for x in rows key=x
+        text `${x}`
+"#;
+    let err = contract::compile(dynamic_align).unwrap_err().to_string();
+    assert!(err.contains("lower-collection-flow"), "{err}");
 }

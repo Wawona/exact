@@ -1,4 +1,5 @@
 //! The compiler's map names authored locations, not generated names or runtime text.
+use crate::source::{boxed, Source};
 use exact_kernel::Kernel;
 use exact_plan::Plan;
 use exact_runner::{DataError, DataSource, Runner, Value};
@@ -52,10 +53,10 @@ impl DataSource for NoData {
         }
     }
 }
-fn boot(plan: Plan) -> Runner<NoData> {
+fn boot(plan: Plan) -> Runner<Source> {
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -96,7 +97,7 @@ fn captured_source_paths_relocate_together_without_reading_newer_contents() {
     );
     assert_eq!(child["chain"][0]["line"], 5);
 }
-fn at<'a>(runner: &Runner<NoData>, map: &'a Json, id: &str) -> &'a Json {
+fn at<'a>(runner: &Runner<Source>, map: &'a Json, id: &str) -> &'a Json {
     let node = runner.kernel().find_by_test_id(id)[0];
     let view = runner.kernel().node_by_key(node).unwrap().id;
     let (site, _) = runner.site_of(view).unwrap();
@@ -230,6 +231,57 @@ component App
 }
 
 #[test]
+fn grouped_sections_keep_class_origins_on_the_section() {
+    grouped_class_origin(false);
+}
+
+#[test]
+fn grouped_sections_keep_class_origins_on_the_card() {
+    grouped_class_origin(true);
+}
+
+fn grouped_class_origin(shadow: bool) {
+    let app = App::new(if shadow {
+        "grouped-shadow"
+    } else {
+        "grouped-class"
+    });
+    let source = format!(
+            "style Typography\n  color=\"#123456\"\n{}component App\n  view\n    list appearance=\"auto\"\n      section class=Typography testId=\"section\"\n        row testId=\"row\"\n          text \"Profile\"\n",
+            if shadow { "  box-shadow=\"0 4px 14px #0008\"\n" } else { "" }
+        );
+    app.write("app.contract", &source);
+    let (plan, map) = app.compile();
+    let runner = boot(plan);
+    let check = |site: &Json, name: &str, attr: &str, line: u32| {
+        let binding = site["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["row"] == name)
+            .unwrap();
+        assert_eq!(binding["origin"], "class:Typography", "{binding}");
+        assert_eq!(binding["attr"], attr);
+        assert_eq!(binding["at"]["line"], line);
+    };
+    if !shadow {
+        check(at(&runner, &map, "section"), "text_color", "color", 2);
+    } else {
+        let row = runner
+            .kernel()
+            .node_by_key(runner.kernel().find_by_test_id("row")[0])
+            .unwrap();
+        let (site, _) = runner.site_of(row.parent.unwrap()).unwrap();
+        check(
+            &map["nodes"][site.0 as usize],
+            "box_shadow",
+            "box-shadow",
+            3,
+        );
+    }
+}
+
+#[test]
 fn router_slot_and_lifted_declarations_keep_aligned_locations() {
     let app = App::new("router");
     let path = app.write(
@@ -250,8 +302,14 @@ component Child
     let (plan, map) = app.compile();
     assert_eq!(map["slots"]["nav"]["line"], 1);
     assert_eq!(map["slots"]["count"]["line"], 4);
-    assert_eq!(map["slots"]["hot#1"]["line"], 9);
-    assert_eq!(map["slots"]["hot#1"]["component"], "Child");
+    let hot = plan
+        .slots
+        .iter()
+        .map(|s| plan.str(s.name))
+        .find(|s| s.starts_with("hot#"))
+        .unwrap();
+    assert_eq!(map["slots"][hot]["line"], 9);
+    assert_eq!(map["slots"][hot]["component"], "Child");
     assert_eq!(map["derives"]["next"]["file"], path.to_str().unwrap());
     assert_eq!(map["derives"]["next"]["line"], 5);
     assert_eq!(map["slots"].as_object().unwrap().len(), plan.slots.len());
@@ -284,7 +342,7 @@ fn source_snapshot_and_final_baked_bytes_determine_the_map() {
 "#;
     let (plan, map) = contract::compile_path_source_mapped(&path, source).unwrap();
     let unbaked = plan.encode();
-    let baked = contract::bake(plan, NoData).unwrap();
+    let baked = contract::bake(plan, boxed(NoData)).unwrap();
     assert_ne!(unbaked, baked.encode());
     let json: Json = serde_json::from_str(&map.json(&baked.encode())).unwrap();
     assert_eq!(json["digest"], contract::plan_digest(&baked.encode()));
@@ -346,7 +404,7 @@ fn measured_bake_refusal_names_the_imported_node_and_its_caller() {
     );
     let child = app.write("child.contract", "component Child\n  state width = 0\n  view\n    button width=width height=0\n      text \"hidden\"\n");
     let (plan, map) = contract::compile_path_mapped(&root).unwrap();
-    let error = map.bake_error(&contract::bake(plan, NoData).unwrap_err());
+    let error = map.bake_error(&contract::bake(plan, boxed(NoData)).unwrap_err());
     assert_eq!(error.id, "bake-zero-size");
     assert_eq!(error.file.as_deref(), Some(child.as_path()));
     assert_eq!(error.span.line, 4);
@@ -407,8 +465,8 @@ fn the_map_says_each_source_and_the_digest_of_its_text_as_compiled() {
     let child_text = "component Child\n  view\n    text \"child\" testId=\"child\"\n";
     let root = app.write("app.contract", root_text);
     let child = app.write("child.contract", child_text);
-    let design_text = "tamber digests\n\ntheme\n  ink = #101010\n";
-    let design = app.write("app.tamber", design_text);
+    let design_text = "forma digests\n\ntheme\n  ink = #101010\n";
+    let design = app.write("app.forma", design_text);
     let (_, json) = app.compile();
     let sources: Vec<(String, String)> = json["sources"]
         .as_array()

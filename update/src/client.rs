@@ -16,14 +16,16 @@
 //! - `EXACT_UPDATE_DIR=<dir>` — the store's directory, instead of the
 //!   app's container.
 //! - Under `EXACT_AGENT=1` with no `EXACT_UPDATE_DIR`, the store is a fresh
-//!   temporary directory: a scripted drive starts from nothing and leaves
-//!   nothing selected in a developer's container — the rule the secret
-//!   store has under `EXACT_STORE`.
+//!   temporary directory, removed at the process's exit: a scripted drive
+//!   starts from nothing and leaves nothing selected in a developer's
+//!   container — the rule the secret store has under `EXACT_STORE`.
 
 use crate::binary::{Activate, Baked};
 use crate::envelope::sha256_hex;
 use crate::store::{
-    Check, Generation, PreparedSelection, Selection, SelectionRefusal, Status, Store,
+    refusal::{self, Refusal},
+    Check, EmbeddedAsset, Generation, PreparedSelection, Selection, SelectionRefusal, Status,
+    Store,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -63,14 +65,18 @@ pub struct Client {
     baked: Baked,
     head_url: Option<String>,
     assets_root: PathBuf,
-    /// Embedded asset digests by name, hashed the first time a check asks.
-    digests: HashMap<String, Option<String>>,
+    /// Embedded assets by name, hashed the first time a check asks.
+    embedded: HashMap<String, Option<EmbeddedAsset>>,
     /// Whether the selection at open is what booted (a plan the host was
     /// handed — `EXACT_PLAN`, the dev loop — boots instead and is nobody's
     /// to count).
     booted_selection: bool,
     started: bool,
     succeeded: bool,
+    /// Non-leaking classification of the last refused check or boot selection.
+    last_refusal: Option<Refusal>,
+    /// Shared with every check begun and not yet finished or dropped.
+    checks: std::sync::Arc<()>,
 }
 
 /// An owned check snapshot: fetching it needs no access to the live client.
@@ -79,7 +85,8 @@ pub struct CheckRequest {
     store: Store,
     head: String,
     assets_root: PathBuf,
-    digests: HashMap<String, Option<String>>,
+    embedded: HashMap<String, Option<EmbeddedAsset>>,
+    check: std::sync::Arc<()>,
 }
 
 /// A finished download, ready to revalidate against the live client record.
@@ -87,8 +94,9 @@ pub struct CheckRequest {
 pub struct DownloadedCheck {
     dir: PathBuf,
     head: String,
-    envelope: Result<crate::Envelope, String>,
-    digests: HashMap<String, Option<String>>,
+    downloaded: Result<crate::store::Downloaded, (String, Refusal)>,
+    embedded: HashMap<String, Option<EmbeddedAsset>>,
+    check: std::sync::Arc<()>,
 }
 
 impl CheckRequest {
@@ -104,17 +112,18 @@ impl CheckRequest {
         fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     ) -> DownloadedCheck {
         let mut embedded = |name: &str| {
-            self.digests
+            self.embedded
                 .entry(name.to_string())
-                .or_insert_with(|| embedded_asset_digest(&self.assets_root, name))
+                .or_insert_with(|| embedded_asset(&self.assets_root, name))
                 .clone()
         };
-        let envelope = self.store.download(&self.head, fetch, &mut embedded);
+        let downloaded = self.store.download(&self.head, fetch, &mut embedded);
         DownloadedCheck {
             dir: self.store.dir().to_path_buf(),
             head: self.head,
-            envelope,
-            digests: self.digests,
+            downloaded,
+            embedded: self.embedded,
+            check: self.check,
         }
     }
 }
@@ -124,18 +133,39 @@ impl Client {
     /// given, under `base` — the platform's data directory — at
     /// `<base>/exact/<app id>/update`, subject to the dev overrides above.
     /// `assets_root` is where the binary's own assets live by name (the
-    /// bundle, `EXACT_ASSETS`). Refused when the file names no cohort, or
-    /// when it says this binary links no store (`store.L` of `0`).
+    /// bundle, `EXACT_ASSETS`). Refused when the file names no cohort, when
+    /// it says this binary links no store (`store.L` of `0`), or when there
+    /// is no `base` and no override names a directory.
     pub fn open(
-        base: &Path,
+        base: Option<&Path>,
         assets_root: &Path,
         compat: &str,
         plan: &[u8],
     ) -> Result<Client, String> {
+        Client::open_for_install(base, assets_root, compat, plan, None)
+    }
+
+    /// [`Client::open`] storing updates under `install_id` when given (such as
+    /// a signed bundle identifier, LLP 1211.001 D1), while verifying streams
+    /// and envelopes against the baked `delivery_family` (`compat.inputs.app`).
+    pub fn open_for_install(
+        base: Option<&Path>,
+        assets_root: &Path,
+        compat: &str,
+        plan: &[u8],
+        install_id: Option<&str>,
+    ) -> Result<Client, String> {
         let origin = std::env::var("EXACT_UPDATE_ORIGIN")
             .ok()
             .filter(|s| !s.is_empty());
-        Client::open_at(base, assets_root, compat, plan, origin.as_deref())
+        Client::open_in(
+            base,
+            assets_root,
+            compat,
+            plan,
+            origin.as_deref(),
+            install_id,
+        )
     }
 
     /// [`Client::open`] with the `EXACT_UPDATE_ORIGIN` override given, not
@@ -147,11 +177,38 @@ impl Client {
         plan: &[u8],
         origin: Option<&str>,
     ) -> Result<Client, String> {
+        Client::open_at_for_install(base, assets_root, compat, plan, origin, None)
+    }
+
+    /// [`Client::open_at`] with an explicit install identity for the on-disk
+    /// store directory.
+    pub fn open_at_for_install(
+        base: &Path,
+        assets_root: &Path,
+        compat: &str,
+        plan: &[u8],
+        origin: Option<&str>,
+        install_id: Option<&str>,
+    ) -> Result<Client, String> {
+        Client::open_in(Some(base), assets_root, compat, plan, origin, install_id)
+    }
+
+    fn open_in(
+        base: Option<&Path>,
+        assets_root: &Path,
+        compat: &str,
+        plan: &[u8],
+        origin: Option<&str>,
+        install_id: Option<&str>,
+    ) -> Result<Client, String> {
         let baked = Baked::from_compat(compat, plan)?;
         if !baked.store_linked {
             return Err("this binary links no update store (L = 0)".into());
         }
-        let dir = store_dir(base, &baked.embedded.app_id);
+        let store_id = install_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&baked.embedded.app_id);
+        let dir = store_dir(base, store_id)?;
         let mut store = Store::open(&dir, baked.embedded.clone())?;
         store.hold_staged(baked.activate == Activate::AppDecides);
         let head_url = baked.head_url(origin);
@@ -160,10 +217,12 @@ impl Client {
             baked,
             head_url,
             assets_root: assets_root.to_path_buf(),
-            digests: HashMap::new(),
+            embedded: HashMap::new(),
             booted_selection: false,
             started: false,
             succeeded: false,
+            last_refusal: None,
+            checks: Default::default(),
         })
     }
 
@@ -193,12 +252,35 @@ impl Client {
         self.store.select()
     }
 
+    /// Non-fatal reason this launch opened at entry zero, if any.
+    pub fn launch_note(&self) -> Option<&str> {
+        self.store.launch_note()
+    }
+
     /// Prepare the update selected for this launch, or `None` for entry zero.
     /// The plan bytes and complete asset roster are pinned to one generation;
     /// a corrupt plan returns refreshed fallback status instead of booting or
     /// counting that selection.
     pub fn prepare_selected(&mut self) -> Result<Option<PreparedSelection>, SelectionRefusal> {
-        let prepared = self.store.prepare_selected();
+        let selected_seq = self.store.select().seq;
+        let prepared = self.store.prepare_selected().and_then(|candidate| {
+            if let Some(selection) = &candidate {
+                if let Err(reason) = self.require_module_pair(selection) {
+                    return Err(self.store.refuse_prepared(&selection.generation, reason));
+                }
+            }
+            Ok(candidate)
+        });
+        let prepared = match prepared {
+            Ok(ok) => Ok(ok),
+            Err(mut refusal) => {
+                let r = Refusal::new("boot", selected_seq);
+                self.last_refusal = Some(r);
+                refusal.status.refused_reason = r.reason;
+                refusal.status.refused_seq = r.seq;
+                Err(refusal)
+            }
+        };
         self.booted_selection = matches!(prepared, Ok(Some(_)));
         prepared
     }
@@ -247,10 +329,12 @@ impl Client {
     /// together so a host cannot publish one without the other.
     pub fn entry_refused(&mut self, entry: &str, why: &str) -> (String, Status) {
         self.booted_selection = false;
+        let refused_seq = self.store.select().seq;
         self.store.entry_refused();
+        self.last_refusal = Some(Refusal::new("boot", refused_seq));
         (
             format!("exact update: entry {entry} refused at boot: {why}; booted entry zero"),
-            self.store.status(),
+            self.status(),
         )
     }
 
@@ -264,7 +348,12 @@ impl Client {
         why: impl Into<String>,
     ) -> SelectionRefusal {
         self.booted_selection = false;
-        self.store.refuse_prepared(generation, why)
+        let mut refusal = self.store.refuse_prepared(generation, why);
+        let r = Refusal::new("corrupt", generation.seq);
+        self.last_refusal = Some(r);
+        refusal.status.refused_reason = r.reason;
+        refusal.status.refused_seq = r.seq;
+        refusal
     }
 
     /// First pixel: the selection that booted is good (LLP 1026 D11), once
@@ -273,8 +362,25 @@ impl Client {
         if self.succeeded || !self.booted_selection || *generation != self.store.generation() {
             return Ok(());
         }
+        self.store.boot_succeeded(generation)?;
         self.succeeded = true;
-        self.store.boot_succeeded(generation)
+        Ok(())
+    }
+
+    /// Record a non-leaking check refusal (for example when `begin_check`
+    /// fails because no update origin is configured) and return its host-log
+    /// [`Outcome`].
+    pub fn refuse_check(&mut self, reason: &'static str, why: String) -> Outcome {
+        self.last_refusal = Some(Refusal::new(reason, 0));
+        Outcome::Refused(why)
+    }
+
+    /// Record a non-leaking live-activation refusal (`deliveryActivate()` /
+    /// `immediate`) without disturbing the running generation or the staged
+    /// entry on disk (#2470).
+    pub fn refuse_activation(&mut self, seq: u64, why: &str) -> Status {
+        self.last_refusal = Some(refusal::classify_activation(why, seq));
+        self.status()
     }
 
     /// One check against the head, over the host's `fetch` — every URL the
@@ -283,7 +389,7 @@ impl Client {
     pub fn check(&mut self, fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Outcome {
         match self.begin_check() {
             Ok(request) => self.finish_check(request.fetch(fetch)),
-            Err(why) => Outcome::Refused(why),
+            Err(why) => self.refuse_check("origin", why),
         }
     }
 
@@ -297,7 +403,8 @@ impl Client {
             store: self.store.check_snapshot(),
             head,
             assets_root: self.assets_root.clone(),
-            digests: self.digests.clone(),
+            embedded: self.embedded.clone(),
+            check: self.checks.clone(),
         })
     }
 
@@ -305,27 +412,70 @@ impl Client {
     /// applied; boot and activation state changed during the fetch survives.
     pub fn finish_check(&mut self, downloaded: DownloadedCheck) -> Outcome {
         if downloaded.dir != self.dir() || self.head_url.as_deref() != Some(&downloaded.head) {
-            return Outcome::Refused("the update client changed during its check".into());
+            return self.refuse_check(
+                "refused",
+                "the update client changed during its check".into(),
+            );
         }
-        self.digests.extend(downloaded.digests);
-        let envelope = match downloaded.envelope {
-            Ok(envelope) => envelope,
-            Err(why) => return Outcome::Refused(why),
+        // Another check still outstanding may have written an entry and
+        // blobs that no record names yet: collection waits for the last.
+        drop(downloaded.check);
+        let collect = std::sync::Arc::strong_count(&self.checks) == 1;
+        self.embedded.extend(downloaded.embedded);
+        let head = downloaded.head;
+        let downloaded = match downloaded.downloaded {
+            Ok(downloaded) => downloaded,
+            Err((why, refusal)) => {
+                self.last_refusal = Some(refusal);
+                return Outcome::Refused(why);
+            }
         };
-        let mut embedded = |name: &str| self.digests.get(name).cloned().flatten();
+        let seq = downloaded.envelope.stream.seq;
+        let mut embedded = |name: &str| self.embedded.get(name).cloned().flatten();
         match self
             .store
-            .finish_check(envelope, &downloaded.head, &mut embedded)
+            .finish_check(downloaded, &head, &mut embedded, collect)
         {
-            Ok(Check::Current { .. }) => Outcome::Current,
-            Ok(Check::Staged { entry, seq, .. }) => Outcome::Staged { entry, seq },
-            Err(why) => Outcome::Refused(why),
+            Ok(Check::Current { .. }) => {
+                self.last_refusal = None;
+                Outcome::Current
+            }
+            Ok(Check::Staged { entry, seq, .. }) => {
+                self.last_refusal = None;
+                Outcome::Staged { entry, seq }
+            }
+            Err(why) => {
+                self.last_refusal = Some(refusal::classify(&why, seq));
+                Outcome::Refused(why)
+            }
         }
     }
 
     /// The staged generation, pinned but not applied.
-    pub fn prepare_activation(&self) -> Result<Option<PreparedSelection>, String> {
-        self.store.prepare_activation()
+    pub fn prepare_activation(&mut self) -> Result<Option<PreparedSelection>, String> {
+        let selection = self.store.prepare_activation()?;
+        if let Some(candidate) = &selection {
+            self.require_module_pair(candidate)?;
+        }
+        Ok(selection)
+    }
+
+    fn require_module_pair(&self, selection: &PreparedSelection) -> Result<(), String> {
+        if !self.baked.requires_typescript_pair {
+            return Ok(());
+        }
+        let names = selection.assets.names();
+        let typescript: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("typescript/"))
+            .collect();
+        if typescript != ["typescript/app.hbc", "typescript/app.module.json"]
+            || names.iter().any(|name| name.starts_with("rust/"))
+        {
+            return Err("signed generation requires its TypeScript module pair".into());
+        }
+        Ok(())
     }
 
     /// Commit the exact candidate accepted by the host. A new generation
@@ -335,6 +485,7 @@ impl Client {
         self.started = false;
         self.succeeded = false;
         self.booted_selection = true;
+        self.last_refusal = None;
         Ok(())
     }
 
@@ -345,31 +496,60 @@ impl Client {
 
     /// What the app and the agent are told (`Store::status`).
     pub fn status(&self) -> Status {
-        self.store.status()
+        let mut status = self.store.status();
+        if let Some(refusal) = self.last_refusal {
+            status.refused_reason = refusal.reason;
+            status.refused_seq = refusal.seq;
+        }
+        status
     }
 }
 
 /// The store's directory: `EXACT_UPDATE_DIR`, else a fresh temporary
 /// directory under `EXACT_AGENT=1`, else `<base>/exact/<app id>/update`.
-fn store_dir(base: &Path, app_id: &str) -> PathBuf {
+fn store_dir(base: Option<&Path>, app_id: &str) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("EXACT_UPDATE_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+        return Ok(PathBuf::from(dir));
     }
-    if std::env::var_os("EXACT_AGENT").is_some() {
-        let dir = std::env::temp_dir().join(format!("exact-update-agent-{}", std::process::id()));
+    if let Some(dir) = agent_store_dir() {
         let _ = std::fs::remove_dir_all(&dir);
-        return dir;
+        return Ok(dir);
     }
+    let base = base.ok_or("no data directory for the update store")?;
     let id = if app_id.is_empty() { "app" } else { app_id };
-    base.join("exact").join(id).join("update")
+    if matches!(id, "." | "..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    {
+        return Err("unsafe update store identity".into());
+    }
+    Ok(base.join("exact").join(id).join("update"))
 }
 
-/// The digest of the asset the binary embeds under `name`, or `None`. The
+/// The fresh temporary directory a store under `EXACT_AGENT=1` takes when
+/// no `EXACT_UPDATE_DIR` names one.
+fn agent_store_dir() -> Option<PathBuf> {
+    (std::env::var_os("EXACT_UPDATE_DIR").is_none_or(|v| v.is_empty())
+        && std::env::var_os("EXACT_AGENT").is_some())
+    .then(|| std::env::temp_dir().join(format!("exact-update-agent-{}", std::process::id())))
+}
+
+/// Remove the store's fresh temporary directory, if it has one. A host
+/// registers this to run at the process's exit (`ibex2::process::wait_at_exit`),
+/// so a drive's store goes with the process.
+pub fn remove_agent_store() {
+    if let Some(dir) = agent_store_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The asset the binary embeds under `name`, hashed, or `None`. The
 /// name is the envelope's — `assets/mark.png`, `deck/index.html`,
 /// `shaders/glass.wgsl` — under the asset root; a `shaders/` name is also
 /// tried under `gpu/`, where the source tree keeps them when the root is
 /// the app directory rather than a bundle.
-fn embedded_asset_digest(root: &Path, name: &str) -> Option<String> {
+fn embedded_asset(root: &Path, name: &str) -> Option<EmbeddedAsset> {
     if crate::envelope::safe_name(name).is_err() {
         return None;
     }
@@ -377,10 +557,13 @@ fn embedded_asset_digest(root: &Path, name: &str) -> Option<String> {
     if name.starts_with("shaders/") {
         candidates.push(root.join("gpu").join(name));
     }
-    candidates
-        .iter()
-        .find_map(|p| std::fs::read(p).ok())
-        .map(|bytes| sha256_hex(&bytes))
+    candidates.into_iter().find_map(|path| {
+        let bytes = std::fs::read(&path).ok()?;
+        Some(EmbeddedAsset {
+            sha256: sha256_hex(&bytes),
+            path,
+        })
+    })
 }
 
 fn json_string(s: &str, out: &mut String) {
@@ -415,10 +598,6 @@ mod tests {
     const ORIGIN: &str = "https://o.example";
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "Windows durable store is not qualified (LLP 1026 D11a)"
-    )]
     fn a_client_opens_under_the_app_id_and_names_its_head() {
         let base = temp("open");
         let assets = temp("open-assets");
@@ -443,11 +622,14 @@ mod tests {
         c.boot_succeeded(&c.generation()).unwrap();
         assert_eq!(c.status().stream, "embedded");
         assert_eq!(
-            embedded_asset_digest(&assets, "assets/mark.png").as_deref(),
-            Some(sha256_hex(b"a mark").as_str())
+            embedded_asset(&assets, "assets/mark.png"),
+            Some(EmbeddedAsset {
+                sha256: sha256_hex(b"a mark"),
+                path: assets.join("assets/mark.png"),
+            })
         );
-        assert_eq!(embedded_asset_digest(&assets, "assets/none.png"), None);
-        assert_eq!(embedded_asset_digest(&assets, "../mark.png"), None);
+        assert_eq!(embedded_asset(&assets, "assets/none.png"), None);
+        assert_eq!(embedded_asset(&assets, "../mark.png"), None);
         // A check with no reachable origin is a refusal, never an error.
         let mut fetch = |url: &str| -> Result<Vec<u8>, String> { Err(format!("down: {url}")) };
         assert_eq!(
@@ -458,6 +640,43 @@ mod tests {
             c.check(&mut fetch).to_string(),
             "refused: down: https://o.example/.exact/prod/abc/exact.json"
         );
+        // Refusal status reports a typed non-leaking code, never the raw URL.
+        assert_eq!(c.status().refused_reason, "network");
+        assert_eq!(c.status().refused_seq, 0);
+        // A rollback head carries its refused seq and clears once a valid check succeeds.
+        let plan_v2 = b"plan-v2";
+        let plan_v1 = b"plan-v1";
+        let mut fetch_v2 = |url: &str| -> Result<Vec<u8>, String> {
+            if url.ends_with("exact.json") {
+                Ok(head(2, plan_v2))
+            } else {
+                Ok(plan_v2.to_vec())
+            }
+        };
+        assert!(matches!(
+            c.check(&mut fetch_v2),
+            Outcome::Staged { seq: 2, .. }
+        ));
+        assert_eq!(c.status().refused_reason, "");
+        assert_eq!(c.status().refused_seq, 0);
+        let mut fetch_v1 = |url: &str| -> Result<Vec<u8>, String> {
+            if url.ends_with("exact.json") {
+                Ok(head(1, plan_v1))
+            } else {
+                Ok(plan_v1.to_vec())
+            }
+        };
+        assert!(matches!(c.check(&mut fetch_v1), Outcome::Refused(_)));
+        assert_eq!(c.status().refused_reason, "rollback");
+        assert_eq!(c.status().refused_seq, 1);
+        // Live activation refusal populates refusedReason and refusedSeq without dropping staged (#2470).
+        let refused = c.refuse_activation(2, "boot: Runner(Data { resource: \"hello\" })");
+        assert_eq!(refused.refused_reason, "boot");
+        assert_eq!(refused.refused_seq, 2);
+        assert!(refused.staged);
+        let incompatible = c.refuse_activation(2, "Rust replacement is disabled in this binary");
+        assert_eq!(incompatible.refused_reason, "incompatible");
+        assert_eq!(incompatible.refused_seq, 2);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&assets);
     }
@@ -466,16 +685,12 @@ mod tests {
         serde_json::to_vec(&serde_json::json!({
             "exact": 1, "app": {"id": "com.exact.t"},
             "plan": {"url": "./app.plan", "sha256": sha256_hex(plan), "bytes": plan.len()},
-            "assets": [], "stream": {"channel": "prod", "compatibilityId": "abc", "seq": seq}
+            "stream": {"channel": "prod", "compatibilityId": "abc", "seq": seq}
         }))
         .unwrap()
     }
 
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "Windows durable store is not qualified (LLP 1026 D11a)"
-    )]
     fn a_download_cannot_overwrite_a_newer_check_or_concurrent_activation() {
         let base = temp("check-race");
         let mut client = Client::open_at(&base, &base, COMPAT, b"embedded", Some(ORIGIN)).unwrap();
@@ -519,6 +734,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Finishing an older check keeps a newer outstanding one's entry: the
+    /// newer then stages from what it downloaded. A check dropped unfinished
+    /// keeps nothing past the next finish.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows durable store is not qualified (LLP 1026 D11a)"
+    )]
+    fn an_older_check_finished_first_keeps_a_newer_one_s_download() {
+        let base = temp("check-order");
+        let mut client = Client::open_at(&base, &base, COMPAT, b"embedded", Some(ORIGIN)).unwrap();
+        let fetch = |client: &Client, seq, plan: &[u8]| {
+            client.begin_check().unwrap().fetch(&mut |url| {
+                Ok(if url.ends_with("exact.json") {
+                    head(seq, plan)
+                } else {
+                    plan.to_vec()
+                })
+            })
+        };
+        let entries = |client: &Client| {
+            std::fs::read_dir(client.dir().join("entries"))
+                .unwrap()
+                .count()
+        };
+        let older = fetch(&client, 1, b"older");
+        let newer = fetch(&client, 2, b"newer");
+        let dropped = fetch(&client, 3, b"dropped");
+        drop(dropped);
+        assert!(matches!(
+            client.finish_check(older),
+            Outcome::Staged { seq: 1, .. }
+        ));
+        assert_eq!(entries(&client), 3, "the outstanding newer entry is kept");
+        assert!(matches!(
+            client.finish_check(newer),
+            Outcome::Staged { seq: 2, .. }
+        ));
+        assert_eq!(
+            &*client.prepare_activation().unwrap().unwrap().plan,
+            b"newer"
+        );
+        assert_eq!(entries(&client), 1, "the dropped and older entries go");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A check whose record write fails stages nothing, in this process or
+    /// the next: what `status` reports matches the record on disk.
+    #[test]
+    #[cfg(unix)]
+    fn a_check_whose_record_write_fails_stages_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp("record-write");
+        let mut client = Client::open_at(&base, &base, COMPAT, b"embedded", Some(ORIGIN)).unwrap();
+        let downloaded = client.begin_check().unwrap().fetch(&mut |url| {
+            Ok(if url.ends_with("exact.json") {
+                head(1, b"one")
+            } else {
+                b"one".to_vec()
+            })
+        });
+        let dir = client.dir().to_path_buf();
+        let mode = |bits| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits));
+        mode(0o555).unwrap();
+        let outcome = client.finish_check(downloaded);
+        mode(0o755).unwrap();
+        assert!(
+            matches!(&outcome, Outcome::Refused(why) if why.contains("cannot write")),
+            "{outcome}"
+        );
+        assert!(!client.status().staged);
+        assert_eq!(client.status().selected_seq, 0);
+        // The same head stages once the record can be written.
+        let downloaded = client.begin_check().unwrap().fetch(&mut |url| {
+            Ok(if url.ends_with("exact.json") {
+                head(1, b"one")
+            } else {
+                b"one".to_vec()
+            })
+        });
+        assert!(matches!(
+            client.finish_check(downloaded),
+            Outcome::Staged { seq: 1, .. }
+        ));
+        assert_eq!(client.status().selected_seq, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A blessing whose write fails is not latched: a retry in the same
+    /// process writes it, so the next launch does not count the boot that
+    /// reached first pixel as a second strike.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_blessing_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = temp("blessing");
+        let open = || Client::open_at(&base, &base, COMPAT, b"embedded", Some(ORIGIN)).unwrap();
+        let mut client = open();
+        let downloaded = client.begin_check().unwrap().fetch(&mut |url| {
+            Ok(if url.ends_with("exact.json") {
+                head(1, b"one")
+            } else {
+                b"one".to_vec()
+            })
+        });
+        assert!(matches!(
+            client.finish_check(downloaded),
+            Outcome::Staged { seq: 1, .. }
+        ));
+        drop(client);
+        // One launch of the selection died before first pixel.
+        let mut died = open();
+        assert!(died.prepare_selected().unwrap().is_some());
+        died.boot_started().unwrap();
+        drop(died);
+
+        let mut client = open();
+        assert!(client.prepare_selected().unwrap().is_some());
+        client.boot_started().unwrap();
+        let dir = client.dir().to_path_buf();
+        let mode = |bits| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits));
+        mode(0o555).unwrap();
+        let blessed = client.boot_succeeded(&client.generation());
+        mode(0o755).unwrap();
+        assert!(blessed.is_err(), "the blessing could not be written");
+        client.boot_succeeded(&client.generation()).unwrap();
+        drop(client);
+
+        let mut next = open();
+        let selected = next.prepare_selected().unwrap();
+        assert_eq!(selected.map(|s| s.plan.to_vec()), Some(b"one".to_vec()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_stripped_binary_and_a_bad_file_open_no_store() {
         let base = temp("stripped");
@@ -528,6 +877,13 @@ mod tests {
             .contains("L = 0"));
         assert!(Client::open_at(&base, &base, "{}", b"", Some(ORIGIN)).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_data_directory_opens_no_store() {
+        let refused =
+            Client::open_in(None, Path::new("."), COMPAT, b"", Some(ORIGIN), None).unwrap_err();
+        assert_eq!(refused, "no data directory for the update store");
     }
 
     #[test]
@@ -547,6 +903,255 @@ mod tests {
         assert_eq!(status.running_seq, 0);
         c.boot_succeeded(&c.generation()).unwrap();
         assert!(!c.succeeded);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A check whose pre-fetch snapshot skipped `write_entry` (seeing the
+    /// staged bundle as current) must not resurrect that bundle as `Staged`
+    /// after `prepare_activation` refuses it for corruption in the meantime.
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows durable store is not qualified (LLP 1026 D11a)"
+    )]
+    fn finish_check_does_not_resurrect_a_corrupt_entry_refused_during_fetch() {
+        let base = temp("toctou-resurrect");
+        let mut client = Client::open_at(&base, &base, COMPAT, b"embedded", Some(ORIGIN)).unwrap();
+        let serve = |url: &str| {
+            Ok(if url.ends_with("exact.json") {
+                head(1, b"plan one")
+            } else {
+                b"plan one".to_vec()
+            })
+        };
+        let Outcome::Staged { entry, seq: 1 } = client.check(&mut |url| serve(url)) else {
+            panic!("seq 1 should stage");
+        };
+        // Start a check while seq 1 is still intact so `download` skips `write_entry`.
+        let downloaded = client.begin_check().unwrap().fetch(&mut |url| serve(url));
+        // Before `finish_check` runs, corrupt `app.plan` and refuse it via `prepare_activation`.
+        let plan = client.dir().join("entries").join(&entry).join("app.plan");
+        std::fs::remove_file(&plan).unwrap();
+        std::fs::write(&plan, b"rotten!!").unwrap();
+        assert!(client.prepare_activation().is_err());
+        assert!(!client.status().staged);
+        assert_eq!(client.status().selected_seq, 0);
+
+        // `finish_check` must refuse instead of re-staging the corrupt entry.
+        let outcome = client.finish_check(downloaded);
+        assert!(
+            matches!(&outcome, Outcome::Refused(_)),
+            "expected refusal, got {outcome:?}"
+        );
+        assert!(!client.status().staged);
+        assert_eq!(client.status().selected_seq, 0);
+
+        // A fresh check now repairs and stages seq 1 cleanly.
+        assert!(matches!(
+            client.check(&mut |url| serve(url)),
+            Outcome::Staged { seq: 1, .. }
+        ));
+        let prepared = client.prepare_activation().unwrap().unwrap();
+        assert_eq!(&*prepared.plan, b"plan one");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg_attr(
+        windows,
+        ignore = "Windows durable store is not qualified (LLP 1026 D11a)"
+    )]
+    fn hermes_binary_with_rust_off_requires_signed_typescript_module_pair() {
+        let compat = r#"{"id":"abc","inputs":{"app":"com.exact.t","keys":null,"trust":"development","store":{"L":"A"},"executors":["hermes","native"],"rustMode":"off"},"delivery":{"activate":"next-launch","channel":"prod","origin":"https://o.example"}}"#;
+        let head_with_assets = |seq: u64, plan: &[u8], assets: &[(&str, &[u8])]| {
+            let mut blobs = std::collections::HashMap::<String, Vec<u8>>::new();
+            blobs.insert(sha256_hex(plan), plan.to_vec());
+            let mut cards = Vec::new();
+            for (name, bytes) in assets {
+                let sha = sha256_hex(bytes);
+                blobs.insert(sha.clone(), bytes.to_vec());
+                cards.push(serde_json::json!({
+                    "name": name,
+                    "sha256": sha,
+                    "bytes": bytes.len(),
+                    "url": format!("../../blobs/{sha}")
+                }));
+            }
+            let index = serde_json::to_vec(&serde_json::json!({ "assets": cards })).unwrap();
+            let index_sha = sha256_hex(&index);
+            blobs.insert(index_sha.clone(), index.clone());
+            let envelope = serde_json::json!({
+                "exact": 1,
+                "app": { "id": "com.exact.t" },
+                "stream": { "channel": "prod", "compatibilityId": "abc", "seq": seq },
+                "plan": {
+                    "sha256": sha256_hex(plan),
+                    "bytes": plan.len(),
+                    "url": format!("../../blobs/{}", sha256_hex(plan))
+                },
+                "assets": {
+                    "sha256": index_sha,
+                    "bytes": index.len(),
+                    "count": assets.len(),
+                    "url": format!("../../blobs/{index_sha}")
+                }
+            });
+            (serde_json::to_vec(&envelope).unwrap(), blobs)
+        };
+
+        // Plan-only, incomplete TS pair, and rust/-bearing bundles are refused on both activation and launch.
+        for (label, assets) in [
+            ("plan-only", vec![]),
+            ("incomplete-ts", vec![("typescript/app.hbc", &b"hbc"[..])]),
+            (
+                "rust-pair",
+                vec![
+                    ("rust/app.module.json", &b"{}"[..]),
+                    ("rust/app.module.wasm", &b"wasm"[..]),
+                ],
+            ),
+            (
+                "both-pairs",
+                vec![
+                    ("typescript/app.hbc", &b"hbc"[..]),
+                    ("typescript/app.module.json", &b"{}"[..]),
+                    ("rust/app.module.json", &b"{}"[..]),
+                ],
+            ),
+        ] {
+            let base = temp(&format!("ts-pair-refuse-{label}"));
+            let mut client =
+                Client::open_at(&base, &base, compat, b"embedded", Some(ORIGIN)).unwrap();
+            let (env_bytes, blobs) = head_with_assets(1, b"plan v1", &assets);
+            let outcome = client.check(&mut |url| {
+                if url.ends_with("exact.json") {
+                    Ok(env_bytes.clone())
+                } else {
+                    let sha = url.rsplit('/').next().unwrap();
+                    Ok(blobs.get(sha).unwrap().clone())
+                }
+            });
+            assert!(
+                matches!(outcome, Outcome::Staged { seq: 1, .. }),
+                "{label}: {outcome:?}"
+            );
+            assert!(
+                client.prepare_activation().is_err(),
+                "{label}: prepare_activation must refuse"
+            );
+            let mut relaunch =
+                Client::open_at(&base, &base, compat, b"embedded", Some(ORIGIN)).unwrap();
+            assert!(
+                relaunch.prepare_selected().is_err(),
+                "{label}: prepare_selected must refuse and fall back to entry zero"
+            );
+            assert_eq!(relaunch.status().entry, None, "{label}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        // Complete signed TypeScript module pair succeeds on both activation and launch.
+        let base = temp("ts-pair-admit");
+        let mut client = Client::open_at(&base, &base, compat, b"embedded", Some(ORIGIN)).unwrap();
+        let (env_bytes, blobs) = head_with_assets(
+            1,
+            b"plan v2",
+            &[
+                ("typescript/app.hbc", b"hbc"),
+                ("typescript/app.module.json", b"{}"),
+            ],
+        );
+        let outcome = client.check(&mut |url| {
+            if url.ends_with("exact.json") {
+                Ok(env_bytes.clone())
+            } else {
+                let sha = url.rsplit('/').next().unwrap();
+                Ok(blobs.get(sha).unwrap().clone())
+            }
+        });
+        assert!(matches!(outcome, Outcome::Staged { seq: 1, .. }));
+        assert_eq!(
+            &*client.prepare_activation().unwrap().unwrap().plan,
+            b"plan v2"
+        );
+        let mut relaunch =
+            Client::open_at(&base, &base, compat, b"embedded", Some(ORIGIN)).unwrap();
+        assert_eq!(
+            &*relaunch.prepare_selected().unwrap().unwrap().plan,
+            b"plan v2"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_id_scopes_store_directory_while_envelopes_verify_against_baked_family() {
+        let base = temp("install-id");
+        let assets = base.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let mut client = Client::open_at_for_install(
+            &base,
+            &assets,
+            COMPAT,
+            b"embedded",
+            Some(ORIGIN),
+            Some("com.owner.joespizza"),
+        )
+        .unwrap();
+        assert_eq!(client.dir(), base.join("exact/com.owner.joespizza/update"));
+        assert_eq!(client.embedded().app_id, "com.exact.t");
+
+        // An envelope signed for the shared baked family is admitted into the
+        // install-scoped store, while one naming the install id is refused.
+        let plan = b"family plan v1";
+        let shared = serde_json::json!({
+            "exact": 1,
+            "app": { "id": "com.exact.t" },
+            "plan": { "url": "./plan", "sha256": sha256_hex(plan), "bytes": plan.len() },
+            "stream": { "channel": "prod", "compatibilityId": "abc", "seq": 1 },
+        })
+        .to_string()
+        .into_bytes();
+        let wrong_family = serde_json::json!({
+            "exact": 1,
+            "app": { "id": "com.owner.joespizza" },
+            "plan": { "url": "./plan", "sha256": sha256_hex(plan), "bytes": plan.len() },
+            "stream": { "channel": "prod", "compatibilityId": "abc", "seq": 1 },
+        })
+        .to_string()
+        .into_bytes();
+        let refused = client.check(&mut |url| {
+            if url.ends_with("exact.json") {
+                Ok(wrong_family.clone())
+            } else {
+                Ok(plan.to_vec())
+            }
+        });
+        assert!(matches!(refused, Outcome::Refused(_)), "{refused:?}");
+        let staged = client.check(&mut |url| {
+            if url.ends_with("exact.json") {
+                Ok(shared.clone())
+            } else {
+                Ok(plan.to_vec())
+            }
+        });
+        assert!(
+            matches!(staged, Outcome::Staged { seq: 1, .. }),
+            "{staged:?}"
+        );
+
+        for bad in ["..", "../escape", "a/b"] {
+            assert!(
+                Client::open_at_for_install(
+                    &base,
+                    &assets,
+                    COMPAT,
+                    b"embedded",
+                    Some(ORIGIN),
+                    Some(bad)
+                )
+                .is_err(),
+                "{bad} must be refused"
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

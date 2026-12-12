@@ -382,12 +382,12 @@ def chain (t : Table) (location : String) : List Destination := Id.run do
         match t[p]? with
         | .none => .none
         | .some r => up n (acc ++ [p]) r.parent
+  let hasTabs := t.any (·.tab)
   let indices ←
-    if leaf.notfound then pure [index]
-    else match up (t.length + 1) [index] leaf.parent with
+    match up (t.length + 1) [index] leaf.parent with
       | .some is => pure is
       | .none => return []
-  let indices := (if indices.contains root then indices else indices ++ [root]).reverse
+  let indices := (if hasTabs && !indices.contains root then indices ++ [root] else indices).reverse
   return indices.filterMap fun i => (t[i]?).map fun r =>
     let entryUrl :=
       if i == index then url
@@ -436,7 +436,7 @@ def setStack (r : Router) (i : Nat) (f : List Entry → List Entry) : Router :=
 
 /-- Select the declared tab and replace its chain: the same URL at the
 same position keeps its id. Seeds every tab at its root first, when there
-are none. -/
+are none, the location's own tab at its chain's root visit. -/
 def «open» (t : Table) (r : Router) (location : String) : Verb := do
   let ch := chain t location
   let .some d0 := ch.head? | throw (noMatch location)
@@ -445,8 +445,11 @@ def «open» (t : Table) (r : Router) (location : String) : Verb := do
   if out.tabs.isEmpty then
     for root in roots t do
       let .some route := t[root]? | pure ()
-      let d : Destination := { name := route.name, url := canonical route.pattern,
-                               tab := route.name, params := emptyParams t }
+      -- The location's own tab is seeded at its chain's first visit, so a
+      -- query on a root location or a flat untabbed sibling spends id 0.
+      let d : Destination := if d0.tab == route.name then d0 else
+        { name := route.name, url := canonical route.pattern,
+          tab := route.name, params := emptyParams t }
       let (e, o) ← mint out d
       out := { o with tabs := o.tabs ++ [{ name := route.name, stack := [e] }] }
   let .some index := out.tabs.findIdx? (·.name == target) | throw s!"unknown tab {target}"
@@ -491,15 +494,12 @@ def push (t : Table) (r : Router) (location : String) : Verb :=
   let (e, out) ← mint r d
   return setStack out index (· ++ [{ e with fragment }])
 
-/-- Rewrite the top visit, keeping its id; at depth one only to the tab's
-own root route. -/
+/-- Rewrite the top visit, keeping its id, at any depth. -/
 def replace (t : Table) (r : Router) (location : String) : Verb :=
   if r.tabs.isEmpty then «open» t r location else do
   let d ← destination t r location
   let index ← selected r
   let .some tab := r.tabs[index]? | throw "router has no top"
-  if tab.stack.length == 1 && d.name != tab.name then
-    throw "replace cannot change the tab's root route"
   let .some old := tab.stack.getLast? | throw "router has no top"
   let e : Entry := { id := old.id, name := d.name, url := d.url, tab := d.tab, params := d.params,
                      fragment := fragmentOf location }
@@ -545,7 +545,8 @@ def go (t : Table) (r : Router) (location : String) : Verb :=
     | .some i => select (setStack r i (withFragment !fragment.isEmpty)) ((r.tabs[i]?.map (·.name)).getD "")
     | .none => push t r location
 
-/-- Seed every tab at its root, then open the launch location. -/
+/-- Seed every tab at its root, the location's own tab at its chain's root
+visit, then open the launch location. -/
 def launch (t : Table) (location : String) : Verb := «open» t {} location
 
 /-! ## The plan boundary (`runner/src/runner/router.rs`) -/
@@ -583,7 +584,7 @@ def routerOf (t : Table) (v : Value) : Option Router := do
   let ids := (r.tabs.flatMap (·.stack)).map (·.id)
   if ids.eraseDups.length != ids.length then .none
   let ok := r.tabs.all fun tb =>
-    (tb.stack.head?.map (·.name)) == .some tb.name &&
+    !tb.stack.isEmpty &&
     tb.stack.all fun e =>
       e.tab == tb.name && e.id < r.next && canonical e.url == e.url &&
       match matchName t e.url with

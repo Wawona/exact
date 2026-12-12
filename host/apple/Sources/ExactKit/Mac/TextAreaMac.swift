@@ -33,33 +33,32 @@ package final class TextArea: NSTextView {
     /// The source's length at the last selection change: a change that
     /// comes with a new length is an edit's.
     var markupLength = 0
-    /// Its inline atoms' accessibility elements, which the field's host lists
-    /// after the field, and the window and colour changes their pills are
-    /// drawn again for (FieldAtoms.swift, LLP 1045.000 D8).
+    /// Its inline atoms' and task checkboxes' accessibility elements, which the field's host lists
+    /// after the field, and the window and colour changes their attachments are drawn again for.
     var atomElements: [AtomElement] = []
+    var taskElements: [TaskElement] = []
     var atomLook: (window: ObjectIdentifier?, tokens: [NSObjectProtocol]) = (nil, [])
     /// Where the atom under the pointer starts, and the tracking that finds it, while a kind has `:hover` paint.
     package var hoveredAtom: Int?
     var atomHover: (AnyObject, NSTrackingArea)?
-    // A pill is its atom's element where assistive technology points (`atomElement(atScreen:)`).
+    // A pill or task box is its element where assistive technology points (`atomElement(atScreen:)`).
     package override func accessibilityHitTest(_ point: NSPoint) -> Any? { atomElement(atScreen: point) ?? super.accessibilityHitTest(point) }
-    // A press on a pill is the atom's (D7); the arrow over one, as over a token.
+    // A press on a pill or task box goes to `AtomCatcher`; the arrow over one, as over a token.
     package override func hitTest(_ point: NSPoint) -> NSView? { atomHit(point) ?? super.hitTest(point) }
     package override func resetCursorRects() { super.resetCursorRects(); addAtomCursorRects() }
-    // A pill is a picture drawn for one appearance: drawn again for another.
+    // Attachments are pictures drawn for one appearance: drawn again for another.
     package override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); if markup != nil { owner?.restyleMarkup() } }
-    package override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); observeAtomLook(!atomElements.isEmpty) }
-    // A new width rewraps the text: the pills' tooltip and cursor rectangles follow.
+    package override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); observeAtomLook(!atomElements.isEmpty || !taskElements.isEmpty) }
+    // A new width rewraps the text: attachment frames, tooltips and cursor rectangles follow.
     package override func setFrameSize(_ size: NSSize) {
         let rewraps = size.width != frame.width
         super.setFrameSize(size)
-        if rewraps, !atomElements.isEmpty { atomsChanged() }
+        if rewraps, !atomElements.isEmpty || !taskElements.isEmpty { atomsChanged() }
     }
-    // Typed text never takes a link's marks from the character before the
-    // caret (its closing parenthesis, or its `[`).
+    // Typed text never takes a link's, atom's or task's marks from the character before the caret.
     package override var typingAttributes: [NSAttributedString.Key: Any] {
         get { super.typingAttributes }
-        set { var shown = newValue; shown[.markupHidden] = nil; shown[.markupOpener] = nil; shown[.markupAtom] = nil; super.typingAttributes = shown }
+        set { var shown = newValue; shown[.markupHidden] = nil; shown[.markupOpener] = nil; shown[.markupAtom] = nil; shown[.markupTask] = nil; super.typingAttributes = shown }
     }
     // AppKit asks the first responder for the mask: the native bezel's
     // scroll view, or the bare node's whole authored box.
@@ -93,7 +92,7 @@ package final class TextArea: NSTextView {
         fields.pressing(owner, event) { owner.tracksPointer(event) { super.mouseDown(with: event) } }
     }
     // The agent's window is never key: its every click counts, as at a node (`NodeView.everyClickCounts`).
-    package override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.everyClickCounts || super.acceptsFirstMouse(for: event) }
+    package override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.countsFirstMouse(event) || super.acceptsFirstMouse(for: event) }
 
     // The ARIA states AppKit has no property for (`NodeView.ariaAttribute`).
     package override func accessibilityAttributeNames() -> [NSAccessibility.Attribute] {
@@ -128,7 +127,7 @@ package final class TextArea: NSTextView {
             if let atom = attributes[.markupAtom] as? MarkupAtom {
                 let label = storage.atomRange(at: run.location)?.location == run.location ? atom.spokenName : ""
                 shown.replaceCharacters(in: local, with: label)
-            } else if attributes[.markupHidden] != nil { shown.deleteCharacters(in: local) }
+            } else if attributes[.markupHidden] != nil || attributes[.markupTask] != nil { shown.deleteCharacters(in: local) }
         }
         return shown
     }
@@ -153,6 +152,7 @@ package final class TextArea: NSTextView {
     }
 
     package override func doCommand(by selector: Selector) {
+        owner?.presenter?.flushKeyViewLoop()
         let types = ["deleteBackward:": "deleteContentBackward", "deleteForward:": "deleteContentForward", "deleteWordBackward:": "deleteWordBackward", "deleteWordForward:": "deleteWordForward", "deleteToBeginningOfLine:": "deleteSoftLineBackward", "deleteToEndOfLine:": "deleteSoftLineForward", "deleteToBeginningOfParagraph:": "deleteHardLineBackward", "deleteToEndOfParagraph:": "deleteHardLineForward"]
         let name = NSStringFromSelector(selector)
         crossHidden(backward: Self.backwardSteps.contains(name), forward: Self.forwardSteps.contains(name))
@@ -242,8 +242,14 @@ package final class TextArea: NSTextView {
     /// Tab and Shift-Tab move the focus, the Markdown editor's too, as the
     /// web's textarea does; an app that wants a tab or an indent prevents
     /// the `key` and calls `setRangeText` (LLP 1045 D6).
-    package override func insertTab(_ sender: Any?) { window?.selectNextKeyView(self) }
-    package override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(self) }
+    package override func insertTab(_ sender: Any?) {
+        owner?.presenter?.flushKeyViewLoop()
+        window?.selectNextKeyView(self)
+    }
+    package override func insertBacktab(_ sender: Any?) {
+        owner?.presenter?.flushKeyViewLoop()
+        window?.selectPreviousKeyView(self)
+    }
 
     /// Return: the app's `beforeinput` first, then the Markdown editor's
     /// list continuation, else a line break (LLP 1045 D6).
@@ -259,17 +265,17 @@ package final class TextArea: NSTextView {
         // menu's responder lookup may miss its editor. Route the ordinary
         // undo chord straight to this text view's native manager.
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
-        if isEditable, !hasMarkedText(), event.charactersIgnoringModifiers?.lowercased() == "z" {
+        if isEditable, !hasMarkedText(), NodeView.commandKey(event) == "z" {
             if modifiers == .command { undo(nil); return true }
             if modifiers == [.command, .shift] { redo(nil); return true }
         }
         if markup != nil, event.modifierFlags.intersection([.command, .shift, .control, .option]) == [.command, .shift],
-           event.charactersIgnoringModifiers?.lowercased() == "c" {
+           NodeView.commandKey(event) == "c" {
             copyPlainText(nil); return true
         }
         if markup != nil, isEditable, !hasMarkedText(),
            event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command {
-            switch event.charactersIgnoringModifiers?.lowercased() {
+            switch NodeView.commandKey(event) {
             case "b": return owner?.formatMarkup("bold") == true
             case "i": return owner?.formatMarkup("italic") == true
             case "k": owner?.editMarkupLink(); return true
@@ -306,7 +312,7 @@ package final class TextArea: NSTextView {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(plain, forType: .string)
     }
-    // DOM's clipboard events, before the editor's own (#125, Clipboard.swift).
+    // DOM's clipboard events, before the editor's own (Clipboard.swift).
     package override func copy(_ sender: Any?) {
         NodeView.fieldEdit(owner, #selector(NodeView.copy(_:))) {
             guard let markup, let storage = textStorage else { super.copy(sender); return }
@@ -323,7 +329,7 @@ package final class TextArea: NSTextView {
 
     var placeholder = "" { didSet { needsDisplay = true } }
     /// The authored `::placeholder` colour (LLP 1104 D3); nil, the platform's.
-    var placeholderColor: NSColor? { didSet { if placeholderColor != oldValue { needsDisplay = true } } }
+    package var placeholderColor: NSColor? { didSet { if placeholderColor != oldValue { needsDisplay = true } } }
     package override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         decorations?.drawLines(in: self)
@@ -408,15 +414,23 @@ extension NodeView {
     /// `spellcheck` as the author wrote it; nil when they said nothing.
     var inputSpellChecking: Bool? { props["spellcheck"].map { $0.lowercased() != "false" } }
 
-    /// What `autocorrect` and `spellcheck` ask of an editor: a textarea's
-    /// text view or an input's field editor. Only what the author wrote is
-    /// written (LLP 1115.000 D7.7). Unsaid, both are the person's: what
-    /// AppKit gave the editor from System Settings (Correct spelling
-    /// automatically) and what they chose since in Edit ▸ Spelling and
-    /// Grammar, which a write at every update used to undo.
+    /// `writingsuggestions` as the author wrote it; nil when they said nothing.
+    var inputWritingSuggestions: Bool? { props["writingSuggestions"].map { $0.lowercased() != "false" } }
+
+    /// What `autocorrect`, `spellcheck` and `writingsuggestions` ask of an
+    /// editor: a textarea's text view or an input's field editor. Only what the
+    /// author wrote is written (LLP 1115.000 D7.7). Unsaid, each stays the
+    /// person's: what AppKit gave the editor from System Settings and what they
+    /// chose since in Edit ▸ Spelling and Grammar.
     func applyTextChecking(_ v: NSTextView) {
         v.writes(\.isAutomaticSpellingCorrectionEnabled, inputCorrection, held: &heldCorrection)
         v.writes(\.isContinuousSpellCheckingEnabled, inputSpellChecking, held: &heldSpelling)
+        if #available(macOS 14.0, *) {
+            v.writes(\.inlinePredictionType, inputWritingSuggestions.map { $0 ? .default : .no }, held: &heldInlinePrediction)
+        }
+        if #available(macOS 15.0, *) {
+            v.writes(\.writingToolsBehavior, inputWritingSuggestions.map { $0 ? .default : .none }, held: &heldWritingTools)
+        }
         v.keepsTypedText(inputCorrection == false)
     }
 
@@ -440,7 +454,7 @@ extension NodeView {
         scroller.hasVerticalScroller = true
         scroller.autohidesScrollers = true
         scroller.documentView = f
-        addSubview(scroller)
+        (clipBox ?? self).addSubview(scroller)
         textArea = f
         textAreaScroll = scroller
     }
@@ -457,9 +471,11 @@ extension NodeView {
     /// spells what came as typing. AppKit posts nothing for a view that is
     /// no accessibility element, so the text view is none while the write
     /// lands.
-    func writeValue(_ value: String, into f: NSTextView) {
+    func writeValue(_ value: String, into f: NSTextView, heldFilter: Bool? = nil) {
+        let filtered = heldFilter ?? (presenter?.fieldSelections.inputSource == id && fieldIsTextEntry)
         if f.string.utf16.elementsEqual(value.utf16) { pendingValue = nil; return }
-        if f.hasMarkedText() { pendingValue = value; return }
+        if f.hasMarkedText() { pendingFiltered = filtered; pendingValue = value; return }
+        let direction = filtered ? presenter?.fieldSelections.current(self).direction : nil
         pendingValue = nil
         writingValue = true
         defer { writingValue = false; toldText = nil }
@@ -476,7 +492,8 @@ extension NodeView {
         } else {
             f.string = value
         }
-        f.setSelectedRange(carrySelection(selection, through: edit))
+        f.setSelectedRange(carrySelection(selection, through: edit, filtered: filtered))
+        presenter?.fieldSelections.carried(self, direction: direction)
         if quiet { f.setAccessibilityElement(true) }
         (f as? TextArea)?.markup?.bookmark = f.selectedRange()
         restyleMarkup()
@@ -494,10 +511,10 @@ extension NodeView {
             f.atomsChanged()
         }
     }
-    func applyTextArea() {
+    func applyTextArea(value: String?) {
         guard let f = textArea else { return }
         configureMarkup()
-        writeValue(props["value"] ?? "", into: f)
+        if let value { writeValue(value, into: f) }
         restyleMarkupProps()
         restyleDecorations()
         f.isEditable = !disabled && props["editable"] != "false"
@@ -512,7 +529,8 @@ extension NodeView {
         guard let f = textArea, let t = text else { return }
         guard !f.hasMarkedText() else { layoutTextArea(); return }
         f.font = t.font(size: number("font_size", PageFacts.defaultRootFontSize), weight: Int(number("font_weight", 400)), family: Int(number("font_family")), italic: (style["font_style"]?.string) == "italic", numeric: Int(number("font_variant_numeric")),
-            ligatures: Int(number("font_variant_ligatures")), stretch: CGFloat(number("font_stretch", 100)), variations: FontAxis.of(style))
+            ligatures: Int(number("font_variant_ligatures")), stretch: CGFloat(number("font_stretch", 100)), variations: FontAxis.of(style),
+            features: FontFeature.of(style))
         f.textColor = fieldInk
         f.insertionPointColor = caretColor
         (f as? TextArea)?.placeholderColor = placeholderColor
@@ -610,6 +628,8 @@ extension NodeView {
 private var heldSubstitutions: UInt8 = 0
 private var heldCorrection: UInt8 = 0
 private var heldSpelling: UInt8 = 0
+private var heldInlinePrediction: UInt8 = 0
+private var heldWritingTools: UInt8 = 0
 
 extension NSTextView {
     /// A switch the author may have written. While they say what it is, it
@@ -617,8 +637,8 @@ extension NSTextView {
     /// when they say nothing it is given back and then left alone. The
     /// window's one field editor serves every field, so a field that says
     /// nothing must not keep the last field's answer.
-    func writes(_ path: ReferenceWritableKeyPath<NSTextView, Bool>, _ value: Bool?, held key: UnsafeRawPointer) {
-        let held = objc_getAssociatedObject(self, key) as? Bool
+    func writes<T: Equatable>(_ path: ReferenceWritableKeyPath<NSTextView, T>, _ value: T?, held key: UnsafeRawPointer) {
+        let held = objc_getAssociatedObject(self, key) as? T
         if let value {
             if held == nil { objc_setAssociatedObject(self, key, self[keyPath: path], .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
             if self[keyPath: path] != value { self[keyPath: path] = value }
@@ -629,7 +649,7 @@ extension NSTextView {
     }
 
     /// No correction keeps the text as typed, as HTML's `autocorrect="off"`
-    /// asks (#111): no smart quotes or dashes and no text replacement, which
+    /// asks: no smart quotes or dashes and no text replacement, which
     /// AppKit would otherwise apply after a pause in typing. What the view
     /// had (AppKit's, or the person's from the Substitutions menu) is held,
     /// and given back once correction is allowed again: for the window's one
@@ -667,20 +687,17 @@ final class Field: NSTextField {
         if comboOwner != nil { return .comboBox }
         return numberOwner != nil ? .incrementor : cell?.accessibilityRole() ?? super.accessibilityRole()
     }
-    override func isAccessibilityExpanded() -> Bool {
-        guard let node = comboOwner else { return super.isAccessibilityExpanded() }
-        return node.props["accessibilityExpanded"] == "true"
+    // A combobox's expanded state and a number input's bounds and steps are
+    // served by the cell (`FieldCell`), for those inputs alone. Do not
+    // implement their typed methods here: AppKit's accessibility server
+    // offers an attribute or an action for every instance of a class that
+    // implements its typed method.
+    /// A number input's bounds, which its cell serves.
+    var numberBounds: (min: NSNumber?, max: NSNumber?)? {
+        guard let owner = numberOwner else { return nil }
+        let stepping = NumberStepping(owner.props)
+        return (stepping.min.map { NSDecimalNumber(decimal: $0) }, stepping.max.map { NSDecimalNumber(decimal: $0) })
     }
-    override func accessibilityMinValue() -> Any? {
-        guard let owner = numberOwner else { return super.accessibilityMinValue() }
-        return NumberStepping(owner.props).min.map { NSDecimalNumber(decimal: $0) }
-    }
-    override func accessibilityMaxValue() -> Any? {
-        guard let owner = numberOwner else { return super.accessibilityMaxValue() }
-        return NumberStepping(owner.props).max.map { NSDecimalNumber(decimal: $0) }
-    }
-    override func accessibilityPerformIncrement() -> Bool { numberOwner?.step(up: true) ?? super.accessibilityPerformIncrement() }
-    override func accessibilityPerformDecrement() -> Bool { numberOwner?.step(up: false) ?? super.accessibilityPerformDecrement() }
     override class var cellClass: AnyClass? { get { FieldCell.self } set {} }
     override func becomeFirstResponder() -> Bool { focused(delegate) { super.becomeFirstResponder() } }
     override var focusRingMaskBounds: NSRect { uncovered(bareFieldMask(self) ?? super.focusRingMaskBounds) }
@@ -693,11 +710,20 @@ final class Field: NSTextField {
 /// tells the field's node what that one tells nobody: each change of the
 /// text an input method is composing (`markedTextChanged`), and a `copy`,
 /// `cut` or `paste` before it happens, for the node or an ancestor that
-/// hears one (#125).
+/// hears one.
 final class FieldEditor: NSTextView {
     override func mouseDown(with event: NSEvent) { pressingField(owner, event, self) { super.mouseDown(with: event) } }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.everyClickCounts || super.acceptsFirstMouse(for: event) }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.countsFirstMouse(event) || super.acceptsFirstMouse(for: event) }
+    override func insertTab(_ sender: Any?) {
+        owner?.presenter?.flushKeyViewLoop()
+        super.insertTab(sender)
+    }
+    override func insertBacktab(_ sender: Any?) {
+        owner?.presenter?.flushKeyViewLoop()
+        super.insertBacktab(sender)
+    }
     override func doCommand(by selector: Selector) {
+        owner?.presenter?.flushKeyViewLoop()
         let types = ["deleteBackward:": "deleteContentBackward", "deleteForward:": "deleteContentForward", "deleteWordBackward:": "deleteWordBackward", "deleteWordForward:": "deleteWordForward", "deleteToBeginningOfLine:": "deleteSoftLineBackward", "deleteToEndOfLine:": "deleteSoftLineForward", "deleteToBeginningOfParagraph:": "deleteHardLineBackward", "deleteToEndOfParagraph:": "deleteHardLineForward"]
         if let type = types[NSStringFromSelector(selector)], let fields = owner?.presenter?.fieldSelections {
             fields.withIntent(owner, type) { super.doCommand(by: selector) }
@@ -715,7 +741,7 @@ final class FieldEditor: NSTextView {
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
-        if window?.firstResponder === self, event.charactersIgnoringModifiers?.lowercased() == "z" {
+        if window?.firstResponder === self, NodeView.commandKey(event) == "z" {
             if modifiers == .command { undo(nil); return true }
             if modifiers == [.command, .shift] { redo(nil); return true }
         }
@@ -813,7 +839,7 @@ extension NSTextField {
         switch attribute {
         case .role: return NSAccessibility.Role.comboBox.rawValue
         case .roleDescription: return NSAccessibility.Role.comboBox.description(with: nil)
-        case .expanded: return isAccessibilityExpanded()
+        case .expanded: return comboOwner?.props["accessibilityExpanded"] == "true"
         default: return nil
         }
     }
@@ -823,10 +849,6 @@ final class SearchField: NSSearchField {
     override func mouseDown(with event: NSEvent) { pressingField(delegate, event, self) { super.mouseDown(with: event) } }
     override func accessibilityRole() -> NSAccessibility.Role? {
         comboOwner != nil ? .comboBox : cell?.accessibilityRole() ?? super.accessibilityRole()
-    }
-    override func isAccessibilityExpanded() -> Bool {
-        guard let node = comboOwner else { return super.isAccessibilityExpanded() }
-        return node.props["accessibilityExpanded"] == "true"
     }
     override class var cellClass: AnyClass? { get { SearchFieldCell.self } set {} }
     override func becomeFirstResponder() -> Bool { focused(delegate) { super.becomeFirstResponder() } }

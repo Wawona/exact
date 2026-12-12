@@ -87,9 +87,14 @@
   "location_of": [
     {"input": "https://example.com\\thread\\42", "expected": "/thread/42"},
     {"input": "https:\\\\example.com\\thread", "expected": "/thread"},
-    {"input": "app:/thread/42", "expected": "//thread/42"},
-    {"input": "app:///thread/42", "expected": "//thread/42"},
-    {"input": "file:///tmp/x", "expected": "//tmp/x"},
+    {"input": "app:/thread/42", "expected": "/thread/42"},
+    {"input": "app:///thread/42", "expected": "/thread/42"},
+    {"input": "file:///tmp/x", "expected": "/tmp/x"},
+    {"input": "app:///thread/42?x=1#top", "expected": "/thread/42?x=1#top"},
+    {"input": "app:////thread", "expected": "//thread"},
+    {"input": "app:", "expected": "/"},
+    {"input": "app:\\thread\\42", "expected": "/thread/42"},
+    {"input": "app://\\thread?x=1", "expected": "/thread?x=1"},
     {"input": "app://line\u2028break", "expected": "/line%E2%80%A8break"},
     {"input": "/reports/q3|q4", "expected": "/reports/q3%7Cq4"},
     {"input": "https://exa mple.com/thread/42", "expected": "/thread/42"},
@@ -143,7 +148,12 @@
     {"url": "/?q=%zz%2", "name": "q", "expected": "%zz%2"},
     {"url": "/?q=%EF%BB%BFhello", "name": "q", "expected": "﻿hello"},
     {"url": "/?q=a=b=c", "name": "q", "expected": "a=b=c"},
-    {"url": "/?a=1&%61=2", "name": "a", "expected": "1"}
+    {"url": "/?a=1&%61=2", "name": "a", "expected": "1"},
+    {"url": "/login?next=/home?tab=1", "name": "next", "expected": "/home?tab=1"},
+    {"url": "/search?q=why?&page=2", "name": "q", "expected": "why?"},
+    {"url": "/search?q=why?&page=2", "name": "page", "expected": "2"},
+    {"url": "/?q=why??#ignored?", "name": "q", "expected": "why??"},
+    {"url": "/", "name": "q", "expected": ""}
   ],
   "matches": [
     {"table": "interview", "location": "/", "expected": {"name": "home", "params": {"person": "", "post": "", "question": ""}}},
@@ -338,6 +348,24 @@
       "table": {"routes": [{"name": "home", "pattern": "/", "parent": null, "tab": false, "notfound": false}, {"name": "bad", "pattern": "/:0bad", "parent": 0, "tab": false, "notfound": false}]},
       "error": "route-pattern",
       "route": 1
+    },
+    {
+      "name": "invalid trailing space",
+      "table": {"routes": [{"name": "home", "pattern": "/", "parent": null, "tab": false, "notfound": false}, {"name": "odd", "pattern": "/:id/ ", "parent": 0, "tab": false, "notfound": false}]},
+      "error": "route-pattern",
+      "route": 1
+    },
+    {
+      "name": "invalid trailing space on a literal",
+      "table": {"routes": [{"name": "home", "pattern": "/", "parent": null, "tab": false, "notfound": false}, {"name": "about", "pattern": "/about ", "parent": 0, "tab": false, "notfound": false}]},
+      "error": "route-pattern",
+      "route": 1
+    },
+    {
+      "name": "a space escaped at the end is kept",
+      "table": {"routes": [{"name": "home", "pattern": "/", "parent": null, "tab": false, "notfound": false}, {"name": "about", "pattern": "/about%20", "parent": 0, "tab": false, "notfound": false}]},
+      "error": null,
+      "route": null
     },
     {
       "name": "invalid /:a-b",
@@ -1324,7 +1352,47 @@
       ]
     },
     {
-      "name": "root replace accepts its query and refuses another route",
+      "name": "a query on the launch's root visit spends no id; a later open of another root query is a new visit",
+      "table": "plain",
+      "steps": [
+        {
+          "verb": "launch",
+          "arg": "/?agent=1&q=a",
+          "expected": {"tab": "landing", "tabs": [{"name": "landing", "stack": [{"id": 0, "name": "landing", "url": "/?agent=1&q=a", "tab": "landing", "params": {"item": "", "year": ""}}]}], "next": 1},
+          "refusal": null
+        },
+        {
+          "verb": "open",
+          "arg": "/?q=b",
+          "expected": {"tab": "landing", "tabs": [{"name": "landing", "stack": [{"id": 1, "name": "landing", "url": "/?q=b", "tab": "landing", "params": {"item": "", "year": ""}}]}], "next": 2},
+          "refusal": null
+        }
+      ]
+    },
+    {
+      "name": "a query on another tab's root at launch spends no id",
+      "table": "interview",
+      "steps": [
+        {
+          "verb": "launch",
+          "arg": "/search?q=a",
+          "expected": {
+            "tab": "search",
+            "tabs": [
+              {"name": "home", "stack": [{"id": 0, "name": "home", "url": "/", "tab": "home", "params": {"person": "", "post": "", "question": ""}}]},
+              {"name": "prompts", "stack": [{"id": 1, "name": "prompts", "url": "/prompts", "tab": "prompts", "params": {"person": "", "post": "", "question": ""}}]},
+              {"name": "messages", "stack": [{"id": 2, "name": "messages", "url": "/messages", "tab": "messages", "params": {"person": "", "post": "", "question": ""}}]},
+              {"name": "search", "stack": [{"id": 3, "name": "search", "url": "/search?q=a", "tab": "search", "params": {"person": "", "post": "", "question": ""}}]},
+              {"name": "profile", "stack": [{"id": 4, "name": "profile", "url": "/profile", "tab": "profile", "params": {"person": "", "post": "", "question": ""}}]}
+            ],
+            "next": 5
+          },
+          "refusal": null
+        }
+      ]
+    },
+    {
+      "name": "replace at depth one: its own route's query, then other routes, keeping the id",
       "table": "interview",
       "steps": [
         {
@@ -1368,12 +1436,12 @@
               {"name": "home", "stack": [{"id": 0, "name": "home", "url": "/", "tab": "home", "params": {"person": "", "post": "", "question": ""}}]},
               {"name": "prompts", "stack": [{"id": 1, "name": "prompts", "url": "/prompts", "tab": "prompts", "params": {"person": "", "post": "", "question": ""}}]},
               {"name": "messages", "stack": [{"id": 2, "name": "messages", "url": "/messages", "tab": "messages", "params": {"person": "", "post": "", "question": ""}}]},
-              {"name": "search", "stack": [{"id": 3, "name": "search", "url": "/search?q=hello", "tab": "search", "params": {"person": "", "post": "", "question": ""}}]},
+              {"name": "search", "stack": [{"id": 3, "name": "post", "url": "/post/42", "tab": "search", "params": {"person": "", "post": "42", "question": ""}}]},
               {"name": "profile", "stack": [{"id": 4, "name": "profile", "url": "/profile", "tab": "profile", "params": {"person": "", "post": "", "question": ""}}]}
             ],
             "next": 5
           },
-          "refusal": {"message": "replace cannot change the tab's root route"}
+          "refusal": null
         },
         {
           "verb": "replace",
@@ -1384,12 +1452,12 @@
               {"name": "home", "stack": [{"id": 0, "name": "home", "url": "/", "tab": "home", "params": {"person": "", "post": "", "question": ""}}]},
               {"name": "prompts", "stack": [{"id": 1, "name": "prompts", "url": "/prompts", "tab": "prompts", "params": {"person": "", "post": "", "question": ""}}]},
               {"name": "messages", "stack": [{"id": 2, "name": "messages", "url": "/messages", "tab": "messages", "params": {"person": "", "post": "", "question": ""}}]},
-              {"name": "search", "stack": [{"id": 3, "name": "search", "url": "/search?q=hello", "tab": "search", "params": {"person": "", "post": "", "question": ""}}]},
+              {"name": "search", "stack": [{"id": 3, "name": "profile", "url": "/profile", "tab": "search", "params": {"person": "", "post": "", "question": ""}}]},
               {"name": "profile", "stack": [{"id": 4, "name": "profile", "url": "/profile", "tab": "profile", "params": {"person": "", "post": "", "question": ""}}]}
             ],
             "next": 5
           },
-          "refusal": {"message": "replace cannot change the tab's root route"}
+          "refusal": null
         }
 
       ]
@@ -1544,5 +1612,5 @@
   ],
   "law_locations": {"interview": ["/", "/post/42", "/post/42#reply", "/prompt/5/write?x=1", "/unknown/"], "messages": ["/", "/t/7/contact", "/t/7/contact#top", "/new?x=1"], "plain": ["/", "/item/7#moves", "/item/7/edit", "/archive/2026/a%2Fb"]},
   "oracle": {"browser": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/152.0.0.0 Safari/537.36", "date": "2026-09-14", "canonical": "const u = new URL(\"https://x\" + (input.startsWith(\"/\") ? input : \"/\" + input)); u.pathname + u.search", "fragments": "the same URL's u.hash.slice(1), read 2026-10-30 in HeadlessChrome/146 (Playwright chromium_headless_shell-1243)", "location_of": "an http(s) URL's u.pathname + u.search + u.hash; another scheme's rule is the router's, its hash Chrome's", "components": "encodeURIComponent(input)", "search": "new URL(url, \"https://x\").searchParams.get(name) ?? \"\""},
-  "decisions": {"replace_root": "At depth 1, replace accepts only the tab's own root route (query or parameter changes), retaining its id; a different route leaves the value unchanged with one refusal.", "chain_leaf": "The leaf preserves its canonical incoming location, including query and escape spelling; ancestors format only their own parameters.", "parameter_names": "Whole-segment ASCII identifiers: [A-Za-z_$][A-Za-z0-9_$]*.", "ids": "Seed roots in declared tab order from zero before opening the launch chain; refuse before next exceeds the largest exactly representable JavaScript integer."}
+  "decisions": {"chain_leaf": "The leaf preserves its canonical incoming location, including query and escape spelling; ancestors format only their own parameters.", "parameter_names": "Whole-segment ASCII identifiers: [A-Za-z_$][A-Za-z0-9_$]*.", "ids": "Seed roots in declared tab order from zero, the launch's own tab at its chain's root visit, before opening the launch chain; refuse before next exceeds the largest exactly representable JavaScript integer."}
 }

@@ -184,9 +184,18 @@ pub enum ButtonImagePlacement {
 /// own answer on Apple, not an instruction to write the computed initial.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ButtonFaceStyle {
+    /// Root font size for the neutral control size's rem typography. Host-only
+    /// context shared by measurement and paint, not an authored style row.
+    pub root_font_size: f32,
+    /// The neutral bar's body and symbol sizes: the image overhangs its body-sized place.
+    pub neutral_bar_symbol: Option<(f32, f32)>,
     /// Root font size for an admitted Neutral narrow tab. Host-only geometry
     /// context shared by measurement and paint, not an authored style row.
     pub neutral_tab_root: Option<f32>,
+    /// A menu or chooser row, which keeps its own symbol size and spacing.
+    pub neutral_menu_row: bool,
+    /// An unstyled native button in a Mac menu, measured and drawn without a bezel.
+    pub mac_menu_row: bool,
     /// Keep tab, segment and menu-row minimums when padding is authored.
     pub neutral_role_floor: bool,
     /// Title typography; its own rows win over the button's.
@@ -199,6 +208,9 @@ pub struct ButtonFaceStyle {
     pub button: crate::StyleProps,
     /// Image-to-text gap on the face axis. None asks the host's system spacing.
     pub image_gap: Option<f32>,
+    /// Where a radio drawn as a segment sits in its group
+    /// ([`crate::segmented`]); None for any other button.
+    pub segment: Option<crate::SegmentPlace>,
 }
 
 impl ButtonFaceStyle {
@@ -212,14 +224,14 @@ impl ButtonFaceStyle {
         let length = |d: crate::Dimension, basis: Option<f32>| {
             crate::Dimension::Points(d.at_basis(env, basis.unwrap_or(0.0)).max(0.0))
         };
-        let s = &mut self.button;
+        let s = &mut *self.button.ordinary;
         for side in [
             &mut s.padding_top,
             &mut s.padding_right,
             &mut s.padding_bottom,
             &mut s.padding_left,
         ] {
-            *side = length(*side, containing_width);
+            *side = length(side.clone(), containing_width);
         }
         // Native configurations and the painted button use circular corners;
         // retain their scalar-radius approximation for percentage corners.
@@ -230,7 +242,7 @@ impl ButtonFaceStyle {
             &mut s.border_radius_bottom_right,
             &mut s.border_radius_bottom_left,
         ] {
-            *corner = length(*corner, basis);
+            *corner = length(corner.clone(), basis);
         }
     }
 }

@@ -8,10 +8,10 @@
 // when a device has kept sign-in state. Real links work immediately.
 // Discrete edits and actions replay once, in order, on matching controls. An
 // active IME composition keeps the document in place through compositionend.
-const AGENT_ADMITTED = true; // false in a production bake: host/web/build.mjs rewrites this line (LLP 1069.007 D2)
+const AGENT_ADMITTED = true; // false in a release, as the release gate writes it (agent-gate.mjs, LLP 1069.007 D2)
 
 const IDLE_FALLBACK_MS = 200;
-// A keydown or keyup as kind 6's or 43's payload, as glue.js's `keyChord` writes it (#140).
+// A keydown or keyup as kind 6's or 43's payload, as glue.js's `keyChord` writes it.
 const keyChord = e => (e.shiftKey ? "Shift+" : "") + (e.ctrlKey ? "Control+" : "") + (e.altKey ? "Alt+" : "") + (e.metaKey ? "Meta+" : "") + e.key + "\n" + (/^[A-Za-z0-9]*$/.test(e.code ?? "") ? e.code ?? "" : "") + "\n" + !!e.repeat + "\n" + !!(e.isComposing || e.keyCode === 229 || e.key === "Process");
 
 // Twin of navigation.js's inertAncestor: this boot entry must stay import-free.
@@ -28,11 +28,12 @@ function inertAncestor(el) {
 // RealWorld's first press on a slow phone). A checkpoint whose logic answered
 // names a data module: its realm's glue and prelude, and the reader of its
 // fetches' bodies. On an idle page they start when this evaluates, the wasm
-// being in flight from the first paint; on an interaction page, at intent.
+// being in flight from the first paint; on an interaction page, after intent
+// and any named checkpoint's answers arrive.
 function preloadRuntime(checkpoint) {
   const logic = /"logic":(null|"(?:[^"\\]|\\.)*")/.exec(checkpoint?.textContent ?? "")?.[1];
   const files = ["./input-glue.js"];
-  if (!(AGENT_ADMITTED && new URL(location.href).searchParams.has("agent"))) files.push("./timer-glue.js");
+  if (!(AGENT_ADMITTED && ["", "1"].includes(new URL(globalThis.performance?.getEntriesByType?.("navigation")[0]?.name ?? location.href).searchParams.get("agent")))) files.push("./timer-glue.js");
   if (logic && logic !== "null") files.push("./module-glue.js", "./http-body.js", "./module-binary.js", "./module-prelude.js");
   let glue;
   for (const file of files) {
@@ -64,6 +65,10 @@ function documentBoot(options) {
   const interaction = script?.dataset.activate === "interaction";
   let start;
   const started = new Promise(resolve => { start = resolve; });
+  const answers = started.then(async () => {
+    if (!script?.dataset.src) return;
+    script.textContent = await fetch(script.dataset.src).then(r => r.ok ? r.text() : "").catch(() => "");
+  });
   const hears = (el, kind) => (el?.dataset.exactOn ?? "").split(" ").includes(kind);
   const identity = el => ({ id: Number(el.dataset.view), tag: el.localName,
     name: el.getAttribute("name"), test: el.getAttribute("data-testid"), type: el.getAttribute("type"),
@@ -92,7 +97,14 @@ function documentBoot(options) {
       // Real links navigate before activation, including modified clicks.
       if (event.button > 0 || event.target.closest("a[href]")) return;
       const el = els.find(el => hears(el, "press"));
-      if (el) enqueue(el, "press");
+      if (el) {
+        // The inline capture script keeps the sample beside the control it identified.
+        const sample = event.p ?? event;
+        const click = sample.type === "click";
+        const detail = click ? sample.detail ?? 0 : 0;
+        const device = click && ["mouse", "pen", "touch"].includes(sample.pointerType) ? sample.pointerType : "";
+        enqueue(el, "press", detail || device ? `0,0,,${detail},${device}` : "");
+      }
     } else if (event.type === "input" || event.type === "change") {
       // HTML's two (LLP 1069.001 D4): `input` as the value moves, `change`
       // when it is committed; a checkbox's value is whether it is checked.
@@ -122,7 +134,7 @@ function documentBoot(options) {
         }
       }
     } else if (event.type === "keyup") {
-      // A key's release (#140), kind 43, as glue.js's `keyup` sends it.
+      // A key's release, kind 43, as glue.js's `keyup` sends it.
       for (const el of els) if (hears(el, "keyup")) enqueue(el, "keyup", keyChord(event));
     } else if (event.type === "compositionstart") {
       composing.add(event.target); start();
@@ -139,10 +151,11 @@ function documentBoot(options) {
   const kinds = ["click", "input", "change", "focusin", "focusout", "keydown", "keyup", "compositionstart", "compositionend"];
   for (const kind of kinds) root.addEventListener(kind, record, true);
   for (const kind of ["pointerdown", "keydown", "focusin"]) root.addEventListener(kind, intent, true);
-  // Opening a grouped alert is intent too, even by an invoker with no handler: its message's Tab stop waits for the
-  // runtime (alert-message.js)
-  root.addEventListener("beforetoggle", event => { if (holding && event.newState === "open" && event.target.querySelector?.(':scope > [data-alertpart="message"]')) start(); }, true);
-  if (root.querySelector('dialog[open] > [data-alertpart="message"]')) start(); // one opened before this loaded
+  // Opening a grouped alert or a menu is intent too, even by an invoker with no handler: the alert's message's Tab stop
+  // and the menu's focus and arrows wait for the runtime (alert-message.js, menu-rows.js, input-glue.js)
+  const wakes = el => el.matches?.('[popover][role="menu"]') || el.querySelector?.(':scope > [data-alertpart="message"]');
+  root.addEventListener("beforetoggle", event => { if (holding && event.newState === "open" && wakes(event.target)) start(); }, true);
+  if (root.querySelector('dialog[open] > [data-alertpart="message"]' + ((globalThis.CSS?.supports?.("selector(:popover-open)") ?? true) ? ', [popover][role="menu"]:popover-open' : ''))) start(); // one opened before this loaded
   for (const event of options.early?.splice(0) ?? []) record(event);
   if (!interaction) {
     // Beside the wasm: now, when its download began at the first paint;
@@ -173,7 +186,8 @@ function documentBoot(options) {
   const page = {
     started,
     connect(next) { ({ views, dispatch, log } = next); return page; },
-    checkpoint: `${script?.dataset.digest ?? ""}\n${script?.textContent ?? ""}`,
+    answers,
+    get checkpoint() { return script?.textContent ? `${script.dataset.digest ?? ""}\n${script.textContent}` : ""; },
     get holding() { return holding; },
     get adopted() { return adopted; },
     get adopting() { return adopting; },
@@ -246,30 +260,126 @@ function difference(root, batch) {
   return `the same ${els.length} views; a property or text differs`;
 }
 
-// The head's fields in the page's <head>, as the renderer first wrote them:
-// what a share sheet, a bookmark or a tab reads while the runtime runs. The
-// title is the page's as the glue has just set it (navigation.js `pageTitle`):
-// the head's, else the selected route's heading, else the app's name.
-function meta(key, name, content) {
-  let el = document.head.querySelector(`meta[${key}="${name}"]`);
-  if (content == null) { el?.remove(); return; }
-  if (!el) { el = document.createElement("meta"); el.setAttribute(key, name); document.head.append(el); }
-  if (el.content !== content) el.content = content;
+// A view's head as tags in the page's <head>, as a render writes them: what a share sheet, a bookmark or a crawler
+// that runs the page reads. The import-free twin of host/web-js/head-tags.js, held to it by
+// host/web/src/head_cases.tsv; this target mounts no app. `ORIGIN` is the manifest's, which the build writes.
+const ORIGIN = null;
+function headTags(head, title, name, location, origin) {
+  const url = v => {
+    if (!v) return null;
+    v = v.replace(/^[\0- ]+|[\0- ]+$/g, "").replace(/[\t\n\r]/g, "");
+    try { if (!["http:", "https:", "mailto:", "tel:"].includes(new URL(v, "https://render.invalid/").protocol)) return null; } catch { return null; }
+    if (!origin || /^[a-z0-9+.-]+:/i.test(v) || v.startsWith("//")) return v;
+    return origin.replace(/\/+$/, "") + (v.startsWith("/") ? "" : "/") + v;
+  };
+  const description = head.description || null, canonical = url(head.canonical), image = url(head.image);
+  return [
+    ["name", "description", description], ["name", "robots", head.robots || null], ["rel", "canonical", canonical],
+    ["property", "og:type", "website"], ["property", "og:site_name", name], ["property", "og:title", title],
+    ["property", "og:description", description], ["property", "og:url", canonical ?? (origin ? url(location) : null)],
+    ["property", "og:image", image], ["name", "twitter:card", image ? "summary_large_image" : "summary"],
+    ["name", "twitter:title", title], ["name", "twitter:description", description], ["name", "twitter:image", image],
+  ].filter(tag => tag[2] != null);
 }
-function documentHead(op) {
-  const title = document.title;
-  meta("name", "description", op.description);
-  meta("name", "robots", op.robots);
-  let canonical = document.head.querySelector('link[rel="canonical"]');
-  if (op.canonical == null) canonical?.remove();
-  else {
-    if (!canonical) { canonical = document.createElement("link"); canonical.rel = "canonical"; document.head.append(canonical); }
-    if (canonical.getAttribute("href") !== op.canonical) canonical.setAttribute("href", op.canonical);
+// Strict LLP 1115 precedence for <meta name="theme-color"> (import-free twin of host/web-js/theme-color.js).
+let themeBaseline = null, activeHeadTheme = null, watchingThemeScheme = false, themeInk = null;
+function syncThemeColor(headColor) {
+  if (headColor !== undefined) activeHeadTheme = headColor;
+  if (!document.head) return;
+  if (!themeBaseline) {
+    themeBaseline = [];
+    for (const el of [...document.head.querySelectorAll('meta[name="theme-color"]')]) {
+      if (el.dataset?.exactTheme) continue;
+      const saved = el.getAttribute("data-exact-media");
+      themeBaseline.push({ el, media: saved !== null ? (saved || null) : el.getAttribute("media") });
+    }
   }
-  for (const [key, prefix] of [["property", "og:"], ["name", "twitter:"]]) {
-    meta(key, `${prefix}title`, title);
-    meta(key, `${prefix}description`, op.description);
-    meta(key, `${prefix}image`, op.image);
+  if (!watchingThemeScheme) {
+    watchingThemeScheme = true;
+    (globalThis.exact ??= {}).syncThemeColor = () => syncThemeColor();
+    matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener?.("change", () => syncThemeColor());
+  }
+  const toggleManifest = on => {
+    for (const { el, media } of themeBaseline) {
+      if (on) { el.removeAttribute("data-exact-media"); if (media == null) el.removeAttribute("media"); else el.setAttribute("media", media); }
+      else { el.setAttribute("data-exact-media", media ?? ""); el.setAttribute("media", "not all"); }
+    }
+  };
+  // Whether two colours are one however each is written, as a 2D context's fill style gives each back; it keeps its
+  // value when given what it cannot read, so each is read over two others.
+  const sameColor = (a, b) => {
+    if (a === b) return true;
+    // `getContext` gives null where no context can be made: colours written differently are then taken as different.
+    const ink = typeof OffscreenCanvas === "function" ? (themeInk ??= new OffscreenCanvas(1, 1).getContext("2d")) : null;
+    if (!ink) return false;
+    const read = (color, over) => { ink.fillStyle = over; ink.fillStyle = color; return ink.fillStyle; };
+    const fill = read(a, "#000");
+    return fill === read(a, "#fff") && fill === read(b, "#000") && fill === read(b, "#fff");
+  };
+  const halvesOf = raw => {
+    const m = /^\s*light-dark\((.*)\)\s*$/i.exec(raw);
+    for (let i = 0, depth = 0; m && i < m[1].length; i++) {
+      const c = m[1][i];
+      if (c === "(") depth++; else if (c === ")") depth--;
+      else if (c === "," && !depth) return [m[1].slice(0, i).trim(), m[1].slice(i + 1).trim()];
+    }
+    return null;
+  };
+  const writeDynamic = (kind, content, raw) => {
+    const existing = [...document.head.querySelectorAll('meta[name="theme-color"][data-exact-theme]')];
+    if (!content) { for (const el of existing) el.remove(); return; }
+    // The tags stand while each gives the colour `raw` declares where the browser takes it: the one it takes now, the
+    // first whose `media` matches, the colour resolved now, and the other of a rendered page's light and dark pair,
+    // which it takes as soon as the system's scheme changes, its half of the declaration.
+    const taken = existing.find(el => { const media = el.getAttribute("media"); return !media || matchMedia?.(media)?.matches; });
+    const halves = existing.length === 2 && halvesOf(raw);
+    if (taken?.dataset.exactTheme === kind && sameColor(taken.content, content)
+      && existing.every(el => el === taken || halves && el.dataset.exactTheme === kind && sameColor(el.content, halves[el.getAttribute("media") ? 1 : 0]))) return;
+    const el = existing[0] ?? document.createElement("meta");
+    for (let i = 1; i < existing.length; i++) existing[i].remove();
+    el.setAttribute("name", "theme-color");
+    el.setAttribute("data-exact-theme", kind);
+    el.removeAttribute("media");
+    if (el.content !== content) el.content = content;
+    if (!el.isConnected) document.head.prepend(el);
+  };
+  if (activeHeadTheme != null) {
+    const css = String(activeHeadTheme).trim().replace(/(?<![\w-])(-exact-[a-z0-9-]+)/gi, "var(-$1)");
+    const probe = document.createElement("meta");
+    probe.style.color = css;
+    if (probe.style.color) {
+      document.head.append(probe);
+      const resolved = getComputedStyle(probe).color;
+      probe.remove();
+      if (resolved) { toggleManifest(false); writeDynamic("head", resolved, css); return; }
+    }
+  }
+  if (themeBaseline.length > 0) { writeDynamic(); toggleManifest(true); return; }
+  const cs = getComputedStyle(document.documentElement), canvas = cs.getPropertyValue("--exact-root-background").trim();
+  if (canvas && cs.backgroundColor) writeDynamic("canvas", cs.backgroundColor, canvas);
+  else writeDynamic();
+}
+// The tags of the active head (`op`, the last `head` op's fields), the page's title, the app's name and the page's
+// address (navigation.js `pageSaid`). The document's are those a renderer or this wrote, each `data-exact-head`: any
+// other tag is a server's or the app's (`host.web.head`), and stays. Each is found by its name, wherever a server that
+// rewrote the head left it, and a tag whose value alone differs is rewritten in place, so a head that still says what
+// the page was served with is not written at all.
+let headSaid = {};
+function documentHead([title, name, address], op) {
+  if (op) { headSaid = op; syncThemeColor(op.themeColor ?? null); }
+  const tags = headTags(headSaid, title, name, address, ORIGIN), value = key => key === "rel" ? "href" : "content";
+  const head = document.head, own = [...head.querySelectorAll("[data-exact-head]")];
+  const at = tags.map(([key, name]) => own.find(e => e.getAttribute(key) === name));
+  if (own.length === tags.length && own.every(e => at.includes(e))) {
+    tags.forEach(([key, , v], i) => { if (at[i].getAttribute(value(key)) !== v) at[i].setAttribute(value(key), v); });
+    return;
+  }
+  const next = own.length ? own.at(-1).nextSibling : head.querySelector('meta[name="viewport"]')?.nextSibling ?? null;
+  for (const e of own) e.remove();
+  for (const [key, name, v] of tags) {
+    const e = document.createElement(key === "rel" ? "link" : "meta");
+    e.setAttribute(key, name); e.setAttribute(value(key), v); e.setAttribute("data-exact-head", "");
+    head.insertBefore(e, next);
   }
 }
 
@@ -292,7 +402,7 @@ if (checkpoint?.dataset.activate === "interaction" && !globalThis.exact.document
       if (rel === "preload") { link.as = "fetch"; link.crossOrigin = ""; }
       document.head.append(link);
     }
-    preloadRuntime(checkpoint);
+    page.answers.then(() => preloadRuntime(checkpoint));
     const script = document.createElement("script");
     script.type = "module"; script.src = new URL("./glue.js", import.meta.url).href;
     script.onerror = () => { root.dataset.error = "The runtime could not load. Reload to retry; page links still work."; };

@@ -71,6 +71,39 @@ fn native_later_answers_from_the_modules_own_thread() {
     assert!(native.handler().is_none());
 }
 
+#[test]
+fn a_package_shell_reports_no_app_module_and_its_refusal_rejects() {
+    for (has_module, synchronous) in [
+        (
+            false,
+            "NotSupportedError|NotSupportedError: no app native module is installed for native.call",
+        ),
+        (true, "Error|the app's module answers no native.call"),
+    ] {
+        let root = Root::new();
+        let mut m = root.module();
+        let slot = m.native().unwrap();
+        let handler: exact_runner::NativeHandler = std::sync::Arc::new(|_, _| {});
+        if has_module {
+            slot.host(Some(handler));
+        } else {
+            slot.host_packages(Some(handler));
+        }
+        m.activate().unwrap();
+        let mut store = Store::new(GRANTS, []);
+        let a = args("native-probe", "");
+        assert!(
+            matches!(m.answer(&mut store, "work", &a), Ok(Answer::Later(request)) if request.is_native())
+        );
+        let refused = exact_runner::Outcome::module_refusal("NotSupportedError", None);
+        let answer = m.parse(&mut store, "work", &a, refused).unwrap();
+        assert_eq!(
+            finish(&mut m, &mut store, &a, answer),
+            format!("{has_module}|{synchronous}|NotSupportedError|NotSupportedError")
+        );
+    }
+}
+
 /// A module that takes no long calls answers `native.later` through `call`.
 #[test]
 fn native_later_without_a_handler_answers_now() {
@@ -149,4 +182,155 @@ fn an_answer_resumes_in_its_own_turn_after_other_storage() {
     assert_eq!(done.len(), 2);
     assert!(done.iter().any(|text| text == "live answer"));
     assert_eq!(s.get("session"), Some("live answer"));
+}
+
+/// Numbers that a reader rounding other than correctly misreads, as the
+/// overlay's test has them (`overlay.rs`), and the range's ends.
+const NUMBERS: &[f64] = &[
+    985.6906946328695,
+    212.91890726713459,
+    479.60756426982596,
+    -985.6906946328695,
+    f64::MAX,
+    f64::MIN_POSITIVE,
+    f64::from_bits(1),
+];
+
+/// A number the module passes to `native.call` or `native.later` arrives
+/// with the bits JavaScript held.
+#[test]
+fn native_calls_receive_the_modules_numbers_exactly() {
+    fn bits(request: &serde_json::Value) -> serde_json::Value {
+        let n = request["n"].as_f64().expect("a number");
+        serde_json::json!({"text": format!("{:016x}", n.to_bits())})
+    }
+    struct Native;
+    impl exact_js::NativeModule for Native {
+        fn configure_storage(&mut self, _: exact_js::NativeStorage) -> Result<(), String> {
+            Ok(())
+        }
+        fn call(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+            Ok(bits(request))
+        }
+        fn later(&mut self) -> Option<exact_js::LaterHandler> {
+            Some(std::sync::Arc::new(|request, reply| {
+                reply.send(Ok(bits(&request)))
+            }))
+        }
+    }
+    let root = Root::new();
+    let mut m = root.module().with_native(|_| Box::new(Native));
+    let mut s = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    m.activate().unwrap();
+    let native = m.native().expect("a module offers its native handle");
+    for &n in NUMBERS {
+        let expected = format!("{:016x}", n.to_bits());
+        let call = super::storage::call(&mut m, &mut s, "native-number", &format!("{n:e}"));
+        assert_eq!(call, expected, "native.call of {n:e}");
+        let a = args("later-number", &format!("{n:e}"));
+        let Answer::Later(request) = m.answer(&mut s, "work", &a).unwrap() else {
+            panic!("a long native call answers later")
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        native.handler().expect("filled at activation")(
+            request.body.clone(),
+            exact_runner::Reply::new(move |outcome| tx.send(outcome).unwrap()),
+        );
+        let answer = m.parse(&mut s, "work", &a, rx.recv().unwrap()).unwrap();
+        let later = finish(&mut m, &mut s, &a, answer);
+        assert_eq!(later, expected, "native.later of {n:e}");
+    }
+}
+
+/// A package's synchronous call (`{"extension", "sync", "args"}`) reaches the
+/// host's app module, where packages live, even when the app links a native
+/// module of its own; the module's own `native.call` stays with the module,
+/// one with an `extension` field included.
+#[test]
+fn a_packages_call_reaches_the_host_beside_a_native_module() {
+    struct Native;
+    impl exact_js::NativeModule for Native {
+        fn configure_storage(&mut self, _: exact_js::NativeStorage) -> Result<(), String> {
+            Ok(())
+        }
+        fn call(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"text": format!("module:{}", request["value"])}))
+        }
+    }
+    let root = Root::new();
+    let mut m = root.module().with_native(|_| Box::new(Native));
+    let slot = m.native().expect("a module offers its native handle");
+    slot.host(Some(std::sync::Arc::new(|_body, _reply| {})));
+    slot.host_call(Some(std::sync::Arc::new(|body: &[u8]| {
+        let request: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+        let text = format!("host:{}", request["args"]["value"].as_str().unwrap_or(""));
+        Ok(serde_json::json!({ "text": text }).to_string().into_bytes())
+    })));
+    slot.sync([("pkg.echo".to_string(), None)].into_iter().collect());
+    let mut s = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    m.activate().unwrap();
+    for (op, expected) in [
+        ("native-extension", "host:hi"),
+        ("native-direct", "module:\"hi\""),
+        ("native-extension-field", "module:\"hi\""),
+    ] {
+        let a = args(op, "hi");
+        let answer = m.answer(&mut s, "work", &a).unwrap();
+        assert_eq!(finish(&mut m, &mut s, &a, answer), expected, "{op}");
+    }
+}
+
+#[test]
+fn a_package_without_an_app_module_answers_its_sync_form() {
+    let root = Root::new();
+    let mut module = root.module();
+    let slot = module.native().unwrap();
+    slot.host_call(Some(std::sync::Arc::new(|_| {
+        Ok(br#"{"text":"package"}"#.to_vec())
+    })));
+    slot.sync([("pkg.echo".to_string(), None)].into_iter().collect());
+    let mut store = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    module.activate().unwrap();
+    let a = args("native-extension", "hi");
+    let answer = module.answer(&mut store, "work", &a).unwrap();
+    assert_eq!(finish(&mut module, &mut store, &a, answer), "package");
+}
+
+#[test]
+fn a_worker_native_call_marks_the_main_store() {
+    struct Native;
+    impl exact_js::NativeModule for Native {
+        fn configure_storage(&mut self, _: exact_js::NativeStorage) -> Result<(), String> {
+            Ok(())
+        }
+        fn call(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+            Ok(serde_json::json!({"text": format!("worker:{}", request["value"])}))
+        }
+    }
+    let root = Root::new();
+    let mut placed = root
+        .module()
+        .with_native(|_| Box::new(Native))
+        .placed(exact_runner::Placement::Worker);
+    placed.activate().unwrap();
+    let mut store = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let a = args("native-direct", "hi");
+    let Answer::Later(request) = placed.answer(&mut store, "work", &a).unwrap() else {
+        panic!("worker turn expected");
+    };
+    let token = request.continuation.expect("worker continuation");
+    let outcome = match placed.dispatch(token, &store) {
+        exact_runner::Dispatch::Run(exact_runner::Work::Now(run)) => run(),
+        exact_runner::Dispatch::Run(exact_runner::Work::Later(start)) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            start(exact_runner::Reply::new(move |o| tx.send(o).unwrap()));
+            rx.recv().unwrap()
+        }
+        _ => panic!("expected worker dispatch"),
+    };
+    let Answer::Now(value) = placed.parse(&mut store, "work", &a, outcome).unwrap() else {
+        panic!("expected worker answer");
+    };
+    assert_eq!(super::storage::text(value), "worker:\"hi\"");
+    assert_eq!(store.observations(), (1, 0, 0, 1));
 }

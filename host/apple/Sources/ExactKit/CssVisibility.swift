@@ -1,5 +1,5 @@
-// CSS `visibility` (inherited). `hidden` keeps the box and turns off that
-// element's own painting, hit-testing and accessibility. A descendant that
+// CSS `visibility` (inherited). `hidden` and `collapse` keep the box and
+// turn off its own painting, hit-testing and accessibility. A descendant that
 // computes `visible` still paints and is hit. `display: none` is `isHidden`
 // and removes the subtree; this does not.
 #if os(macOS)
@@ -8,9 +8,13 @@ import AppKit
 import UIKit
 #endif
 
+/// Computed visibility hides the box unless it is `visible`, the initial value.
+package func cssVisibilityHides(_ style: NodeStyle) -> Bool {
+    (style["visibility"]?.string ?? "visible") != "visible"
+}
+
 extension NodeView {
-    /// Computed `visibility: hidden`. Absent is the initial `visible`.
-    var cssVisibilityHidden: Bool { style["visibility"]?.string == "hidden" }
+    package var cssVisibilityHidden: Bool { cssVisibilityHides(style) }
 
     /// A hidden paragraph that still has an inline run computing `visible`.
     /// A paragraph that is not hidden answers false without walking its runs,
@@ -22,7 +26,31 @@ extension NodeView {
 
     /// In the accessibility tree when this element paints, or when a run inside
     /// a hidden paragraph still computes `visible` (the web keeps that span).
-    var accessibilityExposed: Bool { !cssVisibilityHidden || paintsVisibleInlineRun }
+    package var accessibilityExposed: Bool { !cssVisibilityHidden || paintsVisibleInlineRun }
+
+    /// CSS `visibility` hides this node and all it holds (CSS 2.2 §11.2).
+    /// A native button's face is part of its control and hides with it.
+    package var hiddenWhole: Bool {
+        guard !accessibilityExposed else { return false }
+        guard !isNativeButton, let presenter else { return true }
+        #if os(iOS) || os(tvOS)
+        let children = presenter.flats.children(of: id) ?? childNodes.map(\.id)
+        #else
+        let children = childNodes.map(\.id)
+        #endif
+        return children.allSatisfy { id in
+            if let child = presenter.views[id] {
+                return child.style["display"]?.string == "none" || child.props["popover"] != nil
+                    || child.semanticTag == "dialog" || child.hiddenWhole
+            }
+            #if os(iOS) || os(tvOS)
+            if let style = presenter.flats.leaves[id]?.style {
+                return style["display"]?.string == "none" || cssVisibilityHides(style)
+            }
+            #endif
+            return true
+        }
+    }
 
     /// This node's own platform content. Child node views keep their own
     /// computed visibility, and so does a scroll or clip that holds them.
@@ -44,7 +72,7 @@ extension NodeView {
         if hidden { materialView?.effect = nil }
         else if materialView != nil, materialView?.effect == nil { updateMaterial() }
         #endif
-        presenter?.svg.boxVisibility(id, hidden: hidden, clock: presenter?.session?.clock)
+        presenter?.boxAnimations.boxVisibility(id, hidden: hidden, clock: presenter?.session?.clock)
         symbolView?.isHidden = hidden
         web?.isHidden = hidden
         metal?.isHidden = hidden
@@ -106,7 +134,7 @@ extension NodeView {
 
     /// The glyph under `point` (this view's coordinates) belongs to an inline
     /// run whose computed visibility is `visible`. The host sends that
-    /// computed value on the run (`hidden` when it is hidden).
+    /// computed value on the run.
     func inlineRunShows(at point: CGPoint) -> Bool {
         guard isParagraph, let run = inlineTarget(at: point) else { return false }
         return !run.run(dark: drawsDark).hidden
@@ -114,7 +142,7 @@ extension NodeView {
 
     #if os(macOS)
     /// `pointer-events: none`, or this box's own hit while it is
-    /// `visibility: hidden`. A descendant node, and a visible inline run,
+    /// `visibility: hidden` or `collapse`. A descendant node, and a visible inline run,
     /// are not refused.
     func refusesOwnHit(_ hit: NSView, local: CGPoint) -> Bool {
         let events = style["pointer_events"]?.string == "none"

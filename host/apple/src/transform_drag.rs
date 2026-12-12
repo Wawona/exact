@@ -1,9 +1,11 @@
 //! Apple admission of the fixed photo pair. @ref LLP 1041 §8.5 / LLP 1002 D4.
 //!
-//! Frozen wire v2 is EXACTLY 120 LE bytes: version/op u32 at 0/4;
+//! Wire v3 is EXACTLY 128 LE bytes: version/op u32 at 0/4;
 //! runtime/handle/target/clip/geometry-sequence u64 at 8/16/24/32/40;
 //! original Translate/Scale serials u64 at 48/56; six f64 values at 64..104;
-//! clock-ms f64 at 112. All JSON u64s are decimal strings, never JS Numbers.
+//! clock-ms f64 at 112; sample-ms f64 at 120, the input's own time carried
+//! onto the clock from where the drag began, which the release velocity
+//! reads (LLP 1057.001 §3). All JSON u64s are decimal strings, never JS Numbers.
 //! Ops 10 geometry=[bw,bh,pw,ph,0,0], 11 begin=[x,y,s,0,0,0],
 //! 12 move=[x,y,s,0,0,0], 13 action=[x,y,s,0,0,0], 14 invalidate=[0;6].
 //! Op 13's velocities are the engine's own, measured over every value the
@@ -16,7 +18,10 @@
 
 use super::transform_drag_wire::Input;
 use super::{Batch, Host, HostError};
-use exact_kernel::{motion::motion_node, Kernel, NodeKey, TransformDragBinding, ViewId};
+use crate::batch::WrappedBatch;
+use exact_kernel::{
+    motion::motion_node, InvalidTransformDragBounds, Kernel, NodeKey, TransformDragBinding, ViewId,
+};
 use exact_motion::{Engine, HoldEnd, Property, TransformHold};
 use exact_runner::{DataSource, Event, Timed};
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +61,10 @@ pub(super) struct TransformDrags {
     // During independent terminal cleanup one original survivor may remain.
     pairs: BTreeMap<u64, Active>,
 }
+/// An entry point's refusal in an archive that links no drag: no handle is
+/// ever registered there, so no caller has one to send.
+pub(crate) const UNLINKED: &str = "this archive links no drag";
+
 impl TransformDrags {
     #[cfg(test)]
     pub(super) fn pair_count(&self) -> usize {
@@ -63,7 +72,7 @@ impl TransformDrags {
     }
     pub fn new() -> Result<Self, HostError> {
         let runtime = NEXT_RUNTIME
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| HostError::RuntimeIdExhausted)?;
         Ok(Self {
             runtime,
@@ -98,6 +107,18 @@ impl TransformDrags {
 }
 
 impl<D: DataSource> Host<D> {
+    /// A created view's transform-drag handlers (`transformgeometry`,
+    /// `transformrelease`).
+    pub(crate) fn register_transform_drag(
+        &mut self,
+        view: ViewId,
+        key: NodeKey,
+        geometry: bool,
+        release: bool,
+    ) {
+        self.transform_drags.insert(view, key, geometry, release);
+    }
+
     /// Before an event the host delivers itself, mid-gesture (a drag's
     /// release, its handle's new geometry): the runner's clock moves to the
     /// input's time `now_ms`, as [`Host::dispatch_at`] moves it, firing the
@@ -110,6 +131,19 @@ impl<D: DataSource> Host<D> {
     pub(super) fn advance_for_input(&mut self, now_ms: f64) -> (Vec<Timed>, Option<String>) {
         let a = self.runner.advance_timed(now_ms);
         (a.receipts, a.error.map(|e| format!("{e:?}")))
+    }
+
+    /// After input preflight, adopt overdue commits before its sample seeks
+    /// motion. Keep their presenter operations for the input's final batch.
+    pub(super) fn commit_input_timers(&mut self, now_ms: f64) -> (Batch, Option<String>, bool) {
+        self.now_ms = now_ms;
+        let (receipts, error) = self.advance_for_input(now_ms);
+        if receipts.is_empty() {
+            (Batch::new(), error, false)
+        } else {
+            let (batch, error) = self.commit_tree(&receipts, error, Batch::new());
+            (batch, error, true)
+        }
     }
 
     /// The event after [`Host::advance_for_input`], its commit last, unless
@@ -148,16 +182,21 @@ impl<D: DataSource> Host<D> {
     /// or change Kernel layout: it is a bound native observation. Refused stale
     /// inputs never seek their incoming clock. A stale reply may include a batch
     /// retiring old surviving overlays at the existing Engine clock.
-    pub fn transform_motion(&mut self, bytes: &[u8]) -> String {
+    pub fn transform_motion(&mut self, bytes: &[u8]) -> WrappedBatch {
+        match self.turn.drag {
+            Some(drag) => (drag.transform_motion)(self, bytes),
+            None => WrappedBatch::new("\"accepted\":false", self.hold_refusal(UNLINKED)),
+        }
+    }
+
+    /// [`Host::transform_motion`], where drags are linked.
+    pub(crate) fn transform_motion_linked(&mut self, bytes: &[u8]) -> WrappedBatch {
         self.transform_input(bytes).unwrap_or_else(|error| {
-            format!(
-                "{{\"accepted\":false,\"batch\":{}}}",
-                self.hold_refusal(error)
-            )
+            WrappedBatch::new("\"accepted\":false", self.hold_refusal(error))
         })
     }
 
-    fn transform_input(&mut self, bytes: &[u8]) -> Result<String, &'static str> {
+    fn transform_input(&mut self, bytes: &[u8]) -> Result<WrappedBatch, &'static str> {
         let mut input = Input::decode(bytes)?;
         if input.runtime != self.transform_drags.runtime {
             return Ok(self.transform_refused());
@@ -169,11 +208,12 @@ impl<D: DataSource> Host<D> {
         let Some(record) = self.transform_drags.handles.get(&view) else {
             return Ok(self.transform_refused());
         };
-        if record.key != input.binding.handle
-            || self.transform_drag_binding(view) != Some(input.binding)
-        {
+        let live_binding = self
+            .transform_drag_binding(view)
+            .filter(|b| b.same_nodes(input.binding));
+        let Some(live_binding) = live_binding.filter(|_| record.key == input.binding.handle) else {
             return Ok(self.transform_stale());
-        }
+        };
         let geometry = record.geometry;
         if input.sequence == 0 || input.sequence < geometry.sequence {
             return Ok(self.transform_refused());
@@ -187,7 +227,7 @@ impl<D: DataSource> Host<D> {
             let Some(active) = self.transform_drags.pairs.get(&input.tokens[0]).copied() else {
                 return Ok(self.transform_refused());
             };
-            if active.binding != input.binding
+            if !active.binding.same_nodes(input.binding)
                 || active.sequence != input.sequence
                 || active.held.scale().token.serial() != input.tokens[1]
                 || active.action_fired
@@ -207,12 +247,20 @@ impl<D: DataSource> Host<D> {
             return self.transform_geometry(view, &input, geometry);
         }
         if input.op == 11 {
+            let Some(dims) = geometry.dimensions else {
+                return Ok(self.transform_refused());
+            };
+            let clamp = match live_binding.resolve_clamp(dims[0], dims[1]) {
+                Ok(clamp) => clamp,
+                Err(InvalidTransformDragBounds) => return Ok(self.transform_refused()),
+            };
             let held = self
                 .engine
-                .begin_transform_hold(
-                    motion_node(input.binding.target),
+                .begin_transform_hold_confined(
+                    motion_node(live_binding.target),
                     input.now_ms / 1000.0,
                     Some(input.samples()),
+                    clamp,
                 )
                 .map_err(|_| "transform begin refused")?;
             let Some(held) = held else {
@@ -221,7 +269,7 @@ impl<D: DataSource> Host<D> {
             let target_view = self
                 .runner
                 .kernel()
-                .node_by_key(input.binding.target)
+                .node_by_key(live_binding.target)
                 .expect("binding target")
                 .id;
             for start in [held.translate(), held.scale()] {
@@ -230,7 +278,7 @@ impl<D: DataSource> Host<D> {
             self.transform_drags.pairs.insert(
                 held.translate().token.serial(),
                 Active {
-                    binding: input.binding,
+                    binding: live_binding,
                     target_view,
                     sequence: input.sequence,
                     held,
@@ -242,15 +290,31 @@ impl<D: DataSource> Host<D> {
             let mut batch = Batch::new();
             self.reconcile_transform_drags(&mut batch);
             self.present(&mut batch, false);
-            return Ok(format!("{{\"accepted\":true,\"runtime\":\"{}\",\"geometrySequence\":\"{}\",\"translateToken\":\"{}\",\"scaleToken\":\"{}\",\"value\":[{},{},{}],\"batch\":{}}}",
-                input.runtime,input.sequence,held.translate().token.serial(),held.scale().token.serial(),held.translate().value.x,held.translate().value.y,held.scale().value.x,
-                self.finish(batch, None)));
+            let fields = format!(
+                "\"accepted\":true,\"runtime\":\"{}\",\"geometrySequence\":\"{}\",\"translateToken\":\"{}\",\"scaleToken\":\"{}\",\"value\":[{},{},{}]",
+                input.runtime, input.sequence, held.translate().token.serial(),
+                held.scale().token.serial(), held.translate().value.x,
+                held.translate().value.y, held.scale().value.x
+            );
+            return Ok(WrappedBatch::new(fields, self.finish(batch, None)));
         }
         let active = active.expect("paired operation");
-        if !self
-            .engine
-            .update_transform_hold(active.held, input.now_ms / 1000.0, input.samples())
-            .map_err(|_| "transform move refused")?
+        let (batch, early_error, _) = if input.op == 13 {
+            self.commit_input_timers(input.now_ms)
+        } else {
+            (Batch::new(), None, false)
+        };
+        let still = self.transform_active_valid(active);
+        if still
+            && !self
+                .engine
+                .update_transform_hold_at(
+                    active.held,
+                    input.now_ms / 1000.0,
+                    input.at_ms / 1000.0,
+                    input.samples(),
+                )
+                .map_err(|_| "transform move refused")?
         {
             return Ok(self.transform_stale());
         }
@@ -260,18 +324,25 @@ impl<D: DataSource> Host<D> {
             self.present(&mut batch, false);
             return Ok(accepted(self.finish(batch, None)));
         }
-        self.transform_drags
-            .pairs
-            .get_mut(&input.tokens[0])
-            .expect("active pair")
-            .action_fired = true;
+        if let Some(pair) = self.transform_drags.pairs.get_mut(&input.tokens[0]) {
+            pair.action_fired = true;
+        }
         self.now_ms = input.now_ms;
-        // The release velocity is the engine's, over every value the pair was
-        // given (LLP 1057.001 §3); finite samples give a finite slope.
-        let now_s = input.now_ms / 1000.0;
+        // The release position and velocity are the engine's clamped values
+        // over every sample the pair received (LLP 1057.001 §3–§4).
+        let target_node = motion_node(active.binding.target);
+        if let (Some(t), Some(s)) = (
+            self.engine.value(target_node, Property::Translate),
+            self.engine.value(target_node, Property::Scale),
+        ) {
+            input.values[0] = t.x;
+            input.values[1] = t.y;
+            input.values[2] = s.x;
+        }
+        let at_s = input.at_ms / 1000.0;
         let [translate, scale] = [active.held.translate(), active.held.scale()].map(|s| {
             self.engine
-                .hold_velocity(s.token, now_s)
+                .hold_velocity(s.token, at_s)
                 .unwrap_or(exact_motion::Value::ZERO)
         });
         let measured = [translate.x, translate.y, scale.x];
@@ -280,22 +351,16 @@ impl<D: DataSource> Host<D> {
         } else {
             [0.0; 3]
         });
-        // All six values/time passed preflight, both old holds are live, and the
-        // action executes while both still own presentation. Do not lower first.
-        let (early, early_error) = self.advance_for_input(input.now_ms);
-        let still = early.is_empty()
-            || self
-                .runner
-                .kernel()
-                .transform_drag_binding(input.binding.handle)
-                == Some(input.binding);
+        // Timers may have retired the pair. Otherwise the action executes
+        // while both original holds still own presentation.
         let (receipts, error, committed) =
-            self.deliver_after(view, input.event(), early, early_error, still);
-        let batch = self.commit(&receipts, error);
-        Ok(format!(
-            "{{\"accepted\":true,\"dispatched\":true,\"committed\":{committed},\"velocity\":[{},{},{}],\"batch\":{batch}}}",
+            self.deliver_after(view, input.event(), Vec::new(), early_error, still);
+        let batch = self.commit_into(&receipts, error, batch);
+        let fields = format!(
+            "\"accepted\":true,\"dispatched\":true,\"committed\":{committed},\"velocity\":[{},{},{}]",
             input.values[3], input.values[4], input.values[5]
-        ))
+        );
+        Ok(WrappedBatch::new(fields, batch))
     }
 
     fn transform_geometry(
@@ -303,7 +368,7 @@ impl<D: DataSource> Host<D> {
         view: ViewId,
         input: &Input,
         previous: Geometry,
-    ) -> Result<String, &'static str> {
+    ) -> Result<WrappedBatch, &'static str> {
         let dimensions = [
             input.values[0],
             input.values[1],
@@ -320,35 +385,40 @@ impl<D: DataSource> Host<D> {
             }
             return Err("geometry sequence cannot change its facts");
         }
-        let handle = self
-            .transform_drags
-            .handles
-            .get_mut(&view)
-            .expect("registered handle");
-        handle.geometry.sequence = input.sequence;
-        handle.geometry.ready = input.op == 10 && dimensions.into_iter().all(|v| v > 0.0);
         let changed = input.op == 10 && previous.dimensions != Some(dimensions);
-        if input.op == 10 {
-            handle.geometry.dimensions = Some(dimensions);
+        let dispatch = changed && self.transform_drags.handles[&view].geometry_handler;
+        let (mut batch, early_error, had_timers) = self.commit_input_timers(input.now_ms);
+        // A timer can replace the binding; its geometry needs a fresh observation.
+        if self
+            .transform_drag_binding(view)
+            .is_none_or(|b| !b.same_nodes(input.binding))
+        {
+            let (receipts, error, committed) =
+                self.deliver_after(view, input.event(), Vec::new(), early_error, false);
+            return Ok(admitted(
+                self.commit_into(&receipts, error, batch),
+                committed,
+            ));
         }
-        let dispatch = changed && handle.geometry_handler;
-        // Mapping changes invalidate the Engine pair BEFORE feedback, not only
-        // the JS contact. First adopt current authoring/time while still held,
-        // then cancel originals. A geometry action can retarget at the same
-        // clock; its receipt performs the sole dirty-frame lowering.
-        self.now_ms = input.now_ms;
-        let mut batch = Batch::new();
+        if let Some(handle) = self.transform_drags.handles.get_mut(&view) {
+            handle.geometry.sequence = input.sequence;
+            handle.geometry.ready = input.op == 10 && dimensions.into_iter().all(|v| v > 0.0);
+            if input.op == 10 {
+                handle.geometry.dimensions = Some(dimensions);
+            }
+        }
+        // Adopt current authoring while the pair is held, then cancel before
+        // geometry feedback. Its action can retarget at this same clock.
         self.engine
             .advance(input.now_ms / 1000.0)
             .map_err(|_| "transform clock refused")?;
-        // Timers due by the observation fire first, so the authoring adopted
-        // below while held, and the cancellation, are what they left.
-        let (early, early_error) = self.advance_for_input(input.now_ms);
         // Latest authored pair targets/declarations arrive while still held.
         if let Some(node) = self.runner.kernel().node_by_key(input.binding.target) {
             let mut sync = exact_kernel::motion::MotionSync::default();
-            sync.transitions
-                .push((motion_node(node.key), node.style.transition.clone()));
+            sync.transitions.push((
+                motion_node(node.key),
+                exact_kernel::motion::transitions(node.style),
+            ));
             for (property, value) in exact_kernel::motion::targets(node.style) {
                 if matches!(property, Property::Translate | Property::Scale) {
                     sync.changes.push(exact_motion::Change {
@@ -360,12 +430,11 @@ impl<D: DataSource> Host<D> {
                 }
             }
             if sync.apply(&mut self.engine).is_err() {
-                if early.is_empty() && early_error.is_none() {
+                if !had_timers && early_error.is_none() {
                     return Err("transform authoring refused");
                 }
-                // The timers' commits are in the tree: they reach the presenter.
                 let error = early_error.unwrap_or_else(|| "transform authoring refused".into());
-                return Ok(accepted(self.commit_into(&early, Some(error), batch)));
+                return Ok(accepted(self.commit_into(&[], Some(error), batch)));
             }
         }
         let active: Vec<_> = self
@@ -378,20 +447,14 @@ impl<D: DataSource> Host<D> {
             self.retire_transform_pair(serial, &mut batch);
         }
         if dispatch {
-            let still = early.is_empty()
-                || self
-                    .runner
-                    .kernel()
-                    .transform_drag_binding(input.binding.handle)
-                    == Some(input.binding);
             let (receipts, error, committed) =
-                self.deliver_after(view, input.event(), early, early_error, still);
+                self.deliver_after(view, input.event(), Vec::new(), early_error, true);
             Ok(admitted(
                 self.commit_into(&receipts, error, batch),
                 committed,
             ))
-        } else if !early.is_empty() || early_error.is_some() {
-            Ok(admitted(self.commit_into(&early, early_error, batch), true))
+        } else if had_timers || early_error.is_some() {
+            Ok(admitted(self.commit_into(&[], early_error, batch), true))
         } else {
             self.present(&mut batch, false);
             Ok(accepted(self.finish(batch, None)))
@@ -400,14 +463,15 @@ impl<D: DataSource> Host<D> {
 
     fn transform_drag_binding(&self, view: ViewId) -> Option<TransformDragBinding> {
         let handle = self.transform_drags.handles.get(&view)?;
-        if !handle.geometry_handler || !handle.release_handler {
+        if !handle.release_handler {
             return None;
         }
         self.runner
             .kernel()
             .transform_drag_binding(handle.key)
             .filter(|b| {
-                Some(b.target) == self.transform_drags.owner
+                (handle.geometry_handler || b.axis.is_confined())
+                    && Some(b.target) == self.transform_drags.owner
                     && supported_mapping(self.runner.kernel(), &self.engine, *b)
             })
     }
@@ -421,10 +485,13 @@ impl<D: DataSource> Host<D> {
         let mut current_valid = false;
         let mut valid = BTreeMap::new();
         for h in self.transform_drags.handles.values() {
-            if !h.geometry_handler || !h.release_handler {
+            if !h.release_handler {
                 continue;
             }
-            if let Some(b) = kernel.transform_drag_binding(h.key) {
+            if let Some(b) = kernel
+                .transform_drag_binding(h.key)
+                .filter(|b| h.geometry_handler || b.axis.is_confined())
+            {
                 valid.insert(
                     b.target,
                     kernel.node_by_key(b.target).expect("valid target").id,
@@ -472,7 +539,7 @@ impl<D: DataSource> Host<D> {
             }
     }
 
-    pub(super) fn reconcile_transform_drags(&mut self, batch: &mut Batch) {
+    pub(crate) fn reconcile_transform_drags(&mut self, batch: &mut Batch) {
         self.reconcile_transform_owner();
         let invalid: Vec<_> = self
             .transform_drags
@@ -502,7 +569,7 @@ impl<D: DataSource> Host<D> {
         }
     }
 
-    pub(super) fn transform_member_ended(&mut self, serial: u64) {
+    pub(crate) fn transform_member_ended(&mut self, serial: u64) {
         let pair = self.transform_drags.pairs.iter().find_map(|(&key, a)| {
             [a.held.translate(), a.held.scale()]
                 .iter()
@@ -521,28 +588,27 @@ impl<D: DataSource> Host<D> {
         }
     }
 
-    fn transform_refused(&self) -> String {
-        format!("{{\"accepted\":false,\"batch\":{}}}", self.refused(None))
+    fn transform_refused(&self) -> WrappedBatch {
+        WrappedBatch::new("\"accepted\":false", self.refused(None))
     }
 
-    fn transform_stale(&mut self) -> String {
+    fn transform_stale(&mut self) -> WrappedBatch {
         let mut batch = Batch::new();
         self.reconcile_transform_drags(&mut batch);
         self.present(&mut batch, false);
-        format!(
-            "{{\"accepted\":false,\"batch\":{}}}",
-            self.finish(batch, None)
-        )
+        WrappedBatch::new("\"accepted\":false", self.finish(batch, None))
     }
 
-    pub(super) fn emit_transform_drags(&mut self, batch: &mut Batch) {
+    pub(crate) fn emit_transform_drags(&mut self, batch: &mut Batch) {
         self.reconcile_transform_owner();
         let kernel = self.runner.kernel();
         let owner = self.transform_drags.owner;
         let mut pending = false;
         for (&view, handle) in &mut self.transform_drags.handles {
             let authored = kernel.transform_drag_binding(handle.key).filter(|b| {
-                handle.geometry_handler && handle.release_handler && Some(b.target) == owner
+                handle.release_handler
+                    && (handle.geometry_handler || b.axis.is_confined())
+                    && Some(b.target) == owner
             });
             let binding = authored.filter(|b| supported_mapping(kernel, &self.engine, *b));
             pending |= authored.is_some() && binding.is_none();
@@ -558,19 +624,29 @@ impl<D: DataSource> Host<D> {
                     (b.clip, kernel.node_by_key(b.clip)?.id),
                 ])
             });
-            batch.transform_drag(view, self.transform_drags.runtime, handle.key, targets);
+            let axis = binding.map_or("both", |b| b.axis.as_str());
+            batch.transform_drag(
+                view,
+                self.transform_drags.runtime,
+                handle.key,
+                targets,
+                axis,
+            );
         }
         self.transform_drags.mapping_pending = pending;
     }
 }
-fn accepted(batch: String) -> String {
-    format!("{{\"accepted\":true,\"batch\":{batch}}}")
+fn accepted(batch: String) -> WrappedBatch {
+    WrappedBatch::new("\"accepted\":true", batch)
 }
 
 /// A geometry reply that says whether its event committed: a timer's
 /// refusal in the batch is not the observation's.
-fn admitted(batch: String, committed: bool) -> String {
-    format!("{{\"accepted\":true,\"committed\":{committed},\"batch\":{batch}}}")
+fn admitted(batch: String, committed: bool) -> WrappedBatch {
+    WrappedBatch::new(
+        format!("\"accepted\":true,\"committed\":{committed}"),
+        batch,
+    )
 }
 
 // Actual native samples are certified again by Swift. This preflight rejects

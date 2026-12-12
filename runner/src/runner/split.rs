@@ -17,9 +17,18 @@
 //!   `press` runs writes the router. An action that writes the router may
 //!   also go back or open a sheet: the rule cannot see which, and the author
 //!   says `navigationSplit="none"` for a list whose rows only do those.
-//! - *`navigationSplit` on the root route* still wins: `"none"` keeps the
-//!   stack pushed, and a positive number names the list column's width and
-//!   splits a stack whose list this rule does not find.
+//! - *`navigationSplit` on the root route* wins: `"none"` keeps the stack
+//!   pushed, and `"split"`, a width (the list column's, a whole number of
+//!   px from 1 to 999999, `split_width`) or a `"placeholder"` box that is the
+//!   route's own child asks for the split, also of a stack whose list this
+//!   rule does not find.
+//!
+//! **Asked or found.** The answer says whether the root route asked
+//! (`StackSplit::asked`), and each host admits a stack by its own platform
+//! (LLP 1127 D22): the Mac and the painted hosts split one that asks or that
+//! this rule finds. An iPad outside a tab splits one that asks, or one this
+//! rule finds whose list is not written as a grid of columns
+//! (`StackSplit::grid`, D19).
 //!
 //! **Whose row a route is.** A route above the root whose location a row of
 //! the list links to is that row's detail: the row is the selected one while
@@ -30,13 +39,13 @@
 //!
 //! When a window is wide enough for two columns, and what the columns look
 //! like, are each host's: the Mac splits at every width (LLP 1115.002 D4),
-//! the web at 900 px.
+//! the web at 840 px.
 
 use super::{DataSource, Runner, RunnerError};
 use crate::instance::InstanceError;
 use exact_kernel::{
-    CommitReceipt, Display, FlexDirection, NodeType, Op, PropId, PropValue, StyleId, StyleProps,
-    ViewId,
+    CommitReceipt, Display, FlexDirection, GridAutoFlow, NodeType, Op, PropId, PropValue, StyleId,
+    StyleProps, ViewId,
 };
 use exact_plan::{EventKind, NodesId, Plan, Value};
 
@@ -57,12 +66,38 @@ pub fn press_writes_router(plan: &Plan, site: NodesId) -> Option<bool> {
     }))
 }
 
+/// The complementary pane beside a route's content (LLP 1115.002, item 4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteInspector {
+    /// The aside whose subtree goes in the pane.
+    pub view: ViewId,
+    /// Its laid-out border-box width in CSS pixels.
+    pub width: f32,
+    /// The authored minimum including the padding and border, when specified.
+    pub minimum: Option<f32>,
+    /// The authored maximum including the padding and border, when specified.
+    pub maximum: Option<f32>,
+}
+
 /// A stack that splits, read from its root route.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackSplit {
-    /// The list whose row pushes; `None` where only `navigationSplit` asked
-    /// for the split.
+    /// Whether the root route asks for the split: `navigationSplit` is
+    /// `"split"` or a width there, or its own child box is the
+    /// `"placeholder"` (LLP 1127 D1).
+    pub asked: bool,
+    /// The root route's own placeholder box, which asks, and which the split
+    /// shows while nothing is selected: the first in tree order (LLP 1127 D1).
+    pub placeholder: Option<ViewId>,
+    /// The list whose row pushes; `None` where only the root route's ask (its
+    /// `navigationSplit` or its placeholder box) splits the stack.
     pub list: Option<ViewId>,
+    /// Whether the list is written as a grid of columns (`grid_of_columns`),
+    /// which an iPad outside a tab leaves pushed unless the root route asks
+    /// (LLP 1127 D19). `false` with no list.
+    pub grid: bool,
+    /// The first visible row whose outer press owner has a non-false `aria-current`.
+    pub current: Option<ViewId>,
     /// The list column's width as `navigationSplit` names it, in CSS px.
     pub width: Option<f32>,
     /// Each route above the root in its stack whose location a row of the
@@ -75,48 +110,151 @@ pub struct StackSplit {
     pub locations: Vec<(ViewId, String)>,
 }
 
+#[derive(Default)]
+struct ListRows {
+    actionable: bool,
+    pushes: bool,
+    current: Option<ViewId>,
+    links: Vec<(ViewId, String)>,
+}
+
 impl<D: DataSource> Runner<D> {
-    /// Whether the stack whose root route is `route` shows that route as a
-    /// list beside the route above it (the module's rule), read from the
-    /// tree as it now stands. `None` for a stack that pushes, and for a node
-    /// that is no stack's root route. A host may retain a previously split
-    /// list while it has no actionable rows (static placeholders are allowed);
-    /// its current eligibility is still this rule's.
+    /// A trailing aside is a window inspector when it fills the cross axis of the
+    /// route's own flex row. A nested aside belongs to its section.
+    pub fn route_inspector(&self, route: ViewId) -> Option<RouteInspector> {
+        use exact_kernel::{AlignItems, AlignSelf, BoxSizing, Dimension, PositionType, Visibility};
+
+        let route = self.kernel.node(route)?;
+        route.props.str(PropId::NavigationKey)?;
+        if route.style.display != Display::Flex
+            || route.style.flex_direction != FlexDirection::Row
+            || route.props.presentation().is_some()
+        {
+            return None;
+        }
+        let mut children = route.child_nodes().rev().filter(|n| {
+            n.style.display != Display::None && n.layout_position() != PositionType::Absolute
+        });
+        let aside = children.next()?;
+        let complementary = match aside.props.str(PropId::AccessibilityRole) {
+            Some(role) => role == "complementary",
+            None => aside.props.str(PropId::SemanticTag) == Some("aside"),
+        };
+        if !complementary || children.next().is_none() {
+            return None;
+        }
+
+        if aside.style.visibility != Visibility::Visible {
+            return None;
+        }
+        let kernel = &self.kernel;
+        let padding = kernel.resolved_padding(route.key).unwrap_or_default();
+        let border = kernel.resolved_border(route.key).unwrap_or_default();
+        let height = route.frame.height - padding.1 - padding.3 - border.1 - border.3;
+        let top = route.frame.y + padding.1 + border.1;
+        let projected = kernel.host_block(aside.id).is_some();
+        let env = kernel.env();
+        let (x_inset, y_inset) = if aside.style.box_sizing == BoxSizing::ContentBox {
+            let pad = kernel.resolved_padding(aside.key).unwrap_or_default();
+            let border = kernel.resolved_border(aside.key).unwrap_or_default();
+            (
+                pad.0 + pad.2 + border.0 + border.2,
+                pad.1 + pad.3 + border.1 + border.3,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let size = |dimension: &Dimension, basis, inset| match dimension.resolve(&env) {
+            Dimension::Auto | Dimension::Keyword(_) => None,
+            length => Some(length.at_basis(&env, basis).max(0.0) + inset),
+        };
+        // A native pane has its own containing block. Its frame no longer says
+        // whether the authored flex item stretches to the height of the route.
+        let fills = if projected {
+            let stretches = aside.style.align_self == AlignSelf::Stretch
+                || aside.style.align_self == AlignSelf::Auto
+                    && matches!(
+                        route.style.align_items,
+                        AlignItems::Stretch | AlignItems::Normal
+                    );
+            let h = size(&aside.style.height, height, y_inset);
+            h.map_or(stretches, |h| (h - height).abs() <= 1.0)
+                && size(&aside.style.max_height, height, y_inset).is_none_or(|h| h >= height - 1.0)
+                && size(&aside.style.min_height, height, y_inset).is_none_or(|h| h <= height + 1.0)
+        } else {
+            (aside.frame.height - height).abs() <= 1.0 && (aside.frame.y - top).abs() <= 1.0
+        };
+        if height <= 0.0 || aside.frame.width <= 0.0 || !fills {
+            return None;
+        }
+        let basis = route.frame.width - padding.0 - padding.2 - border.0 - border.2
+            + if projected { aside.frame.width } else { 0.0 };
+        Some(RouteInspector {
+            view: aside.id,
+            width: aside.frame.width,
+            minimum: size(&aside.style.min_width, basis, x_inset),
+            maximum: size(&aside.style.max_width, basis, x_inset),
+        })
+    }
+
+    /// Whether the stack whose root route is `route` asks for a split (LLP
+    /// 1127 D1) and the list the shared rule finds beside the route above it,
+    /// read from the tree as it now stands. `None` for a node that is no
+    /// route, for a root route presented as a sheet or saying "none", and for
+    /// one that does not ask and has no list whose rows push, nor an eligible
+    /// `retained` list; each host admits
+    /// a split from the answer by its own rule (LLP 1127 D22). A host may
+    /// retain a previously split list while it has no actionable rows (static
+    /// placeholders are allowed); its current eligibility is still this rule's.
     pub fn stack_split(&self, route: ViewId, retained: Option<ViewId>) -> Option<StackSplit> {
+        self.stack_split_excluding(route, retained, None)
+    }
+
+    /// On iOS a header's results list does not qualify its sidebar as a split.
+    pub fn stack_split_excluding(
+        &self,
+        route: ViewId,
+        retained: Option<ViewId>,
+        results: Option<ViewId>,
+    ) -> Option<StackSplit> {
         let node = self.kernel.node(route)?;
         node.props.str(PropId::NavigationKey)?;
-        if matches!(
-            node.props.str(PropId::NavigationPresentation),
-            Some("modal" | "fullscreen")
-        ) {
+        if node.props.presentation().is_some() {
             return None;
         }
         let said = node.props.str(PropId::NavigationSplit);
         if said == Some("none") {
             return None;
         }
-        let width = said
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|w| w.is_finite() && *w > 0.0);
-        let found = self.pushing_list(route, retained);
-        if found.is_none() && width.is_none() {
+        let width = said.and_then(exact_kernel::props::split_width);
+        let placeholder = self.split_placeholder(route);
+        let asked = said == Some("split") || width.is_some() || placeholder.is_some();
+        let found = self.pushing_list(route, retained, results);
+        if found.is_none() && !asked {
             return None;
         }
-        let (list, links) = match found {
-            Some((list, links)) => (Some(list), links),
-            None => (None, Vec::new()),
+        let (list, found_rows) = match found {
+            Some((list, rows)) => (Some(list), rows),
+            None => (None, ListRows::default()),
         };
+        let grid = list
+            .and_then(|list| self.kernel.node(list))
+            .is_some_and(|list| grid_of_columns(&list));
         let locations = self.pane_locations(route);
         // A route whose location a row's link names is that row's detail.
         let rows = locations
             .iter()
             .filter_map(|(route, url)| {
-                let (row, _) = links.iter().find(|(_, href)| href == url)?;
+                let (row, _) = found_rows.links.iter().find(|(_, href)| href == url)?;
                 Some((*route, *row))
             })
             .collect();
         Some(StackSplit {
+            asked,
+            placeholder,
             list,
+            grid,
+            current: found_rows.current,
             width,
             rows,
             locations,
@@ -200,13 +338,31 @@ impl<D: DataSource> Runner<D> {
         self.apply(vec![op]).map(Some)
     }
 
+    /// The first of `route`'s own children written
+    /// `navigationSplit="placeholder"`: the compiler admits a placeholder
+    /// only there (LLP 1127 D1), so the search reads one level and no
+    /// subtree. It asks for the split, and the split shows it while nothing
+    /// is selected.
+    fn split_placeholder(&self, route: ViewId) -> Option<ViewId> {
+        self.kernel
+            .node(route)?
+            .child_nodes()
+            .find(|n| {
+                n.node_type == NodeType::View
+                    && n.props.str(PropId::NavigationKey).is_none()
+                    && n.props.str(PropId::NavigationSplit) == Some("placeholder")
+            })
+            .map(|n| n.id)
+    }
+
     /// The first list under `route`, in tree order, with a row that pushes,
     /// and that list's rows that are links to the app's routes.
     fn pushing_list(
         &self,
         route: ViewId,
         retained: Option<ViewId>,
-    ) -> Option<(ViewId, Vec<(ViewId, String)>)> {
+        results: Option<ViewId>,
+    ) -> Option<(ViewId, ListRows)> {
         let mut empty = None;
         let mut stack: Vec<ViewId> = self.kernel.node(route)?.children();
         stack.reverse();
@@ -216,7 +372,8 @@ impl<D: DataSource> Runner<D> {
             };
             // Another route's, a popover's, a hidden box's and the split's own
             // placeholder's (shown or not) are not this route's rows.
-            if node.props.str(PropId::NavigationKey).is_some()
+            if results == Some(id)
+                || node.props.str(PropId::NavigationKey).is_some()
                 || node.props.str(PropId::Popover).is_some()
                 || node.props.str(PropId::NavigationSplit) == Some("placeholder")
                 || node.style.display == Display::None
@@ -224,13 +381,13 @@ impl<D: DataSource> Runner<D> {
                 continue;
             }
             if node.node_type == NodeType::List && !sideways(&node) {
-                let (mut pushes, mut actionable, mut links) = (false, false, Vec::new());
-                self.row_presses(id, &mut pushes, &mut actionable, &mut links);
-                if pushes {
-                    return Some((id, links));
+                let mut rows = ListRows::default();
+                self.row_presses(id, id, &mut rows);
+                if rows.pushes {
+                    return Some((id, rows));
                 }
-                if retained == Some(id) && !actionable {
-                    empty = Some((id, links));
+                if retained == Some(id) && !rows.actionable {
+                    empty = Some((id, rows));
                 }
                 continue;
             }
@@ -239,15 +396,32 @@ impl<D: DataSource> Runner<D> {
         empty
     }
 
-    /// Under `at`, each outermost node a press reaches: whether any pushes,
-    /// and those that are links to the app's routes, with their locations.
-    fn row_presses(
-        &self,
-        at: ViewId,
-        pushes: &mut bool,
-        actionable: &mut bool,
-        links: &mut Vec<(ViewId, String)>,
-    ) {
+    /// A section's header or footer can contain a navigation command. Only its
+    /// body supplies rows to the list (LLP 1115.002 §4).
+    fn outside_split_rows(&self, list: ViewId, node: &exact_kernel::NodeRef<'_>) -> bool {
+        node.style.display == Display::None
+            || node.props.str(PropId::Popover).is_some()
+            || node.props.str(PropId::NavigationSplit) == Some("placeholder")
+            || matches!(
+                node.props.str(PropId::SemanticTag),
+                Some("header" | "footer")
+            ) && node
+                .parent
+                .and_then(|p| self.kernel.node(p))
+                .is_some_and(|section| {
+                    section.props.str(PropId::SemanticTag) == Some("section")
+                        && (section.parent == Some(list)
+                            || section
+                                .parent
+                                .and_then(|p| self.kernel.node(p))
+                                .is_some_and(|item| {
+                                    item.parent == Some(list)
+                                        && item.props.str(PropId::ListItemKey).is_some()
+                                }))
+                })
+    }
+
+    fn row_presses(&self, list: ViewId, at: ViewId, rows: &mut ListRows) {
         let Some(node) = self.kernel.node(at) else {
             return;
         };
@@ -255,31 +429,57 @@ impl<D: DataSource> Runner<D> {
             let Some(row) = self.kernel.node(child) else {
                 continue;
             };
-            if row.style.display == Display::None
-                || row.props.str(PropId::Popover).is_some()
-                || row.props.str(PropId::NavigationSplit) == Some("placeholder")
-            {
+            if self.outside_split_rows(list, &row) {
                 continue;
             }
             let press = self.press_writes_router(child);
             let href = row.props.str(PropId::Href).filter(|h| !h.is_empty());
             match (press, href) {
-                // A node that hears `press` is pressed, whatever it links to.
-                (Some(writes), _) => {
-                    *actionable = true;
-                    *pushes |= writes;
-                }
+                (Some(writes), _) => rows.pushes |= writes,
                 (None, Some(href)) => {
-                    *actionable = true;
                     if href.starts_with('/') && !href.starts_with("//") && self.route_matches(href)
                     {
-                        *pushes = true;
-                        links.push((child, href.to_string()));
+                        rows.pushes = true;
+                        rows.links.push((child, exact_route::canonical(href)));
                     }
                 }
-                (None, None) => self.row_presses(child, pushes, actionable, links),
+                (None, None) => {
+                    self.row_presses(list, child, rows);
+                    continue;
+                }
+            }
+            rows.actionable = true;
+            if rows.current.is_none()
+                && row
+                    .props
+                    .str(PropId::AccessibilityCurrent)
+                    .is_some_and(|c| !matches!(c, "" | "false"))
+            {
+                rows.current = Some(child);
             }
         }
+    }
+
+    /// The outer press owner of a split row hit at `target`. A nested
+    /// control takes its own press without selecting the enclosing row.
+    pub fn split_row_owner(&self, list: ViewId, mut target: ViewId) -> Option<ViewId> {
+        let mut press = None;
+        while target != list {
+            let node = self.kernel.node(target)?;
+            if self.outside_split_rows(list, &node) {
+                return None;
+            }
+            if self.press_writes_router(target).is_some()
+                || node.props.str(PropId::Href).is_some_and(|h| !h.is_empty())
+            {
+                if press.is_some() {
+                    return None;
+                }
+                press = Some(target);
+            }
+            target = node.parent?;
+        }
+        press
     }
 
     /// For a view that hears `press`, whether the action it runs writes the
@@ -337,4 +537,24 @@ fn sideways(list: &exact_kernel::NodeRef<'_>) -> bool {
         list.props.get(PropId::EstimatedItemWidth),
         Some(PropValue::Float(w)) if *w > 0.0
     )
+}
+
+/// Whether a list is written as a grid of columns: its `display` is `grid`,
+/// and its `grid-template-columns` can make two or more tracks
+/// (`GridTracks::several`) or its `grid-auto-flow` fills by column. It is
+/// read from what the author wrote, as `sideways` is, so it is known before
+/// any layout and is the same at every width: an `auto-fill` grid is one
+/// even where it is narrow enough to hold a single column, and a grid with
+/// one column or none (written for its `gap`) is not. A grouped list
+/// (`listStyle`) is its platform's own list whatever its `display` says. A
+/// row placed in a column of its own (`grid-column`) under a list that names
+/// none is not read.
+fn grid_of_columns(list: &exact_kernel::NodeRef<'_>) -> bool {
+    list.style.display == Display::Grid
+        && list.props.str(PropId::ListStyle).is_none()
+        && (list.style.rare.grid_template_columns.several()
+            || matches!(
+                list.style.grid_auto_flow,
+                GridAutoFlow::Column | GridAutoFlow::ColumnDense
+            ))
 }

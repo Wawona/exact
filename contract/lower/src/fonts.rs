@@ -42,9 +42,12 @@ impl Lowerer<'_> {
             })?)
         };
         for font in &file.fonts {
+            // `-apple-system` unquoted is the system face, as a generic is.
             if self
                 .font_stacks
                 .keys()
+                .map(String::as_str)
+                .chain([StackMemberKind::AppleSystem.name()])
                 .any(|name| name.eq_ignore_ascii_case(&font.name))
             {
                 return err(
@@ -230,7 +233,7 @@ impl Lowerer<'_> {
             return Ok(value.clone());
         }
         let mut folded = value.clone();
-        fold_constant_families(&mut folded);
+        fold_constant_families(&mut folded, true);
         let mut bundled = None;
         family_arms(&folded, &mut |name, span| {
             if self
@@ -241,23 +244,59 @@ impl Lowerer<'_> {
                 bundled = Some(span);
             }
         })?;
-        if !Self::literal_arms(&folded) {
-            if let Some(span) = bundled {
+        // Admission folds shared literals; emission keeps the baseline folds
+        // and classification for runtime expressions (LLP 1172.013 step 4).
+        let mut emission = value.clone();
+        fold_constant_families(&mut emission, false);
+        let stacks = if Self::literal_arms(&emission) {
+            emission
+        } else if matches!(emission, Expr::Typed(..)) && Self::literal_family_arms(&folded) {
+            folded
+        } else {
+            let Some(span) = bundled else {
+                return Ok(emission);
+            };
+            if !Self::literal_family_arms(&folded) {
                 return err(
                     "lower-font-runtime-bundled",
                     "a runtime `font-family` string may name installed or generic families only; use a literal choice for a bundled font",
                     span,
                 );
             }
-            return Ok(folded);
+            folded
+        };
+        self.replace_arms(stacks, &mut Vec::new())
+    }
+
+    /// Refuses a runtime family of an enum type that can name a declared
+    /// font: like a string state's, its value reaches the host unresolved and
+    /// would be looked up as an installed family, but here the compiler knows
+    /// the names.
+    pub(super) fn enum_family_bundled(&self, ty: &Ty, span: Span) -> Result<(), LowerError> {
+        let e = match ty {
+            Ty::Option(inner) => &**inner,
+            ty => ty,
+        };
+        let Ty::Enum(e) = e else {
+            return Ok(());
+        };
+        let mut bundled = false;
+        for value in &e.values {
+            family_arms(&Expr::Str(value.clone(), span), &mut |name, _| {
+                bundled |= self
+                    .declared_fonts
+                    .keys()
+                    .any(|declared| declared.eq_ignore_ascii_case(name));
+            })?;
         }
-        let mut out = folded;
-        self.replace_arms(&mut out)?;
-        // Beside an empty family's `none`, each stack is `some`, one type.
-        if has_none(&out) && !matches!(out, Expr::None(_)) {
-            some_arms(&mut out);
+        if bundled {
+            return err(
+                "lower-font-runtime-bundled",
+                "a runtime `font-family` string may name installed or generic families only; use a literal choice for a bundled font",
+                span,
+            );
         }
-        Ok(out)
+        Ok(())
     }
 
     pub(super) fn literal_arms(e: &Expr) -> bool {
@@ -272,29 +311,34 @@ impl Lowerer<'_> {
 
     pub(super) fn literal_family_arms(e: &Expr) -> bool {
         let mut folded = e.clone();
-        fold_constant_families(&mut folded);
-        Self::literal_arms(&folded)
+        fold_constant_families(&mut folded, true);
+        let mut leaves = contract_checking::value_leaves(&folded);
+        leaves.all(|leaf| matches!(leaf, Expr::Str(..)))
     }
 
     /// A literal family's stack, declared as `font-family`'s are: `e`, a
     /// string, becomes the stack's number (stage 6 C's type and family
     /// tokens).
     pub(super) fn replace_family(&mut self, e: &mut Expr) -> Result<(), LowerError> {
-        self.replace_arms(e)
+        *e = self.replace_arms(e.clone(), &mut Vec::new())?;
+        Ok(())
     }
 
-    fn replace_arms(&mut self, e: &mut Expr) -> Result<(), LowerError> {
-        match e {
-            // An empty family declares nothing: the row is unset (the
-            // kernel's `StyleValue::text_unsets`), as `none` clears it.
-            Expr::Str(name, span) if name.trim().is_empty() => *e = Expr::None(*span),
+    fn replace_arms(
+        &mut self,
+        e: Expr,
+        locals: &mut Vec<(String, bool)>,
+    ) -> Result<Expr, LowerError> {
+        Ok(match e {
+            // A clear stays a string so the runner retains its written bit.
+            Expr::Str(ref name, _) if name.trim().is_empty() || family_clear(name) => e,
             Expr::Str(name, span) => {
                 // A quoted comma belongs to one family, not a cached list.
                 let cache_key = format!("\0{name}");
                 let stack = if let Some(stack) = self.font_stacks.get(&cache_key) {
                     *stack
                 } else {
-                    let names = family_names(name, *span)?;
+                    let names = family_names(&name, span)?;
                     let mut members = Vec::new();
                     let mut single_stack = None;
                     for name in names {
@@ -305,10 +349,15 @@ impl Lowerer<'_> {
                         {
                             *stack
                         } else {
-                            let family = self.b.font_family(name.trim_matches('"'), &[]);
-                            let stack = self
-                                .b
-                                .font_stack(&[(StackMemberKind::Family, Some(family))]);
+                            // Unquoted, `-apple-system` is its own member kind
+                            // (`family_names` keeps a quoted one's quotes).
+                            let member = if name == StackMemberKind::AppleSystem.name() {
+                                (StackMemberKind::AppleSystem, None)
+                            } else {
+                                let family = self.b.font_family(name.trim_matches('"'), &[]);
+                                (StackMemberKind::Family, Some(family))
+                            };
+                            let stack = self.b.font_stack(&[member]);
                             self.font_stacks.insert(name, stack);
                             stack
                         };
@@ -326,31 +375,73 @@ impl Lowerer<'_> {
                     self.font_stacks.insert(cache_key, stack);
                     stack
                 };
-                *e = Expr::Number(stack.0 as f64, *span);
+                Expr::Number(stack.0 as f64, span)
             }
-            Expr::Ternary(_, yes, no, _) => {
-                self.replace_arms(yes)?;
-                self.replace_arms(no)?;
+            Expr::Ternary(cond, yes, no, span) => Expr::Ternary(
+                cond,
+                Box::new(self.replace_arms(*yes, locals)?),
+                Box::new(self.replace_arms(*no, locals)?),
+                span,
+            ),
+            Expr::Match {
+                subject,
+                var,
+                some,
+                none,
+                span,
+            } => Expr::Match {
+                subject,
+                var,
+                some: Box::new(self.replace_arms(*some, locals)?),
+                none: Box::new(self.replace_arms(*none, locals)?),
+                span,
+            },
+            // The original family passed its ascription before stack lowering.
+            Expr::Typed(value, ..) => self.replace_arms(*value, locals)?,
+            Expr::Let {
+                name,
+                value,
+                body,
+                span,
+            } => {
+                locals.push((name.clone(), false));
+                let body = self.replace_arms(*body, locals)?;
+                let (_, used) = locals.pop().unwrap();
+                let stack_value = if used {
+                    Some(self.replace_arms((*value).clone(), locals)?)
+                } else {
+                    None
+                };
+                let body = Expr::Let {
+                    name: name.clone(),
+                    value,
+                    body: Box::new(body),
+                    span,
+                };
+                if let Some(value) = stack_value {
+                    // The string local still serves conditions and subjects.
+                    // Its result uses share a separate stack-valued local.
+                    Expr::Let {
+                        name: format!("{name}@font-stack"),
+                        value: Box::new(value),
+                        body: Box::new(body),
+                        span,
+                    }
+                } else {
+                    body
+                }
             }
-            Expr::Match { some, none, .. } => {
-                self.replace_arms(some)?;
-                self.replace_arms(none)?;
+            Expr::Ident(name, span) => {
+                let (_, used) = locals
+                    .iter_mut()
+                    .rev()
+                    .find(|(local, _)| *local == name)
+                    .expect("literal family result resolves to a let");
+                *used = true;
+                Expr::Ident(format!("{name}@font-stack"), span)
             }
-            Expr::Let { body, .. } => self.replace_arms(body)?,
             _ => unreachable!("family_arms admitted only these"),
-        }
-        Ok(())
-    }
-}
-
-/// Whether a replaced literal choice has an empty family's `none` arm.
-fn has_none(e: &Expr) -> bool {
-    match e {
-        Expr::None(_) => true,
-        Expr::Ternary(_, yes, no, _) => has_none(yes) || has_none(no),
-        Expr::Match { some, none, .. } => has_none(some) || has_none(none),
-        Expr::Let { body, .. } => has_none(body),
-        _ => false,
+        })
     }
 }
 
@@ -379,7 +470,7 @@ pub(crate) fn font_use(
         .collect();
     if tokens.is_empty() {
         let mut folded = family.value.clone();
-        fold_constant_families(&mut folded);
+        fold_constant_families(&mut folded, true);
         family_arms(&folded, &mut |name, _| names.push(name.to_string()))?;
     }
     for stack in tokens.iter().flatten() {
@@ -419,58 +510,28 @@ fn family_clear(s: &str) -> bool {
 /// Visit the literal family names for validation, including ones beside
 /// runtime arms; the remaining string is resolved when it changes.
 fn family_arms(e: &Expr, visit: &mut dyn FnMut(&str, Span)) -> Result<(), LowerError> {
-    match e {
-        Expr::Str(name, _) if name.trim().is_empty() || family_clear(name) => Ok(()),
-        Expr::Str(name, span) => {
+    for leaf in contract_checking::value_leaves(e) {
+        if let Expr::Str(name, span) = leaf {
+            if name.trim().is_empty() || family_clear(name) {
+                continue;
+            }
             for member in family_names(name, *span)? {
                 visit(&member, *span);
             }
-            Ok(())
         }
-        Expr::Ternary(_, yes, no, _) => {
-            family_arms(yes, visit)?;
-            family_arms(no, visit)
-        }
-        Expr::Match { some, none, .. } => {
-            family_arms(some, visit)?;
-            family_arms(none, visit)
-        }
-        Expr::Let { body, .. } => family_arms(body, visit),
-        _ => Ok(()),
     }
+    Ok(())
 }
 
-/// Each stack number of a replaced literal choice as `some(n)`.
-fn some_arms(e: &mut Expr) {
-    match e {
-        Expr::Number(_, span) => {
-            let span = *span;
-            *e = Expr::Some(Box::new(e.clone()), span);
-        }
-        Expr::Ternary(_, yes, no, _) => {
-            some_arms(yes);
-            some_arms(no);
-        }
-        Expr::Match { some, none, .. } => {
-            some_arms(some);
-            some_arms(none);
-        }
-        Expr::Let { body, .. } => some_arms(body),
-        _ => {}
-    }
+pub(super) fn literal_template(value: &Expr) -> bool {
+    matches!(value, Expr::Template(parts, _) if parts.iter().all(|part| matches!(part,
+        contract_syntax::TemplatePart::Text(_) | contract_syntax::TemplatePart::Expr(Expr::Str(..)))))
 }
 
-fn fold_constant_families(value: &mut Expr) {
+fn fold_constant_families(value: &mut Expr, normalized: bool) {
+    let literal = literal_template(value);
     match value {
-        Expr::Template(parts, span)
-            if parts.iter().all(|part| {
-                matches!(
-                    part,
-                    contract_syntax::TemplatePart::Text(_)
-                        | contract_syntax::TemplatePart::Expr(Expr::Str(..))
-                )
-            }) =>
-        {
+        Expr::Template(parts, span) if literal => {
             let text = parts
                 .iter()
                 .map(|part| match part {
@@ -482,120 +543,30 @@ fn fold_constant_families(value: &mut Expr) {
             *value = Expr::Str(text, *span);
         }
         Expr::Ternary(_, yes, no, _) => {
-            fold_constant_families(yes);
-            fold_constant_families(no);
+            fold_constant_families(yes, normalized);
+            fold_constant_families(no, normalized);
         }
         Expr::Match { some, none, .. } => {
-            fold_constant_families(some);
-            fold_constant_families(none);
+            fold_constant_families(some, normalized);
+            fold_constant_families(none, normalized);
         }
-        Expr::Let { body, .. } => fold_constant_families(body),
+        Expr::Let { value, body, .. } => {
+            if normalized {
+                fold_constant_families(value, normalized);
+            }
+            fold_constant_families(body, normalized);
+        }
+        Expr::Typed(value, ..) if normalized => fold_constant_families(value, normalized),
         _ => {}
     }
 }
 
-/// CSS family lists, including quoted names containing spaces or commas.
 fn family_names(value: &str, span: Span) -> Result<Vec<String>, LowerError> {
-    if value.contains('\\') {
-        return err(
-            "lower-font-family-list",
-            "CSS escapes in font-family are not implemented; use the actual family characters",
-            span,
-        );
-    }
-    let mut quote = None;
-    let mut names = Vec::new();
-    let mut start = 0;
-    let mut escaped = false;
-    for (i, c) in value.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-        } else if c == '\'' || c == '"' {
-            quote = Some(c);
-        } else if c == ',' {
-            names.push(&value[start..i]);
-            start = i + 1;
-        }
-    }
-    names.push(&value[start..]);
-    if quote.is_some() || escaped || names.len() > 64 {
-        return err(
-            "lower-font-family-list",
-            "font-family expects at most 64 comma-separated CSS family names with balanced quotes",
-            span,
-        );
-    }
-    names
-        .into_iter()
-        .map(|name| {
-            let name = name.trim();
-            let quoted = name.starts_with(['\'', '"']);
-            let name = if quoted && name.len() >= 2 && name.ends_with(name.chars().next().unwrap())
-            {
-                &name[1..name.len() - 1]
-            } else if name.contains(['\'', '"']) {
-                return err(
-                    "lower-font-family-list",
-                    "a quoted CSS family name must occupy one whole list member",
-                    span,
-                );
-            } else {
-                name
-            };
-            if name.is_empty() || name.contains([';', '{', '}']) {
-                return err(
-                    "lower-font-family-list",
-                    "font-family expects nonempty CSS family names separated by commas",
-                    span,
-                );
-            }
-            if !quoted && ["cursive", "fantasy", "math", "emoji", "fangsong"].contains(&name.to_ascii_lowercase().as_str()) {
-                return err("lower-font-family-generic", format!("CSS generic family `{name}` has no native mapping in exact2; supported generics are system-ui, ui-sans-serif, sans-serif, ui-serif, serif, ui-monospace, monospace and ui-rounded"), span);
-            }
-            if !quoted && ["inherit", "initial", "unset", "revert", "revert-layer"].contains(&name.to_ascii_lowercase().as_str()) {
-                return err("lower-font-family-wide", format!("CSS-wide font-family value `{name}` is not represented by plan stack ids; `inherit` alone takes the surrounding text's family, or name an explicit family list"), span);
-            }
-            // The run-time rule (runner `runtime_family_members`) and the browser's.
-            if !quoted && !exact_plan::is_css_family_name(name) {
-                return err(
-                    "lower-font-family-list",
-                    format!("unquoted font-family name `{name}` is not a sequence of CSS identifiers; quote it"),
-                    span,
-                );
-            }
-            let generic = [
-                "system-ui",
-                "ui-sans-serif",
-                "sans-serif",
-                "ui-serif",
-                "serif",
-                "ui-monospace",
-                "monospace",
-                "ui-rounded",
-            ];
-            Ok(
-                if quoted && generic.contains(&name.to_ascii_lowercase().as_str()) {
-                    format!("\"{name}\"")
-                } else if !quoted && name.eq_ignore_ascii_case("-apple-system") {
-                    "system-ui".into()
-                } else if !quoted && generic.contains(&name.to_ascii_lowercase().as_str()) {
-                    name.to_ascii_lowercase()
-                } else {
-                    name.to_string()
-                },
-            )
-        })
-        .collect()
+    exact_forma::family_names(value).map_err(|e| LowerError {
+        id: e.id,
+        message: e.message,
+        span,
+    })
 }
 
 /// Several pinned weights of one variable file become one face over their

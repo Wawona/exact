@@ -1,14 +1,45 @@
 //! A button's presentations past the window (LLP 1133.025 D4, D5): a
-//! `-exact-menu="status"` button is the app's status item on macOS and
-//! Windows, and one with `dock` among its ids an item of the Dock menu.
-//! The agent reads both from the session's tree on every host, as
-//! `state.statusItems` and `state.dockMenu`, so a drive sees what a Mac or
-//! Windows host would place, and the buttons stay ordinary where no host
+//! `-exact-menu="status"` button is the app's status item on macOS and its
+//! notification-area icon on Windows, and one with `dock` among its ids an
+//! item of the Dock menu. The agent reads both from the session's tree on
+//! every host, as `state.statusItems` and `state.dockMenu`, so a drive sees
+//! what a desktop would place, and the buttons stay ordinary where no host
 //! places them.
 
 use crate::{DataSource, Runner};
 use exact_kernel::{Display, Kernel, NodeType, PropId, PropList, ViewId};
 use serde_json::{json, Value as Json};
+
+/// Whether a global shortcut is a single-side modifier (LLP 1133.025 D3).
+/// A sided modifier cannot be part of a chord.
+pub fn single_side_shortcut(keys: &str) -> Result<bool, &'static str> {
+    if matches!(keys, "MetaRight" | "AltRight") {
+        return Ok(true);
+    }
+    for part in keys.split('+') {
+        for side in ["Left", "Right"] {
+            let modifier = part.strip_suffix(side).or_else(|| part.strip_prefix(side));
+            if matches!(
+                modifier,
+                Some(
+                    "Meta"
+                        | "Alt"
+                        | "Control"
+                        | "Shift"
+                        | "OS"
+                        | "Super"
+                        | "Hyper"
+                        | "Fn"
+                        | "Command"
+                        | "Option"
+                )
+            ) {
+                return Err("the single-side modifier codes are `MetaRight` and `AltRight`, each used alone on macOS");
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// Whether `props`' `-exact-menu` names `id` among its ids.
 pub fn presents(props: &PropList, id: &str) -> bool {
@@ -44,7 +75,7 @@ fn shown(kernel: &Kernel, id: ViewId) -> bool {
 }
 
 /// A button's label: its `aria-label`, else its text.
-fn label(kernel: &Kernel, id: ViewId) -> String {
+pub fn label(kernel: &Kernel, id: ViewId) -> String {
     let Some(node) = kernel.node(id) else {
         return String::new();
     };
@@ -53,18 +84,25 @@ fn label(kernel: &Kernel, id: ViewId) -> String {
     }
     let mut text = String::new();
     for d in kernel.preorder_where(&[id], |t, _| t == NodeType::Text) {
-        if let Some(n) = kernel.node(d) {
+        // An inline text's words are among its paragraph's runs.
+        if let Some(n) = kernel.node(d).filter(|n| !n.is_inline_run()) {
             text.extend(n.read_runs().iter().map(|r| r.to_string()));
         }
     }
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The `img` or `svg` a status item takes its image from: the button's
+/// first, in tree order.
+pub fn image_node(kernel: &Kernel, id: ViewId) -> Option<ViewId> {
+    let found = kernel.preorder_where(&[id], |t, _| matches!(t, NodeType::Image | NodeType::Svg));
+    found.first().copied()
+}
+
 /// The image of a status item: its `img` child's source, or `svg` for a
 /// drawn one.
 fn image(kernel: &Kernel, id: ViewId) -> Json {
-    let found = kernel.preorder_where(&[id], |t, _| matches!(t, NodeType::Image | NodeType::Svg));
-    let Some(node) = found.first().and_then(|d| kernel.node(*d)) else {
+    let Some(node) = image_node(kernel, id).and_then(|d| kernel.node(d)) else {
         return Json::Null;
     };
     match node.props.str(PropId::ImageSource) {

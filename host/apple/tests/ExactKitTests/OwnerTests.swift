@@ -1,9 +1,11 @@
+import CExact
 import Foundation
 import XCTest
 #if os(macOS)
 import AppKit
 #endif
 @testable import ExactKit
+@testable import ExactCore
 
 // @ref LLP 1072 T1/T5 — the owner thread's contract.
 final class OwnerTests: XCTestCase {
@@ -21,6 +23,39 @@ final class OwnerTests: XCTestCase {
         }
         XCTAssertEqual(seen, Array(0..<100))
         XCTAssertFalse(Owner.shared.isOwner)
+    }
+
+    func testTravelMailboxCoalescesUntilTheNextOwnerJob() {
+        let runtime = Runtime()
+        defer { runtime.destroy() }
+        Owner.shared.sync {
+            Owner.shared.callMain {
+                let posts = Owner.shared.postedJobsForTests
+                for n in 0..<120 {
+                    Owner.shared.noteScroll(ScrollMailbox.Values(lease: runtime.completionLease,
+                        runtime: runtime.rt, view: 1, position: .offset(page: false, left: 0, top: Double(n))))
+                }
+                XCTAssertEqual(Owner.shared.pendingScrollsForTests, 1)
+                XCTAssertEqual(Owner.shared.postedJobsForTests, posts)
+            }
+            XCTAssertEqual(Owner.shared.pendingScrollsForTests, 1, "noting travel posts no owner job")
+        }
+        Owner.shared.sync { XCTAssertEqual(Owner.shared.pendingScrollsForTests, 0) }
+    }
+
+    /// A call the owner posts for main holds no job, and main has run it, on main, by the time a `sync` returns.
+    func testAPostForMainHoldsNoJobAndRunsBeforeMainReadsAResult() {
+        var ranOnMain = false
+        let continued = DispatchSemaphore(value: 0)
+        Owner.shared.post {
+            Owner.shared.postMain { ranOnMain = Thread.isMainThread }
+            continued.signal()
+        }
+        // Main serves nothing while it waits here: a post that waited for main would never signal
+        XCTAssertEqual(continued.wait(timeout: .now() + 5), .success, "the owner went on without main")
+        XCTAssertFalse(ranOnMain)
+        Owner.shared.sync {}
+        XCTAssertTrue(ranOnMain)
     }
 
     func testNestedSyncOnTheOwnerRunsInline() {
@@ -101,6 +136,16 @@ final class OwnerTests: XCTestCase {
         // queued behind it.
         Owner.shared.sync { order.append("next") }
         XCTAssertEqual(order, ["served", "job", "later", "next"])
+    }
+
+    /// A native module's `call` that ends its session runs as a served
+    /// callback: the runtime is freed after the owner's current job.
+    func testADestroyFromAServedCallbackFreesTheRuntime() {
+        let session = ExactApp.shared.makeSession(label: "destroy-in-callback")
+        let rt = session.runtime.rt
+        Owner.shared.sync { Owner.shared.callMain { session.destroy() } }
+        XCTAssertTrue(session.runtime.destroyed)
+        XCTAssertFalse(Owner.shared.sync { exact_in(rt, 1) != nil }, "the library still holds the runtime")
     }
 
     func testCallMainFromAnAsynchronousOwnerJobIsServedByTheMainQueue() {

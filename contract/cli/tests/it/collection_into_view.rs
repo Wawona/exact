@@ -1,5 +1,6 @@
 //! LLP 1070.000: `scrollIntoView` brings a virtualized list's row into view
 //! by key, aligned as the web aligns it, corrected until it lands.
+use crate::source::{boxed, Source};
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_runner::{
@@ -97,7 +98,7 @@ fn an_elements_scroll_into_view_is_the_hosts() {
 "#;
     let mut r = Runner::boot(
         contract::compile(source).unwrap(),
-        Data,
+        boxed(Data),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -122,6 +123,90 @@ fn an_elements_scroll_into_view_is_the_hosts() {
     );
 }
 
+#[test]
+fn a_list_id_can_come_from_a_prop_and_a_computed_miss_leaves_scrollers_in_place() {
+    let plan = contract::compile(
+        r#"component App
+  view
+    Picker(listId="options", activeKey=90)
+
+component Picker
+  props
+    listId: string
+    activeKey: number
+  action reveal
+    scrollIntoView(listId, activeKey, block="nearest")
+  action miss
+    scrollIntoView(`${listId}-missing`, activeKey)
+  action missNested
+    scrollIntoView(`${listId}-missing`, activeKey, row=80)
+  view
+    column
+      button "Reveal" press=reveal testId="reveal"
+      button "Missing" press=miss testId="miss"
+      button "Missing nested" press=missNested testId="nested"
+      scroll height=50
+        box id="options-missing" height=250
+      list id=listId virtualized=true height=100 estimated-item-height=20 testId="options"
+        for n in range(100) key=n
+          row height=20
+            list id=`cards-${n}` virtualized=true height=20 estimated-item-height=20
+              for key in range(100) key=key
+                text `${key}` height=20
+"#,
+    )
+    .unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(Data),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let press = |r: &mut Runner<Source>, test_id| {
+        let key = r.kernel().find_by_test_id(test_id)[0];
+        r.dispatch(
+            r.kernel().node_by_key(key).unwrap().id,
+            exact_runner::Event::Press,
+        )
+        .unwrap();
+    };
+    let view = list(&r, false).unwrap().view;
+    let row_size = |_| 20.0;
+    host(&mut r, view, 0.0, 100.0, row_size);
+    press(&mut r, "reveal");
+    let offset = host(&mut r, view, 0.0, 100.0, row_size);
+    assert_eq!(offset, 1720.0);
+    assert!(r
+        .into_view_json()
+        .contains(r#""key":"n:90","status":"done""#));
+
+    let offsets = |r: &Runner<Source>| {
+        let mut offsets = vec![r.scroll_offset(None)];
+        for key in r.kernel().scrollers() {
+            let view = r.kernel().node_by_key(key).unwrap().id;
+            offsets.push(r.scroll_offset(Some(view)));
+        }
+        offsets
+    };
+    for (button, why) in [
+        ("miss", "no virtualized list has id options-missing"),
+        ("nested", "the row holds no list with id options-missing"),
+    ] {
+        let before = offsets(&r);
+        press(&mut r, button);
+        assert!(r.take_commands().is_empty());
+        assert_eq!(host(&mut r, view, offset, 100.0, row_size), offset);
+        assert_eq!(offsets(&r), before);
+        let refusal = format!("refused: {why}");
+        assert!(r.into_view_json().contains(&refusal));
+        assert!(r
+            .journal()
+            .any(|line| line.ends_with(&format!("scrollIntoView options-missing {refusal}"))));
+    }
+}
+
 struct Data;
 impl DataSource for Data {
     fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
@@ -133,10 +218,10 @@ impl DataSource for Data {
         ))
     }
 }
-fn boot() -> Runner<Data> {
+fn boot() -> Runner<Source> {
     Runner::boot(
         contract::compile(APP).unwrap(),
-        Data,
+        boxed(Data),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -145,7 +230,7 @@ fn boot() -> Runner<Data> {
 }
 /// A report of the feed at `offset` (a 600 px port), its rows at their real
 /// size, with `fill`.
-fn feed_report(r: &mut Runner<Data>, offset: f64, fill: exact_runner::CollectionFill) {
+fn feed_report(r: &mut Runner<Source>, offset: f64, fill: exact_runner::CollectionFill) {
     let c = list(r, false).unwrap();
     report(
         r,
@@ -166,7 +251,7 @@ fn fling(velocity: f64) -> exact_runner::CollectionFill {
         ..Default::default()
     }
 }
-fn list(r: &Runner<Data>, horizontal: bool) -> Option<CollectionSnapshot> {
+fn list(r: &Runner<Source>, horizontal: bool) -> Option<CollectionSnapshot> {
     r.collections().into_iter().find(|c| {
         (c.axis == exact_runner::ListAxis::Horizontal) == horizontal
             && (horizontal || c.parent.is_none())
@@ -176,7 +261,7 @@ fn list(r: &Runner<Data>, horizontal: bool) -> Option<CollectionSnapshot> {
 /// mounted row at its real size (feed rows 40, or 160 with a strip; cards
 /// 60), until the list asks for nothing more. The offset it ends at.
 fn host(
-    r: &mut Runner<Data>,
+    r: &mut Runner<Source>,
     view: u32,
     offset: f64,
     port: f64,
@@ -186,7 +271,7 @@ fn host(
 }
 /// `host`, laying out `padding` before the rows and after them.
 fn host_padded(
-    r: &mut Runner<Data>,
+    r: &mut Runner<Source>,
     view: u32,
     mut offset: f64,
     port: f64,
@@ -229,7 +314,7 @@ fn host_padded(
 /// its real `size`.
 #[allow(clippy::too_many_arguments)]
 fn report(
-    r: &mut Runner<Data>,
+    r: &mut Runner<Source>,
     c: &CollectionSnapshot,
     sequence: u64,
     offset: f64,
@@ -271,7 +356,7 @@ fn feed_size(i: usize) -> f64 {
         40.0
     }
 }
-fn state(r: &Runner<Data>) -> String {
+fn state(r: &Runner<Source>) -> String {
     exact_runner::agent::state(r)
 }
 
@@ -320,7 +405,7 @@ fn a_row_aligns_clear_of_what_the_platform_covers() {
     let (port, bands) = (600.0, [100.0, 80.0]);
     host_padded(&mut r, feed, -100.0, port, bands, feed_size);
     assert!(r.set_list_covered(feed, bands));
-    let landed = |r: &mut Runner<Data>, n: usize| {
+    let landed = |r: &mut Runner<Source>, n: usize| {
         let offset = host_padded(r, feed, -100.0, port, bands, feed_size);
         let row = list(r, false)
             .unwrap()
@@ -362,6 +447,58 @@ fn the_last_row_clamps_to_the_end_and_a_missing_key_is_refused() {
     r.act("go", vec![Value::Number(5000.0)]).unwrap();
     let s = state(&r);
     assert!(s.contains("refused: no row keyed n:5000"), "{s}");
+}
+
+#[test]
+fn refused_keys_are_preserved_in_state_json() {
+    let source = r#"component App
+  state files = ["a.txt", "b.txt"]
+  action setFiles(next: string[])
+    files = next
+  action open(path: string)
+    scrollIntoView("files", path)
+  view
+    list id="files" virtualized=true height=100 estimated-item-height=20
+      for f in files key=f
+        text f height=20
+"#;
+    let mut r = Runner::boot(
+        contract::compile(source).unwrap(),
+        boxed(Data),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    for key in [
+        r"C:\notes\c.txt",
+        "first\nsecond",
+        "say \"hi\"",
+        "\t\r\0\u{8}\u{c}\u{1f}é🦀",
+        "c.txt",
+    ] {
+        for duplicate in [false, true] {
+            let files = if duplicate {
+                vec![Value::str(key), Value::str(key)]
+            } else {
+                vec![Value::str("a.txt"), Value::str("b.txt")]
+            };
+            r.act("setFiles", vec![Value::list(files)]).unwrap();
+            r.act("open", vec![Value::str(key)]).unwrap();
+            let state: serde_json::Value = serde_json::from_str(&state(&r)).unwrap();
+            let requests: serde_json::Value = serde_json::from_str(&r.into_view_json()).unwrap();
+            assert_eq!(state["scrollIntoView"], requests);
+            let reason = if duplicate {
+                format!("the list holds s:{key} more than once")
+            } else {
+                format!("no row keyed s:{key} in the list")
+            };
+            assert_eq!(
+                requests.as_array().unwrap().last().unwrap(),
+                &serde_json::json!({"list": "files", "status": format!("refused: {reason}")})
+            );
+        }
+    }
 }
 
 #[test]
@@ -451,7 +588,7 @@ fn a_card_whose_feed_is_scrolling_waits_with_it_and_lands_with_its_row() {
     let feed = list(&r, false).unwrap().view;
     host(&mut r, feed, 0.0, 600.0, feed_size);
     let fling = fling(3000.0);
-    let fling_to = |r: &mut Runner<Data>, offset: f64| {
+    let fling_to = |r: &mut Runner<Source>, offset: f64| {
         let c = list(r, false).unwrap();
         report(
             r,
@@ -571,7 +708,7 @@ fn a_card_whose_row_already_shows_begins_at_once_and_the_feed_stays() {
     let fling = fling(3000.0);
     // Row 20 starts at 1040 (rows 0 and 10 are 160 tall, the rest 40)
     let mut sequence = list(&r, false).unwrap().scroll_sequence;
-    let mut fling_at = |r: &mut exact_runner::Runner<Data>, offset: f64| {
+    let mut fling_at = |r: &mut exact_runner::Runner<Source>, offset: f64| {
         let c = list(r, false).unwrap();
         sequence += 1;
         report(r, &c, sequence, offset, 600.0, [0.0; 2], &feed_size, fling);
@@ -652,7 +789,7 @@ fn a_card_refused_while_its_feed_opens_at_its_end_leaves_it_opening() {
                 "list id=\"feed\" scroll-start=\"end\" ",
             ))
             .unwrap(),
-            Data,
+            boxed(Data),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -720,6 +857,36 @@ fn a_card_whose_strip_goes_during_the_wait_is_refused_where_the_wait_ends() {
     assert!(state(&r).contains(entry), "{}", state(&r));
 }
 
+#[test]
+fn a_card_whose_outer_key_becomes_ambiguous_is_refused_where_the_wait_ends() {
+    let app = APP
+        .replace("key=p.id", "key=(p.id == 999 and bare == 500 ? 500 : p.id)")
+        .replace(" and p.id != bare", "");
+    let mut r = Runner::boot(
+        contract::compile(&app).unwrap(),
+        boxed(Data),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let feed = list(&r, false).unwrap().view;
+    host(&mut r, feed, 0.0, 600.0, feed_size);
+    feed_report(&mut r, 800.0, fling(3000.0));
+    r.act("card", vec![Value::Number(500.0), Value::Number(150.0)])
+        .unwrap();
+    assert!(r.into_view_json().contains(r#""status":"pending""#));
+    r.act("strip", vec![Value::Number(500.0)]).unwrap();
+    feed_report(&mut r, 800.0, Default::default());
+    let status = r.into_view_json();
+    assert!(
+        status
+            .contains(r#""list":"strip","status":"refused: the list holds n:500 more than once""#),
+        "{status}"
+    );
+    assert_eq!(host(&mut r, feed, 800.0, 600.0, feed_size), 800.0);
+}
+
 /// A nested request whose inner part is refused reads the same in `state` at
 /// rest and during the reader's scroll: refused before either list moves, so
 /// the feed takes no request, and the refusal an entry of its own, kept as
@@ -735,7 +902,7 @@ fn a_refused_inner_part_reads_the_same_at_rest_and_during_the_readers_scroll() {
             scrolling: true,
             ..Default::default()
         };
-        let scroll = |r: &mut Runner<Data>| {
+        let scroll = |r: &mut Runner<Source>| {
             let c = list(r, false).unwrap();
             report(
                 r,
@@ -802,7 +969,7 @@ component App
         let source = source.replace("key=p.id", &format!("key={key}"));
         let mut r = Runner::boot(
             contract::compile(&source).unwrap(),
-            Data,
+            boxed(Data),
             Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -833,6 +1000,72 @@ component App
     }
 }
 
+#[test]
+fn a_plain_scroll_top_can_be_restored_to_a_new_list_in_the_switch_or_after_mount() {
+    let source = r#"component App
+  state heavy = false
+  state saved = 0
+  action moved(x: number, y: number, e: ScrollEvent)
+    saved = e.scrollTop
+  action replace(preserve: bool)
+    heavy = true
+    if preserve
+      scrollIntoView("feed", 0, offset=saved)
+  action restore
+    scrollIntoView("feed", 0, offset=saved)
+  view
+    column
+      if heavy
+        list id="feed" virtualized=true estimated-item-height=44 width=400 height=600 overflow-x="hidden"
+          for i in range(1000) key=i
+            box height=(i == 0 ? 290 : 44)
+      else
+        scroll id="feed" testId="plain" width=400 height=600 scroll=moved
+          for i in range(60) key=i
+            box height=(i == 0 ? 290 : 44)
+"#;
+    for (top, timing) in [
+        (80.0, "default"),
+        (0.0, "switch"),
+        (80.0, "switch"),
+        (640.0, "switch"),
+        (80.0, "mounted"),
+        (640.0, "mounted"),
+    ] {
+        let mut r = Runner::boot(
+            contract::compile(source).unwrap(),
+            crate::source::boxed(Data),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let plain = r.kernel().find_by_test_id("plain")[0];
+        let plain = r.kernel().node_by_key(plain).unwrap().id;
+        let payload = format!("0,{top},400,2886,400,600");
+        r.dispatch(
+            plain,
+            exact_runner::Event::scroll_payload(&payload).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r.slot("saved"), Some(&Value::Number(top)));
+        r.act("replace", vec![Value::Bool(timing == "switch")])
+            .unwrap();
+        let feed = list(&r, false).unwrap().view;
+        let size = |i| if i == 0 { 290.0 } else { 44.0 };
+        if timing == "mounted" {
+            assert_eq!(host(&mut r, feed, 0.0, 600.0, size), 0.0);
+            r.act("restore", vec![]).unwrap();
+        }
+        let offset = host(&mut r, feed, 0.0, 600.0, size);
+        let expected = if timing == "default" { 0.0 } else { top };
+        assert_eq!(offset, expected, "{timing}, saved {top}");
+        if timing != "default" {
+            assert!(state(&r).contains("\"status\":\"done\""), "{}", state(&r));
+        }
+    }
+}
+
 /// Rows of 100.25: row 18 starts at 1804.5. Edges are drawn on device
 /// pixels, each rounded to the nearest with a half up, so a port starting
 /// less than half a device pixel above a row's start, or up to half one
@@ -858,7 +1091,7 @@ shape Post
 "#;
     let mut r = Runner::boot(
         contract::compile(source).unwrap(),
-        Data,
+        boxed(Data),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -866,7 +1099,7 @@ shape Post
     .unwrap();
     let feed = list(&r, false).unwrap().view;
     host(&mut r, feed, 1804.0, 600.0, |_| 100.25);
-    let heard = |r: &mut Runner<Data>, top: &str| {
+    let heard = |r: &mut Runner<Source>, top: &str| {
         let payload = format!("0,{top},400,100300,400,600");
         r.dispatch(feed, exact_runner::Event::scroll_payload(&payload).unwrap())
             .unwrap();
@@ -918,7 +1151,7 @@ shape Post
 "#;
     let mut r = Runner::boot(
         contract::compile(source).unwrap(),
-        Data,
+        boxed(Data),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -939,6 +1172,7 @@ shape Post
 }
 
 mod sibling_inner {
+    use crate::source::boxed;
     use exact_kernel::{Kernel, PropId};
     use exact_plan::Value;
     use exact_runner::instance::collection::{Align, IntoView};
@@ -963,8 +1197,14 @@ mod sibling_inner {
     fn nested_seek_selects_the_outer_list_holding_the_requested_id() {
         let plan = contract::compile(SOURCE).expect("valid app");
         let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
-        let mut r =
-            Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+        let mut r = Runner::boot(
+            plan,
+            boxed(()),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
         let before = r.collections();
         r.scroll_into_view(IntoView {
             list: "inner-b".into(),
@@ -1009,5 +1249,76 @@ mod sibling_inner {
         })
         .unwrap();
         assert_eq!(r.collections(), before, "a refused seek changes no list");
+    }
+
+    #[test]
+    fn scroll_into_view_action_reconciles_owned_resources_and_tasks() {
+        use super::{DataError, DataSource, Source};
+        struct LabelData;
+        impl DataSource for LabelData {
+            fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+                match source {
+                    "childLabel" => Ok(Value::str("settled-child")),
+                    _ => Err(DataError::UnknownSource(source.into())),
+                }
+            }
+        }
+        let src = r#"component App
+  state show = false
+  state rows = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+  action mountAndSeek
+    show = true
+    scrollIntoView("feed", 20, block="start")
+  action unmountAndSeek
+    show = false
+    scrollIntoView("feed", 0, block="start")
+  view
+    column height=400 width=300
+      if show
+        Child()
+      list id="feed" virtualized=true height=200 width=300 estimated-item-height=50 testId="feed"
+        for i in rows key=i
+          text `${i}` height=50 testId=`r-${i}`
+
+component Child
+  state ticks = 0
+  resource label = childLabel() as shape string else empty()
+  task tick mount
+    every(100, bump)
+  action bump
+    ticks = ticks + 1
+  view
+    text `${label}:${ticks}` testId="child-label"
+"#;
+        let plan = contract::compile(src).unwrap();
+        let mut r = Runner::boot(
+            plan,
+            boxed(LabelData),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let text_of = |r: &Runner<Source>, id: &str| -> String {
+            let key = r.kernel().find_first_by_test_id(id).unwrap();
+            r.kernel()
+                .node_by_key(key)
+                .unwrap()
+                .props
+                .str(PropId::Text)
+                .unwrap()
+                .to_owned()
+        };
+
+        // Mounting Child alongside scrollIntoView reconciles its owned resource and arms its task.
+        r.act("mountAndSeek", vec![]).unwrap();
+        assert_eq!(text_of(&r, "child-label"), "settled-child:0");
+        r.advance(100.0).unwrap();
+        assert_eq!(text_of(&r, "child-label"), "settled-child:1");
+
+        // Unmounting Child alongside scrollIntoView disarms its task instead of trapping BadScope.
+        r.act("unmountAndSeek", vec![]).unwrap();
+        assert!(r.kernel().find_first_by_test_id("child-label").is_none());
+        r.advance(500.0).unwrap();
     }
 }

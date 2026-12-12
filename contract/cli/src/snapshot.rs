@@ -5,9 +5,10 @@ mod activities;
 mod entry;
 mod inline;
 mod paragraphs;
+pub(crate) mod placed;
 mod refresh;
 pub(crate) mod values;
-pub use refresh::{bake_app, check_refreshes, entries, source_plan};
+pub use refresh::{bake_app, bake_app_with_warnings, check_refreshes, entries, source_plan};
 
 /// Find the props slot by this name; a route URL may add a preceding router slot.
 pub const PROPS_SLOT: &str = "snapshot_props";
@@ -17,12 +18,19 @@ pub use activities::{compile_activity, payload_bytes, shape_digest, state_schema
 #[cfg(test)]
 mod activity_tests;
 #[cfg(test)]
+mod entity_tests;
+#[cfg(test)]
 mod tests;
 
 /// The reserved inject a component reads the family's size from
 /// (`inject` with `snapshot_viewport: <shape>`): the entry's wrapper answers
 /// it with `exactViewport()`, so the render stays pure (LLP 1126 D3).
 pub const VIEWPORT_SLOT: &str = "snapshot_viewport";
+/// The reserved inject and slot a widget reads its configuration from
+/// (`inject` with `snapshot_configuration: <shape>`): the entry's wrapper
+/// holds the chosen values, initially the defaults, and the host replaces
+/// them with the person's choices at render.
+pub const CONFIGURATION_SLOT: &str = "snapshot_configuration";
 pub use entry::{compile, compile_entries, write_entries, Declaration, Entry};
 
 use crate::CompileError;
@@ -74,27 +82,6 @@ fn refusal(id: &str, message: impl Into<String>, span: Span) -> CompileError {
     }
 }
 
-fn visit_nodes(nodes: &[Node], f: &mut impl FnMut(&Node)) {
-    for n in nodes {
-        f(n);
-        match n {
-            Node::Element { children, .. } | Node::Use { children, .. } => visit_nodes(children, f),
-            Node::When {
-                then, otherwise, ..
-            } => {
-                visit_nodes(then, f);
-                visit_nodes(otherwise, f);
-            }
-            Node::Each { body, .. } => visit_nodes(body, f),
-            Node::Match { some, none, .. } => {
-                visit_nodes(&some.1, f);
-                visit_nodes(none, f);
-            }
-            Node::Children { .. } => {}
-        }
-    }
-}
-
 fn expression(e: &Expr, file: &File, depth: usize, errors: &mut Vec<CompileError>) {
     // Bound traversal through helpers; the type checker diagnoses recursion.
     if depth > 64 {
@@ -104,52 +91,11 @@ fn expression(e: &Expr, file: &File, depth: usize, errors: &mut Vec<CompileError
         errors.push(refusal("snapshot-clock", "a snapshot cannot read the clock; pass an instant from refresh to `time datetime=departure.at` or `progress` over an interval", e.span()));
     }
     let mut recurse = |child: &Expr| expression(child, file, depth + 1, errors);
-    match e {
-        Expr::Call(name, args, _) => {
-            for a in args {
-                recurse(a);
-            }
-            if let Some(f) = file.fns.iter().find(|f| f.name == *name) {
-                recurse(&f.body);
-            }
+    e.operands().for_each(&mut recurse);
+    if let Expr::Call(name, _, _) = e {
+        if let Some(f) = file.fns.iter().find(|f| f.name == *name) {
+            recurse(&f.body);
         }
-        Expr::List(items, _) => {
-            for e in items {
-                recurse(e);
-            }
-        }
-        Expr::Template(parts, _) => {
-            for p in parts {
-                if let TemplatePart::Expr(e) = p {
-                    recurse(e);
-                }
-            }
-        }
-        Expr::Some(e, _)
-        | Expr::Member(e, _, _)
-        | Expr::NamedArg(_, e, _)
-        | Expr::Unary(_, e, _)
-        | Expr::Typed(e, _, _)
-        | Expr::Arrow { body: e, .. } => recurse(e),
-        Expr::Binary(_, a, b, _)
-        | Expr::Let {
-            value: a, body: b, ..
-        } => {
-            recurse(a);
-            recurse(b);
-        }
-        Expr::Ternary(a, b, c, _)
-        | Expr::Match {
-            subject: a,
-            some: b,
-            none: c,
-            ..
-        } => {
-            recurse(a);
-            recurse(b);
-            recurse(c);
-        }
-        _ => {}
     }
 }
 
@@ -169,6 +115,7 @@ fn attrs(tag: &str, attrs: &[Attr], errors: &mut Vec<CompileError>) {
             Some(AttrTarget::Handler(_)) => errors.push(fail("snapshot-handler", "a snapshot handler cannot navigate or take input; make it a `link href=…` (button and toggle intents are stage 2)")),
             Some(AttrTarget::Styles(_) | AttrTarget::Shorthand) => values::attribute(a, errors, false),
             Some(AttrTarget::Surface | AttrTarget::MediaMetadata) => errors.push(fail("snapshot-request", "render only supplied props; move this work into the refresh function and use an image")),
+            Some(AttrTarget::DataTransfer) => errors.push(fail("snapshot-request", "a widget lifts nothing to drag; remove `dataTransfer` from the entry")),
             Some(AttrTarget::Prop(p) | AttrTarget::InvertedBoolProp(p))
                 if !admits_prop(p) => {
                 errors.push(fail("snapshot-prop", "this prop requires a running host; remove it from the entry"));
@@ -196,8 +143,14 @@ fn check(file: &File, styles: &HashSet<String>) -> Result<(), Vec<CompileError>>
         if !c.mutations.is_empty() || !c.sequences.is_empty() || !c.persist.is_empty() {
             errors.push(refusal("snapshot-effect", "a snapshot render is read-only; move mutations, sequences and persisted writes into the refresh function", c.span));
         }
-        for b in c.states.iter().chain(&c.derives).chain(&c.provides) {
-            if b.name == PROPS_SLOT || b.name == STATE_SLOT {
+        for b in c
+            .states
+            .iter()
+            .chain(&c.derives)
+            .chain(&c.provides)
+            .chain(&c.exposes)
+        {
+            if b.name == PROPS_SLOT || b.name == STATE_SLOT || b.name == CONFIGURATION_SLOT {
                 errors.push(refusal(
                     "snapshot-props-name",
                     format!(
@@ -209,7 +162,7 @@ fn check(file: &File, styles: &HashSet<String>) -> Result<(), Vec<CompileError>>
             }
             expression(&b.expr, file, 0, &mut errors);
         }
-        visit_nodes(&c.view, &mut |n| match n {
+        Node::walk(&c.view).for_each(|n| match n {
             Node::Element {
                 tag,
                 attrs: a,
@@ -257,9 +210,9 @@ fn check(file: &File, styles: &HashSet<String>) -> Result<(), Vec<CompileError>>
                     }
                 }
                 for class in a.iter().filter(|a| a.name == "class") {
-                    if let Expr::Ternary(cond, _, _, _) = &class.value {
+                    contract_syntax::class::for_each_cond(&class.value, &mut |cond| {
                         expression(cond, file, 0, &mut errors);
-                    }
+                    });
                 }
                 for e in positional
                     .iter()
@@ -330,28 +283,31 @@ fn referenced_styles(file: &File) -> (HashSet<String>, Vec<CompileError>) {
     let mut styles = HashSet::new();
     let mut errors = Vec::new();
     for component in &file.components {
-        visit_nodes(&component.view, &mut |node| {
+        Node::walk(&component.view).for_each(|node| {
             let Node::Element { attrs, .. } = node else {
                 return;
             };
             for attr in attrs.iter().filter(|a| a.name == "class") {
-                match &attr.value {
-                    Expr::Ident(name, _) => {
-                        styles.insert(name.clone());
-                    }
-                    Expr::Ternary(_, yes, no, _) => match (&**yes, &**no) {
-                        (Expr::Ident(a, _), Expr::Ident(b, _)) => {
-                            styles.extend([a.clone(), b.clone()]);
+                match contract_syntax::class::leaves(&attr.value) {
+                    Ok(leaves) => {
+                        for leaf in leaves {
+                            if let contract_syntax::class::ClassLeaf::Style(name, _) = leaf {
+                                styles.insert(name.to_string());
+                            }
                         }
-                        _ => errors.push(refusal(
-                            "snapshot-class",
-                            "choose named styles with `class=(condition ? A : B)`",
-                            attr.span,
-                        )),
-                    },
-                    _ => errors.push(refusal(
+                    }
+                    Err(contract_syntax::class::ClassError::TooManyLeaves {
+                        count,
+                        limit,
+                        span,
+                    }) => errors.push(refusal(
                         "snapshot-class",
-                        "write a style name or `class=(condition ? A : B)`",
+                        format!("`class=` chooses among {count} style arms; at most {limit} are allowed"),
+                        span,
+                    )),
+                    Err(contract_syntax::class::ClassError::Invalid(_)) => errors.push(refusal(
+                        "snapshot-class",
+                        "write a style name, `none`, or nested ternaries `class=(condition ? A : B)`",
                         attr.span,
                     )),
                 }

@@ -1,78 +1,41 @@
-import { viewParent, viewChildren } from './navigation.js';
 // @ref LLP 1043.000 §3 D7/D8 — flow settlement must not change LLP 1012's API.
-import { test, expect } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { afterAll, test, expect } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import { render, sourceMapReader, identifyInspectedNode, heldTicket, holdOf, pickedPaths } from '../../scripts/agent.mjs';
 import { retainDevGeneration, readDevGeneration, readDevGenerationAsync, serveBuildTree } from './serve.mjs';
-import { placeReporter, timeReporter, pageReporter, appRootFontSize, grantOrigins } from './navigation.js';
+import { placeReporter, timeReporter, pageReporter } from './navigation/environment.js';
+import { appRootFontSize } from './navigation/type.js';
+import { grantOrigins } from './navigation/grant-origins.js';
+import { WINDOW_STATE } from './navigation/store.js';
 import { storageKey } from './storage-environment.js';
 import { open } from '../../scripts/agent.mjs';
-import { launchFacts, launchEnvironment, parseFlags } from '../../scripts/agent-launch.mjs';
+import { suiteBrowser, launchFacts, launchEnvironment, parseFlags } from '../../scripts/agent-launch.mjs';
 import { nodeNamed } from '../../scripts/agent-test.mjs';
-import { browserMissing } from '../../scripts/agent-playwright.mjs'; import { required } from '../../scripts/coverage.mjs';
+import { drivable, engineTests } from '../../scripts/coverage.mjs';
 import { declaration, deferred, fixture, requestClock, source, timedRequests } from './glue-fixture.mjs';
+import { inputFixtureSource } from './tests/glue-fixture.mjs';
+import { parseSync } from 'rolldown/utils';
+import { parseFaults } from './faults.js';
 
+const engineTest = await engineTests();
 const compiler = resolve(process.env.CARGO_TARGET_DIR ?? fileURLToPath(new URL('../../target', import.meta.url)), 'debug', process.platform === 'win32' ? 'contract.exe' : 'contract');
+// A fixture's build can fail before the `try` that removes its directory.
+const scratches = [];
+const scratch = (prefix) => { const dir = mkdtempSync(join(tmpdir(), prefix)); scratches.push(dir); return dir; };
+afterAll(() => { for (const dir of scratches) rmSync(dir, { recursive: true, force: true }); });
 
 const mapAt = (digest, line = 12) => ({digest, nodes: [{file: '/app/ui/bubble.contract', line, col: 3, end_col: 9, component: 'Bubble',
   chain: [{file: '/app/app.contract', line: 45, col: 5, end_col: 11, component: 'App'}],
   bindings: [{row:'color',origin:'class:Bubble'}, {row:'font-size',origin:'own'}]}]});
 const inspected = planDigest => ({id: 1, site: 0, planDigest, props: {testId:'bubble'}, type:'Text', style: {
   color: {value:'red',source:'dynamic'}, 'font-size': {value:14,source:'inherited',from:2}}});
-
-test('authored tests use the configured compiler target and preserve compiler and launch failures', () => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'exact-test-compiler-')));
-  const root = new URL('../../', import.meta.url).pathname;
-  const target = join(dir, 'custom target'), tools = join(dir, 'tools');
-  const file = join(dir, 'suite.test.contract'), runner = join(dir, 'run.mjs');
-  mkdirSync(tools);
-  // A Cargo fixture materializes a compiler only in its configured target.
-  // It supports both build-then-execute and cargo run; no real Cargo lock is
-  // acquired from inside a test that may itself be running under Cargo.
-  const compiler = `#!${process.execPath}\nimport {readFileSync,writeFileSync} from 'node:fs';
-writeFileSync(process.env.COMPILER_TRACE, JSON.stringify(process.argv.slice(2)));
-if (readFileSync(process.argv[3], 'utf8') === 'refuse') { console.error('fixture.contract:7:3: invalid test step'); process.exit(2); }
-console.log('{"tests":[],"properties":[]}');\n`;
-  writeFileSync(join(tools, 'cargo'), `#!${process.execPath}\nimport {mkdirSync,writeFileSync} from 'node:fs';
-import {resolve,dirname} from 'node:path'; import {spawnSync} from 'node:child_process';
-const bin=resolve(process.env.CARGO_TARGET_DIR,'debug/contract'), args=process.argv.slice(2);
-mkdirSync(dirname(bin),{recursive:true}); writeFileSync(bin,${JSON.stringify(compiler)},{mode:0o755});
-if(args.includes('run')) { const r=spawnSync(bin,args.slice(args.indexOf('--')+1),{stdio:'inherit'}); process.exit(r.status ?? 1); }
-`, {mode: 0o755});
-  writeFileSync(runner, `import {runTests} from ${JSON.stringify(new URL('../../scripts/agent.mjs', import.meta.url).href)};
-try { console.log(JSON.stringify(await runTests({host:'linux',file:'suite.test.contract'}))); }
-catch(e) { console.error(e.message); process.exitCode=1; }
-`);
-  try {
-    for (const configured of [target, relative(root, target)]) {
-      const trace = join(dir, 'compiler.json');
-      const env = {...process.env, PATH: tools, CARGO_TARGET_DIR: configured, COMPILER_TRACE: trace};
-      writeFileSync(file, 'accept');
-      const good = spawnSync(process.execPath, [runner], {cwd: dir, env, encoding:'utf8'});
-      expect(good.status).toBe(0);
-      expect(JSON.parse(good.stdout)).toEqual({passed:0,failed:0,skipped:0,results:[]});
-      expect(JSON.parse(readFileSync(trace, 'utf8'))).toEqual(['test', file]);
-      writeFileSync(file, 'refuse');
-      const bad = spawnSync(process.execPath, [runner], {cwd: dir, env, encoding:'utf8'});
-      expect(bad.status).toBe(1);
-      expect(bad.stderr).toContain('fixture.contract:7:3: invalid test step');
-    }
-    // No cargo on PATH and none where rustup puts it, which the driver adds back (scripts/app.mjs cargoOnPath).
-    const missing = spawnSync(process.execPath, [runner], {
-      cwd:dir, env:{...process.env,PATH:join(dir,'absent'),CARGO_HOME:join(dir,'absent')}, encoding:'utf8',
-    });
-    expect(missing.status).toBe(1);
-    expect(missing.stderr).toContain('cargo');
-    expect(missing.stderr).not.toContain('TypeError');
-  } finally { rmSync(dir, {recursive:true,force:true}); }
-}, 60_000); // Six Bun launches of the driver: 25 s at load 110, so a hang bound, not a speed claim.
 
 test('driver joins only the inspected plan, retains old compatible maps, and labels formatting-only revisions honestly', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-driver-map-')), path = join(dir, 'app.plan');
@@ -209,20 +172,30 @@ function plain(reply) {
 }
 
 test('only an explicit targeted layout carries its same-reply accepted plan', () => {
-  const c = fixture(), requests = [];
+  const c = fixture(), requests = [], baselines = [];
+  let type = 'Text';
   c.ask = request => {
     requests.push(request);
-    if (request.op === 'node') return {id: request.id, type: 'Text', props: {testId:'current'}, ...(request.plan ? {planDigest:'a'.repeat(64)} : {})};
+    if (request.op === 'node') return {id: request.id, type, props: {testId:'current'}, ...(request.plan ? {planDigest:'a'.repeat(64)} : {})};
     return {epoch:2,incarnation:1,clock:0};
+  };
+  c.textBaseline = el => {
+    baselines.push(el);
+    return 17.5;
   };
   const initial = c.exact.agent({op:'layout',id:1});
   plain(initial);
   expect(initial.error).toBeUndefined();
+  expect(initial.node.space.baseline).toBe(17.5);
   expect(initial.node.planDigest).toBeUndefined();
   const result = c.exact.agent({op:'layout',id:1,plan:true});
   plain(result);
+  expect(result.node.space.baseline).toBe(17.5);
   expect(result.node.planDigest).toBe('a'.repeat(64));
   expect(requests.filter(r=>r.op==='node').map(r=>r.plan ?? false)).toEqual([false,true]);
+  type = 'View';
+  expect(c.exact.agent({op:'layout',id:1}).node.space.baseline).toBeUndefined();
+  expect(baselines).toEqual([c.views.get(1), c.views.get(1)]);
 });
 
 test('ordinary reads and inputs are synchronous; the awaited entry returns the same reply', async () => {
@@ -230,7 +203,7 @@ test('ordinary reads and inputs are synchronous; the awaited entry returns the s
   for (const op of ['state', 'tree', 'logs', 'tags', 'layout', 'focus', 'tap', 'type', 'unknown']) {
     const request = { op, id: 1 }, reply = f.exact.agent(request);
     plain(reply);
-    expect(await f.exact.agentSettled(request)).toEqual(reply);
+    expect(await f.exact.agentSettled(request)).toEqual(f.tagged({ ...reply }));
   }
   expect(f.exact.agent({ op: 'state' }).slots.backPresses).toBe(3);
   expect(f.exact.agent({ op: 'tree' }).roots[0]).toBe(1);
@@ -248,14 +221,14 @@ test('ordinary reads and inputs are synchronous; the awaited entry returns the s
 test('GPU pending prevents the awaited operation from reading live state', async () => {
   const f = fixture();
   let reads = 0;
-  f.ask = request => { reads++; return request.op === 'tags' ? {epoch:2,incarnation:1,clock:0} : f.state; };
+  f.ask = request => { if (request.op !== 'tags') reads++; return request.op === 'tags' ? {epoch:2,incarnation:1,clock:0} : f.state; };
   f.exact.gpu = { settled: async () => [{name:'GPU recovery world'}] };
   const reply = await f.exact.agentSettled({op:'state'});
   expect(reply.error).toContain('GPU is not settled');
   expect(reply.pending).toEqual(['GPU recovery world']);
   expect(reads).toBe(0);
   const clock = await f.exact.agentSettled({op:'clock',settle:true});
-  expect(clock).toEqual({clock:0,settled:false,reason:'gpu',pending:['GPU recovery world']});
+  expect(clock).toEqual({clock:0,settled:false,reason:'gpu',pending:['GPU recovery world'],epoch:2,incarnation:1});
   expect(reads).toBe(0);
 });
 
@@ -400,6 +373,36 @@ test('a clock jump stops at each intermediate timer when a runner request is par
   }
 });
 
+// LLP 1012, LLP 1046.003: a world's record can arm timers inside a jump.
+test('a world publication starts its Contract timer before a clock jump ends', async () => {
+  for (const wakeAt of [0, 100]) {
+    const f = fixture(); requestClock(f);
+    let published = false, awake = wakeAt === 0, due = Infinity, shown = 0;
+    f.flowDue = wakeAt || null;
+    f.exact.gpu = {
+      settled: async () => [], schedule() {},
+      clock() {
+        if (awake && !published && f.agentClock >= wakeAt + 100) {
+          published = true;
+          due = f.agentClock + 120;
+          f.flowDue = due;
+        }
+        return { nextTickAt: awake && !published ? wakeAt + 100 : undefined, reply: { world: [{}] } };
+      },
+    };
+    f.gpuInPlay = () => true;
+    f.wasm.exact_advance = to => {
+      if (!awake && to >= wakeAt) awake = true;
+      if (due <= to) { shown = 1; due = Infinity; }
+      return JSON.stringify({ ops: [], clock: to, timer_due_ms: Number.isFinite(due) ? due : null });
+    };
+    f.applyBatch = batch => { f.agentClock = batch.clock; f.flowDue = batch.timer_due_ms; return { batch }; };
+    expect(await f.exact.agent({ op: 'clock', to: 900 })).toMatchObject({ clock: 900 });
+    expect(shown).toBe(1);
+    expect(due).toBe(Infinity);
+  }
+});
+
 test('a clock jump lands what is in flight before each timer fires', async () => {
   const f = fixture();
   timedRequests(f);
@@ -503,7 +506,7 @@ test('launch setup supplies fixed defaults and carries CLI overrides to every ho
 });
 
 test('programmatic web opens stay on Chrome and Firefox drives a small Exact plan', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'exact-firefox-agent-')), contract = join(dir, 'app.contract'), plan = join(dir, 'app.plan'), dist = join(dir, 'dist'), png = join(dir, 'page.png');
+  const dir = scratch('exact-firefox-agent-'), contract = join(dir, 'app.contract'), plan = join(dir, 'app.plan'), dist = join(dir, 'dist'), png = join(dir, 'page.png');
   writeFileSync(contract, `component BrowserFixture
   state presses = 0
   state words = ""
@@ -523,7 +526,7 @@ test('programmatic web opens stay on Chrome and Firefox drives a small Exact pla
 `);
   const compile = spawnSync(compiler, ['build', contract, '-o', plan], { encoding:'utf8' });
   expect(compile.status, compile.stderr).toBe(0);
-  const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'caltrain', '--plan', plan, '--out', dist, '--render', 'none'], { cwd:new URL('../../', import.meta.url).pathname, encoding:'utf8' });
+  const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'caltrain', '--plan', plan, '--out', dist, '--render', 'none'], { cwd:fileURLToPath(new URL('../../', import.meta.url)), encoding:'utf8' });
   expect(build.status, build.stderr).toBe(0);
   const server = createServer((request, response) => serveBuildTree(dist, request, response));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -541,10 +544,8 @@ test('programmatic web opens stay on Chrome and Firefox drives a small Exact pla
     expect(await chrome.carrier.evaluate(({ probe() { return 5; } }).probe)).toBe(5);
     expect(await chrome.carrier.evaluate(({ async probe() { return 6; } }).probe)).toBe(6);
     await chrome.close(); chrome = null;
-    // The Firefox half: a missing Firefox fails under EXACT_REQUIRED (scripts/coverage.mjs), else the Chrome half stands.
-    const firefoxMissing = await browserMissing('firefox');
-    if (firefoxMissing && required()) throw new Error(`missing firefox: ${firefoxMissing} (EXACT_REQUIRED=1)`);
-    if (firefoxMissing) return console.warn(`SKIP: missing firefox: ${firefoxMissing}`);
+    // The Firefox half; without Firefox the Chrome half stands.
+    if (!(await drivable(['firefox'])).length) return;
     session = await open({ host:'web', browser:'firefox', url, onProcess: child => { browserProcess = child; } });
     expect(session.carrier.browser).toBe('firefox');
     expect(browserProcess?.pid).toBeGreaterThan(0);
@@ -566,10 +567,13 @@ test('programmatic web opens stay on Chrome and Firefox drives a small Exact pla
     await expect(session.tap('touch', {pinch:1.2})).rejects.toThrow('firefox pinch unsupported:');
     expect(JSON.stringify((await session.state()).slots)).toBe(beforeRefusals);
     // A mouse drag is a real button, twice, so the first lift cleared the contact (drums R13).
-    const dragged = await session.tap('touch', { drag: { dx: 20, dy: 0, mouse: true, over: 16 } });
+    const travelMs = 16;
+    const dragged = await session.tap('touch', { drag: { dx: 20, dy: 0, mouse: true, over: travelMs } });
     expect(dragged.delivery).toBe('platform');
-    expect(dragged.drag.mouse).toBe(true);
-    await session.tap('touch', { drag: { dx: -20, dy: 0, mouse: true, over: 16 } });
+    const timing = { mouse: true, press: 0, over: travelMs, hold: 0 };
+    expect(dragged.drag).toMatchObject(timing);
+    const returned = await session.tap('touch', { drag: { dx: -20, dy: 0, mouse: true, over: travelMs } });
+    expect(returned.drag).toMatchObject(timing);
     await session.carrier.evaluate(`(() => { window.__exactShift = null; addEventListener('pointerdown', (e) => { window.__exactShift = e.shiftKey; }, { capture: true, once: true }); })()`);
     await session.tap('press', { modifiers: 'Shift' });
     expect(await session.carrier.evaluate('window.__exactShift')).toBe(true);
@@ -579,7 +583,7 @@ test('programmatic web opens stay on Chrome and Firefox drives a small Exact pla
     expect(state.words).toBe('hia');
     await session.type('root', { key: ' ' }); // the column takes no focus; the key is still pressed (drums R13)
     expect((await session.layout()).nodes.find(node => node.testId === 'scroll').sy).toBeGreaterThan(0);
-    expect((await session.clock('+25')).clock).toBe(25);
+    expect((await session.clock('+25')).clock).toBe(2 * travelMs + 25);
     expect((await session.prefer({'prefers-color-scheme':'dark'})).media['prefers-color-scheme']).toBe('dark');
     const media = await session.prefer({'prefers-reduced-motion':'reduce'});
     expect(media.media['prefers-color-scheme']).toBe('dark');
@@ -602,8 +606,8 @@ test('programmatic web opens stay on Chrome and Firefox drives a small Exact pla
 }, 120_000);
 
 test('page facts: the platform off the agent, the drive\'s values under it (LLP 1069.000 D2, D6)', () => {
-  const listened = [];
-  const platform = { document: { visibilityState: 'hidden', addEventListener: name => listened.push(name) }, navigator: { onLine: false, share() {} }, addEventListener: name => listened.push(name) };
+  const listened = [], on = {};
+  const platform = { document: { visibilityState: 'hidden', addEventListener: (name, f) => { listened.push(name); on[name] = f; } }, navigator: { onLine: false, share() {} }, addEventListener: name => listened.push(name) };
   const real = pageReporter(false, platform);
   expect(real.bits()).toBe(1 | 2 | 4 | 32); // no navigation entry is a page the browser navigated to (bits 5–6: 1)
   platform.document.visibilityState = 'visible'; platform.navigator = { onLine: true };
@@ -612,7 +616,9 @@ test('page facts: the platform off the agent, the drive\'s values under it (LLP 
   // The document pickers (studio diary R31): bit 3 where the browser has them.
   platform.showOpenFilePicker = () => {}; expect(real.bits()).toBe(32 | 8);
   delete platform.showOpenFilePicker; let focused = false; platform.document.hasFocus = () => focused; expect(real.bits()).toBe(32 | 16); focused = true; expect(real.bits()).toBe(32); // #114: bit 4 while `document.hasFocus()` is false
-  const on = {}; platform.addEventListener = (name, f) => { listened.push(name); on[name] = f; }; let told = 0; real.onChange(() => { told++; }); expect(listened).toEqual(['visibilitychange', 'online', 'offline', 'focus', 'blur', 'pagehide', 'pageshow']);
+  platform.addEventListener = (name, f) => { listened.push(name); on[name] = f; }; let told = 0; real.onChange(() => { told++; }); expect(listened).toEqual(['visibilitychange', 'freeze', 'resume', 'online', 'offline', 'focus', 'blur', 'pagehide', 'pageshow']);
+  on.freeze(); expect([real.bits(), told]).toEqual([32 | 128, 1]);
+  on.resume(); expect([real.bits(), told]).toEqual([32, 2]); told = 0;
   on.pageshow({ persisted: false }); on.pagehide({ persisted: false }); expect([real.bits(), told]).toEqual([32, 0]); on.pagehide({ persisted: true }); expect([real.bits(), told]).toEqual([32 | 1024, 1]); on.pageshow({ persisted: true }); expect([real.bits(), told]).toEqual([32 | 1 << 16, 2]); // the back/forward cache (LLP 1069.000 D2): bit 10 while put away, the returns above bit 16; a load's and an unload's events are neither
   const agent = pageReporter(true, new Proxy({}, {get(_, name) { if (name === 'devicePixelRatio') return 2; throw new Error('agent read the platform'); }})); // the display's scale alone is the page's own under the agent too: no drive value stands in for it (LLP 1115.000 D10.3)
   expect(agent.bits()).toBe(4 | 8 | 32 | 256); // the drive navigated to the page: `navigate` (bits 5–6: 1); files in a share, never a picture (LLP 1125 D12)
@@ -622,6 +628,10 @@ test('page facts: the platform off the agent, the drive\'s values under it (LLP 
   expect(() => agent.prefer({ online: 'maybe', 'can-share': false })).toThrow('prefer: online');
   expect(agent.read()['can-share']).toBe(true); expect(agent.read()['display-scale']).toBe(2); expect(real.displayScale()).toBe(1); agent.prefer({ 'display-scale': 2 }); expect(() => agent.prefer({ 'display-scale': 3 })).toThrow("prefer: display-scale: 3: the page's is 2");
   agent.onChange(() => { throw new Error('agent listened to the platform'); });
+  // `presented` (LLP 1069.000 D2 r7, D6): the page's false until its first picture, then true; the agent's true until
+  // `prefer presented` holds it; neither is a bit.
+  platform.getComputedStyle = () => ({ fontSize: '16px' }); expect(real.read().presented).toBe(false); expect(real.presentedNow()).toBe(true); expect(real.presentedNow()).toBe(false); expect(real.read().presented).toBe(true);
+  expect(agent.read().presented).toBe(true); expect(agent.presentedNow()).toBe(false); agent.prefer({ presented: 'false' }); expect(agent.read().presented).toBe(false); agent.prefer({ presented: true }); expect(agent.read().presented).toBe(true);
 });
 
 test('the app\'s root font size: a rule over the root, read past by the host (LLP 1069.000 D3)', () => { const rules = new Map(), said = [], say = line => said.push(line), document = { documentElement: {}, head: { append: el => rules.set(el.id, el) }, getElementById: id => rules.get(id) ?? null, createElement: () => ({ remove() { rules.delete(this.id); } }) }; const platform = { document, getComputedStyle: () => { const r = [...rules.values()].find(r => !r.disabled); return { fontSize: r ? r.textContent.match(/font-size:([\d.]+)px/)[1] + 'px' : '18px' }; } }, host = pageReporter(false, platform); // the browser's own 18; an enabled rule's `!important` wins
@@ -638,7 +648,7 @@ test('agent launch facts never read the platform locale, zone or entropy', async
   await f.boot(null);
   await f.boot(new Uint8Array([1]));
   const date = [Date.UTC(2026, 0, 1), 0];
-  expect(reported).toEqual([date, ['en-US', 'UTC', 1, ''].join('\0'), date, ['en-US', 'UTC', 1, ''].join('\0')]); // no formatLocale given (#952)
+  expect(reported).toEqual([date, ['en-US', 'UTC', 1, ''].join('\0'), date, ['en-US', 'UTC', 1, ''].join('\0')]); // no formatLocale given
   expect(draws).toBe(0);
 });
 
@@ -651,8 +661,24 @@ test('ordinary web reloads keep the launch seed', async () => {
   f.wasm.exact_set_place = wire => { reported.push(wire); return '{"ops":[]}'; };
   await f.boot(null);
   await f.boot(new Uint8Array([1]));
-  expect(reported).toEqual([['fr-FR', 'Europe/Paris', 1, ''].join('\0'), ['fr-FR', 'Europe/Paris', 1, ''].join('\0')]); // no formatLocale given (#952)
+  expect(reported).toEqual([['fr-FR', 'Europe/Paris', 1, ''].join('\0'), ['fr-FR', 'Europe/Paris', 1, ''].join('\0')]); // no formatLocale given
   expect(draws).toBe(1);
+});
+
+test('a document boot waits for named answers before passing its checkpoint to wasm', async () => {
+  for (const available of [true, false]) {
+    const f = fixture(false), entered = deferred(), answers = deferred(), calls = [];
+    f.page = { holding: true, get answers() { entered.resolve(); return answers.promise; }, checkpoint: '' };
+    f.wasm.exact_checkpoint = wire => calls.push(['checkpoint', wire]);
+    f.wasm.exact_boot = () => { calls.push(['boot']); return '{"ops":[]}'; };
+    const boot = f.boot(null);
+    await entered.promise;
+    expect(calls).toEqual([]);
+    f.page.checkpoint = available ? 'digest\n{}' : '';
+    answers.resolve();
+    await boot;
+    expect(calls).toEqual([...(available ? [['checkpoint', 'digest\n{}']] : []), ['boot']]);
+  }
 });
 
 test('ordinary boot and restart do not yield between DOM commit and ticker startup', async () => {
@@ -694,28 +720,31 @@ test('non-flow operation transcripts remain byte-for-byte equal to the existing 
 });
 
 // Run the input adapter with controlled scheduling; browser tests cover geometry.
-let inputSource = readFileSync(new URL('./input-glue.js', import.meta.url), 'utf8').replace(/^import \{ viewChildren, viewParent \} from '\.\/navigation\.js';\n/m, '');
-for (const name of ['prompt-glue', 'alert-message']) {
-  const stripped = inputSource.replace(new RegExp(`^import\\s+["']\\./${name}\\.js["'];[^\\n]*\\n`, 'm'), '');
-  if (stripped === inputSource) throw new Error(`input glue must retain its ${name} side-effect import`);
-  inputSource = stripped;
-}
-const inputCode = inputSource.replace(/^export (async function|function|const) /gm, '$1 ');
-const inputScript = new vm.Script(inputCode + '\n' + declaration('attach'), { filename: 'input-glue.js' });
+const inputScript = new vm.Script(await inputFixtureSource() + '\n' + declaration('attach'), { filename: 'input-glue.js' });
 
 function inputFixture() {
-  const listeners = new Map(), windowListeners = new Map(), frames = new Map(), sent = [], captured = [];
+  const listeners = new Map(), windowListeners = new Map(), documentListeners = new Map(), frames = new Map(), sent = [], captured = [];
   let serial = 0;
   const el = { dataset: {}, inert: false, disabled: false, isConnected: true,
     addEventListener(kind, fn) { const list = listeners.get(kind) ?? []; list.push(fn); listeners.set(kind, list); },
     closest() { return this.disabled ? this : null; }, matches: () => false, contains: () => true, setPointerCapture(id) { captured.push(id); } };
-  const buttons = [];
+  const buttons = [], topLayer = [];
+  // The shortcut buttons, and the document's top layer as `modalLayers` asks for it (navigation/layers.js).
+  const querySelectorAll = selector => selector === 'button[aria-keyshortcuts]' ? buttons : selector === 'dialog:modal,:popover-open' ? topLayer : [];
   // `page` is a built document being adopted (LLP 1048.000 D6); this page was not built.
-  const f = vm.createContext({ viewParent, viewChildren, inputReady: false, inputHandlers: null, page: null,
+  const f = vm.createContext({ exact: {}, inputReady: false, inputHandlers: null, page: null,
     views: new Map([[7, el]]), retiredViews: new WeakSet(), frames, sent, captured, el,
-    root: { querySelectorAll: s => s.includes('aria-modal') ? [] : buttons, addEventListener() {}, contains: () => true }, // press feedback's listener: press.test.mjs drives it
+    root: { querySelectorAll, addEventListener() {}, contains: () => true }, // press feedback's listener: press.test.mjs drives it
     // The shortcuts' keydown listens in the capture phase, a pressable's activation in the bubble phase.
-    document: { addEventListener(kind, fn, capture) { if (kind === 'keydown') f[capture ? 'keydown' : 'keyActivate'] = fn; }, activeElement: { closest: () => null }, getElementById: id => (id === 'exact-snap' ? {} : null), styleSheets: [], documentElement: { dataset: {} } },
+    document: {
+      querySelectorAll,
+      addEventListener(kind, fn, capture) {
+        if (kind === 'keydown') f[capture ? 'keydown' : 'keyActivate'] = fn;
+        const list = documentListeners.get(kind) ?? []; list.push(fn); documentListeners.set(kind, list);
+      },
+      removeEventListener(kind, fn) { documentListeners.set(kind, (documentListeners.get(kind) ?? []).filter(g => g !== fn)); },
+      activeElement: { closest: () => null }, getElementById: id => (id === 'exact-snap' ? {} : null), styleSheets: [], documentElement: { dataset: {} },
+    },
     HTMLIFrameElement: class {}, HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLButtonElement: class {},
     MutationObserver: class { observe() {} disconnect() {} takeRecords() { return []; } }, queueMicrotask, Element: class {}, matchMedia: () => ({ matches: false, addEventListener() {} }), // the input glue's start: sheets, looks, hover
     inertAncestor: node => node.inert, getComputedStyle: () => ({ visibility: 'visible' }),
@@ -727,7 +756,11 @@ function inputFixture() {
     addEventListener(kind, fn) { const list = windowListeners.get(kind) ?? []; list.push(fn); windowListeners.set(kind, list); },
     removeEventListener(kind, fn) { windowListeners.set(kind, (windowListeners.get(kind) ?? []).filter(g => g !== fn)); },
   });
+  f.host = f;
+  f.window = f;
+  el.ownerDocument = f.document;
   inputScript.runInContext(f);
+  expect(typeof f.exact.backButton).toBe('function');
   f.attach(el, 7, ['pan']);
   function event(extra = {}) {
     return { isPrimary: true, button: 0, pointerId: 1, clientX: 0, clientY: 0,
@@ -735,16 +768,16 @@ function inputFixture() {
       preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; },
       stopImmediatePropagation() { this.stopped = true; }, ...extra };
   }
-  return { f, el, buttons, frames, sent, captured, windowListeners,
-    // An event at this node reaches the window's capture listeners first; one outside it, only them.
-    outside(kind, extra) { const e = event(extra); for (const fn of [...windowListeners.get(kind) ?? []]) fn(e); return e; },
+  return { f, el, buttons, topLayer, frames, sent, captured, windowListeners, documentListeners,
+    // Capture reaches the window, then the document; an outside event skips this node's listeners.
+    outside(kind, extra) { const e = event(extra); for (const fn of [...windowListeners.get(kind) ?? [], ...documentListeners.get(kind) ?? []]) fn(e); return e; },
     load() {
-      vm.runInContext(`inputHandlers = createInputHandlers({ root, views, retiredViews,
+      vm.runInContext(`inputHandlers = exact.createInputHandlers({ root, views, retiredViews,
         ready: () => inputReady, inertAncestor,
         dispatch: (id, payload) => send(wasm.exact_dispatch(id, 20, writeIn(payload), now())),
       }); inputReady = true;`, f);
     },
-    pointer(kind, extra) { const e = event(extra); for (const fn of [...windowListeners.get(kind) ?? [], ...listeners.get(kind) ?? []]) fn(e); return e; },
+    pointer(kind, extra) { const e = event(extra); for (const fn of [...windowListeners.get(kind) ?? [], ...documentListeners.get(kind) ?? [], ...listeners.get(kind) ?? []]) fn(e); return e; },
     key(extra) { const e = event({ key: 'k', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, ...extra }); f.keydown(e); return e; },
     tick() { const pending = [...frames.values()]; frames.clear(); pending.forEach(fn => fn()); },
   };
@@ -825,6 +858,27 @@ test('a pan under a nested button hears its contact on the window until it begin
   expect(h.sent).toEqual([[7, 20, '10,0', 0], [7, 20, '5,0', 0]]);
 });
 
+test('a pan waiting for an inner swipe ends at its document and removes its end listeners', () => {
+  for (const end of ['pointerup', 'pointercancel']) {
+    const h = inputFixture(); h.load();
+    (h.f.exact ??= {}).contacts = new Map([[1, 'pending']]);
+    const count = () => ['pointerup', 'pointercancel'].map(k => h.documentListeners.get(k)?.length ?? 0);
+    const base = count();
+    h.pointer('pointerdown');
+    expect(count()).toEqual(base.map(n => n + 1));
+    expect(h.captured).toEqual([]);
+    h.pointer('pointermove', { clientX: 20 }); h.tick();
+    expect(h.sent).toEqual([]);
+    h.outside(end, { clientX: 30 });
+    expect(count()).toEqual(base);
+    h.f.exact.contacts.clear();
+    h.pointer('pointermove', { clientX: 40 }); h.tick();
+    expect(h.sent).toEqual([]);
+    h.pointer('pointerdown'); h.pointer('pointerup', { clientX: 8 });
+    expect(h.sent).toEqual([[7, 20, '8,0', 0]]);
+  }
+});
+
 test('moved keyboard shortcuts preserve modifiers, readiness, repeat and modal gating', () => {
   const h = inputFixture(); h.load(); let clicks = 0;
   const button = { isConnected: true, disabled: false, inert: false,
@@ -838,9 +892,9 @@ test('moved keyboard shortcuts preserve modifiers, readiness, repeat and modal g
     expect(h.key(extra).prevented).toBe(false);
   }
   h.f.inputReady = false; expect(h.key().prevented).toBe(false); h.f.inputReady = true;
-  h.f.document.activeElement.closest = () => ({ contains: () => false });
+  h.topLayer.push({ matches: selector => selector === 'dialog:modal', contains: () => false });
   expect(h.key().prevented).toBe(false);
-  h.f.document.activeElement.closest = () => null;
+  h.topLayer.pop();
   button.inert = true; expect(h.key().prevented).toBe(false); button.inert = false;
   button.disabled = true; expect(h.key().prevented).toBe(true); button.disabled = false;
   expect(clicks).toBe(1);
@@ -866,10 +920,16 @@ test('a pressable that is no button activates by Enter or Space', () => {
 
 // @ref LLP 1043.000 §3 D7/D8 — optional host code cannot gate data readiness.
 const checkpoint = () => new Promise(resolve => setImmediate(resolve));
-async function startupFixture(rustOnly = false, served = null, timerFirst = false) {
+async function startupFixture(rustOnly = false, served = null, timerFirst = false, refuseWindowRead = false, launchFaults) {
+  const windowKey = WINDOW_STATE + 'selection', stored = [];
+  const sessionStorage = { length: 1, key: () => windowKey, getItem(key) {
+    if (refuseWindowRead) throw new Error('storage unavailable');
+    expect(key).toBe(windowKey);
+    return 'second';
+  } };
   const data = deferred(), input = deferred(), timer = deferred();
-  const frames = [], timeouts = [], loads = [], errors = [], events = [];
-  const exports = { memory: {}, exact_compat: () => '{"inputs":{}}',
+  const frames = [], timeouts = [], loads = [], errors = [], warnings = [], events = [];
+  const exports = { memory: {}, exact_store: record => stored.push(record), exact_compat: () => '{"inputs":{}}',
     exact_logic: () => '{"appId":"test.startup"}',
     exact_data_ready: () => { events.push('activate'); return '{"ops":[]}'; },
     ...(rustOnly ? {} : { exact_module_artifact() {} }) };
@@ -877,18 +937,20 @@ async function startupFixture(rustOnly = false, served = null, timerFirst = fals
     root: { dataset: {}, setAttribute(key, value) { this[key] = value; } },
     views: new Map(), retiredViews: new WeakSet(), authoredDisabled: new WeakMap(),
     inputReady: false, inputHandlers: null, wasm: null, memory: null, logicInfo: null,
-    moduleLoader: null, activeModule: null, timerFactory: null, agentMode: false, agentKeepsStore: true, // glue.js: !agentMode || ?storage
-    performance: { now: () => 1 }, t0: 0, URL, localStorage: { length: 0 }, AbortController,
+    moduleLoader: null, activeModule: null, timerFactory: null, agentMode: launchFaults !== undefined, agentKeepsStore: true, // glue.js: !agentMode || ?storage
+    launchURL: () => new URL('https://fixture.invalid/?agent=1&failFetch=1'),
+    performance: { now: () => 1 }, t0: 0, URL, localStorage: { length: 0 }, WINDOW_STATE, sessionStorage, writeIn: value => value, AbortController,
     document: { querySelectorAll: () => [] }, // no preload: the glue fetches ./app.wasm
     fetch: async () => ({}), WebAssembly: { instantiateStreaming: async () => ({ instance: { exports } }), Module: { customSections: () => [], imports: () => [] } },
     moduleCall() {}, rustImports: {}, dataImports: {}, grantOrigins, readOut: value => value,
     boot: async () => events.push('boot'), loadGpuIfNeeded() {}, startClock() {}, httpHelpers() {}, pieces: { pending: () => null },
-    requestAnimationFrame: fn => frames.push(fn), setTimeout: (fn, ms) => timeouts.push([fn, ms]), console: { error: error => errors.push(String(error)) },
+    requestAnimationFrame: fn => frames.push(fn), setTimeout: (fn, ms) => timeouts.push([fn, ms]), console: { warn: (...args) => warnings.push(args), error: error => errors.push(String(error)) },
     motion: { commit() {} }, collections: { dataReady: () => events.push('collections') },
     applyBatch: () => events.push('batch'), inertAncestor: () => false, editMenu: () => false, focusAutofocus() {},
-    resolveModuleReady: () => events.push('ready'), page: served && { holding: true, early: [] }, pageNative: undefined, log() {}, // the input piece's journal (a cancelled pan's line)
+    resolveModuleReady: () => events.push('ready'), page: served && { holding: true, early: [] }, pageNative: undefined, track: promise => promise, log() {}, // the input piece's journal (a cancelled pan's line)
     loadAfterPaint(file) {
       loads.push(file);
+      if (file === './faults.js') return Promise.resolve({ faultsJson: () => parseFaults(launchFaults) });
       if (file === './input-glue.js') return input.promise;
       if (file === './timer-glue.js') return timer.promise;
       if (file === './module-glue.js') return Promise.resolve({ baked: () => data.promise, prepare: async () => ({ id: 0 }) });
@@ -896,11 +958,14 @@ async function startupFixture(rustOnly = false, served = null, timerFirst = fals
       throw new Error('unexpected startup module: ' + file);
     },
   });
+  f.host = f;
   f.exact = served ? { documentPage: { connect: () => ({ started: Promise.resolve(), ...served }) } } : {}; // a served document's capture (document-glue.js)
   // navigation.js's export, which a context global would confuse with the browser's own `globalThis.navigation`.
-  vm.runInContext([source.match(/^const AGENT_ADMITTED = .*$/m)[0], "const navigation = { activate: () => events.push('navigation') };", ...['setInputReady', 'activateData', 'main'].map(declaration)].join('\n')
+  vm.runInContext([source.match(/^const AGENT_ADMITTED = .*$/m)[0], "const navigation = { activate: () => events.push('navigation') };", ...['ModuleStopped', 'StageNotLoaded', 'withPlaceholders', 'guardedExports', 'stopModule', 'setInputReady', 'activateData', 'main'].map(declaration)].join('\n')
     .replaceAll('import.meta.url', '"https://fixture.invalid/glue.js"'), f);
   await f.main();
+  expect(warnings).toEqual(refuseWindowRead ? [['exact: window state', 'Error: storage unavailable']] : []);
+  expect(stored).toEqual(refuseWindowRead ? [] : [windowKey + '\0second']);
   if (served) return { f }; // a served document's first pixel is painted: activation is not a frame away
   expect(events).toEqual(['boot', 'navigation']); // Adoption activates navigation before optional modules or data.
   expect(loads).toEqual([]); // Neither optional nor app modules run before paint.
@@ -909,6 +974,15 @@ async function startupFixture(rustOnly = false, served = null, timerFirst = fals
   const activation = frames.shift()(); expect(timeouts.map(([, ms]) => ms)).toEqual([1000]); expect(timeouts[0][0]()).toBe(activation); if (early) expect(activation).toBe(early); // one activation, whichever comes first
   return { f, data, input, timer, activation };
 }
+
+test('wasm startup refuses an unknown launch fault before boot', async () => {
+  const table = '/feed\t-\t-\t0\t1\t{"sourceHold":true}\t0';
+  await expect(startupFixture(true, null, false, false, table)).rejects.toThrow('fault entry kind `sourceHold` is unavailable');
+});
+
+test('a window storage read failure warns and boot reaches the first frame', async () => {
+  await startupFixture(true, null, false, true);
+});
 
 test('pending, failed and invalid optional modules leave Rust and JS apps ready after paint', async () => {
   for (const rustOnly of [false, true]) for (const failure of ['pending', 'reject', 'invalid']) for (const timerFirst of [false, true]) {
@@ -931,7 +1005,7 @@ test('pending, failed and invalid optional modules leave Rust and JS apps ready 
     expect(f.root.dataset.error).toBeUndefined();
     expect(f.root.dataset.moduleReady).toBe('true');
     expect(f.events.filter(event => event === 'activate')).toHaveLength(1);
-    expect(f.errors).toHaveLength(failure === 'pending' ? 1 : 2);
+    expect(f.errors, f.errors.join('\n')).toHaveLength(failure === 'pending' ? 1 : 2);
     if (failure === 'pending') expect(f.inputHandlers.pan).toBe('installed after readiness');
   }
 });
@@ -985,70 +1059,13 @@ test('initial flow loading cannot hold the first frame or module activation', as
   const boot = f.boot(null).then(() => { painted = true; });
   await checkpoint();
   expect(painted).toBe(true);
-  expect(f.events).toEqual(['replace', 'batch']);
+  // The ordinary ticker keeps the clock until a flow controller is ready (wasm/flow.js).
+  expect(f.events).toEqual(['replace', 'batch', 'ticker']);
   loading.reject(new Error('flow unavailable'));
   await checkpoint();
   expect(f.logs.lines.at(-1)).toContain('textflow module: Error: flow unavailable');
   await boot;
 });
-
-for (const letGo of [false, true]) test(`module replacement reaches the runner without waiting on a parked ticket (letGo=${letGo})`, async () => {
-  const f = fixture(), elapsed = requestClock(f), calls = [];
-  f.requestsPending = 1;
-  f.setInputReady = value => { f.inputReady = value; };
-  f.wasm.exact_boot_module = (...args) => {
-    calls.push(args[3]);
-    return letGo ? '{"ops":[]}' : '{"error":"runner still has a pending request"}';
-  };
-  const candidate = { realm: { id: 1 }, receipt: new Uint8Array([1]), letGo };
-  const result = f.boot(new Uint8Array([1]), null, () => true, candidate);
-  if (letGo) { await result; expect(f.activeModule).toBe(candidate); }
-  else await expect(result).rejects.toThrow('runner still has a pending request');
-  expect(calls).toEqual([Number(letGo)]);
-  expect(elapsed()).toBe(0);
-});
-
-test('module replacement waits for requests, rechecks supersession; the dev loop swaps after its settle window, an update refuses', async () => {
-  for (const [result, letGo] of [['accept', true], ['superseded', true], ['pending', true], ['accept', false], ['pending', false]]) {
-    const f = fixture(false), entered = deferred(), drained = deferred(), lines = [];
-    let current = true, swaps = 0, flag = null;
-    f.waitForInflight = async deadline => {
-      expect(deadline).toBe(letGo ? 1010 : 20010);
-      entered.resolve();
-      return drained.promise;
-    };
-    f.log = line => lines.push(line);
-    f.setInputReady = value => { f.inputReady = value; };
-    f.wasm.exact_boot_module = (...args) => { swaps++; flag = args[3]; return '{"ops":[],"timers":true}'; };
-    // An app that always has a request out, here a read and a write; the write is named when let go.
-    if (result === 'pending') f.inflight.add(new Promise(() => {})).add(Object.assign(new Promise(() => {}), { write: 'POST https://api.test/like' }));
-    const candidate = {realm:{id:1},receipt:new Uint8Array([1]),letGo};
-    const update = f.boot(new Uint8Array([1]), null, () => current, candidate);
-    const outcome = update.then(value => ({value}), error => ({error}));
-    await entered.promise;
-    expect(swaps).toBe(0);
-    expect(f.views.size).toBe(1);
-    expect(f.inputReady).toBe(true);
-    if (result === 'superseded') current = false;
-    drained.resolve(result !== 'pending');
-    const reply = await outcome;
-    if (result === 'superseded' || result === 'pending' && !letGo) {
-      expect(swaps).toBe(0);
-      expect(f.views.size).toBe(1);
-      expect(f.activeModule).toBeNull();
-      if (letGo) expect(reply.value).toBeNull();
-      else expect(String(reply.error)).toContain('in-flight requests');
-    } else {
-      expect(reply.error).toBeUndefined();
-      expect(swaps).toBe(1);
-      expect(flag).toBe(letGo ? 1 : 0);
-      expect(f.activeModule).toBe(candidate);
-      expect(f.inflight.size).toBe(0);
-      expect(lines.filter(l => l.startsWith('module replacement'))).toEqual(result === 'pending' ? ['module replacement let go of 2 requests still in flight after 1000 ms; aborted writes the server may or may not have seen: POST https://api.test/like'] : []);
-    }
-  }
-});
-
 
 test('scoped tree rendering trims only shared indentation and preserves guest depth', () => {
   const node = {id:7,parent:3,depth:4,type:'WebView',props:{testId:'panel'},handlers:[],children:[8],guest:[{depth:0,tag:'button',text:'guest'}]};
@@ -1071,9 +1088,47 @@ test('tree forwards its target and preserves host annotations and runner errors'
     return request.target === 'missing' ? {error:'no view matches missing'} : {roots:[7],nodes:[{id:7,type:'WebView'}]};
   };
   const reply = f.exact.agent({op:'tree',target:'panel',shallow:true});
-  expect(requests[0]).toEqual({op:'tree',target:'panel',shallow:true});
+  expect(requests).toEqual([{op:'tree'}, {op:'tree',target:'panel',shallow:true}]);
   expect(reply.nodes[0]).toEqual({id:7,type:'WebView',focused:false,url:'/guest',loading:false,guest:[{tag:'button',depth:0,text:'guest'}]});
   expect(f.exact.agent({op:'tree',target:'missing'})).toEqual({error:'no view matches missing'});
+});
+
+test('a targeted wasm tree reads logical runs with browser activity inherited from their paragraph', () => {
+  const f = fixture();
+  vm.runInContext(declaration('tree'), f);
+  const list = { isConnected: true, dataset: { view: '3' } };
+  const copy = { isConnected: false, dataset: { view: '4', testid: 'shared' } };
+  const detail = { isConnected: true, dataset: { view: '6' } };
+  const run = { isConnected: false, dataset: { view: '7', testid: 'shared' } };
+  f.views = new Map([[7, run], [6, detail], [4, copy], [3, list]]);
+  let mode;
+  f.routeFlags = () => el => mode === 'modal' ? 1 : mode === 'narrow' && (el === list || el === copy) ? 2 : 0;
+  f.ask = request => {
+    // The runner sees a pushed stack, with no native pane report.
+    const nodes = [
+      { id: 3, type: 'View', props: {}, inactive: true, hidden: true },
+      { id: 4, parent: 3, type: 'Text', props: { testId: 'shared' }, inactive: true, hidden: true },
+      { id: 6, type: 'Text', props: {} },
+      { id: 7, parent: 6, type: 'Text', props: { testId: 'shared' } },
+    ];
+    if (request.target === undefined) return { roots: [3, 6], nodes };
+    const id = typeof request.target === 'number' ? request.target : 7;
+    return { roots: [id], nodes: nodes.filter(n => n.id === id) };
+  };
+  for (const [at, id, inactive] of [['wide', 4, false], ['narrow', 7, false], ['modal', 4, true]]) {
+    mode = at;
+    const copies = f.exact.agent({ op: 'tree' }).nodes.filter(n => n.props.testId === 'shared');
+    expect((copies.find(n => !n.inactive) ?? copies[0]).id).toBe(id);
+    for (const [target, expected] of [['shared', id], [4, 4], [7, 7]]) {
+      const full = copies.find(n => n.id === expected);
+      for (const shallow of [false, true]) {
+        const reply = f.exact.agent({ op: 'tree', target, shallow });
+        expect(reply.roots).toEqual([expected]);
+        expect([!!reply.nodes[0].inactive, !!reply.nodes[0].hidden]).toEqual([!!full.inactive, !!full.hidden]);
+      }
+    }
+    expect(!!copies.find(n => n.id === id).inactive).toBe(inactive);
+  }
 });
 
 // Uncontrolled fields live in the presenter; inspection must read what the
@@ -1144,11 +1199,14 @@ test('a hold is addressed by its node or capability, and an unclear name is refu
   expect([holdOf('@7'), holdOf('@folder-input'), holdOf('folder-input'), holdOf('@')]).toEqual([true, true, false, false]);
   expect([heldTicket(pending, '@folder-input'), heldTicket(pending, '@open-directory'), heldTicket(pending, '@share'), heldTicket(pending, '@export')]).toEqual([7, 7, 9, 11]);
   expect(() => heldTicket(pending, '@notes')).toThrow(/no held device request .*held: @7 open-directory at "folder-input"/);
+  // Nothing held at all: the picker has not been opened yet, and the refusal says so (LLP 1156.002 D3).
+  expect(() => heldTicket([], '@photo')).toThrow(/held: none\); nothing is asking yet: tap the control that asks first/);
   expect(() => heldTicket([...pending, { name: 'other', ticket: 12, device: { capability: 'open-directory', args: { id: 'other' } } }], '@open-directory')).toThrow(/2 holds match/);
 });
 
 test('a pick answer keeps a path with a space when it comes one per line', () => {
-  const paths = new Function(readFileSync(new URL('../web-js/files.js', import.meta.url), 'utf8').match(/^const paths = .*;$/m)[0] + ';return paths;')();
+  const filesSource = readFileSync(new URL('../web-js/files.js', import.meta.url), 'utf8');
+  const paths = new Function(filesSource.match(/^const documentPaths = .*;$/m)[0] + '\n' + filesSource.match(/^const paths = .*;$/m)[0] + ';return paths;')();
   for (const input of ['/tmp/my photo.png\n', '/tmp/a b.png\n/tmp/c.png\n', 'a.png b.png', '']) expect(paths(input)).toEqual(pickedPaths(input));
   expect(pickedPaths('/tmp/my photo.png\n')).toEqual(['/tmp/my photo.png']);
   expect(pickedPaths('/tmp/a b.png\n/tmp/c.png\n')).toEqual(['/tmp/a b.png', '/tmp/c.png']);
@@ -1170,7 +1228,7 @@ test('a typed pick answer split at a space names the pick step that keeps the pa
 });
 
 test('a mouse drag presses and releases the left button on the web', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'exact-mouse-drag-')), contract = join(dir, 'app.contract'), plan = join(dir, 'app.plan'), dist = join(dir, 'dist');
+  const dir = scratch('exact-mouse-drag-'), contract = join(dir, 'app.contract'), plan = join(dir, 'app.plan'), dist = join(dir, 'dist');
   writeFileSync(contract, `component MouseDrag
   state log = ""
   action at(kind: string, e: PointerEvent)
@@ -1182,7 +1240,7 @@ test('a mouse drag presses and releases the left button on the web', async () =>
 `);
   const compile = spawnSync(compiler, ['build', contract, '-o', plan], { encoding:'utf8' });
   expect(compile.status, compile.stderr).toBe(0);
-  const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'caltrain', '--plan', plan, '--out', dist, '--render', 'none'], { cwd:new URL('../../', import.meta.url).pathname, encoding:'utf8' });
+  const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'caltrain', '--plan', plan, '--out', dist, '--render', 'none'], { cwd:fileURLToPath(new URL('../../', import.meta.url)), encoding:'utf8' });
   expect(build.status, build.stderr).toBe(0);
   const server = createServer((request, response) => serveBuildTree(dist, request, response));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -1228,10 +1286,21 @@ test('perf frames live lends the clock to the wall for its window and measures w
   try {
     await import('./frames.js');
     let clock = 500;
-    const advanced = [], gpu = [];
+    const advanced = [], gpu = [], requests = [], order = [];
+    const perf = { frameMs: { p50: 16.7 } }, renderHooks = { frame: { draws: { max: 3, count: 1 } } };
+    const glue = readFileSync(new URL('./gpu-glue.js', import.meta.url), 'utf8');
+    const api = parseSync('gpu-glue.js', glue).program.body
+      .flatMap(node => node.declarations ?? []).find(node => node.id.name === 'api').init;
+    const { start, end } = api.properties.find(node => node.key.name === 'live');
+    const live = glue.slice(start, end);
+    const collector = vm.runInNewContext(`({ ${live} })`, {
+      liveWindow: false, gpu: { gpu_seekable: seek => { gpu.push(seek); order.push(`seek ${seek}`); } },
+      surfaces: new Map([[7, { id: 1, view: 7 }]]), schedule() {},
+      agent: (view, request) => (requests.push([view, request]), order.push("state"), { world: { perf, renderHooks } }),
+    });
     const window = globalThis.exact.liveFrames({ ms: 200, origin: () => 0, log() {}, clock: () => clock,
       advance: to => { advanced.push(to); clock = to; },
-      gpu: { live: on => (gpu.push(on), on ? [] : [{ canvas: 7, perf: { frameMs: { p50: 16.7 } } }]) } });
+      gpu: collector });
     let done = false; window.then(() => { done = true; });
     for (let i = 0; i < 40 && !done; i++) {
       wall += 1000 / 60;
@@ -1240,12 +1309,14 @@ test('perf frames live lends the clock to the wall for its window and measures w
       await new Promise(resolve => setImmediate(resolve));
     }
     const reply = await window;
-    expect(gpu).toEqual([true, false]); // the world left the seek for its own frames, and came back
+    expect(gpu).toEqual([false, true]); // the world left the seek for its own frames, and came back
+    expect(order).toEqual(["seek false", "state", "state", "seek true"]); // the closing read is taken while still live
+    expect(requests).toEqual([[7, { op: 'state', perf_reset: true }], [7, { op: 'state', perf: true }]]);
     expect(reply.live).toEqual({ ms: 200, from: 500, to: 700 });
     expect(advanced.at(-1)).toBe(700); // the runner followed the wall to the window's end, and no further
     expect(reply.window.samples).toBeGreaterThan(8);
     expect(reply.window.p50).toBeCloseTo(16.67, 1);
-    expect(reply.world).toEqual([{ canvas: 7, perf: { frameMs: { p50: 16.7 } } }]);
+    expect(reply.world).toEqual([{ canvas: 7, perf, renderHooks }]);
     expect(globalThis.exact.frames).toBeUndefined(); // the window's sampler does not outlive it
   } finally {
     for (const [k, d] of Object.entries(saved)) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
@@ -1344,5 +1415,73 @@ test('an install outside a drive waits for the drive of each app it installs, an
     expect(events).toEqual(['close app', 'install', 'close host']);
   } finally { console.error = error; await held?.close(); rmSync(directory, { recursive: true, force: true }); }
 }, 60000);
+test('default simulatorApps and exclusiveIOS share a lock across processes with different TMPDIR values', async () => {
+  const tmpA = mkdtempSync(join(tmpdir(), 'exact-sim-tmp-a-')), tmpB = mkdtempSync(join(tmpdir(), 'exact-sim-tmp-b-'));
+  const udid = `sim-tmpdir-${process.pid}-${Date.now()}`, bundle = 'com.example.tmpdir.probe';
+  const mod = JSON.stringify(new URL('../../scripts/agent-launch.mjs', import.meta.url).href);
+  const hold = join(tmpA, 'hold.mjs'), probe = join(tmpB, 'probe.mjs');
+  writeFileSync(hold, `import { exclusiveIOS } from ${mod};
+await exclusiveIOS(${JSON.stringify(udid)}, ${JSON.stringify(bundle)}, async () => ({ close: async () => {} }));
+console.log('held'); setInterval(() => {}, 1000);`);
+  writeFileSync(probe, `import { exclusiveIOS, simulatorApps } from ${mod};
+const err = async (fn) => { try { await fn(); return null; } catch (e) { return e.message; } };
+console.log(JSON.stringify({
+  apps: await err(() => simulatorApps(${JSON.stringify(udid)}, [${JSON.stringify(bundle)}], async () => {}, { timeout: 0 })),
+  excl: await err(() => exclusiveIOS(${JSON.stringify(udid)}, ${JSON.stringify(bundle)}, async () => ({ close: async () => {} }), { timeout: 0 })),
+}));`);
+  const holder = spawn(process.execPath, [hold], { env: { ...process.env, TMPDIR: tmpA }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const exited = new Promise(resolve => holder.once('exit', resolve));
+  try {
+    await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('error', reject); holder.once('exit', () => reject(Error('holder exited early'))); });
+    const check = spawnSync(process.execPath, [probe], { env: { ...process.env, TMPDIR: tmpB }, encoding: 'utf8', timeout: 15000 });
+    expect(check.status, check.stderr).toBe(0);
+    const out = JSON.parse(check.stdout.trim());
+    expect(out.apps).toContain(`still runs a drive of ${bundle}`);
+    expect(out.excl).toContain(`iOS drive busy for ${bundle}`);
+  } finally { holder.kill('SIGKILL'); await exited; rmSync(tmpA, { recursive: true, force: true }); rmSync(tmpB, { recursive: true, force: true }); }
+}, 30000);
 test('tap parses every mouse form, refuses a word it does not use, and a carrier that cannot deliver one says unsupported (#107)', async () => {
   const { tapWords: t, pointerGap: gap } = await import('../../scripts/agent.mjs'); expect(t(['p', 'auxclick', 'at', '30', '40', 'modifiers', 'Meta'])).toEqual(['p', { auxclick: true, at: [30, 40], modifiers: 'Meta' }]); expect(t(['p', 'clicks', '3'])).toEqual(['p', { clicks: 3 }]); expect(t(['p', 'wheel', '0', '20', 'at', '10', '10'])).toEqual(['p', { wheel: [0, 20], at: [10, 10] }]); expect(t(['p', 'down', 'at', '10', '20', 'modifiers', 'Shift'])).toEqual(['p', { down: true, at: [10, 20], modifiers: 'Shift' }]); expect(t(['up', 'modifiers', 'Shift'], true)).toEqual([null, { phase: 'up', modifiers: 'Shift' }]); for (const words of [['p', 'mouse', 'foo'], ['p', 'auxclick', 'at', '1'], ['p', 'hover', 'x'], ['p', 'clicks'], ['p', 'frob']]) expect(() => t(words)).toThrow(/unknown word|takes a number/); expect(gap('macos', undefined, { auxclick: true })).toBeNull(); expect(gap('web', 'chrome', { clicks: 3, modifiers: 'Shift', down: true })).toBeNull(); for (const host of ['linux', 'windows', 'ios']) expect(gap(host, undefined, { wheel: [0, 1], at: [1, 1] })).toContain('a wheel at a point'); expect(gap('web', 'firefox', { drag: { modifiers: 'Shift' } })).toContain('modifiers'); });
+
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: typing accepts sanitized valid values and restores refused unbound values`, async () => {
+  const browser = await suiteBrowser(engine);
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/favicon.ico') return new Response(null, {status: 204});
+    return path === '/' ? new Response('<!doctype html><body></body>', {headers: {'content-type': 'text/html'}})
+      : new Response(Bun.file(new URL('.' + path, import.meta.url)));
+  }});
+  const page = await browser.newPage();
+  try {
+    await page.goto(server.url.href);
+    const results = await page.evaluate(async engine => {
+      const { typeControl } = await import('/agent-input.js');
+      const cases = [
+        ['datetime-local', '2026-03-04T10:30:00', '2026-03-04T10:30'],
+        ['datetime-local', '2026-03-04 10:30', '2026-03-04T10:30'],
+        ['datetime-local', '2026-03-04T10:30:45.500', engine === 'firefox' ? '2026-03-04T10:30:45.500' : '2026-03-04T10:30:45.5'],
+        ['time', '10:30:00', '10:30:00'], ['time', '10:30:45.500', '10:30:45.500'],
+        ['color', '#ABCDEF', '#abcdef'], ['number', '1e2', '1e2'],
+        ['number', '01.50', '01.50'], ['email', '  a@example.com \n', 'a@example.com'],
+        ['url', '  https://example.com/ \n', 'https://example.com/'],
+        ['datetime-local', 'not-a-date', null], ['time', '25:00', null],
+        ['number', 'not-a-number', null], ['color', 'not-a-color', null],
+        ['datetime-local', '', ''],
+      ];
+      return cases.map(([kind, text, expected]) => {
+        const el = document.createElement('input'); el.type = kind; document.body.append(el);
+        el.value = kind === 'color' ? '#123456' : kind === 'datetime-local' ? '2026-01-01T00:00' : kind === 'time' ? '10:00' : '3';
+        const before = el.value, heard = [];
+        for (const event of ['input', 'change']) el.addEventListener(event, () => heard.push([event, el.value]));
+        const reply = typeControl(el, { id: 1, text }, () => false, () => {});
+        const result = {kind, text, expected, before, value: el.value, heard, error: !!reply.error};
+        el.remove(); return result;
+      });
+    }, engine);
+    for (const r of results) {
+      expect(r.error, `${r.kind} ${r.text}`).toBe(r.expected === null);
+      expect(r.value, `${r.kind} ${r.text}`).toBe(r.expected ?? r.before);
+      expect(r.heard).toEqual(r.expected === null ? [] : [['input', r.expected], ['change', r.expected]]);
+    }
+  } finally { await page.close(); await browser.close(); server.stop(true); }
+}, 30000);

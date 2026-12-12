@@ -12,6 +12,16 @@
 //! with a stable id — there is no fallback attribute, and an old spelling
 //! (`size`, `fontSize`, `radius`, `label`) is refused with the CSS name it
 //! became.
+pub(crate) mod portal;
+
+/// The refusals of attributes that name another element by its `id`, which
+/// read the whole expansion: the tab bar's accessory and a `portal`.
+pub(crate) fn id_refusals(checked: &contract_types::Checked<'_>) -> Vec<crate::LowerError> {
+    let mut out = crate::routes::tab_accessory::check(checked);
+    out.extend(portal::check(checked));
+    out
+}
+use crate::handlers::swipe;
 use exact_kernel::{NodeType, PropId, StyleId};
 use exact_plan::BindingsRow;
 /// What an attribute lowers to.
@@ -34,6 +44,8 @@ pub enum AttrTarget {
     /// `metadata=MediaMetadata(…)` on `audio` or `video`: four string props,
     /// one a field (LLP 1098 D1).
     MediaMetadata,
+    /// `dataTransfer=DataTransfer(…)`: a drag's data props (LLP 1094.000 D1).
+    DataTransfer,
 }
 /// A tag's node type, its fixed rows, and how positional arguments land.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +59,7 @@ pub struct Tag {
     /// The prop the first positional argument fills, if any.
     pub positional: Option<PropId>,
 }
-fn p(name: &str) -> PropId {
+pub(crate) fn p(name: &str) -> PropId {
     PropId::from_name(name).unwrap_or_else(|| panic!("kernel schema has no prop `{name}`"))
 }
 /// Look up a tag.
@@ -74,6 +86,7 @@ pub fn tag(name: &str) -> Option<Tag> {
             ],
             &[],
         ),
+        "spacer" => view(crate::routes::bottom_toolbar::SPACE, &[]),
         "row" => view(
             &[(StyleId::Display, "flex"), (StyleId::FlexDirection, "row")],
             &[],
@@ -82,14 +95,14 @@ pub fn tag(name: &str) -> Option<Tag> {
             &[(StyleId::PositionType, "absolute")],
             &[(PropId::SemanticTag, "dialog")],
         ),
-        // @ref LLP 1021 D1 — HTML's separator, one hairline (LLP 1115.000
-        // D10.3); void.
+        // @ref LLP 1021 D1 — HTML's separator, one hairline (LLP 1115.000 D10.3); void.
         "hr" => view(crate::menus::HR, &[(PropId::SemanticTag, "hr")]),
         "main" => view(&[], &[(PropId::SemanticTag, "main")]),
         "header" => view(&[], &[(PropId::SemanticTag, "header")]),
         "nav" => view(&[], &[(PropId::SemanticTag, "nav")]),
         "section" => view(&[], &[(PropId::SemanticTag, "section")]),
         "footer" => view(&[], &[(PropId::SemanticTag, "footer")]),
+        "p" | "strong" | "em" | "blockquote" | "ul" | "ol" | "li" => crate::prose::tag(name),
         "article" => view(&[], &[(PropId::SemanticTag, "article")]),
         "aside" => view(&[], &[(PropId::SemanticTag, "aside")]),
         "list" => Tag {
@@ -168,7 +181,7 @@ pub fn tag(name: &str) -> Option<Tag> {
         },
         "video" => Tag {
             node_type: NodeType::Video,
-            fixed_styles: &[(StyleId::ObjectFit, "contain")],
+            fixed_styles: &[],
             fixed_props: &[],
             positional: Some(PropId::Src),
         },
@@ -235,8 +248,7 @@ pub fn tag(name: &str) -> Option<Tag> {
             fixed_props: &[],
             positional: None,
         },
-        // @ref LLP 1055.000 D14 — a filter and its primitives; a primitive's
-        // tag is its `fe` prop.
+        // @ref LLP 1055.000 D14 — a filter and its primitives; a primitive's tag is its `fe` prop.
         "filter" => Tag {
             node_type: NodeType::SvgFilter,
             fixed_styles: &[],
@@ -304,10 +316,13 @@ pub fn tag(name: &str) -> Option<Tag> {
         },
         // @ref LLP 1069.001 D1, D2 — HTML's `select`: the platform's pop-up
         // control, its options its children. ARIA's role for a one-line
-        // select is `combobox`.
+        // select is `combobox`. @ref LLP 1115.000 D10.4 — no wider than what
+        // holds it: the web sizes a select to its longest option, which can
+        // outgrow a phone, where a pop-up button never runs past its
+        // container. Implied, so an authored `max-width` replaces it.
         "select" => Tag {
             node_type: NodeType::Control,
-            fixed_styles: &[],
+            fixed_styles: crate::controls::CONTAINED,
             fixed_props: &[
                 (PropId::Type, "select"),
                 (PropId::AccessibilityRole, "combobox"),
@@ -373,8 +388,8 @@ pub fn prop_ty(prop: PropId) -> PropTy {
 }
 /// Whether an attribute sets style rows.
 pub fn style(name: &str) -> bool {
-    // A state part's row (`:disabled opacity`, LLP 1121 D8) is the row it is.
-    let name = contract_syntax::state::state_of(name).map_or(name, |(_, row)| row);
+    // A state part's row (`:disabled opacity`, LLP 1121 D8) or `@media` row is the row it is.
+    let name = contract_syntax::media::base_attr(name);
     matches!(
         attr(name),
         Some(AttrTarget::Styles(_) | AttrTarget::Flex | AttrTarget::Shorthand)
@@ -389,21 +404,13 @@ pub fn attr_valued(name: &str, value: &contract_syntax::Expr) -> Option<AttrTarg
     if name == "resize" && matches!(value, Expr::Ident(..) | Expr::Call(..)) {
         return Some(AttrTarget::Handler("resize"));
     }
-    // No `::marker` (CSS Lists 3 §3): every list is already `list-style: none`, so the
-    // reset a stylesheet writes on a `ul` is taken and writes nothing (`lint::unknown_attr`
-    // names the bullet for any other value).
-    if matches!(name, "list-style" | "list-style-type")
-        && matches!(value, Expr::Str(v, _) if v.trim().eq_ignore_ascii_case("none"))
-    {
-        return Some(AttrTarget::Styles(&[]));
-    }
     attr(name)
 }
 /// The style rows an attribute writes: its own, a shorthand's longhands,
 /// none for a prop or a handler.
 pub fn rows(a: &contract_syntax::Attr) -> Vec<StyleId> {
     match attr_valued(&a.name, &a.value) {
-        Some(AttrTarget::Styles(ids)) => ids.to_vec(),
+        Some(AttrTarget::Styles(ids)) => crate::anchor_inset::rows_or(a, ids),
         Some(AttrTarget::Shorthand) => crate::shorthands::rows(&a.name).to_vec(),
         Some(AttrTarget::Flex) => vec![StyleId::FlexGrow, StyleId::FlexShrink, StyleId::FlexBasis],
         _ => Vec::new(),
@@ -416,6 +423,13 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         return crate::states::active_target(row);
     }
     if let Some(target) = crate::style_names::lookup(name) {
+        return Some(target);
+    }
+    // @ref LLP 1123 D5 — a runtime custom property; a node's are one row
+    if exact_kernel::style::safe_area_properties::is_author_name(name) {
+        return Some(AttrTarget::Styles(&[StyleId::SafeAreaProperties]));
+    }
+    if let Some(target) = crate::transfer::attr(name) {
         return Some(target);
     }
     Some(match name {
@@ -497,7 +511,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "focusout" => AttrTarget::Handler("focusout"),
         "key" => AttrTarget::Handler("key"),
         "keycapture" => AttrTarget::Handler("keycapture"),
-        // DOM's `keyup`: a key's release, bubbling as `key` does (#140).
+        // DOM's `keyup`: a key's release, bubbling as `key` does.
         "keyup" => AttrTarget::Handler("keyup"),
         "submit" => AttrTarget::Handler("submit"),
         "load" => AttrTarget::Handler("load"),
@@ -506,6 +520,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "dblclick" => AttrTarget::Handler("dblclick"),
         "pointerdown" => AttrTarget::Handler("pointerdown"), // LLP 1005 §Events, DOM's own
         "pointerup" => AttrTarget::Handler("pointerup"),
+        "pointercancel" => AttrTarget::Handler("pointercancel"),
         "pointermove" => AttrTarget::Handler("pointermove"), // LLP 1056 §3 stage 3
         // DOM's `beforeunload` (studio diary R17): the window is closing or
         // the app quitting; an action that calls `preventDefault()` keeps it.
@@ -514,32 +529,36 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         // declares it hears each message from an input its `midiinputs` lists.
         "midimessage" => AttrTarget::Handler("midimessage"),
         "midiinputs" => AttrTarget::Prop(p("midiInputs")),
-        // DOM's `wheel` (studio diary R3), `drop` of files (R19), and the
-        // `dragenter` and `dragleave` of a file drag over the node.
+        // DOM's `wheel` (studio diary R3); a drag's are `transfer::attr`'s.
         "wheel" => AttrTarget::Handler("wheel"),
-        "drop" => AttrTarget::Handler("drop"),
-        "dragenter" => AttrTarget::Handler("dragenter"),
-        "dragleave" => AttrTarget::Handler("dragleave"),
         // A press on an inline atom (LLP 1045.000 D7).
         "atompress" => AttrTarget::Handler("atompress"),
         "copy" => AttrTarget::Handler("copy"),
         "cut" => AttrTarget::Handler("cut"),
         "paste" => AttrTarget::Handler("paste"),
         "beforeinput" => AttrTarget::Handler("beforeinput"),
+        "compositionstart" => AttrTarget::Handler("compositionstart"),
+        "compositionend" => AttrTarget::Handler("compositionend"),
         "selectionchange" => AttrTarget::Handler("selectionchange"),
         "reachstart" => AttrTarget::Handler("reachstart"),
         "intersect" => AttrTarget::Handler("intersect"),
         "intersect-margin" => AttrTarget::Prop(p("intersectMargin")),
         "reachend" => AttrTarget::Handler("reachend"),
-        "swiperight" => AttrTarget::Handler("swiperight"),
+        "swiperight" | "swipeleft" | "swipe" | "swipe-direction" => swipe::attr(name)?,
         "refresh" => AttrTarget::Handler("refresh"),
         "scroll" => AttrTarget::Handler("scroll"),
         "scrollend" => AttrTarget::Handler("scrollend"),
+        "scrolldragstart" => AttrTarget::Handler("scrolldragstart"),
+        "scrolldragend" => AttrTarget::Handler("scrolldragend"),
         "pan" => AttrTarget::Handler("pan"),
+        "pinch" => AttrTarget::Handler("pinch"),
+        "pinchrelease" => AttrTarget::Handler("pinchrelease"),
         "panrelease" => AttrTarget::Handler("panrelease"),
         "navigate" => AttrTarget::Handler("navigate"),
         // @ref LLP 1115.000 D5.5 — the history swipe the host tracks.
         "historyswipe" => AttrTarget::Handler("historyswipe"),
+        // @ref LLP 1039 D11 — the software keyboard's resting overlap on the root `main`.
+        "keyboardgeometrychange" => AttrTarget::Handler("keyboardgeometrychange"),
         // @ref LLP 1020.002 D2 — an iframe's guest, by the Navigation API's
         // event names (an iframe's `navigate=` is its guest's too).
         "currententrychange" => AttrTarget::Handler("currententrychange"),
@@ -555,48 +574,39 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "heightrelease" => AttrTarget::Handler("heightrelease"),
         "transformgeometry" => AttrTarget::Handler("transformgeometry"),
         "transformrelease" => AttrTarget::Handler("transformrelease"),
+        "reordertargetchange" => AttrTarget::Handler("reordertargetchange"),
         "reorderdrop" => AttrTarget::Handler("reorderdrop"),
-        "reorderFor" => AttrTarget::Prop(p("reorderFor")),
-        "reorderGroup" => AttrTarget::Prop(p("reorderGroup")),
-        "transformDragFor" => AttrTarget::Prop(p("transformDragFor")),
-        "heightDragFor" => AttrTarget::Prop(p("heightDragFor")),
+        "reorderFor"
+        | "reorderGroup"
+        | "transformDragFor"
+        | "transformDragAxis"
+        | "transformDragBounds"
+        | "heightDragFor" => AttrTarget::Prop(p(name)),
         "surface" => AttrTarget::Surface, // the canvas's surface (LLP 1009 D3)
         // props (HTML and ARIA attribute names; `testId` is Exact's)
-        "poster" => AttrTarget::Prop(p("poster")),
-        "autoplay" => AttrTarget::Prop(p("autoplay")),
-        "controls" => AttrTarget::Prop(p("controls")),
-        "loop" => AttrTarget::Prop(p("loop")),
-        "muted" => AttrTarget::Prop(p("muted")),
-        "preload" => AttrTarget::Prop(p("preload")),
-        "playsinline" => AttrTarget::Prop(p("playsinline")),
-        "crossorigin" => AttrTarget::Prop(p("crossorigin")),
-        "controlslist" => AttrTarget::Prop(p("controlslist")),
-        "disablepictureinpicture" => AttrTarget::Prop(p("disablepictureinpicture")),
-        "disableremoteplayback" => AttrTarget::Prop(p("disableremoteplayback")),
-        "volume" => AttrTarget::Prop(p("volume")),
-        "playbackRate" => AttrTarget::Prop(p("playbackRate")),
-        "currentTime" => AttrTarget::Prop(p("currentTime")),
-        "paused" => AttrTarget::Prop(p("paused")),
+        "poster" | "autoplay" | "controls" | "loop" | "muted" => AttrTarget::Prop(p(name)),
+        "preload" | "playsinline" | "crossorigin" | "controlslist" | "decoding" => {
+            AttrTarget::Prop(p(name))
+        }
+        "disablepictureinpicture" | "disableremoteplayback" => AttrTarget::Prop(p(name)),
+        "volume" | "playbackRate" | "currentTime" | "paused" => AttrTarget::Prop(p(name)),
         "playbackVisibilityThreshold" => AttrTarget::Prop(p("playbackVisibilityThreshold")),
         "preservesPitch" => AttrTarget::Prop(p("preservesPitch")),
         "allowsPictureInPicturePlayback" => AttrTarget::Prop(p("allowsPictureInPicturePlayback")),
-        "canStartPictureInPictureAutomaticallyFromInline" => {
-            AttrTarget::Prop(p("canStartPictureInPictureAutomaticallyFromInline"))
-        }
-        "entersFullScreenWhenPlaybackBegins" => {
-            AttrTarget::Prop(p("entersFullScreenWhenPlaybackBegins"))
-        }
+        "canStartPictureInPictureAutomaticallyFromInline" => AttrTarget::Prop(p(name)),
+        "entersFullScreenWhenPlaybackBegins" => AttrTarget::Prop(p(name)),
         "exitsFullScreenWhenPlaybackEnds" => AttrTarget::Prop(p("exitsFullScreenWhenPlaybackEnds")),
         "showsTimecodes" => AttrTarget::Prop(p("showsTimecodes")),
         "allowsVideoFrameAnalysis" => AttrTarget::Prop(p("allowsVideoFrameAnalysis")),
         "requiresLinearPlayback" => AttrTarget::Prop(p("requiresLinearPlayback")),
         "preferredPeakBitRate" => AttrTarget::Prop(p("preferredPeakBitRate")),
         "preferredForwardBufferDuration" => AttrTarget::Prop(p("preferredForwardBufferDuration")),
-        "automaticallyWaitsToMinimizeStalling" => {
-            AttrTarget::Prop(p("automaticallyWaitsToMinimizeStalling"))
-        }
-        "preventsDisplaySleepDuringVideoPlayback" => {
-            AttrTarget::Prop(p("preventsDisplaySleepDuringVideoPlayback"))
+        // @ref LLP 1042.000 D2, D3 — which rendition an HLS stream plays.
+        "preferredMaximumResolution" => AttrTarget::Prop(p("preferredMaximumResolution")),
+        "startsOnFirstEligibleVariant" => AttrTarget::Prop(p("startsOnFirstEligibleVariant")),
+        "automaticallyWaitsToMinimizeStalling" => AttrTarget::Prop(p(name)),
+        "audiovisualBackgroundPlaybackPolicy" | "preventsDisplaySleepDuringVideoPlayback" => {
+            AttrTarget::Prop(p(name))
         }
         // `head`'s fields (LLP 1048.003 D1); they belong to `head` alone.
         "title" => AttrTarget::Prop(p("headTitle")),
@@ -604,31 +614,45 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "image" => AttrTarget::Prop(p("headImage")),
         "canonical" => AttrTarget::Prop(p("headCanonical")),
         "robots" => AttrTarget::Prop(p("headRobots")),
+        "themeColor" => AttrTarget::Prop(p("headThemeColor")),
         "status" => AttrTarget::Prop(p("headStatus")),
         "edited" => AttrTarget::Prop(p("headEdited")),
         // `scroll document=(expr)`: the page's scroller when it holds (LLP 1048.003 D4); bare is `=true`.
         "document" => AttrTarget::Prop(p("scrollDocument")),
         "virtualized" => AttrTarget::Prop(p("virtualized")),
         "testId" => AttrTarget::Prop(p("testId")),
-        "navigationKey" => AttrTarget::Prop(p("navigationKey")),
-        "navigationBack" => AttrTarget::Prop(p("navigationBack")),
-        "navigationHistory" => AttrTarget::Prop(p("navigationHistory")),
-        "navigationPresentation" => AttrTarget::Prop(p("navigationPresentation")),
-        "navigationDetent" => AttrTarget::Prop(p("navigationDetent")),
-        "navigationInitialDetent" => AttrTarget::Prop(p("navigationInitialDetent")),
-        "navigationGrabber" => AttrTarget::Prop(p("navigationGrabber")),
+        // @ref LLP 1115.000 D5.2 — a route's say over the platform's bar (`none`: full bleed).
+        "navigationWidthFollowsPreferredContentSize" | "navigationKey" => AttrTarget::Prop(p(name)),
+        "navigationEdgeAttachedInCompactHeight" | "navigationGrabber" => AttrTarget::Prop(p(name)),
+        "navigationExtendsUnderOpaqueBars" | "navigationInitialDetent" => AttrTarget::Prop(p(name)),
+        "navigationVerticalBarCompression" | "navigationScrollExpands" => AttrTarget::Prop(p(name)),
+        "navigationPopoverOverlapsSource" | "navigationSelectedDetent" => AttrTarget::Prop(p(name)),
+        "navigationPopoverAdaptation" | "navigationUndimmedDetent" => AttrTarget::Prop(p(name)),
+        "navigationPopoverMargins" | "navigationExtendedLayout" => AttrTarget::Prop(p(name)),
+        "navigationPopoverAnchor" | "navigationPopoverArrows" => AttrTarget::Prop(p(name)),
+        "navigationFullSizeContent" | "navigationSplitItemFullHeight" => AttrTarget::Prop(p(name)),
+        // @ref LLP 1123 D15 — a Mac split item's controls, and its accessories' own.
+        "navigationSplitItemAdjustsForOverlays" => AttrTarget::Prop(p(name)),
+        "navigationSplitItemTopAccessory" => AttrTarget::Prop(p(name)),
+        "navigationSplitItemBottomAccessory" => AttrTarget::Prop(p(name)),
+        "navigationAccessoryContentInsets" => AttrTarget::Prop(p(name)),
+        "navigationAccessoryScrollEdgeEffect" => AttrTarget::Prop(p(name)),
+        "navigationPresentation" | "navigationVerticalBar" => AttrTarget::Prop(p(name)),
+        "navigationHistory" | "navigationDetent" | "navigationSizing" => AttrTarget::Prop(p(name)),
+        "navigationBack" | "navigationBar" | "navigationInspector" => AttrTarget::Prop(p(name)),
         // @ref LLP 1125 D11 — the Screen Wake Lock API's one type, on any element.
         "wakelock" => AttrTarget::Prop(p("wakelock")),
-        // @ref LLP 1133.029 D1 — the Screen Orientation API's lock types, on any element.
-        "orientationlock" => AttrTarget::Prop(p("orientationlock")),
-        // @ref LLP 1115.000 D5.2 — a route's say over the platform's bar:
-        // `none` for a full-bleed screen.
-        "navigationBar" => AttrTarget::Prop(p("navigationBar")),
-        "navigationSource" | "sharedElement" => AttrTarget::Prop(p(name)),
+        // @ref LLP 1133.029 D1, LLP 1030.003 D5 — orientation lock and mounted delivery hold, on any element.
+        "orientationlock" | "deliveryHold" => AttrTarget::Prop(p(name)),
+        "navigationSource" | "sharedElement" | "arrangement" => AttrTarget::Prop(p(name)),
+        // @ref LLP 1013.002 D1 — where the element is shown, by a destination's `id`.
+        "portal" => AttrTarget::Prop(p("portal")),
         // @ref LLP 1075.003 §3.5 — the route's content scroll view, by HTML id.
         "navigationScroll" => AttrTarget::Prop(p("navigationScroll")),
-        // @ref LLP 1116.004 D1.2 — a wide window's split: "none", or the list column's width.
-        "navigationSplit" => AttrTarget::Prop(p("navigationSplit")),
+        // @ref LLP 1075.003 §9.17 — the root tablist's tab bar accessory, by HTML id.
+        "navigationTabAccessory" => AttrTarget::Prop(p("navigationTabAccessory")),
+        // @ref LLP 1116.004 D1.2, LLP 1127 D12 — a wide window's split ("none", or the list column's width), and its restore.
+        "navigationSplit" | "navigationSplitRestore" => AttrTarget::Prop(p(name)),
         // @ref LLP 1075.003.000 — the node the app's native code receives.
         "hatch" => AttrTarget::Prop(p("hatch")),
         "closedby" => AttrTarget::Prop(p("closedby")),
@@ -636,9 +660,13 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "contextMagnify" => AttrTarget::Prop(p("contextMagnify")),
         // @ref LLP 1021 §5.1 — the popover a node's context menu shows, and its preview row.
         "contextPopover" | "contextPreview" => AttrTarget::Prop(p(name)),
+        // @ref LLP 1035.006.000 D1, D2 — a tip over the element, and whether its lesson is done.
+        "tip" | "tipMessage" | "tipImage" | "tipDone" => AttrTarget::Prop(p(name)),
         "emojiPicker" => AttrTarget::Prop(p("emojiPicker")),
         "backgroundMaterial" => AttrTarget::Prop(p("backgroundMaterial")),
         "glassGroup" => AttrTarget::Prop(p("glassGroup")),
+        "glassInteractive" => AttrTarget::Prop(p("glassInteractive")),
+        "menuOrder" | "keepsMenuPresented" => AttrTarget::Prop(p(name)),
         "buttonStyle" => AttrTarget::Prop(p("buttonStyle")),
         "listStyle" => AttrTarget::Prop(p("listStyle")),
         "toolbarPlacement" => AttrTarget::Prop(p("toolbarPlacement")),
@@ -674,13 +702,17 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "autocapitalize" => AttrTarget::Prop(p("autocapitalize")),
         "autocorrect" => AttrTarget::Prop(p("autocorrect")),
         "spellcheck" => AttrTarget::Prop(p("spellcheck")),
-        // The viewport meta's `viewport-fit=cover`, read from the first root
-        // (LLP 1008 §9): the layout viewport becomes the whole screen and
-        // `env(safe-area-inset-*)` lengths carry the insets.
+        "writingsuggestions" => AttrTarget::Prop(p("writingSuggestions")),
+        // The viewport meta's `viewport-fit=cover`, read from the first root (LLP 1008 §9): the
+        // layout viewport becomes the whole screen and `env(safe-area-inset-*)` carries the insets.
         "viewport-fit" => AttrTarget::Prop(p("viewportFit")),
+        "overscan" => AttrTarget::Prop(p("overscan")),
         // The status bar's text over this node's screen, from state (LLP 1105).
+        "navigation-bar-style" => AttrTarget::Prop(p("navigationBarStyle")),
         "status-bar-style" => AttrTarget::Prop(p("statusBarStyle")),
         "status-bar-animation" => AttrTarget::Prop(p("statusBarAnimation")),
+        // The status bar and the home indicator give way to this node's screen.
+        "system-bars-hidden" => AttrTarget::Prop(p("systemBarsHidden")),
         // The viewport meta's `interactive-widget`, read from the first root
         // (LLP 1008 §9): `resizes-content` shrinks the layout viewport to a
         // software keyboard's top, so what is pinned to the bottom rises with
@@ -713,29 +745,31 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "color-type" => AttrTarget::Prop(p("colorType")),
         "scrollTop" => AttrTarget::Prop(p("scrollTop")),
         "scrollLeft" => AttrTarget::Prop(p("scrollLeft")),
+        // @ref LLP 1057.001.000 D2 — a zoomable container's zoom, as `scrollTop` is its offset.
+        "scrollZoom" => AttrTarget::Prop(p("scrollZoom")),
         "swipeContent" => AttrTarget::Prop(p("swipeContent")),
         "swipeLeading" => AttrTarget::Prop(p("swipeLeading")),
         "swipeTrailing" => AttrTarget::Prop(p("swipeTrailing")),
         "destructive" => AttrTarget::Prop(p("destructive")),
         "scrollFollowEnd" => AttrTarget::Prop(p("scrollFollowEnd")),
         "refreshing" => AttrTarget::Prop(p("refreshing")),
-        "keyboardDismissMode" => AttrTarget::Prop(p("keyboardDismissMode")),
+        "keyboardDismissMode" | "keyboardAvoidance" => AttrTarget::Prop(p(name)),
         // @ref LLP 1077 D12 — what a discrete symbol effect plays on.
         "symbolEffectValue" => AttrTarget::Prop(p("symbolEffectValue")),
-        "href" | "target" => AttrTarget::Prop(p(name)),
+        "href" | "target" | "searchStyle" | "searchResultsPlacement" => AttrTarget::Prop(p(name)),
         "disabled" => AttrTarget::Prop(p("disabled")),
         "inert" => AttrTarget::Prop(p("inert")),
         "readonly" => AttrTarget::InvertedBoolProp(p("editable")),
         "lang" => AttrTarget::Prop(p("lang")),
         "src" => AttrTarget::Prop(p("src")),
         "sandbox" => AttrTarget::Prop(p("sandbox")),
-        // @ref LLP 1020.002 D1, §9 — a top-level guest's own storage, and
-        // `WKWebView`'s words under the platform's key (`frames.rs`).
+        // A top-level guest’s storage and WebKit options (@ref LLP 1020.002 D1, §9).
         "partition" => AttrTarget::Prop(p("partition")),
         "apple.allowsBackForwardNavigationGestures" => {
             AttrTarget::Prop(p("appleAllowsBackForwardNavigationGestures"))
         }
         "apple.allowsMagnification" => AttrTarget::Prop(p("appleAllowsMagnification")),
+        "apple.magnification" => AttrTarget::Prop(p("appleMagnification")),
         "apple.inactiveSchedulingPolicy" => AttrTarget::Prop(p("appleInactiveSchedulingPolicy")),
         // The Popover API, by its own names (LLP 1021 D1): a container with `popover` is
         // hidden until its invoker — a `button` whose `popovertarget` names the container's
@@ -752,6 +786,9 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         // @ref LLP 1039 D6 — vertical tablists retain authored layout.
         "aria-orientation" => AttrTarget::Prop(p("accessibilityOrientation")),
         "aria-controls" => AttrTarget::Prop(p("accessibilityControls")), // LLP 1075.003 §3.7: a tab names its tabpanel.
+        // @ref LLP 1141.002 D1 — HTML's link types; on a root tab, `search` names the search tab.
+        "rel" => AttrTarget::Prop(p("rel")),
+        "aria-activedescendant" => AttrTarget::Prop(p("accessibilityActiveDescendant")),
         "aria-selected" => AttrTarget::Prop(p("accessibilitySelected")),
         "aria-expanded" => AttrTarget::Prop(p("accessibilityExpanded")),
         "aria-pressed" => AttrTarget::Prop(p("accessibilityPressed")),
@@ -760,8 +797,8 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "aria-hidden" => AttrTarget::Prop(p("accessibilityElementsHidden")),
         "aria-invalid" => AttrTarget::Prop(p("accessibilityInvalid")), // onboarding F22, spreadsheet F20
         "aria-describedby" => AttrTarget::Prop(p("accessibilityDescribedBy")),
-        // ARIA's name by reference (ledger2 Rough 3): the ids, space-separated,
-        // of the elements whose text names this one, before `aria-label`.
+        "aria-actions" => AttrTarget::Prop(p("accessibilityActions")),
+        // Referenced text takes precedence over aria-label (accname step 2B).
         "aria-labelledby" => AttrTarget::Prop(p("accessibilityLabelledBy")),
         // HTML's `tabindex`, no alias (LLP 1088 D7.3): present makes a box
         // focusable, `>= 0` a Tab stop; absent is never `0`.
@@ -877,6 +914,7 @@ pub fn renamed(old: &str) -> Option<&'static str> {
         "fontStyle" => "font-style",
         "fontStretch" => "font-stretch",
         "fontVariationSettings" => "font-variation-settings",
+        "fontFeatureSettings" => "font-feature-settings",
         "fontOpticalSizing" => "font-optical-sizing",
         "fontFamily" => "font-family",
         "background" | "backgroundColor" => "background-color",
@@ -946,8 +984,26 @@ pub fn renamed(old: &str) -> Option<&'static str> {
         "inputMode" | "keyboardType" => "inputmode",
         "enterKeyHint" | "returnKeyType" => "enterkeyhint",
         "autoComplete" | "textContentType" | "autoCompleteType" => "autocomplete",
+        "writingSuggestions" | "writingToolsBehavior" => "writingsuggestions",
         "viewportFit" | "safeArea" | "safeAreaView" => "viewport-fit",
         "statusBarStyle" | "barStyle" | "StatusBar" => "status-bar-style",
+        // UIKit's and SwiftUI's names for a menu's order and for keeping it open.
+        "preferredMenuElementOrder" | "menu-order" | "menuElementOrder" => "menuOrder",
+        "keeps-menu-presented" | "menuActionDismissBehavior" => "keepsMenuPresented",
+        // UIKit's `UIGlassEffect` properties and SwiftUI's `.tint`/`.interactive()`.
+        "background-material-tint" | "backgroundMaterialTint" | "glassTint" | "glass-tint" => {
+            "-exact-glass-tint"
+        }
+        "isInteractive" | "glass-interactive" => "glassInteractive",
+        // React Native's and Expo's `hidden`, React Navigation's screen
+        // options, UIKit's controller properties, Android's immersive mode.
+        "status-bar-hidden"
+        | "statusBarHidden"
+        | "navigationBarHidden"
+        | "autoHideHomeIndicator"
+        | "prefersStatusBarHidden"
+        | "prefersHomeIndicatorAutoHidden"
+        | "immersive" => "system-bars-hidden",
         // Android's view attribute, UIKit's idle timer, Expo's hook (LLP 1125 D11).
         "keepScreenOn" | "keep-screen-on" | "idleTimerDisabled" | "keepAwake" | "wakeLock" => {
             "wakelock"
@@ -986,14 +1042,14 @@ pub fn renamed(old: &str) -> Option<&'static str> {
         "scroll-edge-effect" => "-exact-scroll-edge-effect",
         "hover-effect" => "-exact-hover-effect",
         "smart-invert" => "-exact-smart-invert",
+        // React Native's `hitSlop` (Charlie, 2026-11-10).
+        "hitSlop" | "hit-slop" => "-exact-hit-slop",
         "onChange" | "onChangeText" | "onInput" => "input",
         "className" | "class" | "style" => return None,
         _ => return None,
     })
 }
-// A list's row-size estimate is the virtualized list's host policy (LLP 1010
-// §6.5); the fixed-height windowed list it once also named is deleted (LLP
-// 1070 stage 1), so a hint without `virtualized=true` says how to migrate.
+// A row estimate on the former fixed-height list needs a migration to `virtualized=true` (LLP 1010 §6.5, LLP 1070 stage 1).
 pub(crate) fn validate_list(
     tag: &str,
     expanded: &[contract_syntax::Attr],
@@ -1055,11 +1111,21 @@ pub(crate) fn validate_list(
             estimate.span,
         );
     }
-    if !matches!(estimate.value, Expr::Number(n, _) if n.is_finite() && n > 0.0) {
+    // A computed estimate is read again as it changes (LLP 1070, as amended
+    // for #226); a literal one is positive.
+    let positive = match (
+        super::values::numeric_literal(&estimate.value),
+        &estimate.value,
+    ) {
+        (Some(n), _) => n.is_finite() && n > 0.0,
+        (None, Expr::Str(..) | Expr::Bool(..)) => false,
+        _ => true,
+    };
+    if !positive {
         return super::err(
             "lower-list-height",
             format!(
-                "virtualized lists accept one positive literal `{}`",
+                "virtualized lists accept one positive `{}`, a literal or a computed number",
                 estimate.name
             ),
             estimate.span,
@@ -1074,6 +1140,7 @@ pub const HEAD_FIELDS: &[&str] = &[
     "image",
     "canonical",
     "robots",
+    "themeColor",
     "status",
     // LLP 1069.010 D6: the document has unsaved changes (a declared deviation).
     "edited",
@@ -1084,13 +1151,12 @@ pub(crate) use crate::spelling::{similar_attr, similar_tag};
 pub(crate) fn html_tag(name: &str) -> Option<&'static str> {
     Some(match name {
         "div" => "a flex container is `column` or `row`, and a plain box `view`",
-        "span" | "p" | "strong" | "em" | "b" | "i" => "text is `text`",
+        "span" | "b" | "i" => "text is `text`",
         "label" => {
             "a label is `text` beside its field, and the field is named by `aria-label` (or `aria-labelledby` with the text's `id`)"
         }
         "heading" => "a heading is `h1` (to `h6` for the level)",
-        // The app farm's guesses (round 1): each names the Contract form
-        // that does the job.
+        // The app farm's guesses (round 1): each names the Contract form that does the job.
         "small" | "code" | "pre" | "paragraph" | "subtitle" => {
             "text is `text`, styled by its attributes (`font-size`, `font-family`, `white-space`)"
         }
@@ -1103,14 +1169,12 @@ pub(crate) fn html_tag(name: &str) -> Option<&'static str> {
         }
         "hstack" | "vstack" | "stack" | "flex" => "a horizontal stack is `row`, a vertical one `column`",
         "container" | "card" => "a box is `view` (or `column`, `row`), styled by a `style` declared in this file",
-        "spacer" => "a spacer is `view flex=1` in a `row` or `column`",
         "divider" => "a divider is `hr`",
         "br" => "a line break is a new `text`, or `\\n` in a string with `white-space=\"pre-line\"`",
         "icon" => "an icon is `image \"symbol:<role>\"`, or an `svg`",
         "img" | "picture" => "an image is `image`",
         "a" => "a link is `link`",
         "title" | "meta" => "a page's title and description are `head title=… description=…`",
-        "ul" | "ol" | "li" => "a list is `list` (or a `column` of rows)",
         _ => return None,
     })
 }
@@ -1219,18 +1283,13 @@ pub(crate) fn host_transform_recipients(
                     });
                     collect(lower, children, Some(index), false, boxes);
                 }
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    collect(lower, then, parent, repeated, boxes);
-                    collect(lower, otherwise, parent, repeated, boxes);
+                Node::Use { .. } | Node::Children { .. } => {}
+                node => {
+                    let repeated = repeated || matches!(node, Node::Each { .. });
+                    for list in node.child_lists() {
+                        collect(lower, list, parent, repeated, boxes);
+                    }
                 }
-                Node::Each { body, .. } => collect(lower, body, parent, true, boxes),
-                Node::Match { some, none, .. } => {
-                    collect(lower, &some.1, parent, repeated, boxes);
-                    collect(lower, none, parent, repeated, boxes);
-                }
-                _ => {}
             }
         }
     }
@@ -1393,20 +1452,20 @@ impl crate::Lowerer<'_> {
         // Texts and images alone, an `if` or a `for` of them included.
         fn words(node: &Node) -> bool {
             match node {
-                Node::Element { tag, .. } => tag == "text" || tag == "image",
-                Node::When {
-                    then, otherwise, ..
-                } => then.iter().chain(otherwise).all(words),
-                Node::Each { body, .. } => body.iter().all(words),
-                Node::Match { some, none, .. } => some.1.iter().chain(none).all(words),
+                Node::Element { tag, .. } => crate::prose::phrasing(tag) || tag == "image",
                 Node::Use { .. } | Node::Children { .. } => false,
+                node => node.children().all(words),
             }
         }
         let has = |name: &str| attrs.iter().any(|a| a.name == name);
         let href = attrs.iter().rev().find(|a| a.name == "href");
-        let run = tag == "text" && parent_tag == Some("text") && href.is_some();
+        let run =
+            tag == "text" && parent_tag.is_some_and(crate::prose::text_container) && href.is_some();
         let block = tag == "link"
-            && self.profile != crate::Profile::Terminal
+            && match self.profile {
+                crate::Profile::Web | crate::Profile::WebJs | crate::Profile::Watch => true,
+                crate::Profile::Terminal => false,
+            }
             && !has("role")
             && !children.is_empty()
             && children.iter().all(words);
@@ -1428,7 +1487,7 @@ impl crate::Lowerer<'_> {
                 word("LinkText")
             }
             Some(to) => {
-                let empty = Expr::Binary(BinOp::Eq, Box::new(to.clone()), Box::new(word("")), span);
+                let empty = Expr::Binary(BinOp::Eq, to.clone().into(), word("").into(), span);
                 Expr::Ternary(
                     Box::new(empty),
                     Box::new(word("inherit")),

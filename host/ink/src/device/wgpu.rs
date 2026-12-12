@@ -1,10 +1,14 @@
 //! The portable device and S0 control. @ref LLP 1149 D5.1, D6.3, D11.
+//!
+//! A call encodes its commands and takes the next `Submission`. The queue gets them
+//! at the next `flush`, every call's since the last in one submit. A wait for such a
+//! call flushes, as do a readback, a presentation, a scanout and the end of a GPU
+//! span, so a frame's passes are one submit.
 
 use super::{check_region, texture_ids};
-use super::{Device, Error, Format, Info, Result, Submission, TextureDesc};
-use crate::instance::{flags, Batch, Bindings, Brush, Frame, Instance, Kind, Scissor, TextureId};
-use ::wgpu::util::DeviceExt;
-use std::collections::{BTreeMap, HashMap};
+use super::{Device, Error, Format, GpuTime, Info, Result, Submission, TextureDesc};
+use crate::instance::{flags, Batch, Bindings, Brush, Frame, Instance, Kind, TextureId};
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -15,18 +19,61 @@ use std::time::Instant;
 use web_time::Instant;
 
 mod atlas;
+mod bindings;
 mod cache;
+use bindings::{BindGroupCache, FxMap, ViewportBuffer};
+mod mips;
+#[cfg(any(target_os = "linux", test))]
+mod panel_blit;
 #[cfg(target_os = "macos")]
 mod present;
+mod programs;
+#[cfg(target_os = "linux")]
+pub mod scanout;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod timing;
 
 const SHADER: &str = include_str!("../../shaders/ink.wgsl");
+const MIN_INTER_STAGE_SHADER_VARIABLES: u32 = 13;
 const ATTRIBUTES: [::wgpu::VertexAttribute; 12] = ::wgpu::vertex_attr_array![
     0 => Float32x4, 1 => Float32x4, 2 => Uint32x4, 3 => Float32x4,
     4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Uint32x4,
     8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4
 ];
+
+// The fixed instance ABI and bind group in ink.wgsl. Scene-sized allocations
+// are checked separately when textures and buffers are made.
+fn requested_limits(available: ::wgpu::Limits) -> Result<::wgpu::Limits> {
+    let limits = ::wgpu::Limits::default().or_worse_values_from(&available);
+    let needed = ::wgpu::Limits {
+        max_texture_dimension_2d: 1,
+        max_buffer_size: size_of::<Instance>() as u64,
+        max_bind_groups: 1,
+        max_bind_groups_plus_vertex_buffers: 2,
+        max_bindings_per_bind_group: 9,
+        max_sampled_textures_per_shader_stage: 7,
+        max_samplers_per_shader_stage: 1,
+        max_uniform_buffers_per_shader_stage: 1,
+        max_uniform_buffer_binding_size: 16,
+        max_vertex_buffers: 1,
+        max_vertex_attributes: ATTRIBUTES.len() as u32,
+        max_vertex_buffer_array_stride: size_of::<Instance>() as u32,
+        max_inter_stage_shader_variables: MIN_INTER_STAGE_SHADER_VARIABLES,
+        max_color_attachments: 1,
+        max_color_attachment_bytes_per_sample: ::wgpu::TextureFormat::Rgba8Unorm
+            .target_pixel_byte_cost()
+            .unwrap(),
+        ..limits.clone()
+    };
+    let mut error = None;
+    needed.check_limits_with_fail_fn(&limits, true, |name, need, have| {
+        error = Some(Error::Device(format!(
+            "Ink needs {name} >= {need}, adapter offers {have}"
+        )));
+    });
+    error.map_or(Ok(limits), Err)
+}
 
 struct Texture {
     raw: ::wgpu::Texture,
@@ -41,10 +88,17 @@ pub struct Buffer {
     last: Arc<AtomicU64>,
 }
 
+/// The instances and viewports of the passes one flush submits.
 struct BufferSlot {
     buffer: Buffer,
-    viewport: ::wgpu::Buffer,
     capacity: u64,
+    /// The bytes of `buffer` that hold the unflushed passes' instances, each pass's
+    /// after the last's.
+    used: u64,
+    /// One for each unflushed pass, kept for the next flush's.
+    viewports: Vec<ViewportBuffer>,
+    /// The unflushed passes that draw from this slot.
+    passes: usize,
 }
 
 pub struct Wgpu {
@@ -58,22 +112,38 @@ pub struct Wgpu {
     queue: ::wgpu::Queue,
     pipeline: ::wgpu::RenderPipeline,
     replace_pipeline: ::wgpu::RenderPipeline,
+    solid_pipeline: ::wgpu::RenderPipeline,
+    programs: Vec<::wgpu::RenderPipeline>,
+    mip_pipeline: ::wgpu::RenderPipeline,
+    #[cfg(test)]
+    pub(super) general_only: bool,
     layout: ::wgpu::BindGroupLayout,
     sampler: ::wgpu::Sampler,
     repeat_sampler: ::wgpu::Sampler,
     buffers: [BufferSlot; 3],
     next_buffer: usize,
+    next_viewport_id: u64,
+    bind_groups: BindGroupCache,
+    readback_buffer: Option<(u64, ::wgpu::Buffer)>,
     white_alpha: Texture,
     white_color: Texture,
-    textures: HashMap<TextureId, Texture>,
+    textures: FxMap<TextureId, Texture>,
     next_texture: u64,
+    /// The last call's number.
     submitted: Submission,
+    /// The last call the queue has. The commands of those after it are in `batch`.
+    flushed: Submission,
+    batch: Vec<::wgpu::CommandBuffer>,
+    #[cfg(test)]
+    pub(super) submits: u32,
     done: Arc<AtomicU64>,
     pending: BTreeMap<u64, Pending>,
     retired_textures: Vec<(Submission, Texture)>,
     retired_buffers: Vec<(Submission, ::wgpu::Buffer)>,
     info: Info,
     errors: Arc<Mutex<Option<Error>>>,
+    /// Made by the first `begin_gpu_span`.
+    timing: Option<timing::Timing>,
 }
 
 enum Pending {
@@ -106,8 +176,24 @@ impl Wgpu {
         block_on(Self::open())
     }
 
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn new_at_minimum_inter_stage_limit() -> Result<Self> {
+        let ink = block_on(Self::open_with_inter_stage_limit(
+            MIN_INTER_STAGE_SHADER_VARIABLES,
+        ))?;
+        assert_eq!(
+            ink.device.limits().max_inter_stage_shader_variables,
+            MIN_INTER_STAGE_SHADER_VARIABLES,
+        );
+        Ok(ink)
+    }
+
     /// Browser callers await this without blocking the event loop.
     pub async fn open() -> Result<Self> {
+        Self::open_with_inter_stage_limit(u32::MAX).await
+    }
+
+    async fn open_with_inter_stage_limit(max_inter_stage_shader_variables: u32) -> Result<Self> {
         crate::counters::initialize();
         #[cfg(target_os = "macos")]
         let _trace = super::apple::Trace::new(c"boot wgpu constructor");
@@ -128,22 +214,37 @@ impl Wgpu {
             })
             .await
             .map_err(|e| Error::NoAdapter(e.to_string()))?;
-        let adapter_info = adapter.get_info();
-        let caching = adapter
-            .features()
-            .contains(::wgpu::Features::PIPELINE_CACHE);
+        let mut desc = Self::device_descriptor(&adapter)?;
+        let limit = &mut desc.required_limits.max_inter_stage_shader_variables;
+        *limit = (*limit).min(max_inter_stage_shader_variables);
         let (device, queue) = adapter
-            .request_device(&::wgpu::DeviceDescriptor {
-                label: Some("exact-ink"),
-                required_features: if caching {
-                    ::wgpu::Features::PIPELINE_CACHE
-                } else {
-                    ::wgpu::Features::empty()
-                },
-                ..Default::default()
-            })
+            .request_device(&desc)
             .await
             .map_err(|e| Error::Device(e.to_string()))?;
+        Self::from_device(instance, adapter, device, queue, started).await
+    }
+
+    fn device_descriptor(adapter: &::wgpu::Adapter) -> Result<::wgpu::DeviceDescriptor<'static>> {
+        Ok(::wgpu::DeviceDescriptor {
+            label: Some("exact-ink"),
+            required_limits: requested_limits(adapter.limits())?,
+            // This allows timestamp queries and makes none: `begin_gpu_span` makes
+            // the first.
+            required_features: adapter.features()
+                & (::wgpu::Features::PIPELINE_CACHE | ::wgpu::Features::TIMESTAMP_QUERY),
+            ..Default::default()
+        })
+    }
+
+    async fn from_device(
+        _instance: ::wgpu::Instance,
+        adapter: ::wgpu::Adapter,
+        device: ::wgpu::Device,
+        queue: ::wgpu::Queue,
+        started: Instant,
+    ) -> Result<Self> {
+        let adapter_info = adapter.get_info();
+        let caching = device.features().contains(::wgpu::Features::PIPELINE_CACHE);
         let failures = Arc::new(Mutex::new(None));
         let errors = failures.clone();
         device.on_uncaptured_error(Arc::new(move |error| {
@@ -215,13 +316,13 @@ impl Wgpu {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make_pipeline = |blend| {
+        let make_pipeline = |vertex_entry, fragment_entry, blend, constants: &[(&str, f64)]| {
             device.create_render_pipeline(&::wgpu::RenderPipelineDescriptor {
                 label: Some("ink"),
                 layout: Some(&pipeline_layout),
                 vertex: ::wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(vertex_entry),
                     compilation_options: Default::default(),
                     buffers: &[Some(::wgpu::VertexBufferLayout {
                         array_stride: size_of::<Instance>() as u64,
@@ -237,8 +338,11 @@ impl Wgpu {
                 multisample: Default::default(),
                 fragment: Some(::wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
+                    entry_point: Some(fragment_entry),
+                    compilation_options: ::wgpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
                     targets: &[Some(::wgpu::ColorTargetState {
                         format: ::wgpu::TextureFormat::Rgba8Unorm,
                         blend,
@@ -249,8 +353,32 @@ impl Wgpu {
                 cache: cache.as_ref(),
             })
         };
-        let pipeline = make_pipeline(Some(::wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
-        let replace_pipeline = make_pipeline(None);
+        let pipeline = make_pipeline(
+            "vs_main",
+            "fs_main",
+            Some(::wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &[],
+        );
+        let replace_pipeline = make_pipeline("vs_main", "fs_main", None, &[]);
+        let solid_pipeline = make_pipeline(
+            "vs_flat_fill",
+            "fs_flat_fill",
+            Some(::wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &[],
+        );
+        let programs = programs::CLASSES
+            .iter()
+            .map(|class| {
+                let constants = class.constants();
+                make_pipeline(
+                    class.vertex(),
+                    class.fragment(),
+                    Some(::wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    if class.is_custom() { &[] } else { &constants },
+                )
+            })
+            .collect();
+        let mip_pipeline = mips::pipeline(&device, &shader, cache.as_ref());
         if let Some(e) = errors.pop().await {
             return Err(Error::Device(e.to_string()));
         }
@@ -278,18 +406,12 @@ impl Wgpu {
         });
         let mut initial = Vec::new();
         for _ in 0..3 {
-            let viewport = checked(&device, &failures, || {
-                device.create_buffer(&::wgpu::BufferDescriptor {
-                    label: Some("ink viewport"),
-                    size: 16,
-                    usage: ::wgpu::BufferUsages::UNIFORM | ::wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            })?;
             initial.push(BufferSlot {
-                viewport,
                 buffer: instance_buffer(&device, &failures, 192)?,
                 capacity: 192,
+                used: 0,
+                viewports: Vec::new(),
+                passes: 0,
             });
         }
         let buffers = initial.try_into().ok().unwrap();
@@ -308,7 +430,7 @@ impl Wgpu {
         upload(&queue, &white_color, [0, 0], [1, 1], &[255; 4]);
         Ok(Self {
             #[cfg(target_os = "macos")]
-            instance,
+            instance: _instance,
             #[cfg(target_os = "macos")]
             adapter,
             #[cfg(target_os = "macos")]
@@ -317,21 +439,34 @@ impl Wgpu {
             queue,
             pipeline,
             replace_pipeline,
+            solid_pipeline,
+            programs,
+            mip_pipeline,
+            #[cfg(test)]
+            general_only: false,
             layout,
             sampler,
             repeat_sampler,
             buffers,
             next_buffer: 0,
+            next_viewport_id: 1,
+            bind_groups: BindGroupCache::new(),
+            readback_buffer: None,
             white_alpha,
             white_color,
-            textures: HashMap::new(),
+            textures: FxMap::default(),
             next_texture: 1,
             submitted: Submission(0),
+            flushed: Submission(0),
+            batch: Vec::new(),
+            #[cfg(test)]
+            submits: 0,
             done: Arc::new(AtomicU64::new(0)),
             pending: BTreeMap::new(),
             retired_textures: Vec::new(),
             retired_buffers: Vec::new(),
             errors: failures,
+            timing: None,
             info: Info {
                 adapter: adapter_info.name,
                 api: format!("wgpu {:?}", adapter_info.backend),
@@ -349,99 +484,66 @@ impl Wgpu {
             .ok_or_else(|| Error::Invalid(format!("unknown texture {}", id.0)))
     }
 
-    fn slot(&self, id: TextureId, format: Format) -> Result<&::wgpu::TextureView> {
-        let texture = if id.0 == 0 {
-            if format == Format::Alpha {
-                &self.white_alpha
-            } else {
-                &self.white_color
-            }
-        } else {
-            self.texture(id)?
-        };
-        if texture.desc.format != format {
-            return Err(Error::Invalid("texture slot format".into()));
-        }
-        Ok(&texture.view)
-    }
-
-    fn bindings(
-        &self,
-        b: Bindings,
-        uniform: &::wgpu::Buffer,
-        image: Option<&::wgpu::TextureView>,
-    ) -> Result<::wgpu::BindGroup> {
-        let views = [
-            self.slot(b.glyph, Format::Alpha)?,
-            self.slot(b.color, Format::Rgba)?,
-            self.slot(b.path, Format::Alpha)?,
-            self.slot(b.ramp, Format::Rgba)?,
-            match image {
-                Some(v) => v,
-                None => self.slot(b.image, Format::Rgba)?,
-            },
-        ];
-        let mut entries = vec![::wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform.as_entire_binding(),
-        }];
-        for (i, view) in views.into_iter().enumerate() {
-            entries.push(::wgpu::BindGroupEntry {
-                binding: i as u32 + 1,
-                resource: ::wgpu::BindingResource::TextureView(view),
-            });
-        }
-        for (binding, id, format) in [(7, b.mask, Format::Alpha), (8, b.destination, Format::Rgba)]
-        {
-            entries.push(::wgpu::BindGroupEntry {
-                binding,
-                resource: ::wgpu::BindingResource::TextureView(if binding == 7 && id.0 != 0 {
-                    &self.texture(id)?.view
-                } else {
-                    self.slot(id, format)?
-                }),
-            });
-        }
-        entries.push(::wgpu::BindGroupEntry {
-            binding: 6,
-            resource: ::wgpu::BindingResource::Sampler(if b.repeat {
-                &self.repeat_sampler
-            } else {
-                &self.sampler
-            }),
-        });
-        Ok(self.device.create_bind_group(&::wgpu::BindGroupDescriptor {
-            label: Some("ink"),
-            layout: &self.layout,
-            entries: &entries,
-        }))
-    }
-
-    fn submit(&mut self, commands: ::wgpu::CommandBuffer) -> Result<Submission> {
+    /// Number a call and keep its `commands` for the next flush. A call that only
+    /// wrote through the queue has none.
+    ///
+    /// The queue runs a write just before the commands of the next submit, so before
+    /// every unflushed command, whichever was issued first:
+    /// <https://docs.rs/wgpu/30.0.2/wgpu/struct.Queue.html#method.write_buffer>.
+    /// A call therefore writes through the queue only to what no unflushed call
+    /// uses: a pass to its own part of a slot, an upload to a texture whose last use
+    /// is flushed.
+    fn defer(
+        &mut self,
+        commands: impl IntoIterator<Item = ::wgpu::CommandBuffer>,
+    ) -> Result<Submission> {
         failure(&self.errors)?;
         self.submitted.0 += 1;
+        self.batch.extend(commands);
+        Ok(self.submitted)
+    }
+
+    /// Submit the unflushed calls' commands in their order. The calls complete
+    /// together, as the last of them.
+    fn flush(&mut self) -> Result<()> {
+        if self.flushed == self.submitted {
+            return Ok(());
+        }
+        failure(&self.errors)?;
         let id = self.submitted;
+        self.flushed = id;
+        let commands = std::mem::take(&mut self.batch);
+        let slot = &mut self.buffers[self.next_buffer];
+        if slot.passes > 0 {
+            (slot.passes, slot.used) = (0, 0);
+            self.next_buffer = (self.next_buffer + 1) % self.buffers.len();
+        }
+        crate::counters::add(crate::counters::Counter::QueueSubmits, 1);
+        #[cfg(test)]
+        {
+            self.submits += 1;
+        }
         let done = self.done.clone();
         #[cfg(target_os = "macos")]
         if let Some(window) = &self.window {
             let queue = self.queue.clone();
             let receipt = window.thread.send(move || {
-                let index = queue.submit([commands]);
+                let index = queue.submit(commands);
                 queue.on_submitted_work_done(move || {
                     done.fetch_max(id.0, Ordering::Release);
                 });
                 Ok(index)
             })?;
             self.pending.insert(id.0, Pending::Present(receipt));
-            return Ok(id);
+            return Ok(());
         }
-        let index = self.queue.submit([commands]);
+        let index = self.queue.submit(commands);
         failure(&self.errors)?;
         self.pending.insert(id.0, Pending::Submitted(index));
         self.queue.on_submitted_work_done(move || {
             done.fetch_max(id.0, Ordering::Release);
         });
-        Ok(id)
+        Ok(())
     }
 
     fn write_buffer(&self, buffer: &::wgpu::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -457,15 +559,47 @@ impl Wgpu {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_pass(
         &self,
         encoder: &mut ::wgpu::CommandEncoder,
         target: &::wgpu::TextureView,
-        buffer: &::wgpu::Buffer,
+        buffer: ::wgpu::BufferSlice<'_>,
+        instances: &[Instance],
         batches: &[Batch],
-        groups: &[::wgpu::BindGroup],
+        viewport_id: u64,
         clear: Option<[f64; 4]>,
+        timed: Option<u32>,
     ) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActivePipeline {
+            General,
+            Replace,
+            Solid,
+            Program(usize),
+        }
+
+        struct WgpuSolidPass<'a, 'b> {
+            pass: &'a mut ::wgpu::RenderPass<'b>,
+            edge: &'a ::wgpu::RenderPipeline,
+            solid: &'a ::wgpu::RenderPipeline,
+        }
+        impl super::solid::SolidPass for WgpuSolidPass<'_, '_> {
+            #[inline]
+            fn set_solid(&mut self, solid: bool) {
+                self.pass
+                    .set_pipeline(if solid { self.solid } else { self.edge });
+            }
+            #[inline]
+            fn set_scissor(&mut self, s: crate::instance::Scissor) {
+                self.pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+            }
+            #[inline]
+            fn draw(&mut self, start: u32, end: u32) {
+                self.pass.draw(0..4, start..end);
+            }
+        }
+
         let load = match clear {
             Some([r, g, b, a]) => ::wgpu::LoadOp::Clear(::wgpu::Color { r, g, b, a }),
             None => ::wgpu::LoadOp::Load,
@@ -482,46 +616,121 @@ impl Wgpu {
         let mut pass = encoder.begin_render_pass(&::wgpu::RenderPassDescriptor {
             label: Some("ink"),
             color_attachments: &attachments,
+            timestamp_writes: (timed.zip(self.timing.as_ref())).map(|(pass, t)| t.writes(pass)),
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_vertex_buffer(0, buffer.slice(..));
-        for (batch, bindings) in batches.iter().zip(groups) {
+        pass.set_vertex_buffer(0, buffer);
+        let mut cur_pipeline: Option<ActivePipeline> = None;
+        let mut cur_scissor: Option<crate::instance::Scissor> = None;
+        let mut cur_bindings: Option<Bindings> = None;
+        for batch in batches {
             let s = batch.scissor;
             if s.width == 0 || s.height == 0 || batch.instances.is_empty() {
                 continue;
             }
-            pass.set_pipeline(if batch.replace {
-                &self.replace_pipeline
-            } else {
-                &self.pipeline
-            });
-            pass.set_scissor_rect(s.x, s.y, s.width, s.height);
-            pass.set_bind_group(0, bindings, &[]);
-            pass.draw(0..4, batch.instances.clone());
+            if cur_scissor != Some(s) {
+                pass.set_scissor_rect(s.x, s.y, s.width, s.height);
+                cur_scissor = Some(s);
+            }
+            if cur_bindings != Some(batch.bindings) {
+                pass.set_bind_group(0, self.bind_groups.get(viewport_id, batch.bindings), &[]);
+                cur_bindings = Some(batch.bindings);
+            }
+            let class = |i: &Instance| {
+                #[cfg(test)]
+                if self.general_only {
+                    return None;
+                }
+                (!batch.replace).then(|| programs::class(i)).flatten()
+            };
+            let mut pos = batch.instances.start as usize;
+            let batch_end = batch.instances.end as usize;
+            while pos < batch_end {
+                let selected = class(&instances[pos]);
+                let mut run_end = pos + 1;
+                while run_end < batch_end && class(&instances[run_end]) == selected {
+                    run_end += 1;
+                }
+                let run = &instances[pos..run_end];
+                let start = pos as u32;
+                let end = run_end as u32;
+                let want = match selected {
+                    Some(index) => ActivePipeline::Program(index),
+                    None if batch.replace => ActivePipeline::Replace,
+                    None => ActivePipeline::General,
+                };
+                if selected == Some(0) {
+                    let active_is_solid = match cur_pipeline {
+                        Some(ActivePipeline::Solid) => Some(true),
+                        Some(ActivePipeline::Program(0)) => Some(false),
+                        _ => None,
+                    };
+                    let mut solid_pass = WgpuSolidPass {
+                        pass: &mut pass,
+                        edge: &self.programs[0],
+                        solid: &self.solid_pipeline,
+                    };
+                    let after = super::solid::draw(&mut solid_pass, active_is_solid, s, start, run);
+                    cur_pipeline = match after {
+                        Some(true) => Some(ActivePipeline::Solid),
+                        Some(false) => Some(ActivePipeline::Program(0)),
+                        None => cur_pipeline,
+                    };
+                } else {
+                    if cur_pipeline != Some(want) {
+                        let pipeline = match want {
+                            ActivePipeline::General => &self.pipeline,
+                            ActivePipeline::Replace => &self.replace_pipeline,
+                            ActivePipeline::Solid => &self.solid_pipeline,
+                            ActivePipeline::Program(index) => &self.programs[index],
+                        };
+                        pass.set_pipeline(pipeline);
+                        cur_pipeline = Some(want);
+                    }
+                    if selected == Some(6) || selected == Some(7) {
+                        let mut solid_pass = WgpuSolidPass {
+                            pass: &mut pass,
+                            edge: &self.programs[0],
+                            solid: &self.solid_pipeline,
+                        };
+                        super::solid::draw_shadow(&mut solid_pass, s, start, run);
+                    } else {
+                        pass.draw(0..4, start..end);
+                    }
+                }
+                pos = run_end;
+            }
         }
     }
 
     /// Tight rows, with no GPU copy alignment padding. Alpha textures return
     /// one byte per pixel; RGBA textures return four premultiplied bytes.
     pub async fn readback_async(&mut self, id: TextureId, level: u32) -> Result<Vec<u8>> {
-        let texture = self.texture(id)?;
-        if level >= texture.desc.levels() {
+        let desc = self.texture(id)?.desc;
+        if level >= desc.levels() {
             return Err(Error::Invalid("mip level".into()));
         }
-        let width = (texture.desc.width >> level).max(1);
-        let height = (texture.desc.height >> level).max(1);
-        let row = width * texture.desc.format.channels();
+        let width = (desc.width >> level).max(1);
+        let height = (desc.height >> level).max(1);
+        let row = width * desc.format.channels();
         let padded = row.div_ceil(::wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * ::wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = checked(&self.device, &self.errors, || {
-            self.device.create_buffer(&::wgpu::BufferDescriptor {
-                label: Some("ink readback"),
-                size: u64::from(padded) * u64::from(height),
-                usage: ::wgpu::BufferUsages::COPY_DST | ::wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
-        })?;
+        let needed = u64::from(padded) * u64::from(height);
+        let (cap, buffer) = match self.readback_buffer.take() {
+            Some((cap, buf)) if cap >= needed && cap <= needed.saturating_mul(2) => (cap, buf),
+            _ => {
+                let buf = checked(&self.device, &self.errors, || {
+                    self.device.create_buffer(&::wgpu::BufferDescriptor {
+                        label: Some("ink readback"),
+                        size: needed,
+                        usage: ::wgpu::BufferUsages::COPY_DST | ::wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                })?;
+                (needed, buf)
+            }
+        };
+        let texture = self.texture(id)?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
             ::wgpu::TexelCopyTextureInfo {
@@ -549,7 +758,7 @@ impl Wgpu {
         let callback = state.clone();
         // The worker may not have submitted this copy when the main thread
         // returns. Mapping belongs to that submission, after its copy.
-        encoder.map_buffer_on_submit(&buffer, ::wgpu::MapMode::Read, .., move |result| {
+        encoder.map_buffer_on_submit(&buffer, ::wgpu::MapMode::Read, 0..needed, move |result| {
             let waker = {
                 let mut s = callback.lock().unwrap();
                 s.result = Some(result);
@@ -559,12 +768,12 @@ impl Wgpu {
                 waker.wake();
             }
         });
-        let submitted = self.submit(encoder.finish())?;
+        let submitted = self.defer([encoder.finish()])?;
         self.textures.get_mut(&id).unwrap().last = submitted;
         #[cfg(not(target_arch = "wasm32"))]
         self.wait(submitted)?;
         #[cfg(target_arch = "wasm32")]
-        let _ = submitted;
+        self.flush()?;
         std::future::poll_fn(|cx| {
             let mut s = state.lock().unwrap();
             match s.result.take() {
@@ -578,7 +787,7 @@ impl Wgpu {
         .await
         .map_err(|e| Error::Device(e.to_string()))?;
         let mapped = buffer
-            .slice(..)
+            .slice(0..needed)
             .get_mapped_range()
             .map_err(|e| Error::Device(e.to_string()))?;
         let mut pixels = vec![0; row as usize * height as usize];
@@ -591,6 +800,7 @@ impl Wgpu {
         drop(mapped);
         buffer.unmap();
         failure(&self.errors)?;
+        self.readback_buffer = Some((cap, buffer));
         Ok(pixels)
     }
 }
@@ -626,11 +836,7 @@ impl Device for Wgpu {
         }
         self.wait(Submission(buffer.last.load(Ordering::Acquire)))?;
         self.write_buffer(&buffer.raw, offset, data)?;
-        let submission = self.submit(
-            self.device
-                .create_command_encoder(&Default::default())
-                .finish(),
-        )?;
+        let submission = self.defer([])?;
         buffer.last.store(submission.0, Ordering::Release);
         Ok(submission)
     }
@@ -660,14 +866,25 @@ impl Device for Wgpu {
         size: [u32; 2],
         data: &[u8],
     ) -> Result<Submission> {
-        self.wait(self.last_use(id)?)?;
-        let texture = self.texture(id)?;
-        check_region(texture.desc, origin, size)?;
-        let bytes =
-            u64::from(size[0]) * u64::from(size[1]) * u64::from(texture.desc.format.channels());
+        let last = self.last_use(id)?;
+        let desc = self.texture(id)?.desc;
+        check_region(desc, origin, size)?;
+        let bytes = u64::from(size[0]) * u64::from(size[1]) * u64::from(desc.format.channels());
         if data.len() as u64 != bytes {
             return Err(Error::Invalid("texture upload length".into()));
         }
+        if last > self.flushed {
+            // An unflushed call uses the texture, and a queue write would run
+            // before it. A copy among the commands runs in its turn.
+            return self.upload_atlas(&[super::TextureUpload {
+                texture: id,
+                origin,
+                size,
+                data: data.to_vec(),
+            }]);
+        }
+        self.wait(last)?;
+        let texture = self.texture(id)?;
         #[cfg(target_os = "macos")]
         if let Some(window) = &self.window {
             let (queue, raw, desc, data) = (
@@ -684,11 +901,7 @@ impl Device for Wgpu {
         }
         #[cfg(not(target_os = "macos"))]
         upload(&self.queue, texture, origin, size, data);
-        let submission = self.submit(
-            self.device
-                .create_command_encoder(&Default::default())
-                .finish(),
-        )?;
+        let submission = self.defer([])?;
         self.textures.get_mut(&id).unwrap().last = submission;
         Ok(submission)
     }
@@ -700,6 +913,10 @@ impl Device for Wgpu {
         Ok(self.texture(id)?.last)
     }
 
+    fn orders_upload(&self, id: TextureId) -> Result<bool> {
+        Ok(self.texture(id)?.last > self.flushed)
+    }
+
     fn generate_mips(&mut self, id: TextureId) -> Result<Submission> {
         self.completed()?;
         let texture = self.texture(id)?;
@@ -707,62 +924,8 @@ impl Device for Wgpu {
             return Err(Error::Unsupported("alpha mip chain"));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        for level in 1..texture.desc.levels() {
-            let width = (texture.desc.width >> level).max(1);
-            let height = (texture.desc.height >> level).max(1);
-            let source = texture.raw.create_view(&::wgpu::TextureViewDescriptor {
-                base_mip_level: level - 1,
-                mip_level_count: Some(1),
-                ..Default::default()
-            });
-            let target = texture.raw.create_view(&::wgpu::TextureViewDescriptor {
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            });
-            let viewport = checked(&self.device, &self.errors, || {
-                self.device
-                    .create_buffer_init(&::wgpu::util::BufferInitDescriptor {
-                        label: Some("ink mip viewport"),
-                        contents: bytemuck::cast_slice(&[width as f32, height as f32, 0., 0.]),
-                        usage: ::wgpu::BufferUsages::UNIFORM,
-                    })
-            })?;
-            let instance = Instance::new(
-                Kind::Downsample,
-                Brush::Solid,
-                [0., 0., width as f32, height as f32],
-            );
-            let buffer = checked(&self.device, &self.errors, || {
-                self.device
-                    .create_buffer_init(&::wgpu::util::BufferInitDescriptor {
-                        label: Some("ink mip quad"),
-                        contents: bytemuck::bytes_of(&instance),
-                        usage: ::wgpu::BufferUsages::VERTEX,
-                    })
-            })?;
-            let group = self.bindings(Bindings::default(), &viewport, Some(&source))?;
-            let batch = Batch {
-                replace: false,
-                instances: 0..1,
-                scissor: Scissor {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                },
-                bindings: Bindings::default(),
-            };
-            self.encode_pass(
-                &mut encoder,
-                &target,
-                &buffer,
-                &[batch],
-                &[group],
-                Some([0.; 4]),
-            );
-        }
-        let submission = self.submit(encoder.finish())?;
+        mips::encode(&self.device, &self.mip_pipeline, &mut encoder, texture);
+        let submission = self.defer([encoder.finish()])?;
         self.textures.get_mut(&id).unwrap().last = submission;
         Ok(submission)
     }
@@ -809,7 +972,7 @@ impl Device for Wgpu {
             },
             extent(size),
         );
-        let submission = self.submit(encoder.finish())?;
+        let submission = self.defer([encoder.finish()])?;
         for id in [source, target] {
             self.textures.get_mut(&id).unwrap().last = submission;
         }
@@ -858,42 +1021,89 @@ impl Device for Wgpu {
                 ));
             }
         }
+        // The unflushed passes share a slot. Each has its own viewport and its own
+        // part of the instance buffer, so its queue writes reach no other pass.
         let slot = self.next_buffer;
-        self.next_buffer = (slot + 1) % self.buffers.len();
-        self.wait(Submission(
-            self.buffers[slot].buffer.last.load(Ordering::Acquire),
-        ))?;
-        let bytes = bytemuck::cast_slice(&frame.instances);
-        if bytes.len() as u64 > self.buffers[slot].capacity {
-            let capacity = (bytes.len() as u64).next_power_of_two();
-            let buffer = self.create_buffer(capacity)?;
-            let old = std::mem::replace(&mut self.buffers[slot].buffer, buffer);
-            self.buffers[slot].capacity = capacity;
-            self.retired_buffers.push((self.submitted, old.raw));
+        let pass = self.buffers[slot].passes;
+        if pass == 0 {
+            self.wait(Submission(
+                self.buffers[slot].buffer.last.load(Ordering::Acquire),
+            ))?;
         }
+        let bytes: &[u8] = bytemuck::cast_slice(&frame.instances);
+        let mut offset = 0;
         if !bytes.is_empty() {
-            self.write_buffer(&self.buffers[slot].buffer.raw, 0, bytes)?;
+            offset = self.buffers[slot].used;
+            if offset + bytes.len() as u64 > self.buffers[slot].capacity {
+                // The earlier passes draw from the buffer they were encoded with.
+                let capacity = (offset + bytes.len() as u64).next_power_of_two();
+                let buffer = self.create_buffer(capacity)?;
+                let old = std::mem::replace(&mut self.buffers[slot].buffer, buffer);
+                self.buffers[slot].capacity = capacity;
+                self.retired_buffers.push((self.submitted, old.raw));
+                offset = 0;
+            }
+            self.buffers[slot].used = offset + bytes.len() as u64;
+            self.write_buffer(&self.buffers[slot].buffer.raw, offset, bytes)?;
         }
-        self.write_buffer(
-            &self.buffers[slot].viewport,
-            0,
-            bytemuck::cast_slice(&[desc.width as f32, desc.height as f32, 0., 0.]),
-        )?;
-        let groups = frame
-            .batches
-            .iter()
-            .map(|b| self.bindings(b.bindings, &self.buffers[slot].viewport, None))
-            .collect::<Result<Vec<_>>>()?;
+        if pass == self.buffers[slot].viewports.len() {
+            let viewport = checked(&self.device, &self.errors, || {
+                self.device.create_buffer(&::wgpu::BufferDescriptor {
+                    label: Some("ink viewport"),
+                    size: 16,
+                    usage: ::wgpu::BufferUsages::UNIFORM | ::wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })?;
+            let id = self.next_viewport_id;
+            self.next_viewport_id += 1;
+            self.buffers[slot].viewports.push(ViewportBuffer {
+                id,
+                buffer: viewport,
+                size: [0, 0],
+            });
+        }
+        self.buffers[slot].passes += 1;
+        let target_size = [desc.width, desc.height];
+        let viewport_id = self.buffers[slot].viewports[pass].id;
+        if self.buffers[slot].viewports[pass].size != target_size {
+            self.write_buffer(
+                &self.buffers[slot].viewports[pass].buffer,
+                0,
+                bytemuck::cast_slice(&[desc.width as f32, desc.height as f32, 0., 0.]),
+            )?;
+            self.buffers[slot].viewports[pass].size = target_size;
+        }
+        self.bind_groups.prepare_frame(frame.batches.len());
+        let viewport_buf = &self.buffers[slot].viewports[pass].buffer;
+        for b in &frame.batches {
+            self.bind_groups.ensure(
+                &self.device,
+                &self.layout,
+                &self.sampler,
+                &self.repeat_sampler,
+                &self.white_alpha,
+                &self.white_color,
+                &self.textures,
+                &self.errors,
+                viewport_id,
+                viewport_buf,
+                b.bindings,
+            )?;
+        }
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let timed = self.timing.as_mut().and_then(timing::Timing::pass);
         self.encode_pass(
             &mut encoder,
             &self.texture(target)?.view,
-            &self.buffers[slot].buffer.raw,
+            self.buffers[slot].buffer.raw.slice(offset..),
+            &frame.instances,
             &frame.batches,
-            &groups,
+            viewport_id,
             clear,
+            timed,
         );
-        let submission = self.submit(encoder.finish())?;
+        let submission = self.defer([encoder.finish()])?;
         self.buffers[slot]
             .buffer
             .last
@@ -929,6 +1139,9 @@ impl Device for Wgpu {
         if submission > self.submitted {
             return Err(Error::Invalid("unknown submission".into()));
         }
+        if submission > self.flushed {
+            self.flush()?;
+        }
         if submission.0 <= self.done.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -939,13 +1152,17 @@ impl Device for Wgpu {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let polled = self.device.poll(::wgpu::PollType::Wait {
-                submission_index: self
-                    .pending
-                    .get_mut(&submission.0)
-                    .map(Pending::index)
+                // Its flush is the first whose last call is not before it.
+                submission_index: (self.pending.range_mut(submission.0..).next())
+                    .map(|(_, flush)| flush.index())
                     .transpose()?,
                 timeout: Some(std::time::Duration::from_secs(30)),
             });
+            if polled.is_err() {
+                // A lost device takes a submit, refuses the wait for it, and
+                // reports its loss to a poll that waits for nothing.
+                let _ = self.device.poll(::wgpu::PollType::Poll);
+            }
             failure(&self.errors)?;
             polled.map_err(|e| Error::Device(e.to_string()))?;
             self.completed()?;
@@ -966,18 +1183,32 @@ impl Device for Wgpu {
     }
 
     fn retire_texture(&mut self, texture: TextureId) -> Result<()> {
-        let texture = self
+        let removed = self
             .textures
             .remove(&texture)
             .ok_or_else(|| Error::Invalid("retired texture".into()))?;
-        self.retired_textures.push((texture.last, texture));
+        self.bind_groups.retire_texture(texture);
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window {
+            window.retire_texture(texture);
+        }
+        self.retired_textures.push((removed.last, removed));
         self.completed()?;
         Ok(())
     }
 
     fn trim(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.wait(self.submitted)?;
         self.completed()?;
+        self.bind_groups.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window {
+            window.clear_bindings();
+        }
+        self.readback_buffer = None;
         for slot in &mut self.buffers {
+            slot.viewports.truncate(1);
             if slot.capacity > 192 {
                 let old = std::mem::replace(
                     &mut slot.buffer,
@@ -991,7 +1222,36 @@ impl Device for Wgpu {
                     .push((Submission(old.last.load(Ordering::Acquire)), old.raw));
             }
         }
+        self.completed()?;
         Ok(())
+    }
+
+    fn begin_gpu_span(&mut self) -> Result<()> {
+        if self.timing.is_none() {
+            self.timing = Some(timing::Timing::new(&self.device, &self.queue)?);
+        }
+        self.timing.as_mut().unwrap().begin()
+    }
+
+    fn end_gpu_span(&mut self) -> Result<()> {
+        // The span's time can arrive only once its passes are submitted.
+        self.flush()?;
+        let timing = self.timing.as_mut();
+        let timing = timing.ok_or_else(|| Error::Invalid("no GPU span is open".into()))?;
+        timing.end(self.submitted)
+    }
+
+    fn gpu_times(&mut self) -> Result<Vec<Option<GpuTime>>> {
+        let done = self.completed()?;
+        let Some(timing) = &mut self.timing else {
+            return Ok(Vec::new());
+        };
+        let (times, commands) = timing.times(&self.device, done)?;
+        if !commands.is_empty() {
+            self.defer(commands)?;
+            self.flush()?;
+        }
+        Ok(times)
     }
 }
 

@@ -41,7 +41,9 @@ pub(crate) mod grid;
 pub use leaf::compute_leaf_layout;
 
 #[cfg(feature = "block_layout")]
-pub use self::block::{compute_block_layout, BlockContext, BlockFormattingContext};
+pub use self::block::{
+    compute_block_align_content_offset, compute_block_layout, BlockContext, BlockFormattingContext,
+};
 
 #[cfg(feature = "flexbox")]
 pub use self::flexbox::compute_flexbox_layout;
@@ -63,6 +65,22 @@ use crate::util::sys::f32_max;
 use crate::util::ResolveOrZero;
 use crate::{CacheTree, MaybeMath, MaybeResolve};
 
+/// EXACT PATCH 97: `min`, a box's resolved minimum, raised on each axis to the box's content
+/// minimum (`CoreStyle::content_min_size`) with its `padding_border` around it: the content box
+/// is at least that whatever the box's `box_sizing`.
+#[inline(always)]
+pub(crate) fn content_min(min: Size<Option<f32>>, style: &impl CoreStyle, padding_border: Size<f32>) -> Size<Option<f32>> {
+    let content = style.content_min_size();
+    let raise = |min: Option<f32>, content: Option<f32>, inset: f32| match content {
+        None => min,
+        Some(content) => Some(min.map_or(content + inset, |min| f32_max(min, content + inset))),
+    };
+    Size {
+        width: raise(min.width, content.width, padding_border.width),
+        height: raise(min.height, content.height, padding_border.height),
+    }
+}
+
 /// Compute layout for the root node in the tree
 pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, available_space: Size<AvailableSpace>) {
     // EXACT PATCH 19 (LLP 1074): a root is a block-level box in the space it is offered, whatever
@@ -78,19 +96,25 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
 
     let parent_size = available_space.into_options();
     let style = tree.get_core_container_style(root);
-    let in_flow = style.position() != Position::Absolute;
+    let position = style.position();
+    let in_flow = !position.is_out_of_flow();
     if !in_flow && style.box_generation_mode() != crate::BoxGenerationMode::None {
         if let Size { width: Some(width), height: Some(height) } = parent_size {
             let direction = style.direction();
             drop(style);
-            common::absolute::AbsolutePass {
+            let (root_loc, root_size) = common::absolute::AbsolutePass {
                 area_size: Size { width, height },
                 area_offset: Point::ZERO,
+                clearance: crate::geometry::Rect::ZERO,
                 direction,
                 sizing_mode: SizingMode::InherentSize,
                 #[cfg(feature = "content_size")]
                 is_scroll_container: false,
-            }.place(tree, root, crate::tree::StaticPosition::point(Point::ZERO, false, 0), None, Point::ZERO);
+                #[cfg(feature = "content_size")]
+                reversed: Point { x: direction.is_rtl(), y: false },
+            }
+            .place_root(tree, root, crate::tree::StaticPosition::point(Point::ZERO, false, 0));
+            place_root_fixed(tree, root, parent_size, root_size, root_loc);
             return;
         }
     }
@@ -112,15 +136,19 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
         &style,
         padding_border_size,
         style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment),
-        style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment),
+        content_min(
+            style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment),
+            &style,
+            padding_border_size,
+        ),
         style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)).maybe_add(box_sizing_adjustment),
     );
     // An automatic width fills, within the limits the ratio transferred; the ratio then gives the
     // height from it.
-    // HTML form controls with an automatic inline size shrink to fit even
-    // when they are the document's one root child. Exact carries that
-    // distinction on Taffy's existing table marker (patch 21), as block
-    // child layout does below the root.
+    // EXACT PATCH 21: HTML form controls with an automatic inline size shrink
+    // to fit even when they are the document's one root child. Exact carries
+    // that distinction on Taffy's existing table marker, as block child layout
+    // does below the root.
     let fills = in_flow
         && !style.is_table_item()
         && style_size.width.is_none()
@@ -163,6 +191,41 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
             .maybe_max(padding_border_size)
     } else {
         Size::NONE
+    };
+
+    // EXACT PATCH 77: a keyword width resolves as a block child's does, against the offer
+    // less the margins, then within its bounds.
+    let known_dimensions = match (in_flow && known_dimensions.width.is_none())
+        .then(|| {
+            let stretch = parent_size.width.maybe_sub(non_auto_margin.horizontal_axis_sum());
+            let style = tree.get_core_container_style(root);
+            common::sizing_keyword::resolve_sizing_keyword(
+                style.size().width,
+                stretch,
+                parent_size.width,
+                |val, basis| tree.calc(val, basis),
+            )
+        })
+        .flatten()
+    {
+        Some(resolution) => Size {
+            width: Some(
+                common::sizing_keyword::measure_keyword_width(
+                    tree,
+                    root,
+                    resolution,
+                    Size::NONE,
+                    parent_size,
+                    AvailableSpace::MaxContent,
+                    SizingMode::InherentSize,
+                    Line::FALSE,
+                )
+                .maybe_clamp(min_size.width, max_size.width)
+                .max(padding_border_size.width),
+            ),
+            height: known_dimensions.height,
+        },
+        None => known_dimensions,
     };
 
     let ratio_min = crate::compute::ratio::minimum_ratio_width(tree, root, parent_size, None);
@@ -216,7 +279,7 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
         }
         _ => non_auto_margin,
     };
-    let location = if in_flow {
+    let mut location = if in_flow {
         Point {
             x: match parent_size.width {
                 Some(available_width) if is_rtl => available_width - output.size.width - margin.right,
@@ -227,6 +290,20 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
     } else {
         Point::ZERO
     };
+    if position == Position::Relative {
+        let style = tree.get_core_container_style(root);
+        let inset = style.inset();
+        let left = inset.left.maybe_resolve(parent_size.width, |val, basis| tree.calc(val, basis));
+        let right = inset.right.maybe_resolve(parent_size.width, |val, basis| tree.calc(val, basis));
+        let top = inset.top.maybe_resolve(parent_size.height, |val, basis| tree.calc(val, basis));
+        let bottom = inset.bottom.maybe_resolve(parent_size.height, |val, basis| tree.calc(val, basis));
+        location.x += if is_rtl {
+            right.map(|right| -right).or(left).unwrap_or(0.0)
+        } else {
+            left.or(right.map(|right| -right)).unwrap_or(0.0)
+        };
+        location.y += top.or(bottom.map(|bottom| -bottom)).unwrap_or(0.0);
+    }
 
     tree.set_unrounded_layout(
         root,
@@ -242,6 +319,51 @@ pub fn compute_root_layout(tree: &mut impl LayoutPartialTree, root: NodeId, avai
             margin,
         },
     );
+    place_root_fixed(tree, root, parent_size, output.size, location);
+}
+
+/// EXACT PATCH 83 (LLP 1083.001): lay out `position: fixed` descendants hoisted to `root`
+/// against the initial containing block (or host-block viewport), without adding to `root`'s
+/// scrollable overflow.
+fn place_root_fixed(
+    tree: &mut impl LayoutPartialTree,
+    root: NodeId,
+    parent_size: Size<Option<f32>>,
+    root_size: Size<f32>,
+    root_location: Point<f32>,
+) {
+    if tree.hoisted_fixed_count(root) == 0 {
+        return;
+    }
+    let style = tree.get_core_container_style(root);
+    let direction = style.direction();
+    let clearance = style.absolute_clearance();
+    let fit = style.fixed_viewport_fit();
+    drop(style);
+    let area_size = Size {
+        width: match (parent_size.width, fit[0]) {
+            (Some(v), true) => root_size.width.min(v),
+            (Some(v), false) => v,
+            (None, _) => root_size.width,
+        },
+        height: match (parent_size.height, fit[1]) {
+            (Some(v), true) => root_size.height.min(v),
+            (Some(v), false) => v,
+            (None, _) => root_size.height,
+        },
+    };
+    common::absolute::AbsolutePass {
+        area_size,
+        area_offset: Point { x: -root_location.x, y: -root_location.y },
+        clearance,
+        direction,
+        sizing_mode: SizingMode::ContentSize,
+        #[cfg(feature = "content_size")]
+        is_scroll_container: false,
+        #[cfg(feature = "content_size")]
+        reversed: Point { x: direction.is_rtl(), y: false },
+    }
+    .place_hoisted_fixed(tree, root);
 }
 
 /// Attempts to find a cached layout for the specified node and layout inputs.
@@ -301,11 +423,13 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
         let unrounded_layout = tree.get_unrounded_layout(node_id);
         let mut layout = unrounded_layout;
 
+        let parent_x = cumulative_x;
+        let parent_y = cumulative_y;
         let cumulative_x = cumulative_x + unrounded_layout.location.x;
         let cumulative_y = cumulative_y + unrounded_layout.location.y;
 
-        layout.location.x = round(unrounded_layout.location.x);
-        layout.location.y = round(unrounded_layout.location.y);
+        layout.location.x = round(cumulative_x) - round(parent_x);
+        layout.location.y = round(cumulative_y) - round(parent_y);
         layout.size.width = round(cumulative_x + unrounded_layout.size.width) - round(cumulative_x);
         layout.size.height = round(cumulative_y + unrounded_layout.size.height) - round(cumulative_y);
         layout.scrollbar_size.width = round(unrounded_layout.scrollbar_size.width);
@@ -346,14 +470,29 @@ pub fn round_layout(tree: &mut impl RoundTree, node_id: NodeId) {
     /// This is split into a separate function to make it easier to feature flag.
     fn round_scrollable_overflow_rect(
         layout: &mut Layout,
-        unrounded_rect: crate::geometry::Rect<f32>,
+        unrounded_overflow: crate::tree::ScrollableOverflow,
         cumulative_x: f32,
         cumulative_y: f32,
     ) {
-        layout.scrollable_overflow_rect.left = round(cumulative_x + unrounded_rect.left) - round(cumulative_x);
-        layout.scrollable_overflow_rect.right = round(cumulative_x + unrounded_rect.right) - round(cumulative_x);
-        layout.scrollable_overflow_rect.top = round(cumulative_y + unrounded_rect.top) - round(cumulative_y);
-        layout.scrollable_overflow_rect.bottom = round(cumulative_y + unrounded_rect.bottom) - round(cumulative_y);
+        let unrounded_rect = unrounded_overflow.rect();
+        let round_edge = |offset: f32, edge: f32| {
+            let rounded = round(offset + edge) - round(offset);
+            if rounded == 0.0 {
+                // Keep left/top -0.0; ScrollableOverflow::new only re-packs right/bottom signs from reversed.
+                rounded.copysign(edge)
+            } else {
+                rounded
+            }
+        };
+        layout.scrollable_overflow_rect = crate::tree::ScrollableOverflow::new(
+            crate::geometry::Rect {
+                left: round_edge(cumulative_x, unrounded_rect.left),
+                right: round_edge(cumulative_x, unrounded_rect.right),
+                top: round_edge(cumulative_y, unrounded_rect.top),
+                bottom: round_edge(cumulative_y, unrounded_rect.bottom),
+            },
+            unrounded_overflow.is_reversed(),
+        );
     }
 }
 

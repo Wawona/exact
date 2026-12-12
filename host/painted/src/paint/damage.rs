@@ -1,0 +1,236 @@
+//! @ref LLP 1043.000 §3 D4/D7 — exclusion-flow and split-pane text damage.
+//! One viewport surface and a deduplicated set of changed live nodes. Structural,
+//! transformed, scrolled and region updates use the full painter.
+use super::*;
+use exact_kernel::{CommitReceipt, LayoutReceipt, NodeKey, WrapFlow};
+use std::collections::BTreeSet;
+
+/// Text-field carets and neutral value-field rings can lie outside flow damage.
+pub(super) fn field_focus_ink(kernel: &Kernel, focus: Option<ViewId>) -> bool {
+    focus.is_some_and(|id| {
+        kernel.node(id).is_some_and(|node| {
+            node.node_type == NodeType::TextInput
+                || (look::neutral()
+                    && node.node_type == NodeType::Control
+                    && matches!(
+                        node.props.str(PropId::Type),
+                        Some("select" | "date" | "time" | "datetime-local")
+                    ))
+        })
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    keys: BTreeSet<NodeKey>,
+    flow: bool,
+    full: bool,
+}
+impl Changes {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+    pub fn repaint(&mut self) {
+        self.full = true;
+        self.keys.clear();
+    }
+    pub fn commit(&mut self, kernel: &Kernel, r: &CommitReceipt) {
+        self.full |= !r.created.is_empty() || !r.destroyed.is_empty();
+        if self.full {
+            self.keys.clear();
+            return;
+        }
+        for key in &r.touched {
+            self.full |= !kernel.node_by_key(*key).is_some_and(|n| {
+                (n.layout_position().is_out_of_flow()
+                    && n.style.wrap_flow == WrapFlow::Both)
+                    // Text that paints its own box: an inline run's frame is
+                    // empty, and a control paints its label.
+                    || (n.node_type == NodeType::Text
+                        && !kernel.arena().is_inline_run(key.index)
+                        && n.frame.width > 0.
+                        && n.frame.height > 0.
+                        && n.parent.and_then(|p| kernel.node(p)).is_some_and(|p| {
+                            p.node_type != NodeType::Control && kernel.press_face(p.id).is_none()
+                        })
+                        && std::iter::successors(Some(n.id), |id| kernel.node(*id)?.parent)
+                            .any(|id| kernel.host_block(id).is_some()))
+            });
+            self.keys.insert(*key);
+        }
+        if self.full {
+            self.keys.clear();
+        }
+    }
+    pub fn layout(&mut self, r: &LayoutReceipt) {
+        if self.full {
+            return;
+        }
+        self.flow |= !r.flow_changed.is_empty();
+        self.keys.extend(r.changed.iter().copied());
+        self.keys.extend(r.flow_changed.iter().copied());
+    }
+}
+#[derive(Default)]
+pub(super) struct Retained {
+    pub pixels: Option<Arc<Pixmap>>,
+    pub next: Vec<Rect4>,
+    pub last: Vec<Rect4>,
+    pub dark: bool,
+    pub unsupported: bool,
+    pub focus_ink: bool,
+    /// The scrollbar policy and thumb looks the pixels were painted with.
+    pub scrollbars: (bool, bool, Vec<Option<scrollbar::Look>>),
+}
+impl Painter {
+    /// Current accepted paragraph, shared with pixels, hit metadata and the agent.
+    pub fn paragraph(&self, key: NodeKey) -> Option<&Rc<Paragraph>> {
+        self.accepted_text.get(&key)
+    }
+    /// Regions actually repainted on the last CPU frame; empty means full.
+    pub fn damage_rects(&self) -> &[Rect4] {
+        &self.damage.last
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flow_damage<D: exact_runner::DataSource>(
+        &mut self,
+        host: &crate::Host<D>,
+        boxes: &[PaintedBox],
+        viewport: (f32, f32),
+        page: (f32, f32),
+        scroll: &BTreeMap<ViewId, (f32, f32)>,
+        pointer: Option<(f32, f32)>,
+        focus: Option<ViewId>,
+    ) {
+        self.damage.next.clear();
+        let changes = &host.flow_damage;
+        let Some(pixels) = &self.damage.pixels else {
+            return;
+        };
+        if changes.full
+            || !self.alerts.is_empty()
+            || self.damage.unsupported
+            // A symbol's effect moves outside any flow damage.
+            || self.symbol_effects.moving(self.numerals.now, self.numerals.still)
+            // A drawing fading over the window changes every pixel.
+            || self.window.fading()
+            || !self.overlays.is_empty()
+            || (!changes.flow && (self.split.is_none() || changes.keys.is_empty()))
+            || self.damage.dark != self.dark
+            // A new scrollbar policy or pointer can show, hide or restyle a
+            // thumb outside the damage: last frame's thumbs, looked at again.
+            || self.damage.scrollbars != self.scrollbars.ink()
+            || page != (0., 0.)
+            || !scroll.is_empty()
+            || pointer.is_some()
+            // Field focus paints beyond the flow leaves. Retire the previous
+            // frame's field focus ink too, when focus has moved elsewhere.
+            || self.damage.focus_ink
+            || field_focus_ink(host.kernel(), focus)
+            // A focus's look (LLP 1121 D8) paints beyond its node's region.
+            || focus.is_some_and(|id| host.kernel().node(id).is_some_and(|n| !n.looks().is_empty()))
+            || host.content_region().is_some()
+            || pixels.width() != (viewport.0 * self.scale).round() as u32
+            || pixels.height() != (viewport.1 * self.scale).round() as u32
+        {
+            return;
+        }
+        let kernel = host.kernel();
+        for key in &changes.keys {
+            let Some(n) = kernel.node_by_key(*key) else {
+                self.damage.next.clear();
+                return;
+            };
+            let p = host.presented(n.id);
+            if p.moves() || p.opacity != 1.0 || n.node_type == NodeType::Image {
+                self.damage.next.clear();
+                return;
+            }
+            // Unclipped visible text may acquire new overflow beyond either old
+            // or definite geometry. Use full repaint unless a page clips it.
+            if n.node_type == NodeType::Text && !n.flow_shapes().is_empty() {
+                let clipped = n
+                    .parent
+                    .and_then(|id| kernel.node(id))
+                    .is_some_and(|parent| {
+                        let (x, y) = effective_overflow(&parent);
+                        x != Overflow::Visible && y != Overflow::Visible
+                    });
+                if !clipped {
+                    self.damage.next.clear();
+                    return;
+                }
+            }
+            let mut f = n.frame;
+            let pane = self.split.as_ref().and_then(|s| {
+                std::iter::successors(Some(n.id), |id| kernel.node(*id)?.parent)
+                    .find(|id| s.block(*id) || *id == s.root)
+                    .map(|root| (s, root))
+            });
+            // A split route in a block of its own lies at its frame in its column; the list without one, in the page
+            let clip = pane.map(|(s, root)| match s.column(root) {
+                Some(column) => {
+                    f.x += column.0;
+                    f.y += column.1;
+                    column
+                }
+                None => s.list(),
+            });
+            let mut rects = vec![(f.x, f.y, f.width, f.height)];
+            if let Some(block) = kernel.owner_block(n.id) {
+                // Include the owner's full block so D3 canvas edits repaint its bands too.
+                let (dx, dy) = clip.map_or((0.0, 0.0), |_| (f.x - n.frame.x, f.y - n.frame.y));
+                rects.push((block.x + dx, block.y + dy, block.width, block.height));
+            }
+            // A paragraph may overflow its box or resize a scrollbar outside
+            // it. Include the pane so old text and scrollbar thumbs are erased.
+            if let Some(pane) = clip.filter(|_| n.node_type == NodeType::Text) {
+                let (x, y) = effective_overflow(&n);
+                if self.scrollbars.enabled || x == Overflow::Visible || y == Overflow::Visible {
+                    rects.push(pane);
+                }
+            }
+            if let Some(old) = boxes.iter().find(|b| b.id == n.id) {
+                rects.push(old.rect);
+            }
+            // Font overhang and overflowing ordinary text are inside the damage.
+            if let Some(p) = self.accepted_text.get(key) {
+                rects.push((f.x, f.y, f.width.max(p.width), f.height.max(p.height)));
+            }
+            for (x, y, w, h) in rects {
+                let pad = if n.node_type == NodeType::Text {
+                    let fs = n.computed_row(exact_kernel::StyleId::FontSize, |s| s.font_size);
+                    let uo = n.computed_row(exact_kernel::StyleId::TextUnderlineOffset, |s| {
+                        s.text_underline_offset.clone()
+                    });
+                    let offset_pad = if matches!(uo, exact_kernel::Dimension::Auto) {
+                        0.0
+                    } else {
+                        uo.at_basis(&kernel.env_of(n.id), fs).abs()
+                    };
+                    let thickness_pad = match n.style.rare.text_decoration_thickness {
+                        exact_kernel::style::TextDecorationThickness::Length(px) => px * 4.0,
+                        exact_kernel::style::TextDecorationThickness::Percent(p) => {
+                            fs * p / 100.0 * 4.0
+                        }
+                        _ => 0.0,
+                    };
+                    fs.max(offset_pad + thickness_pad + fs * 0.5)
+                } else {
+                    2.0
+                };
+                let x0 = (x - pad).floor().max(0.0);
+                let y0 = (y - pad).floor().max(0.0);
+                let x1 = (x + w + pad).ceil().min(viewport.0);
+                let y1 = (y + h + pad).ceil().min(viewport.1);
+                if x1 > x0 && y1 > y0 {
+                    let rect = (x0, y0, x1 - x0, y1 - y0);
+                    let rect = clip.map_or(rect, |clip| intersect(rect, clip));
+                    if rect.2 > 0. && rect.3 > 0. {
+                        self.damage.next.push(rect);
+                    }
+                }
+            }
+        }
+    }
+}

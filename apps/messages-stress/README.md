@@ -27,10 +27,16 @@ host/web/dev.mjs --app messages-stress --port 8771` instead.
 The ordinary native wrapper is available with
 `bun host/apple/build.mjs messages-stress-apple --run` (or `--ios --run`).
 
-All three runtime entries default to `ReusableMessagesStress`. The app-local
-build selector `EXACT_MESSAGES_SOURCE=reuse|stateless` selects that source or
-the original stateless control; unset means `reuse`. Empty, unknown and
-non-Unicode values fail before Contract compilation or bake. For example:
+All three runtime entries default to `ReusableMessagesStress`, the source
+app.json's `rust.data` names, which the JS target's module runs too. The
+app-local build selector `EXACT_MESSAGES_SOURCE=reuse|stateless` selects that
+source or the original stateless control; unset means `reuse`. Empty, unknown
+and non-Unicode values fail before Contract compilation or bake. The web's
+entry must pass the manifest's source, which the JS target's module runs
+(LLP 1153.003 D2), so a web build of the stateless control also sets
+`rust.data` to
+`{ "crate": "messages-stress-data", "type": "messages_stress_data::MessagesStress", "source": "messages_stress_data::MessagesStress" }`.
+For example:
 
 ```sh
 EXACT_MESSAGES_SOURCE=stateless EXACT_WEB_DIST=target/messages-control bun host/web/build.mjs messages-stress-web
@@ -130,7 +136,7 @@ stress app's selector.
 Three native comparison pairs observed lower loaded advance/decode medians
 with row reuse. Timer tails still exceed 8.33 ms, resize and input results are
 mixed, and the repeat pairs have different timed revision cohorts. See
-[LLP 1041 §8.42](../../llp/1041-graceful-overload.rfc.md#842-two-alternating-native-messages-repeat-pairs-2026-09-17)
+LLP 1041 §8.42
 for the measurements and limits; they do not establish physical 120 Hz.
 
 The existing `history` source accepts an optional `option<string>` cursor as its
@@ -213,7 +219,7 @@ the last logical message. The first refinement mounts 34 rows; later top/end
 observations mount 7–8. These are functional checks, not twenty full traversals
 or frame timings. That drive predates the dedicated gesture-takeover validation
 below. The separate paired runner diagnostic in
-[LLP 1010 §6.6](../../llp/1010-scrolling-v1.spec.md#66-paired-runner-evidence-2026-09-16)
+LLP 1010 §6.6
 covers twenty complete traversals, retained state and CPU work through 25,000 rows.
 
 ## Native hosts

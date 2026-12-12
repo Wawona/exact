@@ -6,6 +6,8 @@
 //! is the one gate before encoding.
 
 use crate::asm::Asm;
+pub use crate::fns::PendingFn;
+use crate::fns::{CodeIndex, PendingFns};
 use crate::generated::*;
 use crate::value::Value;
 use crate::{Bytes, Code, Plan, PlanError, StrId};
@@ -31,15 +33,42 @@ pub struct Face<'a> {
 pub struct PlanBuilder {
     plan: Plan,
     interned: HashMap<String, StrId, BuildHasherDefault<BodyHasher>>,
-    /// Every code body appended so far, by content: an identical body is
-    /// shared. Each reference is validated on its own (`check_code`), so a
-    /// shared body is indistinguishable from a copy to every reader.
-    bodies: HashMap<Vec<u8>, Code, BuildHasherDefault<BodyHasher>>,
+    /// Every code body appended during this builder session, indexed by hash
+    /// into `plan.code` without duplicating byte buffers. Starts empty on
+    /// [`from_plan`](Self::from_plan) so ordinary roots added after reopening
+    /// append past existing pool bytes.
+    bodies: CodeIndex,
+    /// Existing root and `fns` bodies from [`from_plan`](Self::from_plan),
+    /// lazily indexed on the first [`fn_row`](Self::fn_row) call.
+    existing_bodies: CodeIndex,
+    existing_indexed: bool,
+    /// Interned `fns` rows by `(arity, value, body)` so equal bytes with
+    /// different arities share pool bytes while occupying distinct rows.
+    fn_rows: HashMap<(u16, bool, Code), FnsId, BuildHasherDefault<BodyHasher>>,
     /// The design's values (`theme` rows' and slices'), interned at
-    /// [`finish`](Self::finish) after every other string: a value-only edit
-    /// then moves no other string's id, so the plan's structure
-    /// ([`Plan::structure`]) stays (LLP 1121 stage 4).
+    /// [`finish`](Self::finish) after bytecode strings, so a value-only edit
+    /// keeps bytecode string ids stable. [`Plan::structure`] sorts the retained
+    /// strings and remaps their references, including strings the app pass
+    /// adds later (LLP 1121 stage 4).
     values: Vec<(ValueAt, String)>,
+    /// Equal type rows in insertion order, including a resumed plan's duplicates.
+    types_by: HashMap<TypeKey, Vec<TypesId>, BuildHasherDefault<BodyHasher>>,
+    types_indexed: usize,
+    /// Functions declared outside the plan until their first call is lowered.
+    pub(crate) pending_fns: PendingFns,
+}
+
+/// A `types` row's structure: what makes two rows equal.
+type TypeKey = (TypeKind, Option<TypesId>, u32, u32, StrId);
+
+fn type_key(row: &TypesRow) -> TypeKey {
+    (
+        row.kind,
+        row.elem,
+        row.fields.start,
+        row.fields.len,
+        row.name,
+    )
 }
 
 /// Where a design value interned at finish goes.
@@ -53,16 +82,16 @@ enum ValueAt {
 /// builder assembled and the plan's own strings, so no key is adversarial
 /// and SipHash's cost buys nothing.
 #[derive(Default)]
-struct BodyHasher(u64);
+pub(crate) struct BodyHasher(u64);
 
 impl Hasher for BodyHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.mix(u64::from_le_bytes(chunk.try_into().unwrap()));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.mix(u64::from_le_bytes(*word));
         }
         let mut tail = [0u8; 8];
-        tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        tail[..rest.len()].copy_from_slice(rest);
         self.mix(u64::from_le_bytes(tail) ^ (bytes.len() as u64) << 56);
     }
 
@@ -87,8 +116,14 @@ impl PlanBuilder {
                 ..Plan::default()
             },
             interned: HashMap::default(),
-            bodies: HashMap::with_capacity_and_hasher(256, Default::default()),
+            bodies: CodeIndex::with_capacity(256),
+            existing_bodies: CodeIndex::default(),
+            existing_indexed: true,
+            fn_rows: HashMap::default(),
             values: Vec::new(),
+            types_by: HashMap::default(),
+            types_indexed: 0,
+            pending_fns: PendingFns::default(),
         };
         // These eight distinct stack ids are part of the plan vocabulary.
         // A host may resolve several of them to one installed face; their
@@ -109,6 +144,10 @@ impl PlanBuilder {
     }
 
     /// Continue building from an existing plan (the bake rewrites resource data).
+    ///
+    /// Existing root and `fns` bodies are indexed lazily on the first
+    /// [`fn_row`](Self::fn_row) call so data-only bakes and ordinary root
+    /// additions do not scan or reuse existing pool slices.
     pub fn from_plan(plan: Plan) -> PlanBuilder {
         let interned = plan
             .strings
@@ -119,9 +158,66 @@ impl PlanBuilder {
         PlanBuilder {
             plan,
             interned,
-            bodies: HashMap::default(),
+            bodies: CodeIndex::default(),
+            existing_bodies: CodeIndex::default(),
+            existing_indexed: false,
+            fn_rows: HashMap::default(),
             values: Vec::new(),
+            types_by: HashMap::default(),
+            types_indexed: 0,
+            pending_fns: PendingFns::default(),
         }
+    }
+
+    fn ensure_existing_indexed(&mut self) {
+        if self.existing_indexed {
+            return;
+        }
+        self.existing_indexed = true;
+        let plan = &self.plan;
+        let existing_bodies = &mut self.existing_bodies;
+        let fn_rows = &mut self.fn_rows;
+        let pool: &[u8] = &plan.code;
+        let mut by_code: HashMap<Code, Code, BuildHasherDefault<BodyHasher>> = HashMap::default();
+        let mut index_code = |c: Code| -> Option<Code> {
+            if let Some(&canon) = by_code.get(&c) {
+                return Some(canon);
+            }
+            let start = c.offset as usize;
+            let end = start
+                .checked_add(c.len as usize)
+                .filter(|&e| e <= pool.len())?;
+            let slice = &pool[start..end];
+            let hash = CodeIndex::hash_bytes(slice);
+            let canon = if let Some(existing) = existing_bodies.find_with_hash(pool, hash, slice) {
+                existing
+            } else {
+                existing_bodies.insert_with_hash(hash, c);
+                c
+            };
+            by_code.insert(c, canon);
+            Some(canon)
+        };
+        plan.each_code(&mut |c| {
+            let _ = index_code(c);
+        });
+        for (i, row) in plan.fns.iter().enumerate() {
+            if let Some(body) = index_code(row.body) {
+                fn_rows
+                    .entry((row.arity, row.value, body))
+                    .or_insert(FnsId(i as u32));
+            }
+        }
+    }
+
+    fn append_code_bytes(&mut self, hash: u64, bytes: &[u8]) -> Code {
+        let code = Code {
+            offset: u32::try_from(self.plan.code.len()).expect("code pool fits u32"),
+            len: u32::try_from(bytes.len()).expect("code body fits u32"),
+        };
+        self.plan.code.to_mut().extend_from_slice(bytes);
+        self.bodies.insert_with_hash(hash, code);
+        code
     }
 
     /// Intern a string.
@@ -136,19 +232,42 @@ impl PlanBuilder {
     }
 
     /// Append an assembled code body, or return the identical one already
-    /// in the pool.
+    /// appended in this builder session.
     pub fn code(&mut self, asm: Asm) -> Code {
         let bytes = asm.finish();
-        if let Some(code) = self.bodies.get(&bytes) {
-            return *code;
+        let hash = CodeIndex::hash_bytes(&bytes);
+        if let Some(code) = self.bodies.find_with_hash(&self.plan.code, hash, &bytes) {
+            return code;
         }
-        let code = Code {
-            offset: self.plan.code.len() as u32,
-            len: bytes.len() as u32,
-        };
-        self.plan.code.to_mut().extend_from_slice(&bytes);
-        self.bodies.insert(bytes, code);
-        code
+        self.append_code_bytes(hash, &bytes)
+    }
+
+    /// Emit and intern a `fns` row by `(arity, value, Code)` after interning
+    /// `bytes` in the code pool: equal bytes with different arities share pool
+    /// bytes and occupy distinct rows.
+    ///
+    /// Call only when a function's first call is lowered (or through
+    /// [`declare_fn`](Self::declare_fn) / [`emit_fn`](Self::emit_fn), which
+    /// hold uncalled declarations outside the plan). Rows are emitted in
+    /// callee-first, first-call lowering order; [`finish`](Self::finish)
+    /// validates reachability and refuses unreached rows with
+    /// [`PlanError::FnUnreached`].
+    pub fn fn_row(&mut self, arity: u16, value: bool, bytes: &[u8]) -> FnsId {
+        self.ensure_existing_indexed();
+        let hash = CodeIndex::hash_bytes(bytes);
+        let body = self
+            .existing_bodies
+            .find_with_hash(&self.plan.code, hash, bytes)
+            .or_else(|| self.bodies.find_with_hash(&self.plan.code, hash, bytes))
+            .unwrap_or_else(|| self.append_code_bytes(hash, bytes));
+        let key = (arity, value, body);
+        if let Some(&id) = self.fn_rows.get(&key) {
+            return id;
+        }
+        let id = FnsId(self.plan.fns.len() as u32);
+        self.plan.fns.push(FnsRow { arity, value, body });
+        self.fn_rows.insert(key, id);
+        id
     }
 
     /// A one-value code body: the value's literal, then `Return`.
@@ -227,10 +346,18 @@ impl PlanBuilder {
     /// A string restricted to these finite members. String rows with fields
     /// carry the members as field names (each field has the primitive string type).
     pub fn string_enum(&mut self, values: &[String]) -> TypesId {
+        self.named_string_enum("enum", values)
+    }
+
+    /// A string restricted to finite members with an explicit declared name
+    /// (`"enum"` for an inline `enum<...>`, or the authored name for `enum Name`).
+    pub fn named_string_enum(&mut self, name: &str, values: &[String]) -> TypesId {
         let string = self.primitive(TypeKind::String);
         let fields: Vec<_> = values.iter().map(|v| (v.as_str(), string)).collect();
-        let id = self.record("enum", &fields);
+        let id = self.record(name, &fields);
+        let before = type_key(&self.plan.types[id.0 as usize]);
         self.plan.types[id.0 as usize].kind = TypeKind::String;
+        self.retyped(id, before);
         id
     }
 
@@ -278,11 +405,39 @@ impl PlanBuilder {
     fn push_type(&mut self, row: TypesRow) -> TypesId {
         // Structural interning keeps equal types equal by id, which is what
         // `Record` opcodes and `conforms` compare against.
-        if let Some(i) = self.plan.types.iter().position(|t| *t == row) {
-            return TypesId(i as u32);
+        self.index_types();
+        if let Some(rows) = self.types_by.get(&type_key(&row)) {
+            return rows[0];
         }
         self.plan.types.push(row);
+        self.index_types();
         TypesId(self.plan.types.len() as u32 - 1)
+    }
+
+    /// Index the `types` rows not indexed yet, each under its structure.
+    fn index_types(&mut self) {
+        for i in self.types_indexed..self.plan.types.len() {
+            let key = type_key(&self.plan.types[i]);
+            self.types_by
+                .entry(key)
+                .or_default()
+                .push(TypesId(i as u32));
+        }
+        self.types_indexed = self.plan.types.len();
+    }
+
+    /// An enum changes kind after insertion; keep the earliest equal row first.
+    fn retyped(&mut self, id: TypesId, before: TypeKey) {
+        if let Some(rows) = self.types_by.get_mut(&before) {
+            rows.retain(|row| *row != id);
+            if rows.is_empty() {
+                self.types_by.remove(&before);
+            }
+        }
+        let after = type_key(&self.plan.types[id.0 as usize]);
+        let rows = self.types_by.entry(after).or_default();
+        let at = rows.partition_point(|row| row.0 < id.0);
+        rows.insert(at, id);
     }
 
     /// A declared font family and its faces (LLP 1019 D1–D2).
@@ -431,7 +586,7 @@ impl PlanBuilder {
             init,
             owner: None,
             late: false,
-            persist: false,
+            persist: PersistScope::None,
         });
         SlotsId(self.plan.slots.len() as u32 - 1)
     }
@@ -458,6 +613,8 @@ impl PlanBuilder {
             paint: PaintPolicy::Settled,
             pages: StrId(0),
             pages_args: Bytes { offset: 0, len: 0 },
+            external: ExternalPolicy::Link,
+            external_fallback: None,
         });
         let id = RoutesId(self.plan.routes.len() as u32 - 1);
         self.plan.routes[id.0 as usize].pages = self.str("");
@@ -491,14 +648,50 @@ impl PlanBuilder {
         row.paint = paint;
     }
 
+    /// A route's external-entry policy and optional literal fallback route
+    /// (LLP 1038 D2/D8, expo/exact#2250).
+    pub fn set_route_external(
+        &mut self,
+        id: RoutesId,
+        external: ExternalPolicy,
+        fallback: Option<RoutesId>,
+    ) {
+        let row = &mut self.plan.routes[id.0 as usize];
+        row.external = external;
+        row.external_fallback = fallback;
+    }
+
+    /// Table-level default external-entry policy and fallback route (LLP 1038 D2/D8).
+    pub fn set_routes_external(&mut self, external: ExternalPolicy, fallback: Option<RoutesId>) {
+        self.plan.routes_external = if external == ExternalPolicy::None {
+            "none".into()
+        } else {
+            String::new()
+        };
+        self.plan.routes_external_fallback = fallback;
+    }
+
     /// The root slot filled with the launch location. @ref LLP 1038 D2/D5.
     pub fn set_router(&mut self, slot: SlotsId) {
         self.plan.router = Some(slot);
     }
 
-    /// One locale's texts, `(key, text)` sorted by key; the first locale is
-    /// the base. @ref LLP 1060 D3.
-    pub fn locale(&mut self, name: &str, rtl: bool, texts: &[(&str, &str)]) -> LocalesId {
+    /// The manifest's `lang` (BCP 47 tag from `app.json`; LLP 1069.000 D2,
+    /// LLP 1115.000 D4.6). Empty means absent (`"en"`).
+    pub fn set_lang(&mut self, lang: &str) {
+        self.plan.lang = lang.into();
+    }
+
+    /// One locale's texts, `(key, text)` sorted by key, and its format data
+    /// (`""` for none); the first locale is the base. @ref LLP 1060 D3;
+    /// LLP 1054.000.003 D6.
+    pub fn locale(
+        &mut self,
+        name: &str,
+        rtl: bool,
+        format: &str,
+        texts: &[(&str, &str)],
+    ) -> LocalesId {
         let start = self.plan.texts.len() as u32;
         for (key, text) in texts {
             let key = self.str(key);
@@ -506,9 +699,11 @@ impl PlanBuilder {
             self.plan.texts.push(TextsRow { key, text });
         }
         let name = self.str(name);
+        let format = self.str(format);
         self.plan.locales.push(LocalesRow {
             name,
             rtl,
+            format,
             texts: TextsRange {
                 start,
                 len: texts.len() as u32,
@@ -522,11 +717,30 @@ impl PlanBuilder {
         self.plan.locale = Some(slot);
     }
 
+    /// The root slot holding the locale the formatters format in.
+    /// @ref LLP 1054.000.003 D6.
+    pub fn set_format(&mut self, slot: SlotsId) {
+        self.plan.format = Some(slot);
+    }
+
     /// A derive.
     pub fn derive(&mut self, name: &str, ty: TypesId, body: Code) -> DerivesId {
         let name = self.str(name);
-        self.plan.derives.push(DerivesRow { name, ty, body });
+        self.plan.derives.push(DerivesRow {
+            name,
+            ty,
+            body,
+            owner: None,
+            unsettled: false,
+        });
         DerivesId(self.plan.derives.len() as u32 - 1)
+    }
+
+    /// Mark an executable derive row that evaluates at each read in its owner's frame.
+    pub fn set_derive_unsettled(&mut self, id: DerivesId, owner: Option<ArmsId>) {
+        let row = &mut self.plan.derives[id.0 as usize];
+        row.unsettled = true;
+        row.owner = owner;
     }
 
     /// A resource: a data source name, argument expressions, its shape, and
@@ -564,6 +778,11 @@ impl PlanBuilder {
             placeholder: None,
             placeholder_value: self.no_data(),
             each: ArgsRange { start: 0, len: 0 },
+            transient: false,
+            keep: false,
+            gate: ArgsRange { start: 0, len: 0 },
+            owner: None,
+            late: false,
         });
         ResourcesId(self.plan.resources.len() as u32 - 1)
     }
@@ -578,19 +797,38 @@ impl PlanBuilder {
             ty,
             refreshes: MutationRefreshesRange { start: 0, len: 0 },
             then: None,
-            queue: false,
+            mode: MutationMode::Newest,
+            owner: None,
+            then_args: ArgsRange { start: 0, len: 0 },
+            then_reply: false,
         });
         MutationsId(self.plan.mutations.len() as u32 - 1)
     }
 
-    /// The action run after each of `mutation`'s answers lands.
-    pub fn set_mutation_then(&mut self, mutation: MutationsId, action: ActionsId) {
-        self.plan.mutations[mutation.0 as usize].then = Some(action);
+    /// The action run after an answer lands, and whether it takes the reply.
+    pub fn set_mutation_then(&mut self, mutation: MutationsId, action: ActionsId, reply: bool) {
+        let row = &mut self.plan.mutations[mutation.0 as usize];
+        row.then = Some(action);
+        row.then_reply = reply;
     }
 
-    /// `mutation … queue` (LLP 1092 D1): its sends wait their turn.
-    pub fn set_mutation_queue(&mut self, mutation: MutationsId) {
-        self.plan.mutations[mutation.0 as usize].queue = true;
+    /// Make a mutation owned by an arm's instance (LLP 1035.005.004 D6):
+    /// each instance sends on its own.
+    pub fn set_mutation_owner(&mut self, mutation: MutationsId, arm: ArmsId) {
+        self.plan.mutations[mutation.0 as usize].owner = Some(arm);
+    }
+
+    /// The arguments `mutation`'s `then` action takes, read in the frames
+    /// of the instance whose send answered (LLP 1035.005.004 D6).
+    pub fn set_mutation_then_args(&mut self, mutation: MutationsId, args: &[Code]) {
+        let range = self.args(args);
+        self.plan.mutations[mutation.0 as usize].then_args = range;
+    }
+
+    /// `mutation … queue` (LLP 1092 D1), whose sends wait their turn, or
+    /// `mutation … parallel` (LLP 1161.000 D1), whose sends run together.
+    pub fn set_mutation_mode(&mut self, mutation: MutationsId, mode: MutationMode) {
+        self.plan.mutations[mutation.0 as usize].mode = mode;
     }
 
     /// The resources a send to `mutation` refreshes (LLP 1054.000.000 D1),
@@ -633,7 +871,7 @@ impl PlanBuilder {
     pub fn module(
         &mut self,
         source: SourcesId,
-        extension: &str,
+        interface: (&str, &str),
         declared: &str,
         send: bool,
         live: bool,
@@ -643,7 +881,8 @@ impl PlanBuilder {
     ) {
         let row = ModulesRow {
             source,
-            extension: self.str(extension),
+            extension: self.str(interface.0),
+            package: self.str(interface.1),
             declared: self.str(declared),
             send,
             live,
@@ -654,11 +893,58 @@ impl PlanBuilder {
         self.plan.modules.push(row);
     }
 
+    /// A source declared in Contract (LLP 1162.001): the runner answers
+    /// `source` with one HTTP request. `params` are its parameters' names, in
+    /// order; `headers` its request headers as written; `body` is empty,
+    /// `json` or `graphql`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch(
+        &mut self,
+        source: SourcesId,
+        method: &str,
+        url: &str,
+        origin: &str,
+        params: &[&str],
+        headers: &[(&str, &str)],
+        body: &str,
+        document: &str,
+        pointer: &str,
+    ) {
+        let range = |b: &mut Self, parts: &mut dyn Iterator<Item = (&str, &str)>| {
+            let start = b.plan.fetch_parts.len() as u32;
+            for (name, value) in parts {
+                let row = FetchPartsRow {
+                    name: b.str(name),
+                    value: b.str(value),
+                };
+                b.plan.fetch_parts.push(row);
+            }
+            FetchPartsRange {
+                start,
+                len: b.plan.fetch_parts.len() as u32 - start,
+            }
+        };
+        let params = range(self, &mut params.iter().map(|p| (*p, "")));
+        let headers = range(self, &mut headers.iter().copied());
+        let row = FetchesRow {
+            source,
+            method: self.str(method),
+            url: self.str(url),
+            origin: self.str(origin),
+            params,
+            headers,
+            body: self.str(body),
+            document: self.str(document),
+            pointer: self.str(pointer),
+        };
+        self.plan.fetches.push(row);
+    }
+
     /// A native module's event the root hears (LLP 1133.004 D6): `action`
     /// runs with its arguments.
     pub fn module_event(
         &mut self,
-        extension: &str,
+        interface: (&str, &str),
         declared: &str,
         action: ActionsId,
         raised: &str,
@@ -666,7 +952,8 @@ impl PlanBuilder {
         budget: u32,
     ) {
         let row = ModuleEventsRow {
-            extension: self.str(extension),
+            extension: self.str(interface.0),
+            package: self.str(interface.1),
             declared: self.str(declared),
             action,
             raised: self.str(raised),
@@ -761,6 +1048,13 @@ impl PlanBuilder {
         self.timer_row(0, action, false, true)
     }
 
+    /// A keyed action queued after a committed change, without a time delay.
+    pub fn change_task(&mut self, action: ActionsId) -> TimersId {
+        let id = self.timer_row(0, action, true, false);
+        self.plan.timers[id.0 as usize].change = true;
+        id
+    }
+
     fn timer_row(
         &mut self,
         interval_ms: u32,
@@ -771,6 +1065,9 @@ impl PlanBuilder {
         let always = self.constant(&Value::Bool(true));
         let name = self.str("");
         self.plan.timers.push(TimersRow {
+            owner: None,
+            args: ArgsRange::default(),
+            change: false,
             interval_ms,
             wait: 0,
             max_ms: 0,
@@ -785,6 +1082,14 @@ impl PlanBuilder {
             key: always,
         });
         TimersId(self.plan.timers.len() as u32 - 1)
+    }
+
+    /// An instance's task and the captured arguments its action reads (LLP 1035.005.004 D6).
+    pub fn set_timer_owner(&mut self, timer: TimersId, owner: Option<ArmsId>, args: &[Code]) {
+        let args = self.args(args);
+        let row = &mut self.plan.timers[timer.0 as usize];
+        row.owner = owner;
+        row.args = args;
     }
 
     /// Set the admission kind and optional waiting bound (LLP 1147).
@@ -825,6 +1130,37 @@ impl PlanBuilder {
         SequencesId(self.plan.sequences.len() as u32 - 1)
     }
 
+    /// Append one interned step from the source expansion (LLP 1029.000.002 D1).
+    pub fn place_step(
+        &mut self,
+        outer: Option<PlaceStepsId>,
+        kind: PlaceKind,
+        name: &str,
+        ordinal: u32,
+        shared_id: bool,
+    ) -> PlaceStepsId {
+        let id = PlaceStepsId(self.plan.place_steps.len() as u32);
+        let name = self.str(name);
+        self.plan.place_steps.push(PlaceStepsRow {
+            outer,
+            kind,
+            name,
+            ordinal,
+            shared_id,
+        });
+        id
+    }
+
+    /// Associate an authored element with its source step.
+    pub fn set_node_place(&mut self, node: NodesId, place: PlaceStepsId) {
+        self.plan.nodes.to_mut()[node.0 as usize].place = Some(place);
+    }
+
+    /// Associate a keyed region with the source loop that owns its rows.
+    pub fn set_region_place(&mut self, region: RegionsId, place: PlaceStepsId) {
+        self.plan.regions[region.0 as usize].place = Some(place);
+    }
+
     /// A region under `parent` (or an arm root when `parent` is `None`),
     /// with `arm_count` arms allocated. Returns the region and its arms.
     #[allow(clippy::too_many_arguments)] // mirrors the row: kind, site (parent, arm, order), two codes, arms
@@ -846,6 +1182,7 @@ impl PlanBuilder {
             arms.push(ArmsId(self.plan.arms.len() as u32 - 1));
         }
         self.plan.regions.push(RegionsRow {
+            place: None,
             kind,
             parent,
             arm,
@@ -861,18 +1198,34 @@ impl PlanBuilder {
     }
 
     /// A canvas node's surface binding: the surface's name in the app's GPU
-    /// module and its argument expressions (LLP 1009 D3).
-    pub fn surface(&mut self, name: &str, args: &[(&str, Code)]) -> SurfacesId {
+    /// module and its argument expressions (LLP 1009 D3), each with its
+    /// declared type where it has one (LLP 1056 D1).
+    pub fn surface(&mut self, name: &str, args: &[(&str, Code, Option<TypesId>)]) -> SurfacesId {
+        self.surface_with_colors(
+            name,
+            args.iter().map(|&(name, expr, ty)| (name, expr, ty, None)),
+        )
+    }
+
+    /// A surface whose colour operands name checked entries in the design.
+    pub fn surface_with_colors<'a>(
+        &mut self,
+        name: &str,
+        args: impl IntoIterator<Item = (&'a str, Code, Option<TypesId>, Option<ThemeId>)>,
+    ) -> SurfacesId {
         let start = self.plan.surface_args.len() as u32;
-        for (name, expr) in args {
+        for (name, expr, ty, color) in args {
             let name = self.str(name);
-            self.plan
-                .surface_args
-                .push(SurfaceArgsRow { name, expr: *expr });
+            self.plan.surface_args.push(SurfaceArgsRow {
+                name,
+                expr,
+                ty,
+                color,
+            });
         }
         let args = SurfaceArgsRange {
             start,
-            len: args.len() as u32,
+            len: self.plan.surface_args.len() as u32 - start,
         };
         let name = self.str(name);
         let mode = if args.len != 0
@@ -913,6 +1266,7 @@ impl PlanBuilder {
             });
         }
         self.plan.nodes.to_mut().push(NodesRow {
+            place: None,
             node_type,
             parent,
             arm,
@@ -950,6 +1304,37 @@ impl PlanBuilder {
         }
     }
 
+    /// Node `id`'s width media rules (LLP 1048.003 D3), in source cascade order.
+    pub fn set_media(&mut self, id: NodesId, media: &[(u8, f64, f64, Vec<BindingsRow>)]) {
+        for (flags, min_px, max_px, bindings) in media {
+            let bstart = self.plan.bindings.len() as u32;
+            self.plan.bindings.to_mut().extend_from_slice(bindings);
+            self.plan.media.push(MediaRow {
+                node: id,
+                flags: *flags,
+                min_px: *min_px,
+                max_px: *max_px,
+                bindings: BindingsRange {
+                    start: bstart,
+                    len: bindings.len() as u32,
+                },
+            });
+        }
+    }
+
+    /// Whether `code` is a single literal constant (`Number`, `Bool`, `Str`, or `None`) + `Return`.
+    pub fn is_literal_code(&self, code: Code) -> bool {
+        let bytes = self.plan.read_code(self.plan.code(code)).0;
+        let ret = Opcode::Return as u8;
+        match bytes.first().copied() {
+            Some(op) if op == Opcode::Number as u8 => bytes.len() == 10 && bytes[9] == ret,
+            Some(op) if op == Opcode::Str as u8 => bytes.len() == 6 && bytes[5] == ret,
+            Some(op) if op == Opcode::Bool as u8 => bytes.len() == 3 && bytes[2] == ret,
+            Some(op) if op == Opcode::None as u8 => bytes.len() == 2 && bytes[1] == ret,
+            _ => false,
+        }
+    }
+
     /// Replace a slot's initializer (declared first, filled once every id exists).
     pub fn set_slot_init(&mut self, id: SlotsId, init: Code) {
         self.plan.slots[id.0 as usize].init = init;
@@ -968,8 +1353,8 @@ impl PlanBuilder {
         self.plan.slots[id.0 as usize].late = true;
     }
 
-    /// Mark a root slot persisted (LLP 1116 D5), or not.
-    pub fn set_slot_persist(&mut self, id: SlotsId, persist: bool) {
+    /// Choose where a root slot is kept across reloads.
+    pub fn set_slot_persist(&mut self, id: SlotsId, persist: PersistScope) {
         self.plan.slots[id.0 as usize].persist = persist;
     }
 
@@ -1027,12 +1412,42 @@ impl PlanBuilder {
         self.plan.resources[id.0 as usize].reader = reader;
     }
 
+    /// Mark a resource whose answer is never kept across launches (LLP
+    /// 1156.005 D4).
+    pub fn set_resource_transient(&mut self, id: ResourcesId) {
+        self.plan.resources[id.0 as usize].transient = true;
+    }
+
+    /// Keep only successful live publications of this surface reader.
+    pub fn set_resource_keep(&mut self, id: ResourcesId) {
+        self.plan.resources[id.0 as usize].keep = true;
+    }
+
+    /// Make a resource owned by an arm's instance (LLP 1035.005.004 D1): one
+    /// request per instance, asked after the render that makes it.
+    pub fn set_resource_owner(&mut self, id: ResourcesId, arm: ArmsId) {
+        self.plan.resources[id.0 as usize].owner = Some(arm);
+    }
+
+    /// Make a resource settled with the root's once the `late` slots of the
+    /// child that declares it are initialized (LLP 1035.005.004 D2).
+    pub fn set_resource_late(&mut self, id: ResourcesId) {
+        self.plan.resources[id.0 as usize].late = true;
+    }
+
+    /// A resource's `when` (LLP 1161.002 D1): the condition under which it is asked.
+    pub fn set_resource_gate(&mut self, id: ResourcesId, gate: Code) {
+        let range = self.args(&[gate]);
+        self.plan.resources[id.0 as usize].gate = range;
+    }
+
     /// Replace an action's body.
     pub fn set_action_body(&mut self, id: ActionsId, body: Code) {
         self.plan.actions[id.0 as usize].body = body;
     }
 
-    /// The plan, validated.
+    /// The plan, validated. Any [`declare_fn`](Self::declare_fn) never passed
+    /// to [`emit_fn`](Self::emit_fn) is dropped without having touched the plan.
     pub fn finish(mut self) -> Result<Plan, PlanError> {
         for (at, text) in std::mem::take(&mut self.values) {
             let id = self.str(&text);
@@ -1048,5 +1463,14 @@ impl PlanBuilder {
     /// Read access while building.
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_intern_stats(&self) -> (usize, usize, usize) {
+        (
+            self.bodies.len() + self.existing_bodies.len(),
+            self.bodies.bucket_capacity() + self.existing_bodies.bucket_capacity(),
+            self.fn_rows.capacity(),
+        )
     }
 }

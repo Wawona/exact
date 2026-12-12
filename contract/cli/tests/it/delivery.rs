@@ -4,30 +4,23 @@
 //! the agent's mirror, the commands reaching `take_commands` by name, and
 //! the bake refusing a field the runner cannot fill.
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, PropId};
 use exact_runner::{agent, DataError, DataSource, Delivery, Runner, Value};
 use std::path::Path;
-
-/// A data source with nothing in it: `exactDelivery` never reaches here.
-struct NoData;
-
-impl DataSource for NoData {
-    fn query(&mut self, source: &str, _args: &[Value]) -> Result<Value, DataError> {
-        Err(DataError::UnknownSource(source.to_string()))
-    }
-}
 
 fn corpus() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../corpus/delivery.contract");
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-fn boot(src: &str) -> Runner<NoData> {
+fn boot(src: &str) -> Runner<Source> {
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
-    let baked = contract::bake(plan, NoData).unwrap_or_else(|e| panic!("{e}"));
+    let baked = contract::bake(plan, boxed(NoData)).unwrap_or_else(|e| panic!("{e}"));
     Runner::boot(
         baked,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -35,7 +28,7 @@ fn boot(src: &str) -> Runner<NoData> {
     .unwrap()
 }
 
-fn text_of(r: &Runner<NoData>, test_id: &str) -> Option<String> {
+fn text_of(r: &Runner<Source>, test_id: &str) -> Option<String> {
     let k = r.kernel();
     let key = k.find_by_test_id(test_id).into_iter().next()?;
     k.node_by_key(key)?
@@ -46,12 +39,40 @@ fn text_of(r: &Runner<NoData>, test_id: &str) -> Option<String> {
 
 /// Read the top-level delivery mirror independently of sibling diagnostics
 /// and the fixture's resource, which is also called `delivery`.
-fn mirror(r: &Runner<NoData>) -> serde_json::Value {
+fn mirror(r: &Runner<Source>) -> serde_json::Value {
     let state: serde_json::Value = serde_json::from_str(&agent::state(r)).unwrap();
     state
         .get("delivery")
         .expect("state has no delivery")
         .clone()
+}
+
+#[test]
+fn the_binary_version_reaches_the_view_and_delivery_mirror() {
+    let mut r = boot("shape Build\n  version: string\n  buildNumber: string\ncomponent App\n  resource build = exactDelivery() as shape Build\n  view\n    text `${build.version} (${build.buildNumber})` testId=\"version\"\n");
+    assert_eq!(text_of(&r, "version").as_deref(), Some(" ()"));
+    assert_eq!(mirror(&r)["version"], "");
+    assert_eq!(mirror(&r)["buildNumber"], "");
+    r.set_delivery_from_compat(r#"{"embedded":{"version":"2.3.4","buildNumber":"56"}}"#)
+        .unwrap();
+    assert_eq!(text_of(&r, "version").as_deref(), Some("2.3.4 (56)"));
+    assert_eq!(mirror(&r)["version"], "2.3.4");
+    assert_eq!(mirror(&r)["buildNumber"], "56");
+}
+
+#[test]
+fn a_production_binary_hides_what_only_a_development_build_shows() {
+    let mut r = boot("shape Build\n  production: bool\ncomponent App\n  resource build = exactDelivery() as shape Build\n  view\n    column\n      if build.production\n        text \"release\" testId=\"kind\"\n      else\n        text \"developer menu\" testId=\"kind\"\n");
+    // Until a host hands over its compat.json, and in a development build, the answer is false.
+    assert_eq!(text_of(&r, "kind").as_deref(), Some("developer menu"));
+    assert_eq!(mirror(&r)["production"], false);
+    r.set_delivery_from_compat(r#"{"embedded":{"trust":"development"}}"#)
+        .unwrap();
+    assert_eq!(text_of(&r, "kind").as_deref(), Some("developer menu"));
+    r.set_delivery_from_compat(r#"{"inputs":{"trust":null},"embedded":{"trust":"production"}}"#)
+        .unwrap();
+    assert_eq!(text_of(&r, "kind").as_deref(), Some("release"));
+    assert_eq!(mirror(&r)["production"], true);
 }
 
 #[test]
@@ -65,7 +86,7 @@ fn a_baked_plan_shows_the_embedded_answer_with_no_host_in_sight() {
         mirror(&r),
         serde_json::from_str::<serde_json::Value>(
             "{\"stream\":\"embedded\",\"seq\":0,\"embeddedSeq\":0,\"staged\":false,\
-         \"sunset\":\"\",\"interpreted\":[],\"compatibilityId\":\"\",\"L\":\"A\",\
+         \"sunset\":\"\",\"interpreted\":[],\"compatibilityId\":\"\",\"version\":\"\",\"buildNumber\":\"\",\"production\":false,\"refusedReason\":\"\",\"refusedSeq\":0,\"L\":\"A\",\
          \"E\":[\"native\"]}"
         )
         .unwrap()
@@ -86,6 +107,7 @@ fn a_hosts_facts_re_answer_the_resource_in_one_commit_and_the_agent_sees_them() 
             compatibility_id: "9f1c0a2b".into(),
             store: 'A',
             executors: vec!["hermes".into(), "native".into()],
+            ..Delivery::default()
         })
         .unwrap()
         .expect("the resource is declared, so its answer changed");
@@ -103,7 +125,7 @@ fn a_hosts_facts_re_answer_the_resource_in_one_commit_and_the_agent_sees_them() 
         serde_json::from_str::<serde_json::Value>(
             "{\"stream\":\"prod/abc\",\"seq\":44,\"embeddedSeq\":7,\"staged\":true,\
          \"sunset\":\"This build stops receiving updates in March\",\
-         \"interpreted\":[\"profile\"],\"compatibilityId\":\"9f1c0a2b\",\"L\":\"A\",\
+         \"interpreted\":[\"profile\"],\"compatibilityId\":\"9f1c0a2b\",\"version\":\"\",\"buildNumber\":\"\",\"production\":false,\"refusedReason\":\"\",\"refusedSeq\":0,\"L\":\"A\",\
          \"E\":[\"hermes\",\"native\"]}"
         )
         .unwrap()
@@ -111,6 +133,23 @@ fn a_hosts_facts_re_answer_the_resource_in_one_commit_and_the_agent_sees_them() 
     // The same facts again are no commit at all.
     let same = r.delivery().clone();
     assert!(r.set_delivery(same).unwrap().is_none());
+}
+
+#[test]
+fn refused_reason_and_seq_answer_the_resource_and_mirror_on_state_delivery() {
+    let mut r = boot(
+        "shape Refused\n  refusedReason: string\n  refusedSeq: number\ncomponent App\n  resource d = exactDelivery() as shape Refused\n  view\n    text `${d.refusedReason}:${d.refusedSeq}` testId=\"refused\"\n",
+    );
+    assert_eq!(text_of(&r, "refused").as_deref(), Some(":0"));
+    r.set_delivery(Delivery {
+        refused_reason: "rollback".into(),
+        refused_seq: 41,
+        ..Delivery::default()
+    })
+    .unwrap();
+    assert_eq!(text_of(&r, "refused").as_deref(), Some("rollback:41"));
+    assert_eq!(mirror(&r)["refusedReason"], "rollback");
+    assert_eq!(mirror(&r)["refusedSeq"], 41);
 }
 
 #[test]
@@ -162,7 +201,7 @@ fn the_two_commands_reach_the_host_by_name() {
 fn a_field_the_runner_cannot_fill_is_refused_at_bake_by_name() {
     let src = corpus().replace("  stream: string\n", "  stream: string\n  foo: string\n");
     let plan = contract::compile(&src).unwrap();
-    let error = contract::bake(plan, NoData).unwrap_err();
+    let error = contract::bake(plan, boxed(NoData)).unwrap_err();
     let message = error.to_string();
     assert!(
         message.starts_with("[bake-delivery-field]")
@@ -174,9 +213,7 @@ fn a_field_the_runner_cannot_fill_is_refused_at_bake_by_name() {
 
 #[test]
 fn manifest_identity_survives_an_unnamed_data_standin_and_conflicts_fail() {
-    let directory =
-        std::env::temp_dir().join(format!("exact-manifest-plan-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = Scratch::new(format!("exact-manifest-plan-{}", std::process::id()));
     std::fs::write(
         directory.join("app.json"),
         r#"{"app":{"id":"com.exact.standin","name":"Stand-in"}}"#,
@@ -185,7 +222,7 @@ fn manifest_identity_survives_an_unnamed_data_standin_and_conflicts_fail() {
     let path = directory.join("app.contract");
     std::fs::write(&path, corpus()).unwrap();
     let compiled = contract::compile_path(&path).unwrap();
-    let baked = contract::bake(compiled.clone(), NoData).unwrap();
+    let baked = contract::bake(compiled.clone(), boxed(NoData)).unwrap();
     assert_eq!(baked.app_id, "com.exact.standin");
     assert_eq!(
         exact_plan::Plan::decode(&baked.encode()).unwrap().app_id,
@@ -200,7 +237,7 @@ fn manifest_identity_survives_an_unnamed_data_standin_and_conflicts_fail() {
             Err(DataError::UnknownSource(source.into()))
         }
     }
-    assert!(contract::bake(compiled, Conflict).is_err());
+    assert!(contract::bake(compiled, boxed(Conflict)).is_err());
     std::fs::create_dir_all(directory.join(".shells")).unwrap();
     std::fs::rename(
         directory.join("app.json"),
@@ -209,7 +246,7 @@ fn manifest_identity_survives_an_unnamed_data_standin_and_conflicts_fail() {
     .unwrap();
     let generated = contract::compile_path(&path).unwrap();
     assert_eq!(
-        contract::bake(generated, NoData).unwrap().app_id,
+        contract::bake(generated, boxed(NoData)).unwrap().app_id,
         "com.exact.standin"
     );
     std::fs::remove_dir_all(directory).unwrap();

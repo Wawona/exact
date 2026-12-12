@@ -180,13 +180,27 @@ private final class AXClient: @unchecked Sendable {
             return out
         }
     }
-    /// Its actions.
+    /// Its action identifiers as Accessibility Inspector reads them.
     func actions(of identifier: String) -> [String] {
         let app = app
         return onClient {
             var names: CFArray?
             guard let element = Self.find(identifier, in: app), AXUIElementCopyActionNames(element, &names) == .success else { return [] }
             return names as? [String] ?? []
+        }
+    }
+    func perform(actionNamed name: String, on identifier: String, matching attribute: String = "AXIdentifier") -> AXError {
+        let app = app
+        return onClient {
+            var names: CFArray?
+            guard let element = Self.find(identifier, in: app, attribute: attribute), AXUIElementCopyActionNames(element, &names) == .success else { return .noValue }
+            for action in names as? [String] ?? [] {
+                var label: CFString?
+                if AXUIElementCopyActionDescription(element, action as CFString, &label) == .success, label as String? == name {
+                    return AXUIElementPerformAction(element, action as CFString)
+                }
+            }
+            return .actionUnsupported
         }
     }
 }
@@ -202,7 +216,7 @@ final class AccessibilityClientMacTests: XCTestCase {
         super.tearDown()
     }
 
-    private func fixture(_ ops: [[String: Any]]) throws -> Presenter {
+    private func serveClients() throws {
         guard AXIsProcessTrusted() else { throw XCTSkip("this process is not trusted for accessibility") }
         // AppKit serves accessibility clients once the application has finished launching.
         if !Self.launched {
@@ -213,23 +227,59 @@ final class AccessibilityClientMacTests: XCTestCase {
         // The system's default, not the machine's: on, ordering the window
         // front would give its first key view (the page's button) the focus.
         KeyboardNavigation.agent = false
+    }
+
+    /// A presenter in a window holding a page button and `ops`, with what the kernel decides AppKit draws for each group in `segments`.
+    private func fixture(_ ops: [[String: Any]], segments: [[String: Any]] = []) throws -> Presenter {
+        try serveClients()
         let p = Presenter()
         p.dialogs.painted = true
         p.menus.painted = true
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = p.viewport
-        p.apply(wireBatch([
+        let page: [[String: Any]] = [
             ["op": "create", "id": 1, "kind": "view"],
             ["op": "create", "id": 2, "kind": "button", "handlers": ["press"], "props": ["testId": "page-button", "accessibilityLabel": "More actions"]],
             ["op": "children", "id": 1, "ids": [2]],
             ["op": "roots", "ids": [1]],
             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0],
             ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 30.0],
-        ] + ops))
+        ]
+        p.apply(segments.isEmpty ? wireBatch(page + ops) : wireBatch(page + ops, segments: segments))
         p.syncAccessibility()
         window.orderFront(nil)
         return p
+    }
+
+    func testCustomActionAndRangeStepsReachTheAXClient() throws {
+        let p = try fixture([
+            ["op": "props", "id": 2, "set": ["id": "reset", "accessibilityLabel": "Reset quantity"], "clear": []],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["key"], "props": ["testId": "qty", "accessibilityRole": "spinbutton", "accessibilityLabel": "Sample quantity", "accessibilityValueNow": "2", "accessibilityActions": "reset"]],
+            ["op": "create", "id": 4, "kind": "input", "props": ["testId": "native-field", "accessibilityLabel": "Native field", "accessibilityActions": "reset"]],
+            ["op": "create", "id": 5, "kind": "view", "props": ["accessibilityLabel": "Controls", "accessibilityActions": "reset"]],
+            ["op": "children", "id": 5, "ids": [3, 4]],
+            ["op": "children", "id": 1, "ids": [2, 5]],
+            ["op": "frame", "id": 5, "w": 200, "h": 160],
+            ["op": "frame", "id": 3, "x": 0, "y": 50, "w": 100, "h": 40],
+            ["op": "frame", "id": 4, "x": 0, "y": 100, "w": 100, "h": 40],
+        ])
+        let client = AXClient()
+        XCTAssertTrue(client.ancestry(of: "qty").contains { $0.contains("AXGroup") && $0.contains("Controls") })
+        let actions = client.actions(of: "qty")
+        XCTAssertTrue(actions.contains("AXIncrement") && actions.contains("AXDecrement"), "\(actions)")
+        var presses: [UInt32] = []
+        p.onPress = { presses.append($0) }
+        XCTAssertEqual(client.perform(actionNamed: "Reset quantity", on: "qty"), .success)
+        waitFor("the AX client pressed Reset") { presses == [2] }
+        p.onPress = { target in
+            presses.append(target)
+            p.apply(wireBatch([["op": "props", "id": 2, "set": ["disabled": "true"], "clear": []]]))
+        }
+        let fieldResult = client.perform(actionNamed: "Reset quantity", on: "Native field", matching: "AXDescription")
+        guard fieldResult == .success else { return XCTFail("the native field’s Reset returned \(fieldResult)") }
+        waitFor("the native field pressed Reset") { presses == [2, 2] }
+        withExtendedLifetime(p) {}
     }
 
     func testTheAccessibilityFixturesHiddenContentAndNativeCellNamesAtTheClient() throws {
@@ -266,6 +316,57 @@ final class AccessibilityClientMacTests: XCTestCase {
         XCTAssertNotEqual(secret["AXValue"], "hunter2")
         XCTAssertEqual(p.views[20]?.props["accessibilityElementsHidden"], "true")
         XCTAssertEqual(p.views[21]?.props["inert"], "true", "naming is checked while suppression stays in force")
+    }
+
+    func testProjectedSegmentsKeepTheirAuthoredIdentitiesAndSuppression() throws {
+        let p = try fixture([
+            ["op": "create", "id": 30, "kind": "view", "props": ["accessibilityRole": "tablist", "testId": "choices"]],
+            ["op": "create", "id": 31, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "testId": "one"]],
+            ["op": "create", "id": 32, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "testId": "two"]],
+            ["op": "create", "id": 33, "kind": "text", "props": ["text": "One"]],
+            ["op": "create", "id": 34, "kind": "text", "props": ["text": "Two"]],
+            ["op": "children", "id": 31, "ids": [33]], ["op": "children", "id": 32, "ids": [34]],
+            ["op": "children", "id": 30, "ids": [31, 32]], ["op": "children", "id": 1, "ids": [2, 30]],
+            ["op": "frame", "id": 30, "x": 0, "y": 50, "w": 250, "h": 40],
+        ], segments: [segmented(30, [31, 32])])
+        let client = AXClient()
+        XCTAssertNotNil(client.element("page-button"))
+        XCTAssertNotNil(p.segments.control(of: 30))
+        for (name, id, label) in [("one", UInt32(31), "One"), ("two", UInt32(32), "Two")] {
+            let native = try XCTUnwrap(client.attributes(of: name, ["AXRole", "AXDescription"]))
+            XCTAssertEqual(native["AXRole"], "AXRadioButton")
+            XCTAssertEqual(native["AXDescription"], label)
+            let tree = p.axElements(roots: [p.viewport])
+            let element = try XCTUnwrap((tree["elements"] as? [[String: Any]])?.first { $0["testId"] as? String == name })
+            XCTAssertEqual(element["id"] as? UInt32, id)
+            XCTAssertEqual(element["name"] as? String, label)
+            XCTAssertEqual(element["via"] as? String, "owner")
+        }
+        for prop in ["accessibilityElementsHidden", "inert"] {
+            p.apply(wireBatch([["op": "props", "id": 30, "set": [prop: "true"]]]))
+            XCTAssertNil(client.element("one"))
+            XCTAssertNil(client.element("two"))
+            p.apply(wireBatch([["op": "props", "id": 30, "clear": [prop]]]))
+            XCTAssertNotNil(client.element("one"))
+            XCTAssertNotNil(client.element("two"))
+        }
+    }
+
+    func testProjectedToolbarObjectsKeepTheirAuthoredIdentities() throws {
+        let p = try fixture([
+            ["op": "create", "id": 40, "kind": "view", "props": ["accessibilityRole": "toolbar", "toolbarPlacement": "window", "testId": "commands"]],
+            ["op": "create", "id": 41, "kind": "button", "handlers": ["press"], "props": ["accessibilityLabel": "Compose", "testId": "compose"]],
+            ["op": "create", "id": 42, "kind": "image", "props": ["symbolName": "square.and.pencil"]],
+            ["op": "children", "id": 41, "ids": [42]], ["op": "children", "id": 40, "ids": [41]],
+            ["op": "children", "id": 1, "ids": [2, 40]],
+        ])
+        XCTAssertTrue(p.toolbar.attach(to: window))
+        window.layoutIfNeeded()
+        let client = AXClient()
+        XCTAssertNotNil(client.element("page-button"))
+        let native = try XCTUnwrap(client.attributes(of: "compose", ["AXRole", "AXDescription", "AXTitle"]))
+        XCTAssertEqual(native["AXRole"], "AXButton")
+        XCTAssertTrue([native["AXDescription"], native["AXTitle"]].contains("Compose"))
     }
 
     /// A `role="menu"` box is AppKit's menu and its rows (`menuitem`, a
@@ -828,6 +929,82 @@ final class AccessibilityClientMacTests: XCTestCase {
         XCTAssertEqual(heard(), ["AXLayoutChanged AXGroup Interface font family Search fonts", "AXFocusedUIElementChanged AXTextField Search fonts"])
         XCTAssertFalse(picker.accessibilityParent() is DialogWebArea)
         p.menus.close(picker)
+    }
+
+    /// A live region's new text reaches VoiceOver as AppKit's announcement,
+    /// a `status` at low priority and an `alert` at high. Text that did not
+    /// change says nothing.
+    func testALiveRegionsNewTextIsAnnounced() throws {
+        let p = try fixture([
+            ["op": "create", "id": 10, "kind": "text", "props": ["text": "", "accessibilityRole": "status", "testId": "saved"]],
+            ["op": "create", "id": 11, "kind": "text", "props": ["text": "", "accessibilityRole": "alert", "testId": "failed"]],
+            ["op": "children", "id": 1, "ids": [2, 10, 11]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 40.0, "w": 200.0, "h": 20.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 70.0, "w": 200.0, "h": 20.0],
+        ])
+        let client = AXClient()
+        try client.listen(["AXAnnouncementRequested"])
+        func heard() -> [String] {
+            client.notifications(after: 0).compactMap { heard in
+                (heard.info["AXAnnouncementKey"] as? String).map { "\($0) \(heard.info["AXPriorityKey"] as? Int ?? -1)" }
+            }
+        }
+        // The batch alone: applying it syncs accessibility, as a commit does.
+        func set(_ id: Int, _ text: String, until count: Int) -> [String] {
+            p.apply(wireBatch([["op": "props", "id": id, "set": ["text": text], "clear": []]]))
+            let deadline = Date().addingTimeInterval(10)
+            while heard().count < count, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            return heard()
+        }
+        let low = NSAccessibilityPriorityLevel.low.rawValue, high = NSAccessibilityPriorityLevel.high.rawValue
+        XCTAssertEqual(set(10, "3 selected", until: 1), ["3 selected \(low)"])
+        XCTAssertEqual(set(11, "Could not save", until: 2), ["3 selected \(low)", "Could not save \(high)"])
+        // A probe after the unchanged batch: its delivery means the batch's would have come first.
+        _ = set(10, "3 selected", until: 2)
+        try client.checkReady()
+        XCTAssertEqual(heard().count, 2, "unchanged text is not announced again")
+    }
+
+    /// The `toast` idiom as `contract vocab toast` prints it: its live region
+    /// is mounted before it has words, so the message a press sets is new
+    /// text. A polite region that arrives holding its words says nothing.
+    func testTheToastIdiomsMessageIsAnnounced() throws {
+        try serveClients()
+        let contract = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_CONTRACT"]))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vocab = Process(), printed = Pipe()
+        vocab.executableURL = contract
+        vocab.arguments = ["vocab", "--json", "toast"]
+        vocab.standardOutput = printed
+        try vocab.run()
+        let answer = try JSONSerialization.jsonObject(with: printed.fileHandleForReading.readDataToEndOfFile()) as? [String: Any]
+        vocab.waitUntilExit()
+        XCTAssertEqual(vocab.terminationStatus, 0)
+        let idiom = try XCTUnwrap(((answer?["concept"] as? [String: Any])?["contract"] as? [String])?.first)
+        try idiom.write(to: dir.appendingPathComponent("app.contract"), atomically: true, encoding: .utf8)
+        let compiler = Process()
+        compiler.executableURL = contract
+        compiler.arguments = ["build", dir.appendingPathComponent("app.contract").path, "-o", dir.appendingPathComponent("app.plan").path]
+        try compiler.run(); compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0)
+        let session = ExactApp.shared.makeSession(label: "toast")
+        defer { session.destroy() }
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = session.presenter.viewport
+        XCTAssertNil(session.boot(plan: try Data(contentsOf: dir.appendingPathComponent("app.plan")), size: CGSize(width: 400, height: 300)).error)
+        window.orderFront(nil)
+        XCTAssertEqual(session.presenter.views.values.filter { $0.livePoliteness != nil }.map { $0.props["testId"] }, ["toast"],
+                       "what is announced is the pill's own text")
+        let client = AXClient()
+        try client.listen(["AXAnnouncementRequested"])
+        session.presenter.press(try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "save" }).id)
+        let heard = client.notifications(until: ["AXAnnouncementRequested"]).compactMap { heard in
+            (heard.info["AXAnnouncementKey"] as? String).map { "\($0) \(heard.info["AXPriorityKey"] as? Int ?? -1)" }
+        }
+        XCTAssertEqual(heard, ["Saved \(NSAccessibilityPriorityLevel.low.rawValue)"])
     }
 
     /// A named `region` is AppKit's group with the landmark-region subrole

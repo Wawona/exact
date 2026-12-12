@@ -1,7 +1,7 @@
 # Recipe: a capability that asks permission
 
 A native module that needs the person's permission (location here) is asked
-for, read as a fact and recovered from in the app's own UI. exact2 never
+for, read as a fact and recovered from in the app's own UI. Exact never
 answers the platform's prompt (LLP 1133 D7).
 
 1. **Declare** one grant line, and its purpose in the strings table. The build
@@ -14,15 +14,15 @@ answers the platform's prompt (LLP 1133 D7).
    `strings/en.json`: `{ "locationPurpose": "Shows the weather where you are." }`.
    `device.geolocation` is precise; write one, not both.
 
-2. **Read** the state, a fact: `granted`, `prompt`, `denied` or
-   `unknown`, with `available` and `accuracy`.
+2. **Read** the state, a fact: `unknown`, `granted`, `prompt` or
+   `denied`, with `available` and `accuracy`.
 
 3. **Ask** from a person's action. While `prompt`, the request shows the
    platform's prompt.
 
 4. **Recover:** while `denied`, say so and offer Settings; the rest keeps
    working. A refused request fails and runs no `then`: read
-   `failed(located)` ([error-alert](error-alert.md)).
+   `failed(located)` ([error alert](error-alert.md)).
 
 ```text
 use getCurrentPosition, geolocationStatus, GeolocationPosition, GeolocationStatus from "@exact/geolocation"

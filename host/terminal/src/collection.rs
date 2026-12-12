@@ -19,6 +19,10 @@ pub(crate) struct Collections {
 #[derive(Default)]
 struct Cursor {
     sequence: u64,
+    /// The offset the list was at when the person's act moved it (LLP 1123 D6): the reports of
+    /// the settlement that follows are the act's, and so are the edges they reach, while the
+    /// list is still away from it.
+    act: Option<f32>,
     corrected: Option<u64>,
     requested: Option<f64>,
     sent: Option<CollectionFeedback>,
@@ -29,6 +33,21 @@ impl<D: DataSource> Host<D> {
     pub(crate) fn collection_scrolled(&mut self, view: ViewId) {
         if let Some(cursor) = self.collections.cursors.get_mut(&view) {
             cursor.sequence = cursor.sequence.saturating_add(1);
+        }
+    }
+
+    /// The list's offset moved from `from`, by a scroll or a focus reveal: within the person's
+    /// act, the move is the act's. A request that leaves the offset where it was moves nothing.
+    pub(crate) fn collection_moved(&mut self, view: ViewId, from: f32) {
+        if let Some(cursor) = self.collections.cursors.get_mut(&view).filter(|_| self.act) {
+            cursor.act.get_or_insert(from);
+        }
+    }
+
+    /// A settlement ended, or the person's act did: a list the act moved is no longer its.
+    pub(crate) fn collections_end_act(&mut self) {
+        for cursor in self.collections.cursors.values_mut() {
+            cursor.act = None;
         }
     }
 
@@ -103,7 +122,7 @@ impl<D: DataSource> Host<D> {
                 let Some(node) = kernel.node(snapshot.view) else {
                     continue;
                 };
-                let [bt, br, bb, bl] = node.style.border_widths_in(&kernel.env());
+                let [bt, br, bb, bl] = node.style.border_widths_in(&kernel.env_of(node.id));
                 let (pl, pt, pr, pb) = kernel.resolved_padding(node.key).unwrap_or_default();
                 let port_main = if visible {
                     (node.frame.height - bt - bb).max(0.0) as f64
@@ -149,6 +168,19 @@ impl<D: DataSource> Host<D> {
                             size: n.frame.height as f64,
                         })
                     })
+                    .chain(snapshot.fixed.iter().enumerate().map(|(side, fixed)| {
+                        RowMeasurement {
+                            view: fixed.view,
+                            epoch: 1,
+                            size: kernel
+                                .collection_fixed_sizes(
+                                    snapshot.view,
+                                    &snapshot.fixed[0].roots,
+                                    &snapshot.fixed[1].roots,
+                                )
+                                .expect("fixed collection layout")[side],
+                        }
+                    }))
                     .collect();
                 let focus_view = self
                     .focus
@@ -199,7 +231,15 @@ impl<D: DataSource> Host<D> {
                     continue;
                 }
                 cursor.sent = Some(feedback.clone());
-                let result = self.runner.collection_feedback(feedback);
+                // A report of what the person's act moved reaches its edges as the act's
+                // dispatches; one that a correction's layout or anything else moved does not
+                // (a clamp that put the list back where the act's move began, in the range it
+                // has now, leaves it bare)
+                let fill = exact_runner::CollectionFill {
+                    act: (cursor.act).is_some_and(|from| *offset != from.clamp(0.0, reach as f32)),
+                    ..Default::default()
+                };
+                let result = self.runner.collection_feedback_filled(feedback, fill);
                 match result {
                     Ok(advanced) => {
                         let committed = !advanced.receipts.is_empty();
@@ -229,11 +269,50 @@ impl<D: DataSource> Host<D> {
                 break;
             }
         }
+        self.collections_end_act();
         self.collections.settling = false;
         if let Some(layer) = self.collections.focus_layer.take() {
             if self.layers.last().is_some_and(|(top, ..)| *top == layer) {
                 self.focus_open_layer();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fixed_tests {
+    use crate::host::{Host, Mode};
+
+    #[test]
+    fn a_growing_trail_stays_at_the_followed_end() {
+        let source = r#"component App
+  state tail = 20
+  action grow
+    tail = tail + 10
+  view
+    list virtualized=true appearance="none" height="12lh" width="30ch" estimated-item-height=32 scrollFollowEnd=true testId="list"
+      text "Lead" height="2lh"
+      for n in [1, 2, 3] key=n
+        text `${n}` height="2lh"
+      view height=`${tail}lh`
+        text "Trail"
+"#;
+        let mut host = Host::boot(
+            contract::compile_terminal(source).unwrap(),
+            (),
+            Mode::Fullscreen,
+            40,
+            20,
+        )
+        .unwrap();
+        host.arm = false;
+        let _ = host.frame();
+        let list = host.by_test_id("list").unwrap();
+        host.scroll_edge(true);
+        let _ = host.frame();
+        let before = host.scroll[&list];
+        host.act("grow");
+        let _ = host.frame();
+        assert_eq!(host.scroll[&list], before + 160.0);
     }
 }

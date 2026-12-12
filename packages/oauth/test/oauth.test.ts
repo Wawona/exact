@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { exclusiveSecret } from '../../../host/web/storage-environment.js';
 import { handle, PROFILES } from './fixture.ts';
 import { oauth, OAuthError, type OAuthAuthorization, type OAuthConfig, type OAuthEvent, type OAuthStore } from '../index.ts';
+import { fileURLToPath } from 'node:url';
 
 let server: ReturnType<typeof Bun.serve>;
 let origin = '';
@@ -93,9 +94,14 @@ function browserStorage(): { disk: Map<string, string>; realm: () => OAuthStore 
     getItem: (k: string) => disk.get(k) ?? null, setItem: (k: string, v: string) => disk.set(k, v), removeItem: (k: string) => disk.delete(k),
   } });
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks: {
-    request: (name: string, work: () => Promise<unknown>) => {
-      const run = (locks.get(name) ?? Promise.resolve()).then(work);
-      locks.set(name, run.catch(() => {}));
+    request: (name: string, options: LockOptions | ((lock: Lock | null) => Promise<unknown>), work?: (lock: Lock | null) => Promise<unknown>) => {
+      if (typeof options === 'function') { work = options; options = {}; }
+      if (options.ifAvailable && locks.has(name)) return Promise.resolve(work!(null));
+      const before = options.ifAvailable ? Promise.resolve() : locks.get(name) ?? Promise.resolve();
+      const run = before.then(() => work!({ name, mode: 'exclusive' } as Lock));
+      const tracked = run.catch(() => {});
+      locks.set(name, tracked);
+      void tracked.finally(() => { if (locks.get(name) === tracked) locks.delete(name); });
       return run;
     },
   } } });
@@ -174,12 +180,12 @@ describe.each(Object.keys(PROFILES))('%s', (profile) => {
 // A native host hardens the realm, freezing `Error.prototype`, before the
 // module loads; an error the package throws is still its own.
 test('an OAuthError is made where Error.prototype is frozen', () => {
-  const index = new URL('../index.ts', import.meta.url).pathname;
+  const index = fileURLToPath(new URL('../index.ts', import.meta.url));
   const made = Bun.spawnSync([process.execPath, '-e', `Object.freeze(Error.prototype);
     const { OAuthError } = await import(${JSON.stringify(index)});
     const e = new OAuthError('network', 'no reply', 0, true);
-    console.log(e.name, e.code, e.message, e instanceof Error);`]);
-  expect({ out: made.stdout.toString().trim(), err: made.stderr.toString() }).toEqual({ out: 'OAuthError network no reply true', err: '' });
+    console.log(e.name, e.code, e.reason, e.message, String(e instanceof Error));`]);
+  expect({ out: made.stdout.toString().trim(), err: made.stderr.toString() }).toEqual({ out: 'OAuthError network network no reply true', err: '' });
 });
 
 describe('one session, several callers', () => {
@@ -385,11 +391,14 @@ describe('spec edge cases', () => {
     await p.signIn(store);
     await control({ action: 'fail-token', profile: 'spec', status: 503 });
     expect((await p.signOut(store)).ok).toBe(true);
-    expect(store.map.size).toBe(0);
-    // After a 503 the token still exists (RFC 7009 §2.2.1): the next sign-out revokes it.
+    expect(store.map.get('spec.session')).toBeUndefined();
+    const freshRuntime = await import('../index.ts?revocation-runtime-loss');
+    expect((await freshRuntime.oauth(configFor('spec')).signOut(store)).ok).toBe(true);
     expect((await counts('spec'))['revoke-current'] ?? 0).toBe(0);
+    // After a 503 the token still exists (RFC 7009 §2.2.1): the next sign-out revokes it.
     expect((await p.signOut(store)).ok).toBe(true);
     expect((await counts('spec'))['revoke-current']).toBe(1);
+    expect(store.map.size).toBe(0);
   });
 
   test('a refresh whose ID token is for another account ends the session and uses none of its tokens', async () => {
@@ -958,6 +967,27 @@ describe('a first-party sign-in', () => {
     expect(p.claims(store)).toBeNull();
   });
 
+  test('the ID token is handed out for a service that takes it, and the session refreshes when asked', async () => {
+    const p = oauth(configFor('forgerock')), store = memory();
+    expect(p.idToken(store)).toBeNull();
+    expect(await p.refresh(store)).toMatchObject({ ok: false, retryable: false });
+    const send = withSession(await tree());
+    expect((await p.signIn(store, { authorize: (request) => send(request) })).ok).toBe(true);
+    const first = p.idToken(store);
+    expect(first!.split('.').length).toBe(3);
+    const refreshes = async () => (await counts('forgerock')).refresh ?? 0, before = await refreshes();
+    expect(await p.refresh(store)).toEqual({ ok: true, code: '', error: '', retryable: false, status: 0 });
+    expect(await refreshes()).toBe(before + 1);
+    expect(p.idToken(store)!.split('.').length).toBe(3);
+    expect(p.claims(store)).toMatchObject({ sub: 'user-1' });
+    // A session kept without an ID token hands none out.
+    const bare = memory();
+    bare.set('forgerock.session', JSON.stringify({ ...JSON.parse(store.get('forgerock.session')!), idToken: undefined }));
+    expect(p.idToken(bare)).toBeNull();
+    expect((await p.signOut(store)).ok).toBe(true);
+    expect(p.idToken(store)).toBeNull();
+  });
+
   test('configured as the docs say, with no auth.callback grant: callback set, and the token in a header', async () => {
     const g = globalThis as Record<string, unknown>, callback = g.authCallback;
     g.authCallback = (): string => { throw new Error('authCallback(): the grants name no auth.callback'); };
@@ -1302,7 +1332,7 @@ describe('what an app hears and sends', () => {
     let release = (): void => undefined, sent = (): void => undefined;
     const held = new Promise<void>((done) => { release = done; }), going = new Promise<void>((done) => { sent = done; });
     const tokens: string[] = [];
-    // The read with that token is refused once the person has signed in again; one with the new token is answered
+    // The read with that token is refused once another caller has refreshed it; one with the new token is answered
     const answer = (url: string, init: RequestInit | undefined): Promise<Response> | undefined => {
       if (url !== forbidden) return undefined;
       tokens.push(new Headers(init?.headers).get('authorization') ?? '');
@@ -1313,13 +1343,13 @@ describe('what an app hears and sends', () => {
     await withFetch(answer, async () => {
       const read = p.fetch(store, forbidden);
       await going;
-      await p.signIn(store);
+      expect((await p.refresh(store)).ok).toBe(true);
       release();
       expect((await read).status).toBe(200);
     });
     expect(tokens).toHaveLength(2);
     expect(tokens[1]).not.toBe(tokens[0]);
-    expect((await counts('forgerock')).refresh ?? 0).toBe(before);
+    expect((await counts('forgerock')).refresh ?? 0).toBe(before + 1);
   });
 
   test('a token whose expiry is unknown, refused right after its refresh, refreshes again a minute after that refusal', async () => {
@@ -1415,6 +1445,52 @@ describe('what the library asks of the host', () => {
     expect([e.code, e.retryable]).toEqual(['config', false]);
     expect(e.message).toContain(`add \`net.fetch ${origin}\` to grants`);
   });
+});
+
+test('the access-token getter reads the store synchronously before and after shared refresh', async () => {
+  const browser = browserStorage(), native = marking();
+  try {
+    for (const [host, store, send] of [['memory', memory(), fetch], ['native', native, native.send], ['web', browser.realm(), fetch]] as const) {
+      await control({ action: 'reset' });
+      let bearer = '';
+      const p = oauth({ ...configFor('auth0'), fetch: (url, init) => {
+        if (url.endsWith('/api/me')) bearer = new Headers(init.headers).get('Authorization') ?? '';
+        return send(url, init);
+      } });
+      expect(p.accessToken(store), host).toBeNull();
+      expect((await p.signIn(store)).ok, host).toBe(true);
+      const kept = JSON.parse(store.get('auth0.session')!), token = p.accessToken(store);
+      expect(token, host).toBe(kept.accessToken);
+      expect(token, host).not.toBe(kept.refreshToken);
+      expect(token, host).not.toBe(p.idToken(store));
+      expect((await p.fetch(store, `${origin}/p/auth0/api/me`)).status, host).toBe(200);
+      expect(bearer, host).toBe(`Bearer ${token}`);
+      await control({ action: 'expire-access', profile: 'auth0' });
+      expect(p.accessToken(store), host).toBe(token);
+      expect((await counts('auth0')).refresh ?? 0, host).toBe(0);
+      await control({ action: 'hold-token', profile: 'auth0' });
+      const first = p.refresh(store);
+      await control({ action: 'await', held: 1 });
+      const second = p.refresh(store), request = p.fetch(store, `${origin}/p/auth0/api/me`);
+      await control({ action: 'await', profile: 'auth0', least: { api: 2 } });
+      expect(p.accessToken(store), host).toBe(token);
+      await control({ action: 'release-token' });
+      const [a, b, response] = await Promise.all([first, second, request]);
+      expect([a.ok, b.ok, response.status], host).toEqual([true, true, 200]);
+      const renewed = p.accessToken(store);
+      expect(renewed, host).not.toBe(token);
+      expect(bearer, host).toBe(`Bearer ${renewed}`);
+      expect((await counts('auth0')).refresh, host).toBe(1);
+      await control({ action: 'fail-token', profile: 'auth0', status: 503 });
+      expect(await p.refresh(store), host).toMatchObject({ ok: false, retryable: true, status: 503 });
+      expect(p.accessToken(store), host).toBe(renewed);
+      // A failed refresh must also leave the session readable by the next lease.
+      expect((await p.refresh(store)).ok, host).toBe(true);
+      expect(p.accessToken(store), host).not.toBe(renewed);
+      expect((await p.signOut(store)).ok, host).toBe(true);
+      expect(p.accessToken(store), host).toBeNull();
+    }
+  } finally { await control({ action: 'release-token' }); browser.restore(); }
 });
 
 // What `index.d.ts` declares is what `index.ts` implements, as the type checker sees the two (`types.ts`).

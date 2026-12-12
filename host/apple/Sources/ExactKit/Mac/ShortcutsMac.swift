@@ -34,10 +34,11 @@ private struct Shortcut {
         else { return nil }
         let function = Int(last.dropFirst()).map { (1...35).contains($0) && last == "F\($0)" } == true
         guard last.count == 1 || Self.namedKeys[String(last)] != nil || function else { return nil }
+        if parts.contains("Mod"), parts.contains("Control") || parts.contains("Meta") { return nil }
         var mask: NSEvent.ModifierFlags = []
         for part in parts {
             switch part {
-            case "Meta": mask.insert(.command)
+            case "Mod", "Meta": mask.insert(.command)
             case "Control": mask.insert(.control)
             case "Alt": mask.insert(.option)
             case "Shift": mask.insert(.shift)
@@ -52,14 +53,46 @@ private struct Shortcut {
         if ["Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].contains(key) {
             return NodeView.keyName(event) == key
         }
-        // Option changes the logical key (Option-C can produce ç). An empty
-        // character is a dead key, not the unmodified letter. Control may
-        // instead emit a control character; retranslate with glyph modifiers.
+        if modifiers.contains(.shift), key.count == 1, let digit = key.first, digit >= "0", digit <= "9",
+           KeyCodes.code(event) == "Digit\(digit)" {
+            return true
+        }
         var characters = event.charactersIgnoringModifiers
+        // Command can select another layout and omit Shift from characters.
+        // Ask that layout for Shift's glyph first. US omits Shift there too,
+        // so use charactersIgnoringModifiers only when Command kept the base key.
+        if modifiers.contains(.command), !modifiers.contains(.control) {
+            characters = event.characters
+            if modifiers.contains(.shift), let command = event.characters(byApplyingModifiers: .command),
+               characters?.lowercased() == command.lowercased() {
+                if let shifted = event.characters(byApplyingModifiers: [.command, .shift]), shifted.lowercased() != command.lowercased() {
+                    characters = shifted
+                } else if command.lowercased() == event.characters(byApplyingModifiers: [])?.lowercased() {
+                    characters = event.charactersIgnoringModifiers
+                }
+            }
+        }
+        // Option changes the logical key (Option-C produces ç, Option-E is a
+        // dead key ""). Match the produced character first (so Alt+ç still
+        // works), then fall back to the layout's un-Option'd key via public
+        // AppKit API so Alt+C / Alt+E / Meta+Alt+K match outside text fields.
         if modifiers.contains(.option) {
             characters = event.characters
             if modifiers.contains(.control), characters?.unicodeScalars.contains(where: { $0.value < 0x20 }) == true {
                 characters = event.characters(byApplyingModifiers: event.modifierFlags.intersection([.shift, .capsLock, .option]))
+            }
+            if characters?.lowercased() == keyEquivalent.lowercased() { return true }
+            let optionProducedDeadOrNonAscii = characters == nil || characters!.isEmpty
+                || characters!.unicodeScalars.contains(where: { $0.value > 0x7f })
+            if optionProducedDeadOrNonAscii {
+                let unoptioned = event.characters(byApplyingModifiers: event.modifierFlags.intersection([.command, .shift, .capsLock]))
+                    ?? event.charactersIgnoringModifiers
+                if unoptioned?.lowercased() == keyEquivalent.lowercased() { return true }
+                if let unoptioned, Self.typesNonLatin(unoptioned),
+                   let physical = KeyCodes.asciiCharacters(event.keyCode, shift: event.modifierFlags.contains(.shift), option: false),
+                   physical.lowercased() == keyEquivalent.lowercased() {
+                    return true
+                }
             }
         }
         if characters?.lowercased() == keyEquivalent.lowercased() { return true }
@@ -90,7 +123,7 @@ private struct Shortcut {
     }
     /// A paste variant, which the HIG puts right after Paste: Paste and
     /// Match Style ⌥⇧⌘V (TextEdit, Safari, Chrome) and ⇧⌘V, Chrome's other
-    /// chord for it and many apps' Paste as Text (#141).
+    /// chord for it and many apps' Paste as Text.
     var isPasteVariant: Bool {
         key == "v" && (modifiers == [.command, .shift] || modifiers == [.command, .shift, .option])
     }
@@ -242,9 +275,7 @@ final class ShortcutMenu: NSMenu {
     }
     private static let speechGroup: Set<String> = ["find", "spelling-and-grammar", "substitutions", "transformations"]
     static func standardID(_ item: NSMenuItem) -> String? {
-        // AutoFill has no command of its own: AppKit identifies the submenu,
-        // and the host its own submenus (`DevMenu.removable`).
-        if item.identifier?.rawValue == "_NSMenuItemAutoFillIdentifier" { return "autofill" }
+        // The host's own submenus, by the identifiers it gives them (`DevMenu.removable`).
         if let id = item.identifier, let name = DevMenu.removable.first(where: { $0.value == id })?.key { return name }
         // Paste and Match Style is the ⌥⇧⌘V `pasteAsPlainText:`; Edit's ⇧⌘V
         // one, when an app command stands in for it, is the app's.
@@ -272,13 +303,20 @@ final class ShortcutMenu: NSMenu {
         }
     }
 
+    /// The key a lookup here is for, which an item's action reads: AppKit's
+    /// `currentEvent` is not the agent's key, nor any key a caller hands the bar.
+    fileprivate static var lookingUp: NSEvent?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let outer = Self.lookingUp
+        Self.lookingUp = event
+        defer { Self.lookingUp = outer }
         // A removed item's chord, and its submenu's, is out of the lookup:
         // AppKit sends a hidden item's chord whatever its
         // `allowsKeyEquivalentWhenHidden` (measured, macOS 26.6).
         let silenced = removed.compactMap { item, _, _ in item.keyEquivalent.isEmpty ? nil : (item, item.keyEquivalent) }
         for (item, _) in silenced { item.keyEquivalent = "" }
         defer { for (item, key) in silenced where item.keyEquivalent.isEmpty { item.keyEquivalent = key } }
+        if historyArrow(event) { return true }
         // AppKit compares the typed character with the item's, so a key that
         // types no Latin one (ㅠ under Korean 2-Set) misses ⌘B: the item its
         // physical key's chord names runs here instead (its action validates,
@@ -302,9 +340,31 @@ final class ShortcutMenu: NSMenu {
         defer { for (item, host) in suppressed { item.keyEquivalent = host.menuEquivalent(item) } }
         return super.performKeyEquivalent(with: event)
     }
+
+    /// Command-Left and Command-Right act as Go ▸ Back and Go ▸ Forward outside
+    /// editable text views and fields, matching Safari and Finder (expo/exact#847).
+    private func historyArrow(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.keyCode == 123 || event.keyCode == 124,
+              event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
+        else { return false }
+        let window = NSApp.keyWindow ?? NSApp.windows.first { $0.windowNumber == event.windowNumber }
+        if let responder = window?.firstResponder {
+            if let textView = responder as? NSTextView, textView.isEditable { return false }
+            if let textField = responder as? NSTextField, textField.isEditable { return false }
+        }
+        let action = event.keyCode == 123 ? #selector(GoMenuTarget.back(_:)) : #selector(GoMenuTarget.forward(_:))
+        guard let item = items.first(where: { $0.action == action && $0.target is GoMenuTarget }),
+              !item.isHidden,
+              !item.keyEquivalent.isEmpty,
+              let target = item.target as? GoMenuTarget,
+              target.validateMenuItem(item)
+        else { return false }
+        return NSApp.sendAction(action, to: target, from: item)
+    }
 }
 
-final class ShortcutHost: NSObject, NSMenuItemValidation {
+package final class ShortcutHost: NSObject, NSMenuItemValidation {
     private weak var presenter: Presenter?
     private weak var fileMenu: NSMenu?
     private weak var applicationMenu: NSMenu?
@@ -332,7 +392,24 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
     /// The commands in the app menu or Help: the app's, not the window's
     /// (`enabled`).
     private var appWide: Set<UInt32> = []
+    /// The command that is Settings… (LLP 1030.004 D5).
+    private var settingsItem: UInt32?
     init(presenter: Presenter) { self.presenter = presenter }
+    /// The document is replaced: remove its menu items and restore host chords and standard items.
+    func reset() {
+        for item in Array(items.values) + [fileSeparator, settingsSeparator, editSeparator, viewSeparator] { item.menu?.removeItem(item) }
+        items.removeAll()
+        itemSymbols.removeAll()
+        appWide.removeAll()
+        settingsItem = nil
+        rekey([])
+        release(keeping: [])
+        for item in replaced { item.isHidden = item.identifier == DevMenu.zoomAlternate }
+        replaced.removeAll()
+        for menu in [fileMenu, applicationMenu, navigationMenu, editMenu, viewMenu, windowMenu, helpMenu] {
+            (menu as? ShortcutMenu)?.removeStandardItems([])
+        }
+    }
     func attach(_ file: ShortcutMenu, application: ShortcutMenu? = nil, navigation: ShortcutMenu? = nil,
                 edit: ShortcutMenu? = nil, view: ShortcutMenu? = nil, window: ShortcutMenu? = nil, help: ShortcutMenu? = nil) {
         for item in Array(items.values) + [fileSeparator, settingsSeparator, editSeparator, viewSeparator] { item.menu?.removeItem(item) }
@@ -352,6 +429,20 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
     private func declarations(_ view: NodeView) -> [Shortcut] {
         (view.props["accessibilityKeyShortcuts"] ?? "").split(whereSeparator: \.isWhitespace).compactMap(Shortcut.init)
     }
+    /// The menu id `-exact-menu` names, `dock` beside it being the Dock menu's.
+    private func placement(_ view: NodeView) -> String? {
+        (view.props["menuPlacement"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init).first { $0 != "dock" }
+    }
+    /// The chord a button's item shows and takes: its first holding ⌘, else,
+    /// on an item its author placed in a menu, its first holding ⌃ (LLP 1021
+    /// §5.3). A chord of ⌥ or ⇧ alone types, so it stays the window's. A
+    /// platform alternative does not create a second menu item.
+    private func menuShortcut(_ view: NodeView) -> Shortcut? {
+        let chords = declarations(view)
+        if let command = chords.first(where: { $0.modifiers.contains(.command) }) { return command }
+        guard let placement = placement(view), placement != "none", placement != "status" else { return nil }
+        return chords.first { $0.modifiers.contains(.control) }
+    }
     private func nodes() -> [NodeView] {
         guard let presenter else { return [] }
         // Buttons that declare a chord or menu, and the window toolbar's own.
@@ -363,27 +454,49 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
         }
     }
     func perform(_ event: NSEvent) -> Bool {
+        guard let presenter, presenter.session?.acceptsRouting != false else { return false }
         // Escape belongs to the input method while composition is active.
         if event.keyCode == 53, let editor = event.window?.firstResponder as? NSTextView, editor.hasMarkedText() { return false }
-        let focus = presenter?.keyTarget(event.window?.firstResponder)
         guard event.type == .keyDown,
-              (event.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
-              let view = nodes().first(where: { node in
-                  !node.inert && node.window === event.window && node.window?.attachedSheet == nil
-                      && declarations(node).contains(where: { $0.matches(event) && $0.permits(event.window?.firstResponder) })
-                      && presenter?.shortcutAdmits(node, key: NodeView.keyName(event), held: KeyCodes.held(event.modifierFlags), focus: focus) == true
-              }) else { return false }
-        if !event.isARepeat && !view.disabled { presenter?.pressShortcut(view) }
+              (event.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
+        let focus = presenter.keyTarget(event.window?.firstResponder)
+        let held = KeyCodes.held(event.modifierFlags)
+        let keyName = NodeView.keyName(event)
+        let plainEscape = event.keyCode == 53 && held.isEmpty
+        let autoFloor = plainEscape ? presenter.shortcutAutoEscapeFloor() : 0
+        let sameSessionWindow: (NSWindow?) -> Bool = { viewWindow in
+            guard let viewWindow else { return false }
+            if viewWindow === event.window { return true }
+            guard let eventWindow = event.window else { return false }
+            return presenter.hosts(eventWindow) && presenter.hosts(viewWindow)
+                && (viewWindow === presenter.frontWindow || presenter.menus.entries.contains { $0.native?.window === viewWindow })
+        }
+        var best: NodeView?
+        var bestRank = -1
+        for node in nodes() {
+            guard !node.inert && sameSessionWindow(node.window) && node.window?.attachedSheet == nil
+                && declarations(node).contains(where: { $0.matches(event) && $0.permits(event.window?.firstResponder) })
+                && presenter.shortcutAdmits(node, key: keyName, held: held, focus: focus) else { continue }
+            let rank = presenter.shortcutLayerRank(of: node)
+            if autoFloor > 0 && rank < autoFloor { continue }
+            if rank > bestRank { best = node; bestRank = rank }
+        }
+        guard let view = best else { return false }
+        if !event.isARepeat && !view.disabled && !(view.id == settingsItem && openSettings(view)) { presenter.pressShortcut(view) }
         return true
     }
     fileprivate func menuEquivalent(_ item: NSMenuItem, matching event: NSEvent? = nil) -> String {
         guard let id = (item.representedObject as? NSNumber)?.uint32Value,
               let view = presenter?.views[id],
-              let shortcut = declarations(view).first(where: { $0.modifiers.contains(.command) }) else { return "" }
+              let shortcut = menuShortcut(view) else { return "" }
         if let event, !shortcut.matches(event) { return "" }
+        // During a composition a chord without ⌘ is the input method's (`Presenter.passesComposition`).
+        if let event, !shortcut.modifiers.contains(.command),
+           ((event.window ?? NSApp.keyWindow)?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true { return "" }
         return shortcut.keyEquivalent
     }
-    func sync() {
+    package func sync() {
+        if presenter?.session?.acceptsRouting == false { return }
         if let selected = DevMenu.session, selected.presenter !== presenter,
            let menu = viewMenu, menu.supermenu === NSApp.mainMenu { return }
         guard let fileMenu else { return }
@@ -400,14 +513,12 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
         var live: Set<UInt32> = []
         var chords: [(NSMenuItem, Shortcut?)] = []
         appWide = []
+        settingsItem = nil
         for view in nodes() {
-            // A platform alternative does not create a second menu item.
-            let shortcut = declarations(view).first(where: { $0.modifiers.contains(.command) })
-            // One menu id; `dock` beside it is the Dock menu's, and a status
-            // item is no menu's (LLP 1133.025 D4, D5: StatusItemsMac.swift).
-            let ids = (view.props["menuPlacement"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
-            if ids.contains("status") { continue }
-            let placement = ids.first { $0 != "dock" }
+            // One menu id; a status item is no menu's (LLP 1133.025 D4, D5: StatusItemsMac.swift).
+            let placement = placement(view)
+            if placement == "status" { continue }
+            let shortcut = menuShortcut(view)
             guard shortcut != nil || placement != nil || presenter?.toolbar.contains(view) == true else { continue }
             view.rejectNativeActiveProperties(on: "NSMenuItem")
             live.insert(view.id)
@@ -449,6 +560,7 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
                 }
             } else if shortcut?.key == ",", shortcut?.modifiers == .command, applicationMenu != nil {
                 item.title = "Settings…"
+                settingsItem = view.id
                 application.append(item)
             } else if navigationMenu != nil, let shortcut, isNavigation(view, shortcut: shortcut) {
                 navigation.append(item)
@@ -507,6 +619,9 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
             for item in viewMenu.items where item.action == #selector(NSSplitViewController.toggleSidebar(_:)) {
                 item.isHidden = presenter?.sidebar.installed != true
             }
+            for item in viewMenu.items where item.action == #selector(NSSplitViewController.toggleInspector(_:)) {
+                item.isHidden = presenter?.navigation.stackSplit.hasInspector != true
+            }
         }
         // Reconcile only our own items. In particular, Open… and Close must
         // survive the next plan batch. Existing command objects stay stable.
@@ -561,7 +676,7 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
     /// does (`claim`), so Edit ▸ Undo is the app's "Undo Move" whatever has
     /// the focus, as its ⌘Z already is; a paste variant follows Paste, as
     /// Paste and Match Style does; the rest follow Select All, after a
-    /// separator, ahead of Speech and of what AppKit appends (#141).
+    /// separator, ahead of Speech and of what AppKit appends.
     private func placeEdit(_ commands: [NSMenuItem], pastes: [NSMenuItem], in menu: NSMenu, removals: Set<String>) {
         var extra: [NSMenuItem] = []
         // A removed submenu (`find`) holds no command: it would not show.
@@ -735,20 +850,22 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
         // A native button's children are its face, not views (LLP 1069.011.000 D1).
         if view.isNativeButton { return view.face?.title ?? "" }
         if view.kind == "text" { return view.paragraphSpec().runs.map(\.text).joined() }
-        return view.container.subviews.compactMap { $0 as? NodeView }.map(title).filter { !$0.isEmpty }.joined(separator: " ")
+        return view.childNodes.map(title).filter { !$0.isEmpty }.joined(separator: " ")
     }
     /// A window's command is enabled while its window is key with no sheet
     /// and no modal dialog over the button. One in the app menu or Help is
     /// the app's (LLP 1021 §5.3): enabled whatever window is key, under a
     /// sheet and under a modal dialog, as Settings… and Check for Updates…
-    /// are in a hand-built Mac app; `disabled` and `inert` still disable it.
+    /// are in a hand-built Mac app; `disabled`, `inert` and a full-screen
+    /// route's cover over the button still disable it.
     private func enabled(_ view: NodeView, key: Bool = false) -> Bool {
         if view.disabled { return false }
-        if appWide.contains(view.id) { return !view.authoredInert }
+        if appWide.contains(view.id) { return !view.authoredInert && presenter?.coverBlocks(view) != true }
         return !view.inert && (!key || view.window === NSApp.keyWindow) && view.window?.attachedSheet == nil
     }
-    func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        guard let id = (item.representedObject as? NSNumber)?.uint32Value,
+    package func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard presenter?.session?.acceptsRouting != false,
+              let id = (item.representedObject as? NSNumber)?.uint32Value,
               let view = nodes().first(where: { $0.id == id }) else { return false }
         return enabled(view, key: true)
     }
@@ -757,10 +874,23 @@ final class ShortcutHost: NSObject, NSMenuItemValidation {
         // Menu selection by keyboard need not use the declared equivalent.
         // AppKit owns that selection; repeat and composition still cannot fire
         // it, nor a chord that ended one (`Presenter.endComposition`, #140).
-        if let event = NSApp.currentEvent, event.type == .keyDown,
+        if let event = ShortcutMenu.lookingUp ?? NSApp.currentEvent, event.type == .keyDown,
            event.isARepeat || (NSApp.keyWindow?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
             || presenter?.endedComposition(event) == true { return }
-        if let view = presenter?.views[id] { presenter?.pressShortcut(view, appWide: appWide.contains(id)) }
+        guard let view = presenter?.views[id] else { return }
+        if id == settingsItem, openSettings(view) { return }
+        presenter?.pressShortcut(view, appWide: appWide.contains(id))
+    }
+
+    /// A Settings… link that names no `target` opens the window named
+    /// `settings` at its route, or brings it forward where it is (LLP
+    /// 1030.004 D5). An authored `target`, or a command that runs an
+    /// action, is pressed as any other.
+    private func openSettings(_ view: NodeView) -> Bool {
+        guard view.props["target"] == nil, let url = view.defaultLink, url.hasPrefix("/"), !url.hasPrefix("//"),
+              let session = presenter?.session, let open = session.openWindow, session.runtime.routeMatches(url) else { return false }
+        open(url, "settings", true)
+        return true
     }
 }
 #endif

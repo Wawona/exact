@@ -459,7 +459,7 @@ fn mixed_appearance_translucent_gradient_keeps_legacy_premultiplication() {
             exact_kernel::gradient::premultiplied_ramp(&expected.layers()[0].resolved(false));
         let stops = gradient[legacy_key].as_array().unwrap();
         assert_eq!(stops.len(), ramp.len() * 5);
-        for (row, (at, c)) in stops.chunks_exact(5).zip(ramp) {
+        for (row, (at, c)) in stops.as_chunks::<5>().0.iter().zip(ramp) {
             assert!((row[0].as_f64().unwrap() - f64::from(at)).abs() < 0.00001);
             assert_eq!(
                 &row[1..],
@@ -538,10 +538,12 @@ fn a_role_crosses_as_this_platforms_colour() {
 /// `setRootFontSize` included, and only then.
 #[test]
 fn a_batch_says_when_the_root_font_size_or_the_modes_moved() {
-    let dir = std::env::temp_dir().join(format!("exact2-apple-facts-{}", std::process::id()));
+    let dir = crate::TempDir(
+        std::env::temp_dir().join(format!("exact2-apple-facts-{}", std::process::id())),
+    );
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("app.tamber"), "tamber t\n\naxes\n  density = cozy | compact\n\ntheme\n  ink = #111111\n    when density=compact: #222222\n").unwrap();
+    std::fs::write(dir.join("app.forma"), "forma t\n\naxes\n  density = cozy | compact\n\ntheme\n  ink = #111111\n    when density=compact: #222222\n").unwrap();
     std::fs::write(dir.join("app.contract"), "component App\n  action compact\n    setMode(\"density\", \"compact\")\n  action larger\n    setRootFontSize(20)\n  action nothing\n    copyText(\"x\")\n  view\n    column\n      button press=compact testId=\"compact\"\n        text \"compact\" color=\"ink\"\n      button press=larger testId=\"larger\"\n        text \"larger\"\n      button press=nothing testId=\"nothing\"\n        text \"nothing\"\n").unwrap();
     let plan = contract::compile_path(&dir.join("app.contract"))
         .unwrap()
@@ -573,4 +575,42 @@ fn a_batch_says_when_the_root_font_size_or_the_modes_moved() {
         facts(&host.set_modes(&[("density", "cozy")])),
         "the agent's prefer"
     );
+}
+
+/// A report re-presents a box in a content owner as that owner resolves
+/// its container units (LLP 1123 D12): 10% of its 300, not of the window's 844.
+#[test]
+fn a_report_re_presents_an_owners_lengths_by_the_owner() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut host, _) = boot(&format!(
+        "component A\n  view\n    column\n      column testId=\"owner\" width=\"100%\" height=\"100%\"\n        box testId=\"wash\" width=20 height=20 border-radius=\"10cqh\" background-image=\"linear-gradient({BRAND}, #ffffff)\"\n"
+    ));
+    // Container units read the owner's content root, in the block its host fixes (LLP 1123 D16)
+    let block = exact_kernel::HostBlock {
+        tactic: Default::default(),
+        width: exact_kernel::BlockAxis::Is(390.0),
+        height: exact_kernel::BlockAxis::Is(300.0),
+    };
+    let owner = view(&host, "owner");
+    host.set_claims(
+        &[],
+        &[(owner, Some(block))],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        crate::host::OwnerReports::default(),
+    );
+    let c = brand();
+    let batch = host.set_colors(vec![
+        (c, false, Color(0xff00_00ff)),
+        (c, true, Color(0x00ff_00ff)),
+    ]);
+    let ops = ops(&batch);
+    let wash = restyled(&ops, "background_image").expect("the gradient's box is restyled");
+    assert_eq!(wash["style"]["border_radius_top_left"], 30.0, "{batch}");
+    host.set_colors(Vec::new());
 }

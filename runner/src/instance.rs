@@ -12,24 +12,38 @@
 //! preserves its views across reorders.
 
 /// Variable-height viewport collections and their portable host feedback seam.
+mod anchors;
 mod bound;
+mod children;
 pub mod collection;
 mod deps;
 mod document;
 mod find;
 mod foresee;
 mod keys;
+mod list_places;
 pub mod looks;
+mod media;
+mod owners;
+pub(crate) mod place;
+mod portal;
+mod retained;
+pub(crate) use list_places::CandidateLists;
+pub use list_places::RetainedLists;
+pub use owners::OwnerInst;
+pub use retained::RetainedViews;
 mod rare;
 mod region;
+mod retire;
 pub mod tabs;
-mod text;
 pub mod theme;
 mod trapped;
 use trapped::Evaluated;
 
 use crate::bridge;
 use crate::vm::{self, Env, Frame, RowSlots, Trap};
+pub use anchors::Anchors;
+use children::{update_all, Children};
 use deps::{Bits, Reads, Seen};
 pub(crate) use deps::{Deps, Reads as DepReads};
 pub use deps::{Input, RowDependencies, RowWrites};
@@ -80,22 +94,19 @@ type CreateList = fn(
     NodesId,
     ViewId,
     &[Frame],
-) -> Result<Option<Box<collection::Collection>>, InstanceError>;
-/// A list's data update, given whether it follows its end and its
-/// `keep-mounted` value.
+    &mut Children,
+) -> Result<Option<Box<dyn rare::ListState>>, InstanceError>;
 type UpdateList = fn(
-    &mut collection::Collection,
+    &mut dyn rare::ListState,
     &mut Update<'_>,
-    &[Frame],
-    bool,
-    Option<&Value>,
+    collection::DataUpdate<'_>,
 ) -> Result<(), InstanceError>;
 type ListTypography = fn(&mut [Child], &mut Update<'_>, &[Frame]) -> Result<(), InstanceError>;
 
 /// The list engine.
 pub static LISTS: ListLinks = ListLinks {
-    create: collection::Collection::create,
-    update: collection::update_collection,
+    create: collection::create_state,
+    update: collection::update_state,
     typography: collection::invalidate_typography,
     collections_json: collection::collections_json,
     into_view: Tree::scroll_into_view,
@@ -109,16 +120,17 @@ pub static LISTS: ListLinks = ListLinks {
 /// A list engine's state where the plan has no way to reach it: admission
 /// refused the plan, so this is the runner's defect, named rather than trapped on.
 fn unlinked() -> InstanceError {
-    InstanceError::Collection(
-        "a list engine is in use but this artifact doesn't link lists (LLP 1047 D6)".into(),
+    InstanceError::collection(
+        "a list engine is in use but this artifact doesn't link lists (LLP 1047 D6)",
     )
 }
 
-mod errors;
+pub(crate) mod errors;
+use errors::invalid;
 pub use errors::InstanceError;
 
 /// One realized node.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NodeInst {
     /// The site.
     pub node: NodesId,
@@ -126,9 +138,11 @@ pub struct NodeInst {
     pub view: ViewId,
     /// Last emitted value per binding that can change, in binding order
     /// ([`NodeInst::slot`]); a constant binding's is the site index's.
-    last: Box<[Option<Value>]>,
+    /// Rollback snapshots share these values until a binding changes.
+    /// A node with only constant bindings needs no storage here.
+    last: Option<Rc<[Option<Value>]>>,
     /// Ordered children: static nodes and regions interleaved by `order`.
-    children: Vec<Child>,
+    children: Children,
     /// Last emitted child list.
     last_children: Box<[ViewId]>,
     /// What few nodes keep, behind one pointer: `Child` is 112 bytes, a
@@ -141,27 +155,33 @@ pub struct NodeInst {
     /// One of its inherited colour rows was set since its children last
     /// took the text they inherit (D7): they are visited again.
     colour_moved: bool,
+    /// Whether a region can appear under this node.
+    contains_regions: bool,
+    /// Whether a virtualized collection can appear in `children` under this node.
+    contains_collections: bool,
     /// The tuple around it when its rows were last set.
     around: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Child {
     Node(NodeInst),
     Region(RegionInst),
 }
 
 /// One realized region.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RegionInst {
     region: RegionsId,
+    /// Whether a virtualized collection can appear inside this region.
+    contains_collections: bool,
     active: Active,
     /// A `for` subject as last keyed: the same object again, with the key's
     /// other inputs unchanged, is the same keys.
     subject: Option<Value>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Active {
     /// `if` / `match`: the active arm and its roots.
     Arm {
@@ -193,7 +213,7 @@ impl ArmFrame {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Row {
     key: Value,
     /// Which repeat of `key` this row is: 0 for the first; the data gave the
@@ -235,20 +255,67 @@ pub enum InstanceStep {
 #[derive(Debug, Default)]
 pub struct Ids {
     next: ViewId,
+    kept: std::vec::IntoIter<Option<ViewId>>,
     /// Every instance node's view and site, destroyed ones kept till [`Ids::retain`] drops them.
     sites: exact_kernel::id::IdMap<ViewId, NodesId>,
+    /// Instance views whose site handles `EventKind::Intersect`, pruned by
+    /// [`Ids::retain`] and [`crate::Runner::intersect_due`].
+    intersect: Vec<ViewId>,
+    /// New resize subscriptions awaiting the kernel commit that mounts them.
+    pub(crate) resize_mounts: Vec<ViewId>,
     /// Each plan site's work across its instances' lifetimes, by node
     /// index; empty while nothing is measured (LLP 1079 D1).
     pub(crate) work: crate::perf::Work,
     /// Every row that read a theme token (LLP 1121 D7).
     pub theme: theme::ThemeIndex,
     pub(crate) tabs: tabs::Tabs, // tab panels waiting for their first selection (tabs.rs)
+    /// Viewport width crossed a `Plan.media` breakpoint since the last commit (LLP 1048.003 D3).
+    pub(crate) media_changed: bool,
+    /// `Plan.media` rules are evaluated by the page's stylesheet (`data-exact-media`), not overlaid inline.
+    pub(crate) defer_media: bool,
+}
+
+/// A refused render restores ownership; view IDs and work counters keep advancing.
+#[derive(Debug)]
+pub(crate) struct IdsCheckpoint {
+    sites: exact_kernel::id::IdMap<ViewId, NodesId>,
+    intersect: Vec<ViewId>,
+    resize_mounts: Vec<ViewId>,
+    theme: theme::ThemeIndex,
+    tabs: tabs::Tabs,
+    media_changed: bool,
 }
 
 impl Ids {
-    fn fresh(&mut self) -> ViewId {
-        self.next += 1;
-        self.next
+    pub(crate) fn checkpoint(&self) -> IdsCheckpoint {
+        IdsCheckpoint {
+            sites: self.sites.clone(),
+            intersect: self.intersect.clone(),
+            resize_mounts: self.resize_mounts.clone(),
+            theme: self.theme.clone(),
+            tabs: self.tabs.clone(),
+            media_changed: self.media_changed,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, saved: IdsCheckpoint) {
+        self.sites = saved.sites;
+        self.intersect = saved.intersect;
+        self.resize_mounts = saved.resize_mounts;
+        self.theme = saved.theme;
+        self.tabs = saved.tabs;
+        self.media_changed = saved.media_changed;
+    }
+
+    fn fresh(&mut self) -> Result<ViewId, InstanceError> {
+        if let Some(Some(view)) = self.kept.next() {
+            return Ok(view);
+        }
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or(InstanceError::ViewIdsExhausted)?;
+        Ok(self.next)
     }
 
     /// The plan node `view` realized, if an instance node created it.
@@ -261,9 +328,48 @@ impl Ids {
         self.sites.iter().map(|(v, n)| (*v, *n))
     }
 
+    /// Remembered views whose site handles `EventKind::Intersect`.
+    pub(crate) fn intersect_views(&self) -> &[ViewId] {
+        &self.intersect
+    }
+
+    #[cfg(test)]
+    pub(crate) fn intersect_capacity(&self) -> usize {
+        self.intersect.capacity()
+    }
+
+    /// Visit remembered intersect views and drop those `live` says are gone.
+    pub(crate) fn retain_intersect(&mut self, mut live: impl FnMut(ViewId) -> bool) {
+        const COMPACT_FLOOR: usize = 64;
+        #[cfg(debug_assertions)]
+        let sites = &self.sites;
+        self.intersect.retain(|&view| {
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                sites.contains_key(&view),
+                "intersect view {view} missing from site map"
+            );
+            live(view)
+        });
+        let cap = self.intersect.capacity();
+        if cap > COMPACT_FLOOR {
+            let len = self.intersect.len();
+            if len == 0 {
+                self.intersect = Vec::new();
+            } else if len.saturating_mul(4) < cap {
+                self.intersect.shrink_to(len.saturating_mul(2));
+            }
+            debug_assert!(
+                self.intersect.capacity() <= COMPACT_FLOOR
+                    || self.intersect.capacity() <= len.saturating_mul(4)
+            );
+        }
+    }
+
     /// Forget views `live` says are gone; a measured site keeps the count.
     pub fn retain(&mut self, live: impl Fn(ViewId) -> bool) {
         self.theme.retain(&live);
+        self.retain_intersect(&live);
         let work = &mut self.work.sites;
         self.sites.retain(|view, node| {
             let keep = live(*view);
@@ -276,7 +382,6 @@ impl Ids {
         });
     }
 
-    /// A binding of `node`'s evaluated, and whether it came out as before.
     fn evaluated(&mut self, node: NodesId, unchanged: bool) {
         if let Some(w) = self.work.sites.get_mut(node.0 as usize) {
             w.evaluated += 1;
@@ -293,25 +398,7 @@ impl Ids {
 /// A value as the JSON a surface's arguments cross in: numbers shortest,
 /// records and lists as arrays, `none` as `null`.
 pub fn value_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Number(n) if n.is_finite() => {
-            exact_num::push_text!(out, "{}", exact_num::Shortest(*n))
-        }
-        Value::Number(_) | Value::Unit | Value::Option(None) => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        v @ exact_plan::str_value!() => crate::agent::quote(v.text(), out),
-        Value::Option(Some(v)) => value_json(v, out),
-        Value::List(items) | Value::Record(items) => {
-            out.push('[');
-            for (i, value) in items.iter().enumerate() {
-                if i != 0 {
-                    out.push(',');
-                }
-                value_json(value, out);
-            }
-            out.push(']');
-        }
-    }
+    crate::json::untyped_signed_json(value, out);
 }
 
 /// A canvas node's surface inputs, evaluated against state: the runner's
@@ -329,6 +416,10 @@ pub struct SurfaceUpdate {
     pub names: Vec<String>,
     /// Its arguments, evaluated.
     pub values: Vec<Value>,
+    /// Colour argument positions and the design tokens they read at this canvas.
+    pub colors: Vec<(usize, exact_plan::ThemeId)>,
+    /// Each argument's declared type, where it has one (LLP 1056 D1).
+    pub types: Vec<Option<exact_plan::TypesId>>,
 }
 
 impl SurfaceUpdate {
@@ -342,10 +433,17 @@ impl SurfaceUpdate {
                 out.push(',');
             }
             if named {
-                crate::agent::quote(&self.names[i], &mut out);
+                crate::json::quote(&self.names[i], &mut out);
                 out.push(':');
             }
+            let color = self.colors.iter().any(|(slot, _)| *slot == i);
+            if color {
+                out.push_str("{\"color\":");
+            }
             value_json(value, &mut out);
+            if color {
+                out.push('}');
+            }
         }
         out.push(if named { '}' } else { ']' });
         out
@@ -376,20 +474,26 @@ pub struct InstanceWork {
     /// Retiring list rows rebound to another item instead of building one
     /// (LLP 1078).
     pub rows_rebound: usize,
+    /// Newly constructed list rows (`Collection::build_row`).
+    pub rows_built: usize,
 }
 
 /// Per-commit evaluation context and deterministic work counters.
 pub struct Update<'a> {
+    pub(crate) list_seeds: Option<&'a CandidateLists>,
     /// The environment every expression sees.
     pub env: Env<'a>,
     /// Run-time installed-family stack ids shared across commits in a session.
     pub fonts: Option<Rc<RefCell<bridge::RuntimeFonts>>>,
+    pub(crate) roles: Option<&'a Rc<exact_kernel::style::roles::Roles>>,
     /// Immutable child sites for this environment's plan.
     pub sites: &'a SiteIndex,
     /// The id allocator.
     pub ids: &'a mut Ids,
     /// Ops accumulated for one atomic `Kernel::apply`.
     pub ops: Vec<Op>,
+    /// Reusable scalar `StyleProps` patch boxes returned by `Runner::apply`.
+    pub patch_pool: Vec<Box<StyleProps>>,
     /// Surface inputs that changed, in tree order.
     pub surfaces: Vec<SurfaceUpdate>,
     /// Work performed during instance evaluation.
@@ -399,6 +503,12 @@ pub struct Update<'a> {
     pub full: bool,
     /// Rows an action wrote since the last update.
     pub rows: RowWrites,
+    /// Resources a child declares whose request in some instance shows
+    /// something new since the last update (LLP 1035.005.004 D2).
+    pub owned: Vec<usize>,
+    /// Mutations a child declares whose `pending` or failure in some
+    /// instance changed since the last update (D6).
+    pub owned_sends: Vec<usize>,
     /// Inputs changed since the tree last updated; `None` outside
     /// [`Tree::update`], where everything is stale.
     changed: Option<Bits>,
@@ -435,7 +545,7 @@ pub struct Update<'a> {
     /// them `renewed`.
     pub renewed: Vec<ViewId>,
     /// List rows mounted out of their port, and those that showed (LLP 1055 D13).
-    pub shown: collection::shown::RowsShown,
+    pub shown: crate::list_api::RowsShown,
     /// Rebind retiring list rows to new items (LLP 1078), as the runner was
     /// told ([`crate::Runner::set_row_reuse`]).
     pub reuse: bool,
@@ -443,14 +553,20 @@ pub struct Update<'a> {
     scratch: vm::Scratch,
     /// Empty lexical-frame buffers, reused within this update only.
     frame_buffers: Vec<Vec<Frame>>,
+    /// Children waiting for their shared array. A nested build uses a suffix.
+    child_buffer: Vec<Child>,
     /// Resolved CSS alignment insets, top/right/bottom/left (LLP 1010 §6.9).
-    pub scroll_padding: Option<&'a dyn Fn(ViewId) -> [f64; 4]>,
+    pub scroll_padding: Option<&'a dyn Fn(ViewId, [f64; 2]) -> [f64; 4]>,
     /// Resolved CSS target outsets, top/right/bottom/left.
     pub scroll_margin: Option<&'a dyn Fn(ViewId) -> [f64; 4]>,
-    /// Row margins as the kernel lays them out, under a terminal's rule.
-    pub cell_margins: Option<&'a dyn Fn(ViewId) -> [f64; 4]>,
+    /// Row margins resolved by the kernel for a keyed list jump.
+    pub row_margins: Option<&'a dyn Fn(ViewId) -> Option<[f64; 4]>>,
     /// The app modes around the nodes being visited (LLP 1121 D5).
     pub theme: theme::Around,
+    /// Layout viewport width in CSS px for `Plan.media` evaluation (LLP 1048.003 D3).
+    pub viewport_width: f64,
+    /// True when the viewport width crossed a `Plan.media` breakpoint on this commit.
+    pub media_changed: bool,
 }
 impl<'a> Update<'a> {
     /// A context over `env` with no ops yet.
@@ -461,16 +577,21 @@ impl<'a> Update<'a> {
             retheme: std::mem::take(&mut ids.theme.moved),
             ..Default::default()
         };
+        let media_changed = std::mem::take(&mut ids.media_changed);
         Update {
             env,
             fonts: None,
+            roles: None,
             sites,
             ids,
             ops: Vec::new(),
+            patch_pool: Vec::new(),
             surfaces: Vec::new(),
             work: InstanceWork::default(),
             full: false,
             rows: RowWrites::default(),
+            owned: Vec::new(),
+            owned_sends: Vec::new(),
             changed: None,
             dirty_frames: 0,
             dirty_fields: 0,
@@ -485,10 +606,14 @@ impl<'a> Update<'a> {
             reuse: false,
             scratch: vm::Scratch::default(),
             frame_buffers: Vec::new(),
+            child_buffer: Vec::new(),
+            list_seeds: None,
             scroll_padding: None,
             scroll_margin: None,
-            cell_margins: None,
+            row_margins: None,
             theme,
+            viewport_width: 0.0,
+            media_changed,
         }
     }
 
@@ -532,12 +657,8 @@ impl<'a> Update<'a> {
         code: exact_plan::Code,
         frames: &[Frame],
     ) -> Result<Value, Trap> {
-        self.sites.projections[binding.0 as usize].eval(
-            self.env.plan.code(code),
-            &self.env,
-            frames,
-            &mut self.scratch,
-        )
+        let code = self.env.plan.code(code);
+        (self.sites.data).eval_binding(binding, code, &self.env, frames, &mut self.scratch)
     }
 
     /// Whether anything `reads` reads may differ from what the tree shows.
@@ -548,8 +669,9 @@ impl<'a> Update<'a> {
     /// [`Update::stale`] for reads made `shift` scopes further in (a key or
     /// a row body seen from its region), counting only enclosing frames.
     fn stale_outside(&self, reads: &Reads, shift: u32) -> bool {
-        // A changed tuple sets every themed row again (LLP 1121 D7).
-        self.full || self.theme.retheme || self.changed_outside(reads, shift)
+        // A changed tuple sets every themed row again (LLP 1121 D7); a crossed
+        // width breakpoint re-evaluates media-styled nodes (LLP 1048.003 D3).
+        self.full || self.theme.retheme || self.media_changed || self.changed_outside(reads, shift)
     }
 
     /// Whether an input `reads` names actually changed, whatever
@@ -607,98 +729,9 @@ impl<'a> Update<'a> {
     }
 }
 
-type SiteParent = (Option<NodesId>, Option<ArmsId>);
-
-/// Ordered child sites, built once from the runner's immutable plan.
-#[derive(Debug)]
-pub struct SiteIndex {
-    groups: Vec<(SiteParent, std::ops::Range<usize>)>,
-    sites: Vec<(u32, Site)>,
-    /// What every binding and site reads.
-    deps: Deps,
-    /// The plan's `@keyframes`, parsed once (LLP 1055 D5).
-    keyframes: bridge::KeyframesTable,
-    /// How an `animation` list's names resolve, when linked.
-    resolve_keyframes: bridge::KeyframesLink,
-    /// A binding that reads nothing (a literal style row in a list row's
-    /// template) has one value for the plan's life: evaluated once, by
-    /// binding index, instead of once per instance; kept for the bindings
-    /// evaluated (a plan has thousands, a screen evaluates hundreds).
-    constants: RefCell<BTreeMap<u32, Value>>,
-    projections: Vec<vm::Prepared>,
-}
-
-impl SiteIndex {
-    /// Index the exact parent/arm pair, preserving authored order and rank
-    /// ties, with every capability linked.
-    pub fn new(plan: &Plan) -> Self {
-        Self::linked(plan, crate::RunnerLinks::ALL.keyframes)
-    }
-
-    /// [`SiteIndex::new`], resolving keyframes as `keyframes` links.
-    pub fn linked(plan: &Plan, keyframes: bridge::KeyframesLink) -> Self {
-        let mut entries = Vec::with_capacity(plan.nodes.len() + plan.regions.len());
-        for (i, n) in plan.nodes.iter().enumerate() {
-            entries.push(((n.parent, n.arm), n.order, Site::Node(NodesId(i as u32))));
-        }
-        for (i, r) in plan.regions.iter().enumerate() {
-            entries.push((
-                (r.parent, r.arm),
-                r.order,
-                Site::Region(RegionsId(i as u32)),
-            ));
-        }
-        let key = |i: usize| (entries[i].0, entries[i].1, entries[i].2.rank());
-        let order = stable_order(entries.len(), &|i, j| key(i) < key(j));
-        let mut groups: Vec<(SiteParent, std::ops::Range<usize>)> = Vec::new();
-        let mut sites = Vec::with_capacity(entries.len());
-        for (parent, order, site) in order.into_iter().map(|i| entries[i]) {
-            let end = sites.len() + 1;
-            if let Some((previous, range)) = groups
-                .last_mut()
-                .filter(|(previous, _)| *previous == parent)
-            {
-                debug_assert_eq!(*previous, parent);
-                range.end = end;
-            } else {
-                groups.push((parent, sites.len()..end));
-            }
-            sites.push((order, site));
-        }
-        groups.shrink_to_fit();
-        let mut index = Self {
-            groups,
-            sites,
-            deps: Deps::default(),
-            keyframes: bridge::keyframes(plan),
-            resolve_keyframes: keyframes,
-            constants: RefCell::default(),
-            projections: plan
-                .bindings
-                .iter()
-                .map(|b| vm::Prepared::new(plan.code(b.expr)))
-                .collect(),
-        };
-        index.deps = Deps::new(plan, &index);
-        index
-    }
-
-    /// What every binding, site, derive and resource argument reads.
-    pub(crate) fn deps(&self) -> &Deps {
-        &self.deps
-    }
-
-    /// What a region's row body reads outside its own item and position.
-    pub fn row_dependencies(&self, region: RegionsId) -> RowDependencies {
-        self.deps.row_dependencies(region.0 as usize)
-    }
-
-    fn children(&self, parent: Option<NodesId>, arm: Option<ArmsId>) -> &[(u32, Site)] {
-        self.groups
-            .binary_search_by_key(&(parent, arm), |(key, _)| *key)
-            .map_or(&[], |i| &self.sites[self.groups[i].1.clone()])
-    }
-}
+mod index;
+pub(crate) use index::SiteData;
+pub use index::SiteIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Site {
@@ -767,10 +800,7 @@ fn realize(
     let children = u.sites.children(parent, arm);
     let mut out = Vec::new();
     for &(_, site) in children {
-        let child = match site {
-            Site::Node(id) => Child::Node(NodeInst::create(u, id, frames)?),
-            Site::Region(id) => Child::Region(RegionInst::create(u, id, frames)?),
-        };
+        let child = realize_child(u, site, frames)?;
         if out.is_empty() {
             out.reserve_exact(children.len());
         }
@@ -779,13 +809,19 @@ fn realize(
     Ok(out)
 }
 
+fn realize_child(u: &mut Update<'_>, site: Site, frames: &[Frame]) -> Result<Child, InstanceError> {
+    match site {
+        Site::Node(id) => NodeInst::create(u, id, frames).map(Child::Node),
+        Site::Region(id) => RegionInst::create(u, id, frames).map(Child::Region),
+    }
+}
+
 fn roots_of(children: &[Child]) -> Vec<ViewId> {
     let mut out = Vec::new();
     push_roots(children, &mut out);
     out
 }
 
-/// The first of [`roots_of`], without collecting the rest.
 fn first_root(children: &[Child]) -> Option<ViewId> {
     children.iter().find_map(|c| match c {
         Child::Node(n) => Some(n.view),
@@ -809,34 +845,6 @@ fn destroy_all(u: &mut Update<'_>, children: Vec<Child>) {
             Child::Region(r) => r.destroy(u),
         }
     }
-}
-
-/// Update the children whose reads may have changed; whether the roots
-/// they contribute to their parent's child list changed.
-fn update_all(
-    u: &mut Update<'_>,
-    children: &mut [Child],
-    frames: &[Frame],
-) -> Result<bool, InstanceError> {
-    let deps = &u.sites.deps;
-    let mut roots = false;
-    for c in children.iter_mut() {
-        match c {
-            Child::Node(n) => {
-                if u.stale(&deps.nodes[n.node.0 as usize]) {
-                    n.update(u, frames)?;
-                }
-            }
-            Child::Region(r) => {
-                if u.stale(&deps.regions[r.region.0 as usize]) {
-                    roots |= r.update(u, frames, false)?;
-                } else {
-                    u.work.regions_skipped += 1;
-                }
-            }
-        }
-    }
-    Ok(roots)
 }
 
 /// Visit a kept row when anything its body reads changed, the fields of its
@@ -874,8 +882,15 @@ impl NodeInst {
         let row = plan.node(node);
         let node_type = NodeType::from_wire(row.node_type)
             .ok_or(InstanceError::UnknownNodeType(row.node_type))?;
-        let view = u.ids.fresh();
-        u.ids.sites.insert(view, node);
+        let view = u.ids.fresh()?;
+        let replaced = u.ids.sites.insert(view, node);
+        debug_assert!(replaced.is_none(), "fresh view id {view} already mapped");
+        if u.sites.has_intersect(node) {
+            u.ids.intersect.push(view);
+        }
+        if !u.discard && u.sites.has_resize(node) {
+            u.ids.resize_mounts.push(view);
+        }
         if let Some(w) = u.ids.work.sites.get_mut(node.0 as usize) {
             w.created += 1;
         }
@@ -883,37 +898,40 @@ impl NodeInst {
             id: view,
             node_type,
         });
+        let slots = u.sites.data.node_dynamic[node.0 as usize].len();
         let mut inst = NodeInst {
             node,
             view,
-            last: vec![None; Self::slot(u.sites, &row, row.bindings.len as usize)]
-                .into_boxed_slice(),
-            children: Vec::new(),
+            last: (slots != 0).then(|| (0..slots).map(|_| None).collect()),
+            children: Children::default(),
             last_children: Box::default(),
             rare: None,
             tuple: u.theme.tuple,
             themed: theme::Themed::default(),
             colour_moved: false,
+            contains_regions: u.sites.data.contains_regions[node.0 as usize],
+            contains_collections: u.sites.data.contains_collections[node.0 as usize],
             around: u.theme.tuple,
         };
-        inst.emit_bindings(u, frames, true)?;
+        inst.emit_bindings(u, frames, true)
+            .map_err(|e| e.at_view(view, node))?;
         // Its children are created in what it sets: nothing to visit again.
         inst.colour_moved = false;
         let saved = inst.enter(u, inst.tuple);
-        let lists = u.env.lists;
         let realized = (|| {
-            let wait = tabs::wait(u, node, view);
-            if let Some(lists) = lists.filter(|_| !wait) {
-                inst.set_collection((lists.create)(u, node, view, frames)?);
-            }
-            if !wait && inst.collection().is_none() {
-                inst.children = realize(u, Some(node), row.arm, frames)?;
-                inst.emit_children(u);
+            if !tabs::wait(u, node, view) {
+                inst.create_list(u, frames)?;
+                if inst.list().is_none() {
+                    inst.children = Children::realize(u, node, row.arm, frames)?;
+                    inst.emit_children(u);
+                }
             }
             Ok(())
         })();
         u.theme = saved;
-        realized.map(|()| inst)
+        realized
+            .map_err(|e: InstanceError| e.at_view(view, node))
+            .map(|()| inst)
     }
 
     fn emit_bindings(
@@ -925,7 +943,7 @@ impl NodeInst {
         let plan = u.env.plan;
         let row = plan.node(self.node);
         let mut patch: Option<Box<StyleProps>> = None;
-        let deps = &u.sites.deps;
+        let deps = &u.sites.data.deps;
         // A pin is read first: the node's other rows are in the tuple it
         // makes (LLP 1121 D5). Without a theme, nothing here runs.
         let themed_plan = !plan.theme.is_empty();
@@ -944,9 +962,11 @@ impl NodeInst {
             bridge::set_tuple(around);
             force = !fresh && (u.theme.retheme || around != before);
         }
-        let order = mode
-            .into_iter()
-            .chain((0..row.bindings.len as usize).filter(|i| Some(*i) != mode));
+        let layered = u.sites.data.layered_styles[self.node.0 as usize];
+        let mut dirty_layered = exact_kernel::StyleMask::default();
+        let mut changed_layered = Vec::new();
+        let mut dup_last: Option<(u32, Value)> = None;
+        let order = Self::binding_order(u.sites, self.node, &row, mode, fresh || force || u.full);
         for i in order {
             let b = exact_plan::BindingsId(row.bindings.start + i as u32);
             if !tuned && Some(i) != mode {
@@ -964,11 +984,15 @@ impl NodeInst {
                 continue;
             }
             let binding = plan.binding(b);
-            let reads = &deps.bindings[b.0 as usize];
+            let layered_style = (binding.kind == BindingKind::Style && !layered.is_empty())
+                .then(|| exact_kernel::StyleId::from_bit(binding.id as u32))
+                .flatten()
+                .filter(|s| layered.has(*s));
             let evaluated = u.work.bindings_evaluated;
             // A constant's value is the one it was created with.
-            let slot = (!reads.is_constant()).then(|| Self::slot(u.sites, &row, i));
-            let value = if reads.is_constant() {
+            let meta = u.sites.data.node_binding(self.node, i);
+            let slot = (meta.slot != u32::MAX).then_some(meta.slot as usize);
+            let value = if slot.is_none() {
                 let known = u.sites.constants.borrow().get(&b.0).cloned();
                 match known {
                     Some(value) => Evaluated::Value(value),
@@ -982,8 +1006,7 @@ impl NodeInst {
                     }
                 }
             } else {
-                u.work.bindings_evaluated += 1;
-                self.eval_row(u, b, frames)?
+                self.eval_shared(u, b, i, meta, frames, &mut dup_last)?
             };
             // A trap unsets the row (`trapped`); the next value is new.
             let value = match value {
@@ -991,17 +1014,22 @@ impl NodeInst {
                 Evaluated::Trapped { first } => {
                     u.ids.evaluated(self.node, !first);
                     if let Some(slot) = slot {
-                        self.last[slot] = None;
+                        self.set_emitted(slot, None);
                     }
                     if first && !u.discard {
-                        self.unset_trapped(u, i, &binding);
+                        if let Some(style) = layered_style {
+                            dirty_layered.set(style);
+                            changed_layered.push(i);
+                        } else {
+                            self.unset_trapped(u, i, &binding);
+                        }
                     }
                     continue;
                 }
             };
             let unchanged = match slot {
                 None => !fresh,
-                Some(slot) => self.last[slot]
+                Some(slot) => self.last.as_ref().expect("binding slots")[slot]
                     .as_ref()
                     .is_some_and(|last| crate::compare::equal(last, &value) == Some(true)),
             };
@@ -1014,15 +1042,22 @@ impl NodeInst {
             if u.discard {
                 if binding.kind == BindingKind::Style
                     && !fresh
-                    && !matches!(value, Value::Option(None))
                     && exact_kernel::StyleId::from_bit(binding.id as u32)
                         .is_some_and(|style| exact_kernel::StyleMask::TEXT.has(style))
                 {
                     u.text_styled = true;
                 }
                 if let Some(slot) = slot {
-                    self.last[slot] = Some(value);
+                    self.set_emitted(slot, Some(value));
                 }
+                continue;
+            }
+            if let Some(style) = layered_style {
+                if let Some(slot) = slot {
+                    self.set_emitted(slot, Some(value));
+                }
+                dirty_layered.set(style);
+                changed_layered.push(i);
                 continue;
             }
             // A binding is a declaration whose value is computed from state, as a `var()` reference
@@ -1037,6 +1072,9 @@ impl NodeInst {
                         let pv = bridge::icon_source(plan, prop, pv);
                         let value = match prop {
                             exact_kernel::PropId::AtomFaces => self.faces(u, i, pv),
+                            exact_kernel::PropId::DecorationStyles => {
+                                Some(self.decoration_styles(u, i, pv))
+                            }
                             _ => Some(pv),
                         };
                         if let Some(value) = value {
@@ -1058,96 +1096,26 @@ impl NodeInst {
                     }
                     Err(e) => return Err(InstanceError::Bridge(e)),
                 },
-                // A missing class row removes its declaration. An authored CSS
-                // clear keeps declaration intent while inheriting or using the initial value.
-                BindingKind::Style
-                    if matches!(value, Value::Option(None))
-                        || bridge::unsets(binding.id, &value) =>
-                {
-                    let style = exact_kernel::StyleId::from_bit(binding.id as u32)
-                        .expect("known to the bridge");
-                    let mut mask = exact_kernel::StyleMask::default();
-                    mask.set(style);
-                    u.ops.push(Op::ClearStyle {
-                        id: self.view,
-                        mask,
-                        written: binding.written && !matches!(value, Value::Option(None)),
-                    });
-                    self.unthemed(u, i, style);
-                }
                 BindingKind::Style => {
-                    let p = patch.get_or_insert_with(Box::default);
-                    let (family_value, family_id) =
-                        bridge::family_binding(plan, u.fonts.as_deref(), &binding, &value);
-                    // A row a runtime family or a refusal sets reads no token:
-                    // the index forgets what it read before.
-                    let row = exact_kernel::StyleId::from_bit(binding.id as u32);
-                    let styled = if let Some(id) = family_id {
-                        if let (true, Some(row)) = (themed_plan, row) {
-                            self.unthemed(u, i, row);
-                        }
-                        bridge::set_runtime_font_style(
-                            p,
-                            &binding,
-                            id,
-                            plan.stacks.len() + u.fonts.as_ref().unwrap().borrow().names().len(),
-                        )
-                    } else if let Err(e) =
-                        bridge::inherited_varying(plan, &binding, family_value, self.node)
-                    {
-                        if let (true, Some(row)) = (themed_plan, row) {
-                            self.unthemed(u, i, row);
-                        }
-                        Err(e)
-                    } else {
-                        exact_kernel::style::theme::take_named();
-                        let styled = bridge::set_binding_style(p, &binding, family_value, plan);
-                        if themed_plan {
-                            self.index(u, i, &binding, family_value, styled.is_ok());
-                        }
-                        styled
-                    };
-                    match styled {
-                        // Unlinked, the plan names no rule: it was refused at
-                        // boot (LLP 1047.001 D5).
-                        Ok(exact_kernel::StyleId::Animation) => {
-                            if let Some(resolve) = u.sites.resolve_keyframes {
-                                u.notes
-                                    .extend(resolve(&u.sites.keyframes, &mut p.animation));
-                            }
-                        }
-                        // An exit names keyframes as `animation` does (LLP 1063).
-                        Ok(exact_kernel::StyleId::ExitAnimation) => {
-                            if let Some(resolve) = u.sites.resolve_keyframes {
-                                u.notes.extend(resolve(
-                                    &u.sites.keyframes,
-                                    &mut p.rare.exit_animation,
-                                ));
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(
-                            bridge::BridgeError::Style(_) | bridge::BridgeError::StyleKind { .. },
-                        ) => {
-                            let style = exact_kernel::StyleId::from_bit(binding.id as u32)
-                                .expect("known to the bridge");
-                            let mut mask = exact_kernel::StyleMask::default();
-                            mask.set(style);
-                            u.ops.push(Op::ClearStyle {
-                                id: self.view,
-                                mask,
-                                written: binding.written,
-                            });
-                            let name = style.name().replace('_', "-");
-                            u.notes.push(invalid(self.view, &name, &value));
-                        }
-                        Err(e) => return Err(InstanceError::Bridge(e)),
+                    let redo = fresh || forced;
+                    if !self.skip_zero_translate(redo, meta, patch.as_deref(), &value, slot) {
+                        self.apply_style_binding(u, i, &binding, &value, themed_plan, &mut patch)?;
                     }
                 }
             }
             if let Some(slot) = slot {
-                self.last[slot] = Some(value);
+                self.set_emitted(slot, Some(value));
             }
+        }
+        if !dirty_layered.is_empty() {
+            self.emit_layered_styles(
+                u,
+                &row,
+                dirty_layered,
+                &changed_layered,
+                themed_plan,
+                &mut patch,
+            )?;
         }
         if !tuned {
             let pin = mode.and_then(|m| self.emitted(plan, u.sites, m));
@@ -1161,6 +1129,13 @@ impl NodeInst {
                 fresh || u.theme.retheme || self.tuple != before,
             );
         }
+        self.emit_media(
+            u,
+            frames,
+            &mut patch,
+            fresh,
+            u.theme.retheme || self.tuple != before,
+        )?;
         if let Some(p) = patch {
             u.ops.push(Op::SetStyle {
                 id: self.view,
@@ -1180,8 +1155,10 @@ impl NodeInst {
         }) {
             let s = plan.surface(surface);
             let mut values = Vec::with_capacity(s.args.len as usize);
-            for a in s.args.iter() {
-                values.push(u.eval(plan.surface_arg(a).expr, frames)?);
+            for (k, a) in s.args.iter().enumerate() {
+                values.push(u.eval_named(plan.surface_arg(a).expr, frames, || {
+                    format!("surface argument {}", k + 1)
+                })?);
             }
             if self.rare.as_ref().and_then(|r| r.last_surface.as_ref()) != Some(&values) {
                 u.surfaces.push(SurfaceUpdate {
@@ -1196,6 +1173,13 @@ impl NodeInst {
                         .map(str::to_owned)
                         .collect(),
                     values: values.clone(),
+                    colors: s
+                        .args
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, a)| plan.surface_arg(a).color.map(|t| (i, t)))
+                        .collect(),
+                    types: s.args.iter().map(|a| plan.surface_arg(a).ty).collect(),
                 });
                 self.rare().last_surface = Some(values);
             }
@@ -1217,11 +1201,12 @@ impl NodeInst {
     fn update(&mut self, u: &mut Update<'_>, frames: &[Frame]) -> Result<(), InstanceError> {
         u.work.nodes_visited += 1;
         let before = self.tuple;
-        self.emit_bindings(u, frames, false)?;
+        self.emit_bindings(u, frames, false)
+            .map_err(|e| e.at_view(self.view, self.node))?;
         let saved = self.enter(u, before);
         let updated = self.update_children(u, frames);
         u.theme = saved;
-        updated
+        updated.map_err(|e| e.at_view(self.view, self.node))
     }
 
     fn update_children(
@@ -1230,7 +1215,7 @@ impl NodeInst {
         frames: &[Frame],
     ) -> Result<(), InstanceError> {
         let plan = u.env.plan;
-        let follow = self.collection().is_some()
+        let follow = self.list().is_some()
             && plan
                 .node(self.node)
                 .bindings
@@ -1242,21 +1227,42 @@ impl NodeInst {
                 })
                 .is_some_and(|i| self.emitted(plan, u.sites, i) == Some(Value::Bool(true)));
         let keep = self
-            .collection()
+            .list()
             .and_then(|_| self.bound_prop(plan, u.sites, exact_kernel::PropId::KeepMounted));
-        if let Some(collection) = self.collection_mut() {
-            collection.around = theme::Around {
-                retheme: false,
-                ..u.theme.clone()
-            };
+        let smooth = self.list().is_some()
+            && self
+                .bound_style(plan, u.sites, exact_kernel::StyleId::ScrollBehavior)
+                .is_some_and(|value| value.as_str() == Some("smooth"));
+        let align_end = self.list().is_some()
+            && self
+                .bound_style(plan, u.sites, exact_kernel::StyleId::AlignContent)
+                .is_some_and(|value| matches!(value.as_str(), Some("end" | "flex-end")));
+        // Its estimate and its gap, read again as they change (`sizing.rs`).
+        use exact_kernel::PropId::{EstimatedItemHeight, EstimatedItemWidth};
+        let estimate = (self
+            .list()
+            .map(|_| self.bound_prop(plan, u.sites, EstimatedItemWidth)))
+        .and_then(|w| w.or_else(|| self.bound_prop(plan, u.sites, EstimatedItemHeight)));
+        let gap = (self.list())
+            .and_then(|_| self.bound_style(plan, u.sites, exact_kernel::StyleId::ColumnGap));
+        if self.list().is_some() {
+            self.children.update(u, frames)?;
+        }
+        if let Some(list) = self.rare.as_mut().and_then(|r| r.collection.as_deref_mut()) {
             (u.env.lists.ok_or_else(unlinked)?.update)(
-                collection,
+                list,
                 u,
-                frames,
-                follow,
-                keep.as_ref(),
+                collection::DataUpdate {
+                    frames,
+                    follow,
+                    smooth,
+                    align_end,
+                    keep: keep.as_ref(),
+                    sizing: [estimate.as_ref(), gap.as_ref()],
+                    children: &self.children,
+                },
             )?;
-        } else if update_all(u, &mut self.children, frames)? {
+        } else if self.children.update(u, frames)? {
             self.emit_children(u);
         }
         Ok(())
@@ -1265,16 +1271,9 @@ impl NodeInst {
     fn destroy(self, u: &mut Update<'_>) {
         // Destroying the view destroys its subtree in the kernel; the instance
         // tree just drops.
-        collection::work::retire_node(u, &self);
+        retire::retire_node(u, &self);
         u.ops.push(Op::DestroyView { id: self.view });
     }
-}
-
-/// The journal line for a value a row refused.
-fn invalid(view: ViewId, row: &str, value: &Value) -> String {
-    let mut shown = String::new();
-    crate::agent::untyped_json(value, &mut shown);
-    format!("view {view}: invalid {row} value {shown}; unset")
 }
 
 /// A face's colour that is no colour (LLP 1045.000 D2), as written; `then`
@@ -1285,8 +1284,10 @@ pub(crate) fn invalid_face(view: ViewId, text: String, then: &str) -> String {
 }
 
 /// The root of the instance tree: the plan's top-level sites.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tree {
+    #[cfg(test)]
+    pub(crate) collection_walks: usize,
     has_collections: bool,
     children: Vec<Child>,
     last_roots: Vec<ViewId>,
@@ -1294,6 +1295,8 @@ pub struct Tree {
     seen: Seen,
     /// Work performed by the last instance update.
     pub last_work: InstanceWork,
+    /// Placement by `portal`, for a plan that says it (`portal.rs`).
+    portals: Option<Box<portal::Portals>>,
 }
 
 impl Tree {
@@ -1301,10 +1304,12 @@ impl Tree {
     pub fn create(u: &mut Update<'_>) -> Result<Tree, InstanceError> {
         let children = realize(u, None, None, &[])?;
         let mut tree = Tree {
+            #[cfg(test)]
+            collection_walks: 0,
             has_collections: u.env.plan.bindings.iter().any(|b| {
                 b.kind == BindingKind::Prop
                     && b.id == exact_kernel::PropId::Virtualized as u16
-                    && u.env.plan.code(b.expr)
+                    && u.env.plan.read_code(u.env.plan.code(b.expr)).0
                         != [
                             exact_plan::Opcode::Bool as u8,
                             0,
@@ -1315,6 +1320,7 @@ impl Tree {
             last_roots: Vec::new(),
             seen: Seen::of(&u.env),
             last_work: u.work,
+            portals: Tree::portals_for(u.env.plan),
         };
         tree.open_tabs(u)?;
         tree.emit_roots(u);
@@ -1326,14 +1332,31 @@ impl Tree {
     pub fn update(&mut self, u: &mut Update<'_>) -> Result<(), InstanceError> {
         // New views cannot change the typography of already measured rows.
         let last_existing_view = u.ids.next;
-        u.changed = Some(u.sites.deps.changed(&self.seen, &u.env));
+        let mut changed = u.sites.data.deps.changed(&self.seen, &u.env);
+        for &i in &u.owned {
+            u.sites.data.deps.mark_resource(&mut changed, i);
+        }
+        for &i in &u.owned_sends {
+            u.sites.data.deps.mark_mutation(&mut changed, i);
+        }
+        u.changed = Some(changed);
         let roots = update_all(u, &mut self.children, &[]);
         u.changed = None;
         if roots? {
             self.emit_roots(u);
         }
         self.open_tabs(u)?;
-        if self.has_collections && (u.text_styled || u.ops.iter().any(|op| matches!(op, Op::SetStyle { id, patch } if *id <= last_existing_view && patch.mask.intersects(exact_kernel::StyleMask::TEXT)))) {
+        if self.has_collections
+            && (u.text_styled
+                || u.ops.iter().any(|op| {
+                    let (id, mask) = match op {
+                        Op::SetStyle { id, patch } => (id, &patch.mask),
+                        Op::ClearStyle { id, mask, .. } => (id, mask),
+                        _ => return false,
+                    };
+                    *id <= last_existing_view && mask.intersects(exact_kernel::StyleMask::TEXT)
+                }))
+        {
             if let Some(lists) = u.env.lists {
                 (lists.typography)(&mut self.children, u, &[])?;
             }
@@ -1401,12 +1424,12 @@ impl NodeInst {
         if self.view == view {
             return Some((self.node, self.tuple));
         }
-        if let Some(collection) = self.collection() {
-            if let Some(found) = collection.site(view, path) {
+        if let Some(list) = self.list() {
+            if let Some(found) = list.site(view, path) {
                 return Some(found);
             }
         }
-        for c in &self.children {
+        for c in self.children.iter() {
             let found = match c {
                 Child::Node(n) => n.site(view, path),
                 Child::Region(r) => r.site(view, path),
@@ -1467,3 +1490,5 @@ mod order_tests;
 
 #[cfg(test)]
 mod site_tests;
+#[cfg(test)]
+pub(crate) use site_tests::count_allocations;

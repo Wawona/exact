@@ -19,7 +19,11 @@
 //! and keeps the record of which nodes own paint motion. [`LayoutMotion`]
 //! observes boxes after layout; the hosts only present the resulting values.
 
+mod filter;
+pub use filter::{filter_list, filter_value};
 mod layout;
+mod looks;
+pub use looks::LookMotion;
 mod paint;
 pub use layout::{layout_presented, LayoutMotion};
 pub use paint::{still, PaintMotion};
@@ -52,6 +56,31 @@ pub fn motion_node(key: NodeKey) -> u64 {
     ((key.generation as u64) << 32) | key.index as u64
 }
 
+/// An unset row is CSS's `all 0s`; an authored empty list is `none`.
+pub fn transitions(style: &StyleProps) -> Transitions {
+    if style.mask.has(StyleId::Transition) {
+        style.transition.clone()
+    } else {
+        Transitions::initial()
+    }
+}
+
+/// Whether rotation needs sampling rather than a scalar Z compositor track.
+pub fn rotation_needs_sampling(style: &StyleProps) -> bool {
+    style.rotate_axis.is_3d()
+        || style
+            .animation
+            .0
+            .iter()
+            .chain(&style.rare.exit_animation.0)
+            .any(|a| {
+                !a.keyframes.planar_rotation(exact_motion::rotation::value(
+                    style.rotate as f64,
+                    style.rotate_axis.0.map(f64::from),
+                ))
+            })
+}
+
 /// The generation-checked kernel key packed into an engine node number.
 pub fn node_key(node: u64) -> NodeKey {
     NodeKey {
@@ -76,7 +105,7 @@ pub struct MotionSync {
     /// also retire their presentation projection/overlay and owned playback.
     /// Unlike `removed`, this preserves the node's other motion properties.
     pub retired: Vec<(u64, Property)>,
-    /// Each created or touched node's `transition` row.
+    /// Each created or touched node's `transition` row, `all 0s` when unset.
     pub transitions: Vec<(u64, Transitions)>,
     /// Each created or touched node's `-exact-layout-transition` row (LLP 1063).
     /// Its targets are not here: a host observes `Property::Layout` after
@@ -98,6 +127,15 @@ pub struct MotionSync {
     /// Each created or touched `path`'s `d`, absolute (LLP 1055.000 D15):
     /// `None` unless its `transition` covers `d` and the data is whole.
     pub paths: Vec<(u64, Option<exact_motion::PathValue>)>,
+    /// Each created or touched node's `filter` (LLP 1003.002 D6), `none`
+    /// included, and whether the node is new to the engine (created, renewed
+    /// or booted): a node it already knew that has no filter kept moves from
+    /// `none`. `None` for a list that never interpolates.
+    pub filters: Vec<(u64, Option<exact_motion::FilterValue>, bool)>,
+    /// Each synced box's `path()` clip (LLP 1003.003 D6): `None` for any
+    /// other clip, for an SVG element (its scene reads the authored clip), and
+    /// for a box that is not rendered, which forgets what moved it.
+    pub clips: Vec<(u64, Option<exact_motion::ClipValue>)>,
 }
 
 impl MotionSync {
@@ -111,12 +149,36 @@ impl MotionSync {
         applied
     }
 
+    /// Apply restated `Translate` targets without touching transitions,
+    /// animations, or other properties. Before the first presented frame
+    /// (`first_frame = true`), each restated property is cleared first so the
+    /// resolved target is recorded as a first observation with no transition
+    /// or spring (LLP 1001 §1).
+    pub fn apply_restated(
+        &self,
+        engine: &mut Engine,
+        first_frame: bool,
+    ) -> Result<(), EngineError> {
+        for change in &self.changes {
+            debug_assert_eq!(change.property, Property::Translate);
+            let mut change = *change;
+            if first_frame {
+                engine.remove_property(change.node, change.property);
+                change.velocity = None;
+            } else if engine.target(change.node, change.property) == Some(change.value) {
+                change.velocity = None;
+            }
+            engine.observe(change)?;
+        }
+        Ok(())
+    }
+
     /// The nodes this sync restates with something that moves or could: a
     /// transition, a layout transition, a clock, an animation, a timeline or
     /// a path. Ascending.
     fn moving(&self) -> Vec<u64> {
         let mut moving: Vec<u64> = (self.transitions.iter())
-            .filter(|(_, row)| !row.0.is_empty())
+            .filter(|(_, row)| row.0.iter().any(exact_motion::Transition::starts))
             .chain(self.layout.iter().filter(|(_, row)| !row.0.is_empty()))
             .map(|(node, _)| *node)
             .chain((self.clocks.iter()).filter_map(|(node, clock)| clock.as_ref().map(|_| *node)))
@@ -128,6 +190,12 @@ impl MotionSync {
                 (source.is_some() || bound.is_some()).then_some(*node)
             }))
             .chain((self.paths.iter()).filter_map(|(node, path)| path.as_ref().map(|_| *node)))
+            .chain(
+                (self.filters.iter()).filter_map(|(node, f, _)| {
+                    f.as_ref().filter(|f| !f.0.is_empty()).map(|_| *node)
+                }),
+            )
+            .chain((self.clips.iter()).filter_map(|(node, clip)| clip.as_ref().map(|_| *node)))
             .collect();
         moving.sort_unstable();
         moving
@@ -155,6 +223,19 @@ impl MotionSync {
         for (node, property) in &self.retired {
             engine.remove_property(*node, *property);
         }
+        // A release can enable a spring at its current endpoint. An ordinary
+        // velocity-row edit on an unchanged target must not start it again.
+        let enabled: Vec<_> = self
+            .transitions
+            .iter()
+            .filter_map(|(node, row)| {
+                (!engine.has_spring_transition(*node, Property::Translate)
+                    && row.matching(Property::Translate).is_some_and(|t| {
+                        matches!(t.timing, exact_motion::TimingFunction::Spring(_))
+                    }))
+                .then_some(*node)
+            })
+            .collect();
         for (node, transitions) in &self.transitions {
             engine.set_transitions(*node, transitions.clone())?;
         }
@@ -162,20 +243,37 @@ impl MotionSync {
             engine.set_layout_transition(*node, transitions)?;
         }
         for change in &self.changes {
-            engine.observe(*change)?;
+            let mut change = *change;
+            if change.property == Property::Translate
+                && engine.target(change.node, change.property) == Some(change.value)
+                && !enabled.contains(&change.node)
+            {
+                change.velocity = None;
+            }
+            engine.observe(change)?;
         }
         for (node, path) in &self.paths {
             engine.observe_path(*node, path.clone());
         }
+        for (node, filter, new) in &self.filters {
+            engine.observe_filter(*node, filter.clone(), *new);
+        }
+        for (node, clip) in &self.clips {
+            engine.observe_clip(*node, clip.clone());
+        }
         for (node, clock) in &self.clocks {
             engine.set_animation_clock(*node, clock.as_deref());
         }
+        // Apply timeline bindings before animations so a new animation added
+        // alongside a timeline switch never inherits the old timeline's progress.
+        for (node, source, _) in &self.timelines {
+            engine.set_drag_timeline(*node, *source);
+        }
+        for (node, _, binding) in &self.timelines {
+            engine.set_animation_timeline(*node, *binding);
+        }
         for (node, animations) in &self.animations {
             engine.set_animations(*node, animations)?;
-        }
-        for (node, source, binding) in &self.timelines {
-            engine.set_drag_timeline(*node, *source);
-            engine.set_animation_timeline(*node, *binding);
         }
         Ok(())
     }
@@ -206,8 +304,14 @@ pub fn targets(style: &StyleProps) -> [(Property, Value); 4] {
                 style.translate_percent.y as f64,
             ),
         ),
-        (Property::Scale, Value::scalar(style.scale as f64)),
-        (Property::Rotate, Value::scalar(style.rotate as f64)),
+        (
+            Property::Scale,
+            Value::new(style.scale.x as f64, style.scale.y as f64),
+        ),
+        (
+            Property::Rotate,
+            exact_motion::rotation::value(style.rotate as f64, style.rotate_axis.0.map(f64::from)),
+        ),
         (Property::Opacity, Value::scalar(style.opacity as f64)),
     ]
 }
@@ -302,8 +406,20 @@ pub fn color_targets(
     node: &crate::kernel::NodeRef<'_>,
     dark: bool,
 ) -> Vec<(Property, Option<Value>)> {
+    retained_color_targets(node, dark, 0)
+}
+
+fn retained_color_targets(
+    node: &crate::kernel::NodeRef<'_>,
+    dark: bool,
+    retained: u16,
+) -> Vec<(Property, Option<Value>)> {
     let s = node.style;
-    if s.transition.0.is_empty() && s.animation.0.is_empty() && s.rare.exit_animation.0.is_empty() {
+    if retained == 0
+        && s.transition.0.is_empty()
+        && s.animation.0.is_empty()
+        && s.rare.exit_animation.0.is_empty()
+    {
         return Vec::new();
     }
     let animated: Vec<Property> = s
@@ -318,7 +434,11 @@ pub fn color_targets(
     let wanted: Vec<Property> = Property::PAINT
         .into_iter()
         .filter(|p| svg || !matches!(p, Property::Fill | Property::Stroke))
-        .filter(|p| animated.contains(p) || s.transition.0.iter().any(|t| t.property.covers(*p)))
+        .filter(|p| {
+            retained & paint_bit(*p) != 0
+                || animated.contains(p)
+                || s.transition.0.iter().any(|t| t.property.covers(*p))
+        })
         .collect();
     if wanted.is_empty() {
         return Vec::new();
@@ -335,7 +455,7 @@ pub fn color_targets(
     // rest change at once (declared in LLP 1001).
     let first = s.box_shadow.0.first();
     let shadow = first.map_or(ColorValue::Fixed(crate::style::Color::TRANSPARENT), |f| {
-        f.color
+        f.color.unwrap_or(text)
     });
     wanted
         .into_iter()
@@ -360,6 +480,17 @@ pub fn color_targets(
         .collect()
 }
 
+/// The geometry rows a shape of `node_type` draws from, which animate while
+/// they are lengths in user units (LLP 1055.000 D15).
+fn svg_geometry(node_type: NodeType) -> &'static [Property] {
+    match node_type {
+        NodeType::SvgCircle => &[Property::R, Property::Cx, Property::Cy],
+        NodeType::SvgEllipse => &[Property::Cx, Property::Cy, Property::Rx, Property::Ry],
+        NodeType::SvgRect => &[Property::X, Property::Y, Property::Rx, Property::Ry],
+        _ => &[],
+    }
+}
+
 impl Kernel {
     /// An SVG shape's two animatable geometry rows (LLP 1055 D6): its
     /// computed `stroke-dashoffset` (inherited, as SVG says), and a circle's
@@ -372,7 +503,8 @@ impl Kernel {
         let mut out = vec![(Property::StrokeDashoffset, Value::scalar(offset as f64))];
         // `r` animates as a length in user units; a percentage radius
         // resolves against its viewport at paint time and is not a target.
-        if let (NodeType::SvgCircle, Dimension::Points(r)) = (node.node_type, node.style.r) {
+        if let (NodeType::SvgCircle, Dimension::Points(r)) = (node.node_type, node.style.r.clone())
+        {
             out.push((Property::R, Value::scalar(r as f64)));
         }
         // @ref LLP 1055.000 D15 — the geometry rows a shape draws from,
@@ -380,18 +512,18 @@ impl Kernel {
         // paint time and is not a target.
         let s = node.style;
         let rows: &[(Property, Dimension)] = match node.node_type {
-            NodeType::SvgCircle => &[(Property::Cx, s.cx), (Property::Cy, s.cy)],
+            NodeType::SvgCircle => &[(Property::Cx, s.cx.clone()), (Property::Cy, s.cy.clone())],
             NodeType::SvgEllipse => &[
-                (Property::Cx, s.cx),
-                (Property::Cy, s.cy),
-                (Property::Rx, s.rx),
-                (Property::Ry, s.ry),
+                (Property::Cx, s.cx.clone()),
+                (Property::Cy, s.cy.clone()),
+                (Property::Rx, s.rx.clone()),
+                (Property::Ry, s.ry.clone()),
             ],
             NodeType::SvgRect => &[
-                (Property::X, s.x),
-                (Property::Y, s.y),
-                (Property::Rx, s.rx),
-                (Property::Ry, s.ry),
+                (Property::X, s.x.clone()),
+                (Property::Y, s.y.clone()),
+                (Property::Rx, s.rx.clone()),
+                (Property::Ry, s.ry.clone()),
             ],
             _ => &[],
         };
@@ -408,7 +540,9 @@ impl Kernel {
     /// placed in. That is its parent, except for the root of a virtualized
     /// list's row: its wrapper (the node carrying `listItemKey`) exists only
     /// to position it, so the row is placed in the list content and a wrapper
-    /// moving is the row moving. `None` too while it or an ancestor is
+    /// moving is the row moving. A native button's is its centre with no size:
+    /// the platform draws its chrome at its laid-out size, so only its place
+    /// moves (LLP 1069.011 D6). `None` too while it or an ancestor is
     /// `display: none`: it has no box, and one shown again is first seen, as
     /// CSS starts no transition from `display: none`.
     pub fn layout_box(&self, key: NodeKey) -> Option<Value> {
@@ -436,12 +570,13 @@ impl Kernel {
         let parent = parent.filter(|_| self.host_block(node.id).is_none());
         let (px, py) = parent.map_or((0.0, 0.0), |p| (p.frame.x, p.frame.y));
         let f = node.frame;
-        Some(Value::four(
-            (f.x - px) as f64,
-            (f.y - py) as f64,
-            f.width as f64,
-            f.height as f64,
-        ))
+        let (x, y) = ((f.x - px) as f64, (f.y - py) as f64);
+        let (w, h) = (f.width as f64, f.height as f64);
+        Some(if arena.is_native_button(key.index) {
+            Value::four(x + w / 2.0, y + h / 2.0, 0.0, 0.0)
+        } else {
+            Value::four(x, y, w, h)
+        })
     }
 
     /// The border sides a node paints in `currentcolor` (CSS's initial
@@ -524,7 +659,13 @@ impl Kernel {
         let old = owners.0.get(&id).copied().unwrap_or(0);
         let mut mask = 0;
         if let Some(node) = self.node_by_key(key) {
-            for (property, value) in color_targets(&node, dark) {
+            // Clearing the row keeps `all` coverage for already owned paint.
+            let retained = if node.style.mask.has(StyleId::Transition) {
+                0
+            } else {
+                old
+            };
+            for (property, value) in retained_color_targets(&node, dark, retained) {
                 // Not a colour now (`none`, a server): nothing interpolates,
                 // and the row shows as authored.
                 let Some(value) = value else {
@@ -608,7 +749,7 @@ impl Kernel {
         {
             return None;
         }
-        let height = node.style.height;
+        let height = node.style.height.clone();
         match height {
             Dimension::Points(px) if px.is_finite() && px >= 0.0 => {}
             Dimension::Auto if node.style.box_sizing == BoxSizing::BorderBox => {}
@@ -677,7 +818,7 @@ impl Kernel {
         };
         let node = self.node_by_key(owner).expect("validated height owner");
         MotionSync {
-            transitions: vec![(id, node.style.transition.clone())],
+            transitions: vec![(id, transitions(node.style))],
             changes: vec![Change {
                 node: id,
                 property: Property::Height,
@@ -706,8 +847,11 @@ impl Kernel {
                 .collect(),
             ..MotionSync::default()
         };
+        let created: crate::id::IdSet<NodeKey> = receipt.created.iter().copied().collect();
+        let renewed: crate::id::IdSet<NodeKey> = receipt.renewed.iter().copied().collect();
         for key in receipt_nodes(receipt) {
-            self.motion_sync_node(key, &mut sync);
+            let new = created.contains(&key) || renewed.contains(&key);
+            self.sync_node(key, new, &mut sync);
         }
         // A consumer the commit left alone whose name now finds another
         // timeline (LLP 1057.003 D4).
@@ -735,6 +879,27 @@ impl Kernel {
                         self.animation_row(&d)
                     };
                     sync.animations.push((motion_node(d.key), row));
+                }
+                if d.style.rare.clip_path.motion().is_some() {
+                    sync.clips.push((motion_node(d.key), self.clip_value(&d)));
+                }
+                stack.extend(d.children());
+            }
+        }
+        // @ref LLP 1003.003 D6 — a subtree detached, attached or moved: each
+        // clip below it is observed as it is rendered now, so one no root
+        // reaches stops, and one attached again takes its clip at once.
+        for key in &receipt.reparented {
+            let Some(node) = self.node_by_key(*key) else {
+                continue;
+            };
+            let mut stack = vec![node.id];
+            while let Some(id) = stack.pop() {
+                let Some(d) = self.node(id) else {
+                    continue;
+                };
+                if d.style.rare.clip_path.motion().is_some() {
+                    sync.clips.push((motion_node(d.key), self.clip_value(&d)));
                 }
                 stack.extend(d.children());
             }
@@ -767,18 +932,9 @@ impl Kernel {
     /// waits for the row to show (`-exact-animation-trigger: view`, LLP 1055 D13).
     /// Until [`Kernel::reveal`] those are held at their start.
     pub fn await_view(&mut self, row: crate::ViewId) -> bool {
-        // Rows destroyed before they showed are forgotten here.
-        if self.awaiting.len() >= 256 {
-            let gone: Vec<crate::ViewId> = self
-                .awaiting
-                .iter()
-                .copied()
-                .filter(|v| self.node(*v).is_none())
-                .collect();
-            for v in gone {
-                self.awaiting.remove(&v);
-            }
-        }
+        let Some(key) = self.arena().key_of(row) else {
+            return false;
+        };
         let mut stack = vec![row];
         while let Some(id) = stack.pop() {
             let Some(d) = self.node(id) else {
@@ -787,25 +943,29 @@ impl Kernel {
             if !d.style.animation.0.is_empty()
                 && d.style.rare.animation_trigger == crate::AnimationTrigger::View
             {
-                self.awaiting.insert(row);
+                self.awaiting.insert(key);
                 return true;
             }
             stack.extend(d.children());
         }
-        self.awaiting.remove(&row);
+        self.awaiting.remove(&key);
         false
     }
 
     /// Whether animations wait on `row` ([`Kernel::await_view`]).
     pub fn is_awaiting(&self, row: crate::ViewId) -> bool {
-        self.awaiting.contains(&row)
+        self.arena()
+            .key_of(row)
+            .is_some_and(|key| self.awaiting.contains(&key))
     }
 
     /// The row shows (or is bound again where it shows): whether animations
     /// waited on it. The commit that says so names it in
     /// [`CommitReceipt::revealed`].
     pub fn reveal(&mut self, row: crate::ViewId) -> bool {
-        self.awaiting.remove(&row)
+        self.arena()
+            .key_of(row)
+            .is_some_and(|key| self.awaiting.remove(&key))
     }
 
     /// Whether the node's animations wait for a list row above it to show.
@@ -815,12 +975,12 @@ impl Kernel {
         {
             return false;
         }
-        let mut cur = Some(node.id);
-        while let Some(id) = cur {
-            if self.awaiting.contains(&id) {
+        let mut cur = Some((node.key, node.parent));
+        while let Some((key, parent)) = cur {
+            if self.awaiting.contains(&key) {
                 return true;
             }
-            cur = self.node(id).and_then(|n| n.parent);
+            cur = parent.and_then(|id| self.node(id).map(|n| (n.key, n.parent)));
         }
         false
     }
@@ -828,13 +988,36 @@ impl Kernel {
     /// The node's `animation` row as its executors hear it: every entry
     /// paused while the node waits for its list row to show (LLP 1055 D13).
     pub fn animation_row(&self, node: &crate::kernel::NodeRef<'_>) -> Animations {
-        let mut row = node.style.animation.clone();
+        let mut row = (*node.style.animation).clone();
         if !row.0.is_empty() && self.awaits_view(node) {
             for a in &mut row.0 {
                 a.paused = true;
             }
         }
         row
+    }
+
+    /// A box's clip as a transition moves it (LLP 1003.003 D6): its `path()`
+    /// while it is rendered, `None` otherwise and for an SVG element, whose
+    /// scene reads its authored clip (D1). Rendered: no `display: none` on
+    /// it or an ancestor, and a root above it (CSS Transitions 2 §3).
+    fn clip_value(&self, node: &crate::kernel::NodeRef<'_>) -> Option<exact_motion::ClipValue> {
+        if node.node_type.is_svg_element() || node.node_type == NodeType::Svg {
+            return None;
+        }
+        let clip = node.style.rare.clip_path.motion()?;
+        let arena = self.arena();
+        let mut slot = node.key.index;
+        loop {
+            if arena.style(slot).display == Display::None {
+                return None;
+            }
+            match arena.parent(slot) {
+                Some(parent) => slot = parent,
+                None => break,
+            }
+        }
+        arena.is_root(slot).then_some(clip)
     }
 
     /// Whether the node or an ancestor is `display: none`: CSS runs no
@@ -858,33 +1041,171 @@ impl Kernel {
     /// what a host's boot says about every node (LLP 1055 D5: an animation
     /// starts when its node is first seen, boot included).
     pub fn motion_sync_node(&self, key: NodeKey, sync: &mut MotionSync) {
+        self.sync_node(key, true, sync)
+    }
+
+    /// Drain live nodes whose `Translate` or `PressTranslate` px changed
+    /// outside a commit, paired with the mask of changed rows, in deterministic
+    /// key order (LLP 1001 §1).
+    pub fn take_restated(&mut self) -> Vec<(NodeKey, crate::StyleMask)> {
+        if self.arena().relative.restated.is_empty() {
+            return Vec::new();
+        }
+        let restated = std::mem::take(&mut self.arena_mut().relative.restated);
+        let arena = self.arena();
+        let mut out: Vec<_> = restated
+            .into_iter()
+            .filter(|(key, mask)| {
+                debug_assert!(arena.resolve(*key).is_some(), "dead key leaked in restated");
+                arena.resolve(*key).is_some() && !mask.is_empty()
+            })
+            .collect();
+        out.sort_unstable_by_key(|(key, _)| *key);
+        out
+    }
+
+    /// Whether no node holds an undrained viewport-translate restate.
+    pub fn restated_is_empty(&self) -> bool {
+        self.arena().relative.restated.is_empty()
+    }
+
+    /// Coalesce pending viewport-translate restates against `receipt` so the
+    /// motion engine hears only the commit's final target.
+    ///
+    /// Nodes in `created`, `touched`, or `destroyed` drop both `Translate` and
+    /// `PressTranslate`. Nodes named only in `renewed` drop `Translate` (which
+    /// [`Kernel::motion_sync`] restates) and preserve `PressTranslate`, because
+    /// renewal does not re-send a node's style dictionary.
+    ///
+    /// Call before applying [`Kernel::motion_sync`]. Before the first frame,
+    /// forget any overlapping translate observation so the receipt can seed
+    /// its final target once, without a transition or a spring release.
+    pub fn coalesce_restated(
+        &mut self,
+        receipt: &CommitReceipt,
+        engine: &mut Engine,
+        first_frame: bool,
+    ) {
+        let restated = &mut self.arena_mut().relative.restated;
+        if restated.is_empty() {
+            return;
+        }
+        let translate = crate::StyleMask::of(StyleId::Translate);
+        let allowed = translate.union(crate::StyleMask::of(StyleId::PressTranslate));
+        let mut prepare = |key, mask: crate::StyleMask| {
+            debug_assert!(mask.minus(allowed).is_empty(), "unexpected restated row");
+            if first_frame && mask.has(StyleId::Translate) {
+                engine.remove_property(motion_node(key), Property::Translate);
+            }
+        };
+        for key in &receipt.destroyed {
+            restated.remove(key);
+        }
+        for key in receipt.created.iter().chain(&receipt.touched) {
+            if let Some(mask) = restated.remove(key) {
+                prepare(*key, mask);
+            }
+        }
+        for key in &receipt.renewed {
+            let Some(mask) = restated.get_mut(key) else {
+                continue;
+            };
+            prepare(*key, *mask);
+            *mask = mask.minus(translate);
+            if mask.is_empty() {
+                restated.remove(key);
+            }
+        }
+    }
+
+    /// Restate only `Property::Translate` for nodes whose `Translate` row
+    /// changed outside a commit (LLP 1001 §1).
+    pub fn motion_sync_restated(&self, entries: &[(NodeKey, crate::StyleMask)]) -> MotionSync {
+        let mut sync = MotionSync::default();
+        for &(key, mask) in entries {
+            if !mask.has(StyleId::Translate) {
+                continue;
+            }
+            let Some(node) = self.node_by_key(key) else {
+                continue;
+            };
+            let id = motion_node(key);
+            let value = Value::four(
+                node.style.translate.x as f64,
+                node.style.translate.y as f64,
+                node.style.translate_percent.x as f64,
+                node.style.translate_percent.y as f64,
+            );
+            let velocity = node.style.mask.has(StyleId::TranslateVelocity).then(|| {
+                Value::new(
+                    node.style.translate_velocity.x as f64,
+                    node.style.translate_velocity.y as f64,
+                )
+            });
+            sync.changes.push(Change {
+                node: id,
+                property: Property::Translate,
+                value,
+                velocity,
+            });
+        }
+        sync
+    }
+
+    /// [`Kernel::motion_sync_node`], `new` when the engine has not heard of
+    /// the node before this sync (it was created or renewed).
+    fn sync_node(&self, key: NodeKey, new: bool, sync: &mut MotionSync) {
         {
             let Some(node) = self.node_by_key(key) else {
                 return;
             };
             let key = &key;
             let id = motion_node(*key);
-            sync.transitions.push((id, node.style.transition.clone()));
+            sync.transitions.push((id, transitions(node.style)));
             for (property, value) in targets(node.style) {
+                let velocity = (property == Property::Translate
+                    && node.style.mask.has(StyleId::TranslateVelocity))
+                .then(|| {
+                    Value::new(
+                        node.style.translate_velocity.x as f64,
+                        node.style.translate_velocity.y as f64,
+                    )
+                });
                 sync.changes.push(Change {
                     node: id,
                     property,
                     value,
-                    velocity: None,
+                    velocity,
                 });
             }
-            // @ref LLP 1055.000 D15 — a path's `d`, read only where a
-            // transition moves it, as a colour target is.
+            // @ref LLP 1055.000 D15 — an unset row still covers `d` with
+            // `all 0s`, so clearing it must retain an existing path's curve.
             if node.node_type == NodeType::SvgPath {
-                let path = node
-                    .style
-                    .transition
-                    .matching(Property::D)
-                    .and_then(|_| crate::svg::parse_d_motion(node.props.str(PropId::D)?));
+                let covered = !node.style.mask.has(StyleId::Transition)
+                    || node.style.transition.matching(Property::D).is_some();
+                let path = covered
+                    .then(|| crate::svg::parse_d_motion(node.props.str(PropId::D)?))
+                    .flatten();
                 sync.paths.push((id, path));
             }
+            // @ref LLP 1003.002 D6 — every node's filter, `none` included:
+            // a commit that sets a filter and a `transition` covering it
+            // together moves from the filter before it, `none` for a node
+            // with no row. The engine keeps nothing for a settled `none`.
+            let filter = filter_value(&node.style.filter);
+            sync.filters.push((id, filter, new));
+            sync.clips.push((id, self.clip_value(&node)));
             if node.node_type.is_svg_shape() {
-                for (property, value) in self.svg_targets(*key) {
+                let targets = self.svg_targets(*key);
+                // A geometry row that is not a length now (a percentage)
+                // has no target: what the engine moved it toward goes, and
+                // the row paints as authored.
+                for &property in svg_geometry(node.node_type) {
+                    if !targets.iter().any(|(p, _)| *p == property) {
+                        sync.retired.push((id, property));
+                    }
+                }
+                for (property, value) in targets {
                     sync.changes.push(Change {
                         node: id,
                         property,

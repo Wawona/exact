@@ -4,29 +4,44 @@
 
 use crate::compat::Compat;
 use contract::Manifest;
-use exact_update::{gpu_code_digest as code_digest, Baked, Envelope};
-use serde_json::{json, Value};
+use exact_update::{document, gpu_code_digest as code_digest, Baked, Envelope};
+use serde_json::{json, value::RawValue, Value};
 use std::path::{Path, PathBuf};
 
-mod watch;
+pub(crate) mod watch;
 
 /// A development bake's map from plan node to Contract source (LLP 1035.002
 /// D6; LLP 1012.001.000 D6), `OUT_DIR/app.plan.map.json`: beside the plan,
-/// never in the product, and only when compiling the app's contract again
-/// gives the baked plan's own nodes. The digest inside names the plan it
+/// never in the product, and only when the compiled plan has the baked
+/// plan's own nodes. The digest inside names the plan it
 /// describes, so the driver never joins it to another. A map that cannot be
 /// made is absent; it never fails a build.
-fn source_map(trust: &str, app: &Path, out: &Path, plan: &exact_plan::Plan, plan_bytes: &[u8]) {
+fn source_map(
+    trust: &str,
+    app: &Path,
+    out: &Path,
+    plan: &exact_plan::Plan,
+    plan_bytes: &[u8],
+    compiled: Option<(&exact_plan::Plan, &contract::SourceMap)>,
+) {
     let path = out.join("app.plan.map.json");
     let _ = std::fs::remove_file(&path);
     if trust != "development" {
         return;
     }
-    let Ok(source) = app.join("app.contract").canonicalize() else {
-        return;
-    };
-    let Ok((compiled, map)) = contract::compile_path_mapped(&source) else {
-        return;
+    let owned;
+    let (compiled, map) = match compiled {
+        Some(mapped) => mapped,
+        None => {
+            let Ok(source) = app.join("app.contract").canonicalize() else {
+                return;
+            };
+            let Ok(mapped) = contract::compile_path_mapped(&source) else {
+                return;
+            };
+            owned = mapped;
+            (&owned.0, &owned.1)
+        }
     };
     if compiled.nodes == plan.nodes {
         let _ = std::fs::write(&path, map.json(plan_bytes));
@@ -36,6 +51,7 @@ fn source_map(trust: &str, app: &Path, out: &Path, plan: &exact_plan::Plan, plan
 /// Complete the compatibility document from the plan already baked by the
 /// app's build script. Production sequence provenance is a signed publisher
 /// receipt; an unreceipted stream requires an explicit genesis bake.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit(
     compat: &mut Compat,
     trust: &str,
@@ -44,8 +60,10 @@ pub(crate) fn emit(
     manifest: &Manifest,
     out: &Path,
     entries: &std::collections::BTreeMap<String, contract::snapshot::Entry>,
+    compiled: Option<crate::compat::Compiled<'_>>,
 ) -> Result<(), String> {
     let (platform, target) = destination;
+    crate::widgets::check_watch_sources(app, out, target, entries)?;
     for name in [
         "EXACT_UPDATE_RECEIPT",
         "EXACT_UPDATE_GENESIS",
@@ -56,6 +74,7 @@ pub(crate) fn emit(
         "EXACT_GPU_PRODUCT",
         "EXACT_GPU_MODULES",
         "EXACT_GPU_DEVELOPMENT",
+        "EXACT_GPU_WEB_PRODUCTS",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -74,13 +93,24 @@ pub(crate) fn emit(
             plan.app_id, manifest.id
         ));
     }
-    source_map(trust, app, out, &plan, &plan_bytes);
+    let mapped = compiled
+        .as_ref()
+        .and_then(|s| s.map.map(|map| (s.plan, map)));
+    source_map(trust, app, out, &plan, &plan_bytes, mapped);
     let plan_card = json!({"sha256": hash(&plan_bytes), "bytes": plan_bytes.len()});
-    let mut assets = asset_cards(app, out, manifest)?;
+    let (mut assets, thinned) = asset_cards(app, out, manifest, platform)?;
+    // A binary whose roster holds one texture family has a renderer that
+    // chooses among what its bundle holds; an older one falls back to files
+    // a thinned update leaves out. So thinning is a new cohort, and an update
+    // is thinned only for a cohort that says it was (`scripts/push.mjs`).
+    if let Some(family) = thinned {
+        compat.inputs["textureFamily"] = Value::String(family);
+        compat.id = crate::compat::compatibility_digest(&compat.inputs);
+    }
     let pictures = asset_islands(app, &assets);
     let (widget_assets, plans) = crate::widgets::emit(
         out,
-        matches!(platform, "ios" | "macos") && app.join("app.ts").is_file(),
+        matches!(platform, "ios" | "macos" | "android" | "linux") && app.join("app.ts").is_file(),
         entries,
     )?;
     assets.extend(widget_assets);
@@ -103,19 +133,104 @@ pub(crate) fn emit(
     };
     assets.extend(rust_assets);
     assets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    let graph = artifact_graph(&plan, &compat.inputs, &assets, pictures, target)?;
+    let mut graph = artifact_graph(&plan, &compat.inputs, &assets, pictures, target)?;
+    let required = crate::link::apple_requirement(
+        app,
+        &plan,
+        entries.values().map(|entry| &entry.plan),
+        &compat.inputs,
+        manifest,
+        compat.host_work,
+    )?;
+    if let Some(required) = required {
+        graph["artifacts"][0]["requires"]["appleUses"] = required;
+    }
+    apply_android_permissions(&mut graph, app, &plan, &compat.inputs, true)?;
+    // What the binary links for its plan and, on Apple, its entries' plans,
+    // as `link::name_into` decides it.
+    let entry_plans = entries.values().map(|entry| &entry.plan);
+    let uses =
+        crate::link::production_uses(app, &plan, entry_plans, &compat.inputs, compat.host_work);
+    graph["uses"] = json!(uses.iter().map(|c| c.name()).collect::<Vec<_>>());
+    if matches!(platform, "ios" | "macos") {
+        let mut icons = apple_icons(&plan)?;
+        for entry in entries.values() {
+            icons.extend(apple_icons(&entry.plan)?);
+        }
+        icons.sort_by_key(|i| i["svg"].as_str().unwrap_or("").to_owned());
+        icons.dedup();
+        graph["appleIcons"] = json!(icons);
+    }
+    for (kind, entry) in entries {
+        let entry_graph = artifact_graph(&entry.plan, &compat.inputs, &[], false, target)?;
+        let Some(card) = graph["artifacts"].as_array_mut().and_then(|cards| {
+            cards
+                .iter_mut()
+                .find(|card| card["name"] == format!("plans/{kind}.plan"))
+        }) else {
+            continue;
+        };
+        for key in [
+            "appleRasterIcons",
+            "iconFillRules",
+            "atomFace",
+            "eventRecordFields",
+        ] {
+            let value = &entry_graph["artifacts"][0]["requires"][key];
+            if !value.is_null() {
+                card["requires"][key] = value.clone();
+            }
+        }
+    }
+    // Handwritten Rust and TypeScript builds reach the receipt without the generated host's scan.
+    let contract_sources = match compiled {
+        Some(compiled) => compiled.contract_sources,
+        None => {
+            // A handwritten build can supply app.plan without an app.contract.
+            let main = app.join("app.contract");
+            let present = main
+                .try_exists()
+                .map_err(|e| format!("{}: {e}", main.display()))?;
+            crate::host::watch_app(
+                app,
+                manifest,
+                present.then_some(main.as_path()),
+                false,
+                |_| (),
+            )?
+            .0
+        }
+    };
+    graph["contractSources"] = json!(contract_sources.app);
+    if !contract_sources.app_names.is_empty() {
+        graph["contractSourceNames"] = json!(contract_sources.app_names);
+    }
+    if !contract_sources.watch.is_empty() {
+        graph["watchContractSources"] = json!(contract_sources.watch);
+    }
+    if !contract_sources.watch_names.is_empty() {
+        graph["watchContractSourceNames"] = json!(contract_sources.watch_names);
+    }
     std::fs::write(out.join("artifacts.json"), graph.to_string()).map_err(|e| e.to_string())?;
     compat.target = target.into();
     compat.embedded = json!({"seq":0,"plan":plan_card,"assets":assets,"entryDigest":null,
-        "genesis":true,"trust":trust});
+        "genesis":true,"trust":trust,
+        "version":compat.embedded["version"],"buildNumber":compat.embedded["buildNumber"]});
+    if platform == "linux" {
+        compat.embedded["displayName"] = json!(manifest.name);
+        if let Some(window) = manifest.json.pointer("/host/linux/window") {
+            compat.embedded["window"] = window.clone();
+        }
+    }
     if plans.as_object().is_some_and(|p| !p.is_empty()) {
         compat.embedded["plans"] = plans;
     }
     // The GPU product is built (and on Apple, signed) before the host. Its
     // exact bytes belong to this app/cohort; a sibling filename is not identity.
     if platform != "web" {
+        let mut declared = Declared::new();
         let product = std::env::var_os("EXACT_GPU_PRODUCT")
-            .map(|path| gpu_product(Path::new(&path)))
+            .map(|path| gpu_product(Path::new(&path), &mut declared))
             .transpose()?;
         let development = std::env::var("EXACT_GPU_DEVELOPMENT").ok();
         if let Some(card) = gpu_card(&manifest.id, &compat.id, trust, development, product) {
@@ -129,13 +244,27 @@ pub(crate) fn emit(
             let mut cards = serde_json::Map::new();
             for (name, path) in products {
                 let path = path.as_str().ok_or("EXACT_GPU_MODULES: a product path")?;
-                let product = Some(gpu_product(Path::new(path))?);
+                let product = Some(gpu_product(Path::new(path), &mut declared)?);
                 if let Some(card) = gpu_card(&manifest.id, &compat.id, trust, None, product) {
                     cards.insert(name, card);
                 }
             }
             compat.embedded["gpuModules"] = Value::Object(cards);
         }
+        surface_arguments(&plan, &declared)?;
+    } else if let Ok(products) = std::env::var("EXACT_GPU_WEB_PRODUCTS") {
+        // The web binds no GPU digest (its wasm and its files are one build),
+        // but its GPU products compile before this bake too.
+        let paths: Vec<PathBuf> =
+            serde_json::from_str(&products).map_err(|e| format!("EXACT_GPU_WEB_PRODUCTS: {e}"))?;
+        let mut declared = Declared::new();
+        for path in paths {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("GPU product {}: {e}", path.display()))?;
+            declare(&path, &bytes, &mut declared)?;
+        }
+        surface_arguments(&plan, &declared)?;
     }
     // A binary without an updater has no stream or rollback floor.
     // Native L=A artifacts still require authenticated sequence provenance.
@@ -205,32 +334,46 @@ fn gpu_card(
 // The same directory-owned gate used by copying, including direct Cargo
 // bakes. This tooling process does not link Unix filesystem code into a wasm
 // consumer of `contract`; its Cargo cache is distinct from the calling build.
-fn asset_cards(app: &Path, out: &Path, manifest: &Manifest) -> Result<Vec<Value>, String> {
+// A native platform's roster leaves out the texture families its devices do
+// not read (`scripts/texture-families.mjs`), and its bundle holds the roster;
+// the family it kept, when it left any file out.
+fn asset_cards(
+    app: &Path,
+    out: &Path,
+    manifest: &Manifest,
+    platform: &str,
+) -> Result<(Vec<Value>, Option<String>), String> {
     let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/filesystem.mjs");
     println!("cargo:rerun-if-changed={}", gate.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        gate.with_file_name("texture-families.mjs").display()
+    );
     let code = r#"
         import {pathToFileURL} from 'node:url';
         import {resolve} from 'node:path';
         import {createHash} from 'node:crypto';
         const {filesystem} = await import(pathToFileURL(process.argv[1]));
         const {shaderFiles,shaderRoots,shaderPreludeFiles} = await import(pathToFileURL(resolve(process.argv[1],'../app.mjs')));
+        const {bundledFamily,unbundledTextures} = await import(pathToFileURL(resolve(process.argv[1],'../texture-families.mjs')));
         const app={dir:process.argv[2],manifest:JSON.parse(process.argv[3])};
-        const cards=[];
+        let cards=[];
         for (const [source,prefix] of [['assets','assets'],['deck','deck']]) {
-            const tree=filesystem({op:'tree',root:resolve(process.argv[2],source),optionalRoot:true});
-            for (const [name,base64] of Object.entries(tree??{})) {
-                const bytes=Buffer.from(base64,'base64');
-                cards.push({name:`${prefix}/${name}`,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
-            }
+            const tree=filesystem({op:'inventory',root:resolve(process.argv[2],source),optionalRoot:true});
+            for (const [name,card] of Object.entries(tree??{})) cards.push({name:`${prefix}/${name}`,...card});
         }
+        const held=bundledFamily(process.argv[4]), unbundled=unbundledTextures(cards.map(c=>c.name),held);
+        cards=cards.filter(c=>!unbundled.has(c.name));
         for (const [name,bytes] of shaderFiles(app)) cards.push({name:`shaders/${name}`,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length});
-        process.stdout.write(JSON.stringify({cards:cards.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0),roots:[...shaderRoots(app),...shaderPreludeFiles(app)]}));
+        process.stdout.write(JSON.stringify({cards:cards.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0),roots:[...shaderRoots(app),...shaderPreludeFiles(app)],
+            family:unbundled.size?held:null}));
     "#;
     let output = crate::bun()
         .args(["--input-type=module", "-e", code])
         .arg(gate)
         .arg(app)
         .arg(manifest.json.to_string())
+        .arg(platform)
         .output()
         .map_err(|e| format!("bake asset gate: {}", crate::bun_error(e)))?;
     if !output.status.success() {
@@ -286,7 +429,8 @@ fn asset_cards(app: &Path, out: &Path, manifest: &Manifest) -> Result<Vec<Value>
     for path in paths {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    Ok(cards)
+    let family = inventory["family"].as_str().map(str::to_owned);
+    Ok((cards, family))
 }
 
 /// Whether an asset of `cards` is an SVG whose picture can show an island
@@ -448,11 +592,13 @@ fn read_rust_artifact(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+const MAX_SHAPE_DEPTH: usize = 128;
+
 // Shapes use semantic names and field order, never plan-local row numbers.
 // The same source signature survives unrelated declarations being inserted.
 fn shape(plan: &exact_plan::Plan, ty: exact_plan::TypesId, depth: usize) -> Result<Value, String> {
     use exact_plan::TypeKind;
-    if depth > 128 {
+    if depth > MAX_SHAPE_DEPTH {
         return Err("artifact source shape exceeds 128 levels".into());
     }
     let row = plan.type_(ty);
@@ -467,20 +613,247 @@ fn shape(plan: &exact_plan::Plan, ty: exact_plan::TypesId, depth: usize) -> Resu
             }).collect::<Result<Vec<Value>, String>>()?;
             json!({"kind":"Record","fields":fields})
         }
+        // An enum is a string row whose field names are its members. An
+        // installed source may answer only those, so a changed vocabulary is
+        // a different shape; the members are sorted, as their order means
+        // nothing. A receipt from before this recorded a bare "String" for
+        // an enum, which differs from this, so it is refused, not trusted.
+        TypeKind::String if !row.fields.is_empty() => {
+            let mut members: Vec<&str> = row
+                .fields
+                .iter()
+                .map(|id| plan.str(plan.field(id).name))
+                .collect();
+            members.sort_unstable();
+            json!({"kind":"String","members":members})
+        }
         _ => json!(format!("{:?}", row.kind)),
     })
+}
+
+/// Files that need raster renditions in an Apple asset catalog. Template
+/// paths and SF Symbols keep their vector presentation.
+pub(crate) fn apple_icons(plan: &exact_plan::Plan) -> Result<Vec<Value>, String> {
+    let mut icons = std::collections::BTreeMap::new();
+    crate::icon_rules::visit(plan, |icon| {
+        if let Some(svg) = icon.apple_asset() {
+            icons.insert(svg.to_owned(), json!({"svg":svg,"viewBox":icon.view_box}));
+        }
+    })?;
+    Ok(icons.into_values().collect())
+}
+
+/// Decode a plan for `exact-bake graph`: the main app plan, the live watch
+/// plan, or a widget/Live Activity snapshot entry declared in `manifest`.
+fn decode_graph_plan(
+    plan_bytes: &[u8],
+    manifest: &contract::Manifest,
+    entry: Option<&str>,
+) -> Result<exact_plan::Plan, String> {
+    if let Some(name) = entry {
+        if name.is_empty() {
+            return exact_plan::Plan::decode(plan_bytes).map_err(|e| format!("the plan: {e:?}"));
+        }
+        if name == "watch" && manifest.watch()?.is_some() {
+            return exact_plan::Plan::decode(plan_bytes).map_err(|e| format!("the plan: {e:?}"));
+        }
+        let declared = manifest.widgets()?.iter().any(|w| w.kind == name)
+            || manifest.live_activities()?.iter().any(|a| a.kind == name);
+        if !declared {
+            return Err(format!("unknown entry `{name}` in app.json"));
+        }
+        return exact_plan::Plan::decode_snapshot(plan_bytes, name)
+            .map_err(|e| format!("the plan: {e:?}"));
+    }
+    match exact_plan::Plan::decode(plan_bytes) {
+        Ok(plan) => Ok(plan),
+        Err(exact_plan::PlanError::WrongEntry) => {
+            for kind in manifest
+                .widgets()?
+                .into_iter()
+                .map(|w| w.kind)
+                .chain(manifest.live_activities()?.into_iter().map(|a| a.kind))
+            {
+                if let Ok(plan) = exact_plan::Plan::decode_snapshot(plan_bytes, &kind) {
+                    return Ok(plan);
+                }
+            }
+            Err(format!("the plan: {:?}", exact_plan::PlanError::WrongEntry))
+        }
+        Err(e) => Err(format!("the plan: {e:?}")),
+    }
 }
 
 /// The plan's requirement graph against a cohort's compatibility inputs
 /// (`exact-bake graph`): what a publisher that starts from a signed stream
 /// head, not a native bake, checks a new plan against.
-pub fn plan_graph(plan_bytes: &[u8], inputs: &Value, target: &str) -> Result<Value, String> {
-    let plan = exact_plan::Plan::decode(plan_bytes).map_err(|e| format!("the plan: {e:?}"))?;
-    let mut graph = artifact_graph(&plan, inputs, &[], false, target)?;
+pub fn plan_graph(
+    plan_bytes: &[u8],
+    inputs: &Value,
+    target: &str,
+    app: &Path,
+) -> Result<Value, String> {
+    plan_graph_entry(plan_bytes, inputs, target, app, None)
+}
+
+/// Like [`plan_graph`], validating that `plan_bytes` belongs to `entry` when
+/// named (a declared widget, Live Activity, or watch entry; `""` for the main
+/// app plan).
+pub fn plan_graph_entry(
+    plan_bytes: &[u8],
+    inputs: &Value,
+    target: &str,
+    app: &Path,
+    entry: Option<&str>,
+) -> Result<Value, String> {
+    let manifest = contract::Manifest::read(app)?;
+    let plan = decode_graph_plan(plan_bytes, &manifest, entry)?;
+    if let Some(platform) = inputs["platform"].as_str() {
+        crate::compat::check_composition(app, platform, [&plan])?;
+    }
+    let mut inputs = inputs.clone();
+    if !target.contains("watchos") {
+        crate::icon_rules::raster_inputs(app, &mut inputs, [&plan])?;
+    }
+    let mut graph = artifact_graph(&plan, &inputs, &[], false, target)?;
+    if !plan.snapshot_entry.is_empty() {
+        graph["entry"] = json!(plan.snapshot_entry);
+    }
     let node = &mut graph["artifacts"][0];
     node["sha256"] = json!(hash(plan_bytes));
     node["bytes"] = json!(plan_bytes.len());
+    // The plan's own format and kernel schema, not the cohort's: this tool
+    // decoded it, so it carries this format, and a cohort built for another
+    // is then refused by the comparison of requirements, not given a plan
+    // its binary cannot read.
+    let requires = &mut node["requires"];
+    requires["formatVersion"] = json!(exact_plan::FORMAT_VERSION);
+    requires["formatDigest"] = json!(format!("{:016x}", exact_plan::FORMAT_DIGEST));
+    requires["kernelSchema"] = json!(format!("{:016x}", plan.kernel_schema_digest));
+    requires["commands"] = json!(crate::compat::commands_digest());
+    if let Some(platform) = inputs["platform"].as_str() {
+        requires["faces"] = crate::compat::faces_of(&plan, platform, target).unwrap_or(Value::Null);
+    }
+    // What it needs the cohort to link, from the manifest and the grants
+    // `inputs` name as a bake composes it. A plan pushed alone brings no Rust
+    // source (that is native code, a binary change), so no declared host work.
+    if let Some(required) =
+        crate::link::apple_requirement(app, &plan, std::iter::empty(), &inputs, &manifest, false)?
+    {
+        requires["appleUses"] = required;
+    }
+    apply_android_permissions(&mut graph, app, &plan, &inputs, false)?;
     Ok(graph)
+}
+
+/// Record the Android permissions `plan` requires beyond `grantCeiling` —
+/// module-name-derived permissions, bound Android packages' `manifest.permissions`
+/// and `app.json` `host.android.permissions` — on `app.plan` so publication
+/// checks them against `androidLinked.permissions` even without a module receipt
+/// (LLP 1030.006 D4a, LLP 1133.030 D9).
+fn apply_android_permissions(
+    graph: &mut Value,
+    app: &Path,
+    plan: &exact_plan::Plan,
+    inputs: &Value,
+    watch: bool,
+) -> Result<(), String> {
+    if !inputs.get("androidLinked").is_some_and(|v| !v.is_null()) {
+        return Ok(());
+    }
+    let (permissions, files) =
+        contract::native::android_required_permissions(app, plan, inputs["grantCeiling"].as_str())?;
+    if watch {
+        for path in [app.join("package.json")]
+            .into_iter()
+            .filter(|p| p.exists())
+            .chain(files)
+        {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    graph["artifacts"][0]["requires"]["androidPermissions"] = json!(permissions);
+    Ok(())
+}
+
+/// Sources answered by the runner rather than an app data module: their fields
+/// are bound to the installed binary.
+fn is_reserved_source(name: &str) -> bool {
+    exact_plan::runner_owned_source(name) || exact_runner::native_geometry::is_geometry(name)
+}
+
+/// Sources answered by native code in the installed binary (runner-owned
+/// reserved sources and native package extensions), which a paired TypeScript
+/// or Rust logic module cannot replace.
+fn is_binary_source(plan: &exact_plan::Plan, name: &str) -> bool {
+    is_reserved_source(name) || plan.module_named(name).is_some()
+}
+
+fn compatible_container(a: &Value, b: &Value) -> bool {
+    match (
+        a.get("kind").and_then(Value::as_str),
+        b.get("kind").and_then(Value::as_str),
+    ) {
+        (Some("Record"), Some("Record")) => true,
+        (Some(k1 @ ("Option" | "List")), Some(k2)) if k1 == k2 => matches!(
+            (a.get("item"), b.get("item")),
+            (Some(ai), Some(bi)) if ai == bi || compatible_container(ai, bi)
+        ),
+        _ => false,
+    }
+}
+
+/// Union `extra` into `base` for reserved sources that allow multiple readers
+/// with distinct shapes. Identical fields deduplicate, compatible nested
+/// containers merge recursively, and conflicting types for the same field name
+/// are both kept so the classifier refuses a binary that satisfies only one.
+fn merge_reserved_shape(base: &mut Value, extra: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_SHAPE_DEPTH {
+        return Err("artifact source shape exceeds 128 levels".into());
+    }
+    if base == extra {
+        return Ok(());
+    }
+    match (
+        base.get("kind").and_then(Value::as_str),
+        extra.get("kind").and_then(Value::as_str),
+    ) {
+        (Some("Record"), Some("Record")) => {
+            let Some(base_fields) = base.get_mut("fields").and_then(Value::as_array_mut) else {
+                return Ok(());
+            };
+            let Some(extra_fields) = extra.get("fields").and_then(Value::as_array) else {
+                return Ok(());
+            };
+            for field in extra_fields {
+                let Some(name) = field.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let extra_ty = &field["type"];
+                if base_fields.iter().any(|f| {
+                    f.get("name").and_then(Value::as_str) == Some(name) && &f["type"] == extra_ty
+                }) {
+                    continue;
+                }
+                if let Some(existing) = base_fields.iter_mut().find(|f| {
+                    f.get("name").and_then(Value::as_str) == Some(name)
+                        && compatible_container(&f["type"], extra_ty)
+                }) {
+                    merge_reserved_shape(&mut existing["type"], extra_ty, depth + 1)?;
+                } else {
+                    base_fields.push(field.clone());
+                }
+            }
+            Ok(())
+        }
+        (Some(a @ ("Option" | "List")), Some(b)) if a == b => {
+            if let (Some(base_item), Some(extra_item)) = (base.get_mut("item"), extra.get("item")) {
+                merge_reserved_shape(base_item, extra_item, depth + 1)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `pictures`: whether an SVG image the app bundles can show an island
@@ -504,6 +877,31 @@ fn artifact_graph(
             json!({"params":params,"result":shape(plan, row.ty, 0)?}),
         );
     }
+    // `plan.sources` keeps only the first reader's shape for runner-owned
+    // sources. Merge every reserved resource reader so requirements cover all
+    // fields the plan can ask the installed binary to fill.
+    for row in &plan.resources {
+        let name = plan.str(row.source);
+        if !is_reserved_source(name) {
+            continue;
+        }
+        let result_ty = if row.each.len != 0 {
+            plan.type_(row.ty)
+                .elem
+                .ok_or("list resource type has no element")?
+        } else {
+            row.ty
+        };
+        let extra = shape(plan, result_ty, 0)?;
+        if let Some(entry) = sources.get_mut(name) {
+            merge_reserved_shape(&mut entry["result"], &extra, 0)?;
+        }
+    }
+    let replaceable_sources: Vec<&str> = sources
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !is_binary_source(plan, name))
+        .collect();
     // Every surface row includes deferred templates and branches. This is
     // prior plan demand, not a claim to enumerate the native module's exports.
     let mut calls = serde_json::Map::new();
@@ -520,9 +918,46 @@ fn artifact_graph(
         }
     }
     let mut requires = serde_json::Map::new();
+    let apple =
+        matches!(inputs["platform"].as_str(), Some("ios" | "macos")) && !target.contains("watchos");
+    let icons = if apple {
+        apple_icons(plan)?
+    } else {
+        Vec::new()
+    };
+    if !icons.is_empty() {
+        let roster = icons
+            .iter()
+            .map(|icon| {
+                let svg = icon["svg"].as_str().expect("icon source");
+                (svg.to_owned(), inputs["appleRasterIcons"][svg].clone())
+            })
+            .collect::<serde_json::Map<_, _>>();
+        requires.insert("appleRasterIcons".into(), json!(roster));
+    }
+
     requires.insert("surfaceCalls".into(), Value::Object(calls.clone()));
     for key in ["app", "kernelSchema", "formatVersion", "formatDigest"] {
         requires.insert(key.into(), inputs[key].clone());
+    }
+    requires.insert(
+        "commands".into(),
+        inputs
+            .get("commands")
+            .cloned()
+            .unwrap_or_else(|| json!(crate::compat::commands_digest())),
+    );
+    if crate::icon_rules::even_odd(plan)? {
+        requires.insert("iconFillRules".into(), json!(["evenodd"]));
+    }
+    if crate::atom_faces::binds(plan) {
+        requires.insert(
+            "atomFace".into(),
+            json!(exact_runner::decorations::ATOM_FACE_FIELDS),
+        );
+    }
+    if plan.needs_extended_event_records() {
+        requires.insert("eventRecordFields".into(), json!(true));
     }
     // The plan's source table covers resource calls and sends, including
     // branches not mounted during bake. Installed cohorts retain their own
@@ -556,8 +991,19 @@ fn artifact_graph(
     if !marked.is_empty() {
         requires.insert("hatches".into(), json!(marked));
     }
-    // A purpose's text is in the installed binary's Info.plist: a bundle
-    // whose purposes differ is a binary release (LLP 1069.008 D5).
+    // What the APK was composed from (LLP 1030.006 D4a): a plan that uses a
+    // capability or a package extension the installed APK did not link is a
+    // new APK. The classifier compares these as subsets of `androidLinked`.
+    if inputs.get("androidLinked").is_some_and(|v| !v.is_null()) {
+        requires.insert(
+            "androidUses".into(),
+            json!(crate::compat::android_uses(plan)),
+        );
+        requires.insert(
+            "androidExtensions".into(),
+            json!(crate::compat::plan_extensions(plan)),
+        );
+    }
     // What a TypeScript module may ask of the binary's prelude (compat.rs
     // `TYPESCRIPT_RUNTIME`): an older cohort's prelude would ignore it
     // silently (`exactBodyFrom` sent as an empty body), so it takes no bundle.
@@ -567,8 +1013,19 @@ fn artifact_graph(
             inputs["typescriptRuntime"].clone(),
         );
     }
-    if inputs.get("grantPurposes").is_some() {
-        requires.insert("grantPurposes".into(), inputs["grantPurposes"].clone());
+    // A purpose's text and the bundle's languages are in the installed
+    // binary's Info.plist: a bundle whose purposes or tables differ is a
+    // binary release (LLP 1069.008 D5).
+    for key in ["grantPurposes", "localizations", "watchSync"] {
+        if inputs.get(key).is_some() {
+            requires.insert(key.into(), inputs[key].clone());
+        }
+    }
+    // Binary-bound alternate icon rosters, compiled faced-tool doors and
+    // controls: null when absent so removing the last one also rejects older
+    // cohorts (LLP 1163.000 D2, LLP 1133.023 D8, LLP 1126.004 D3/D5).
+    for key in ["alternateIcons", "faces", "controls"] {
+        requires.insert(key.into(), inputs.get(key).cloned().unwrap_or(Value::Null));
     }
     let rust = assets
         .iter()
@@ -582,12 +1039,21 @@ fn artifact_graph(
         } else {
             target.to_string()
         };
-        json!({"rustMode":mode,"rustAbi":2,"rustTarget":target,"grantCeiling":inputs["grantCeiling"],"rustGrants":inputs["rustGrants"]})
+        json!({"rustMode":mode,"rustAbi":crate::compat::RUST_ABI,"rustTarget":target,"grantCeiling":inputs["grantCeiling"],"rustGrants":inputs["rustGrants"]})
     } else {
         json!({})
     };
     if rust {
-        requires.remove("sources");
+        let retained: serde_json::Map<String, Value> = sources
+            .iter()
+            .filter(|(name, _)| is_binary_source(plan, name))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if retained.is_empty() {
+            requires.remove("sources");
+        } else {
+            requires.insert("sources".into(), Value::Object(retained));
+        }
         requires.extend(rust_requirements.as_object().unwrap().clone());
     }
     let plan_bytes = plan.encode();
@@ -601,6 +1067,24 @@ fn artifact_graph(
             .is_some_and(|name| name.starts_with("rust/"))
         {
             requires.extend(rust_requirements.as_object().unwrap().clone());
+        }
+        // The module pair runs only on a binary whose TypeScript source holds
+        // exactly its grants (js/src/paired.rs refuses any other) and has its
+        // prelude's runtime.
+        if asset["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("typescript/"))
+        {
+            requires.insert(
+                "javascriptGrants".into(),
+                inputs["javascriptGrants"].clone(),
+            );
+            if inputs.get("typescriptRuntime").is_some() {
+                requires.insert(
+                    "typescriptRuntime".into(),
+                    inputs["typescriptRuntime"].clone(),
+                );
+            }
         }
         if let Some(stem) = asset["name"]
             .as_str()
@@ -658,9 +1142,31 @@ fn artifact_graph(
     });
     // The linked tier the plan uses (LLP 1047 D2), by name: a native build
     // whose plan is fixed links these and no other (LLP 1047.001 D2).
-    let uses: Vec<&str> = exact_runner::uses(plan).iter().map(|c| c.name()).collect();
+    let uses: Vec<&str> = crate::link::plan_uses(plan, inputs)
+        .with_grants(inputs["grantCeiling"].as_str().unwrap_or(""))
+        .iter()
+        .map(|c| c.name())
+        .collect();
+    let mut extensions = std::collections::BTreeMap::new();
+    for (extension, package) in plan
+        .modules
+        .iter()
+        .map(|m| (m.extension, m.package))
+        .chain(plan.views.iter().map(|v| (v.extension, v.package)))
+        .chain(plan.module_events.iter().map(|e| (e.extension, e.package)))
+    {
+        let (extension, package) = (plan.str(extension), plan.str(package));
+        if let Some(previous) = extensions
+            .insert(extension, package)
+            .filter(|previous| *previous != package)
+        {
+            return Err(format!(
+                "bake-extension-ambiguous: extension '{extension}' names both '{previous}' and '{package}'; host rosters require one package per extension"
+            ));
+        }
+    }
     Ok(
-        json!({"version":1,"sources":sources,"surfaceCalls":calls,"loads":loads,"uses":uses,"mediaSession":media_session,"launchBackground":launch_background(plan),"artifacts":artifacts}),
+        json!({"version":1,"appleIcons":icons,"sources":sources,"replaceableSources":replaceable_sources,"extensions":extensions,"surfaceCalls":calls,"loads":loads,"uses":uses,"mediaSession":media_session,"backgroundVideo":exact_runner::uses::uses_background_video(plan),"launchBackground":launch::launch_background(plan),"launchGround":launch::launch_ground(plan),"artifacts":artifacts}),
     )
 }
 
@@ -683,43 +1189,18 @@ fn listens(inputs: &Value) -> bool {
     })
 }
 
-/// LLP 1116.011 D2.3: the ground the app's first route stands on, which the
-/// iOS launch screen shows until its first frame: `"grouped"` where the first
-/// route's `background-color` is the metric the compiler gives a route that
-/// scrolls a grouped list (`-exact-grouped-page-ground`, LLP 1116.007 D5),
-/// iOS's grouped grey, or that role written (`-exact-grouped-background`),
-/// `"system"` for any other (the platform's page, `systemBackground`). A route
-/// is a node with a `navigationKey` and no `navigationBack` (the navigation
-/// root has both); the first in the plan's order, past the page the compiler
-/// writes for an unknown address (its test id `not-found`), is the first one
-/// the author declared. A route whose background is written or computed is
-/// the author's: the manifest's `background_color` names its launch colour.
-fn launch_background(plan: &exact_plan::Plan) -> &'static str {
-    use exact_kernel::PropId;
-    use exact_plan::BindingKind::{Prop, Style};
-    let literal = |node: &exact_plan::NodesRow, kind, id: u16| {
-        node.bindings.iter().find_map(|b| {
-            let b = plan.binding(b);
-            (b.kind == kind && b.id == id).then(|| crate::colors::literal(plan, &b))
-        })
-    };
-    let route = plan.nodes.iter().find(|node| {
-        let has = |id: PropId| literal(node, Prop, id as u16).is_some();
-        has(PropId::NavigationKey)
-            && !has(PropId::NavigationBack)
-            && literal(node, Prop, PropId::TestId as u16) != Some(Some("not-found"))
-    });
-    let ground = route.and_then(|node| {
-        literal(&node, Style, exact_kernel::StyleId::BackgroundColor as u16).flatten()
-    });
-    if matches!(
-        ground,
-        Some("-exact-grouped-page-ground" | "-exact-grouped-background")
-    ) {
-        "grouped"
-    } else {
-        "system"
-    }
+/// The literal a node's binding of `kind` and `id` holds: none where the
+/// node has no such binding, `Some(None)` where its value is computed.
+fn literal<'p>(
+    plan: &'p exact_plan::Plan,
+    node: &exact_plan::NodesRow,
+    kind: exact_plan::BindingKind,
+    id: u16,
+) -> Option<Option<&'p str>> {
+    node.bindings.iter().find_map(|b| {
+        let b = plan.binding(b);
+        (b.kind == kind && b.id == id).then(|| crate::colors::literal(plan, &b))
+    })
 }
 
 /// Refresh the resident compiler's candidate graph beside its plan. The
@@ -761,12 +1242,24 @@ pub fn write_development_artifacts(plan: &exact_plan::Plan) -> Result<(), String
 }
 
 fn apply_release(compat: &mut Compat, bytes: &[u8], plan: &[u8]) -> Result<(), String> {
-    let receipt: Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("publisher receipt is not JSON: {e}"))?;
-    let envelope =
-        Envelope::parse(&serde_json::to_vec(&receipt["envelope"]).map_err(|e| e.to_string())?)?;
+    let not_json = |e: serde_json::Error| format!("publisher receipt is not JSON: {e}");
+    let receipt = match document::read(bytes).map_err(not_json)? {
+        Value::Object(_) => document::members(bytes).map_err(not_json)?,
+        _ => document::Members::default(),
+    };
+    // The verifier reads each member as the receipt wrote it; an absent one is `null`.
+    let member = |name| receipt.get(name).map_or("null", RawValue::get);
     let baked = Baked::from_compat(&compat.to_json(), plan)?;
-    envelope.verify(&baked.embedded.verification_keys)?;
+    let keys = &baked.embedded.verification_keys;
+    let mut envelope = Envelope::parse_carried(member("envelope").as_bytes(), keys)?;
+    if envelope.index.is_some() {
+        // The record carries the asset index as JSON; its blob is that
+        // value's canonical bytes, which the signed head names by digest.
+        let index = exact_update::canonical_bytes(member("assets"))
+            .map_err(|e| format!("publisher receipt's asset index: {e}"))?;
+        envelope.read_index(&index)?;
+    }
+    envelope.verify(keys)?;
     if envelope.app_id != baked.embedded.app_id
         || envelope.stream.channel != baked.embedded.channel
         || envelope.stream.compatibility_id != compat.id
@@ -789,7 +1282,7 @@ fn apply_release(compat: &mut Compat, bytes: &[u8], plan: &[u8]) -> Result<(), S
         return Err("publisher receipt does not name the exact embedded plan bytes".into());
     }
     let mut named = envelope
-        .assets
+        .assets()?
         .iter()
         .map(|a| json!({"name":a.name,"sha256":a.sha256,"bytes":a.bytes}))
         .collect::<Vec<_>>();
@@ -803,15 +1296,64 @@ fn apply_release(compat: &mut Compat, bytes: &[u8], plan: &[u8]) -> Result<(), S
     Ok(())
 }
 
+/// Each surface a GPU product declares the named arguments of, with them and
+/// the product's file name.
+type Declared = std::collections::BTreeMap<String, (Vec<String>, String)>;
+
 /// A signed GPU product's file name and digest, watched by the bake: its code
 /// belongs to this app and cohort, which the loader checks before opening it.
-fn gpu_product(path: &Path) -> Result<(String, String), String> {
+/// The surfaces it declares the arguments of go into `declared`.
+fn gpu_product(path: &Path, declared: &mut Declared) -> Result<(String, String), String> {
     println!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(path).map_err(|e| format!("GPU product {}: {e}", path.display()))?;
-    let name = path.file_name().and_then(|n| n.to_str());
-    Ok((
-        name.ok_or("GPU product filename is not UTF-8")?.to_string(),
-        code_digest(&bytes),
+    let name = declare(path, &bytes, declared)?;
+    Ok((name, code_digest(&bytes)))
+}
+
+/// The product's file name, after adding the surfaces whose arguments its
+/// `bytes` declare to `declared`.
+fn declare(path: &Path, bytes: &[u8], declared: &mut Declared) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("GPU product filename is not UTF-8")?
+        .to_string();
+    let surfaces = exact_plan::surface_arguments::declared(bytes)
+        .map_err(|e| format!("GPU product {}: {e}", path.display()))?;
+    for (surface, arguments) in surfaces {
+        declared.insert(surface, (arguments, name.clone()));
+    }
+    Ok(name)
+}
+
+/// Refuse a plan whose canvas passes a named argument that its surface's GPU
+/// product, bound beside the plan, does not declare, or more values by position
+/// than it has arguments (expo/exact#176). The product
+/// compiles before this bake reads the Contract, so the two disagree only
+/// when a source changed in between; at run time the canvas would fail to
+/// bind.
+fn surface_arguments(plan: &exact_plan::Plan, declared: &Declared) -> Result<(), String> {
+    let arguments = declared
+        .iter()
+        .map(|(surface, (names, _))| (surface.clone(), names.clone()))
+        .collect();
+    let missing = exact_plan::surface_arguments::undeclared(plan, &arguments);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let each = missing.iter().map(|found| {
+        use exact_plan::surface_arguments::Undeclared;
+        let surface = found.surface();
+        let (names, product) = &declared[surface];
+        let has = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
+        match found {
+            Undeclared::Name { argument, .. } => format!("canvas surface `{surface}` passes `{argument}`, which the GPU product {product} does not declare (it declares {has})"),
+            Undeclared::Arity { passed, .. } => format!("canvas surface `{surface}` passes {passed} values by position, and the GPU product {product} declares {} argument{} ({has})", names.len(), if names.len() == 1 { "" } else { "s" }),
+        }
+    });
+    Err(format!(
+        "{}: a source changed after the GPU product compiled and before the Contract bake read it (an edit while the build ran); build again",
+        each.collect::<Vec<_>>().join("; ")
     ))
 }
 
@@ -819,681 +1361,14 @@ fn hash(bytes: &[u8]) -> String {
     exact_update::sha256_hex(bytes)
 }
 
+mod launch;
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[test]
-    fn loopback_callback_ports_retain_the_listener() {
-        let plan = exact_plan::builder::PlanBuilder::new(0, 0)
-            .finish()
-            .unwrap()
-            .encode();
-        for callback in [
-            "http://127.0.0.1/auth/callback",
-            "http://127.0.0.1:1455/auth/callback",
-            "http://[::1]:1455/auth/callback",
-        ] {
-            let inputs = json!({"grantCeiling": format!("auth.callback {callback}")});
-            let graph = plan_graph(&plan, &inputs, "aarch64-apple-darwin").unwrap();
-            assert!(
-                graph["loads"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("listen")),
-                "{callback}"
-            );
-        }
-        assert!(!listens(
-            &json!({"grantCeiling": "auth.callback https://example.com/auth/callback"})
-        ));
-    }
-
-    /// LLP 1012.001.000 D6: a development bake leaves its plan's map beside
-    /// it, keyed by that plan's digest; a production bake leaves none, and a
-    /// plan whose nodes the contract no longer compiles to gets none.
-    #[test]
-    fn a_development_bake_leaves_its_plans_source_map() {
-        let root = std::env::temp_dir().join(format!("exact-map-{}", std::process::id()));
-        let (app, out) = (root.join("app"), root.join("out"));
-        std::fs::create_dir_all(&app).unwrap();
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(
-            app.join("app.contract"),
-            "component App\n  view\n    text \"a\" testId=\"a\"\n",
-        )
-        .unwrap();
-        let plan = contract::compile_path(&app.join("app.contract")).unwrap();
-        let bytes = plan.encode();
-        let map = out.join("app.plan.map.json");
-        source_map("development", &app, &out, &plan, &bytes);
-        let written: Value = serde_json::from_slice(&std::fs::read(&map).unwrap()).unwrap();
-        assert_eq!(written["digest"], contract::plan_digest(&bytes));
-        source_map("production", &app, &out, &plan, &bytes);
-        assert!(!map.exists(), "a production bake carries no map");
-        let other =
-            contract::compile("component App\n  view\n    column\n      text \"b\"\n").unwrap();
-        source_map("development", &app, &out, &other, &other.encode());
-        assert!(!map.exists(), "a map for other nodes is never written");
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// LLP 1096 D8: a declared sound is not a node, so the plan's `sounds`
-    /// table is what says a fixed build carries the sound arm.
-    #[test]
-    fn a_plan_with_a_sound_loads_the_sound_arm() {
-        let without = exact_plan::builder::PlanBuilder::new(0, 0)
-            .finish()
-            .unwrap();
-        let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
-        b.sound("assets/kick.wav", 4_800, 48_000, 1, "00");
-        let with = b.finish().unwrap();
-        for (plan, loads) in [(without, json!([])), (with, json!(["sound"]))] {
-            let graph =
-                artifact_graph(&plan, &json!({}), &[], false, "aarch64-apple-darwin").unwrap();
-            assert_eq!(graph["loads"], loads);
-        }
-    }
-
-    /// LLP 1042 §9: an image's picture in picture is the video arm's, so a
-    /// plan that asks for it loads the arm with no `video` node.
-    #[test]
-    fn a_plan_that_floats_an_image_loads_the_video_arm() {
-        let plan = contract::compile(
-            "component App\n  action float\n    requestPictureInPicture(\"page\")\n  view\n    column\n      button press=float\n        text \"Float\"\n      image \"assets/a.png\" id=\"page\" width=1 height=1\n",
-        )
-        .unwrap();
-        let graph = artifact_graph(&plan, &json!({}), &[], false, "aarch64-apple-darwin").unwrap();
-        assert_eq!(graph["loads"], json!(["video"]));
-    }
-
-    /// LLP 1075.003.000.001 §4.3: the plan requires the hatch words it marks
-    /// that this platform's module handles, and no others.
-    #[test]
-    fn a_plan_requires_the_hatch_words_its_platform_handles() {
-        let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
-        for word in ["dot", "avatar", "avatar", "badge"] {
-            let expr = b.constant(&exact_plan::Value::str(word));
-            let bindings = [exact_plan::BindingsRow {
-                kind: exact_plan::BindingKind::Prop,
-                id: exact_kernel::PropId::Hatch as u16,
-                expr,
-                written: true,
-            }];
-            b.node(
-                exact_kernel::NodeType::Video as u8,
-                None,
-                None,
-                0,
-                &bindings,
-                &[],
-                None,
-            );
-        }
-        let plan = b.finish().unwrap();
-        let requires = |inputs: Value| {
-            let graph = artifact_graph(&plan, &inputs, &[], false, "aarch64-apple-darwin").unwrap();
-            graph["artifacts"][0]["requires"]["hatches"].clone()
-        };
-        // This platform handles `avatar` and `dot`; `badge` is another platform's.
-        assert_eq!(
-            requires(json!({"hatches": ["avatar", "dot", "unused"]})),
-            json!(["avatar", "dot"])
-        );
-        // A platform that handles none of them is asked for nothing.
-        assert_eq!(requires(json!({"hatches": null})), Value::Null);
-        assert_eq!(requires(json!({})), Value::Null);
-    }
-
-    /// LLP 1108 D6 R2: a TypeScript app's plan requires the prelude runtime
-    /// its compatibility inputs carry (`exactBodyFrom`), so an older cohort
-    /// takes no bundle; an app without one requires none.
-    #[test]
-    fn a_plan_requires_the_typescript_runtime_its_inputs_carry() {
-        let plan = exact_plan::builder::PlanBuilder::new(0, 0)
-            .finish()
-            .unwrap();
-        let requires = |inputs: Value| {
-            let graph = artifact_graph(&plan, &inputs, &[], false, "aarch64-apple-ios").unwrap();
-            graph["artifacts"][0]["requires"]["typescriptRuntime"].clone()
-        };
-        assert_eq!(
-            requires(json!({"typescriptRuntime": crate::compat::TYPESCRIPT_RUNTIME})),
-            json!(crate::compat::TYPESCRIPT_RUNTIME)
-        );
-        assert_eq!(requires(json!({})), Value::Null);
-    }
-
-    /// LLP 1098 D8: the receipt says whether a node claims the media session.
-    #[test]
-    fn a_plan_with_metadata_claims_the_media_session() {
-        for (prop, claims) in [
-            (exact_kernel::PropId::Src, false),
-            (exact_kernel::PropId::MediaTitle, true),
-        ] {
-            let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
-            let expr = b.constant(&exact_plan::Value::str("Episode 1"));
-            let bindings = [exact_plan::BindingsRow {
-                kind: exact_plan::BindingKind::Prop,
-                id: prop as u16,
-                expr,
-                written: true,
-            }];
-            b.node(
-                exact_kernel::NodeType::Video as u8,
-                None,
-                None,
-                0,
-                &bindings,
-                &[],
-                None,
-            );
-            let graph = artifact_graph(
-                &b.finish().unwrap(),
-                &json!({}),
-                &[],
-                false,
-                "aarch64-apple-darwin",
-            )
-            .unwrap();
-            assert_eq!(
-                (graph["loads"].clone(), graph["mediaSession"].clone()),
-                (json!(["video"]), json!(claims))
-            );
-        }
-    }
-
-    /// LLP 1116.011 D2.3: the receipt says what the first route stands on, for
-    /// the iOS launch screen: the grouped grey where the route scrolls a
-    /// grouped list (stopwatch, round 13), the page's own otherwise.
-    #[test]
-    fn a_plan_says_the_ground_its_first_route_stands_on() {
-        const SCREEN: &str = "routes nav
-  home \"/\"
-component App
-  view
-    main navigationKey=`${top(nav).id}` navigationBack=\"back\"
-      for e in stack(nav) key=e.id
-        column navigationKey=`${e.id}` navigationScroll=\"l\" ROUTE position=\"absolute\" inset=0
-          header
-            text \"Laps\" role=\"heading\" aria-level=1
-          LIST
-            section
-              row
-                text \"One\"
-";
-        const GROUPED: &str =
-            "list id=\"l\" appearance=\"auto\" listStyle=\"inset-grouped\" flex=1 min-height=0";
-        let launch = |route: &str, list: &str| {
-            let plan = contract::compile(&SCREEN.replace("ROUTE", route).replace("LIST", list))
-                .unwrap_or_else(|e| panic!("{e}"));
-            artifact_graph(&plan, &json!({}), &[], false, "aarch64-apple-ios-sim").unwrap()
-                ["launchBackground"]
-                .clone()
-        };
-        assert_eq!(launch("", GROUPED), json!("grouped"));
-        assert_eq!(
-            launch("", &GROUPED.replace("inset-grouped", "grouped")),
-            json!("grouped")
-        );
-        // Any other scroll, or a page of its own, is the platform's.
-        assert_eq!(
-            launch("", "scroll id=\"l\" flex=1 min-height=0"),
-            json!("system")
-        );
-        assert_eq!(
-            launch("background-color=\"-exact-background\"", GROUPED),
-            json!("system")
-        );
-        // No route at all, as a plan with no navigation root is.
-        let bare =
-            contract::compile("component App\n  view\n    text \"a\" testId=\"a\"\n").unwrap();
-        assert_eq!(
-            artifact_graph(&bare, &json!({}), &[], false, "aarch64-apple-ios-sim").unwrap()
-                ["launchBackground"],
-            json!("system")
-        );
-    }
-
-    #[test]
-    fn a_no_delivery_development_bake_names_its_gpu_dev_module() {
-        // Games are store L=0: the cohort has no trust input, yet the
-        // host-less proof's split host bake must name the gpu-dev module.
-        let card = gpu_card(
-            "com.example.game",
-            "c",
-            "development",
-            Some("libg.so".into()),
-            None,
-        );
-        assert_eq!(card.as_ref().unwrap()["name"], "libg.so");
-        assert_eq!(card.as_ref().unwrap()["receipt"], true);
-        let product = Some(("libg.so".into(), "ab".into()));
-        let release = gpu_card(
-            "com.example.game",
-            "c",
-            "production",
-            Some("libg.so".into()),
-            product,
-        );
-        assert_eq!(release.as_ref().unwrap()["sha256"], "ab");
-        assert_eq!(release.unwrap()["trust"], "production");
-        assert!(gpu_card(
-            "com.example.game",
-            "c",
-            "production",
-            Some("libg.so".into()),
-            None
-        )
-        .is_none());
-    }
-
-    fn rust_fixture(plan: &[u8]) -> (PathBuf, Value, Value) {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "exact-rust-bake-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        // Parallel tests can observe the same clock tick. Each fixture owns
-        // its directory exclusively, including cleanup after staging.
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(root.join("input")).unwrap();
-        let inputs =
-            json!({"app":"com.exact.caltrain","grantCeiling":"","rustGrants":"","rustMode":"wasm"});
-        let module = b"\0asm\x01\0\0\0";
-        let receipt = json!({"version":1,"kind":"rust","abi":crate::compat::RUST_ABI,"appId":inputs["app"],"grants":"",
-            "target":"wasm32-unknown-unknown","executor":"wasm",
-            "plan":{"file":"app.plan","sha256":hash(plan),"bytes":plan.len()},
-            "module":{"file":"app.module.wasm","sha256":hash(module),"bytes":module.len()}});
-        std::fs::write(root.join("input/app.module.wasm"), module).unwrap();
-        std::fs::write(root.join("input/app.module.json"), receipt.to_string()).unwrap();
-        (root, inputs, receipt)
-    }
-
-    #[test]
-    fn supplemental_rust_is_real_paired_bytes_with_executor_requirements() {
-        let mut plan = exact_plan::builder::PlanBuilder::new(0, 0)
-            .finish()
-            .unwrap();
-        plan.app_id = "com.exact.caltrain".into();
-        let bytes = plan.encode();
-        let (root, inputs, _) = rust_fixture(&bytes);
-        let cards = stage_rust_bundle(
-            &root.join("input"),
-            &root.join("out"),
-            &bytes,
-            &inputs,
-            "aarch64-apple-ios",
-        )
-        .unwrap();
-        assert_eq!(cards.len(), 2);
-        for card in &cards {
-            let actual =
-                std::fs::read(root.join("out").join(card["name"].as_str().unwrap())).unwrap();
-            assert_eq!(card["sha256"], hash(&actual));
-            assert_eq!(card["bytes"], actual.len());
-        }
-        let graph = artifact_graph(&plan, &inputs, &cards, false, "aarch64-apple-ios").unwrap();
-        for row in graph["artifacts"].as_array().unwrap() {
-            assert_eq!(row["requires"]["rustAbi"], 2);
-            assert_eq!(row["requires"]["rustMode"], "wasm");
-            assert_eq!(row["requires"]["rustTarget"], "wasm32-unknown-unknown");
-        }
-        assert!(graph["artifacts"][0]["requires"].get("sources").is_none());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn tiered_assets_bind_the_complete_container_and_exact_native_cohort() {
-        let mut plan = exact_plan::builder::PlanBuilder::new(0, 0)
-            .finish()
-            .unwrap();
-        plan.app_id = "com.exact.caltrain".into();
-        let bytes = plan.encode();
-        let (root, mut inputs, mut receipt) = rust_fixture(&bytes);
-        let target = "aarch64-apple-darwin";
-        let module = b"EXLT\x01\0\0\0\x08\0\0\0\0asm\x01\0\0\0native";
-        inputs["rustMode"] = json!("tiered");
-        receipt["executor"] = json!("tiered");
-        receipt["target"] = json!(target);
-        receipt["module"] =
-            json!({"file":"app.module.bin","sha256":hash(module),"bytes":module.len()});
-        std::fs::write(root.join("input/app.module.bin"), module).unwrap();
-        std::fs::write(root.join("input/app.module.json"), receipt.to_string()).unwrap();
-        let stage = |host| {
-            stage_rust_bundle(
-                &root.join("input"),
-                &root.join("out"),
-                &bytes,
-                &inputs,
-                host,
-            )
-        };
-        let cards = stage(target).unwrap();
-        let graph = artifact_graph(&plan, &inputs, &cards, false, target).unwrap();
-        for row in graph["artifacts"].as_array().unwrap() {
-            assert_eq!(row["requires"]["rustMode"], "tiered");
-            assert_eq!(row["requires"]["rustTarget"], target);
-        }
-        for incompatible in [
-            "x86_64-apple-darwin",
-            "aarch64-apple-ios",
-            "wasm32-unknown-unknown",
-        ] {
-            assert!(stage(incompatible).is_err(), "{incompatible}");
-        }
-        // A changed native companion is covered by the same authenticated digest.
-        let mut changed = module.to_vec();
-        *changed.last_mut().unwrap() ^= 1;
-        std::fs::write(root.join("input/app.module.bin"), changed).unwrap();
-        assert!(stage(target).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn supplemental_rust_refuses_policy_identity_grants_target_and_tampered_pair() {
-        let plan = b"exact baked plan";
-        let (root, mut inputs, receipt) = rust_fixture(plan);
-        for (key, value) in [
-            ("appId", json!("another.app")),
-            ("grants", json!("secret.keep token")),
-            ("abi", json!(99)),
-            ("kind", json!("javascript")),
-            ("target", json!("aarch64-apple-ios")),
-            ("executor", json!("native")),
-        ] {
-            let mut changed = receipt.clone();
-            changed[key] = value;
-            std::fs::write(root.join("input/app.module.json"), changed.to_string()).unwrap();
-            assert!(
-                stage_rust_bundle(
-                    &root.join("input"),
-                    &root.join("out"),
-                    plan,
-                    &inputs,
-                    "aarch64-apple-ios"
-                )
-                .is_err(),
-                "{key}"
-            );
-            assert!(!root.join("out/rust").exists());
-        }
-        std::fs::write(root.join("input/app.module.json"), receipt.to_string()).unwrap();
-        inputs["rustMode"] = json!("off");
-        assert!(stage_rust_bundle(
-            &root.join("input"),
-            &root.join("out"),
-            plan,
-            &inputs,
-            "aarch64-apple-ios"
-        )
-        .is_err());
-        inputs["rustMode"] = json!("wasm");
-        assert!(stage_rust_bundle(
-            &root.join("input"),
-            &root.join("out"),
-            b"changed plan",
-            &inputs,
-            "aarch64-apple-ios"
-        )
-        .is_err());
-        std::fs::write(root.join("input/app.module.wasm"), b"changed module").unwrap();
-        assert!(stage_rust_bundle(
-            &root.join("input"),
-            &root.join("out"),
-            plan,
-            &inputs,
-            "aarch64-apple-ios"
-        )
-        .is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn mixed_rust_receipt_preserves_its_own_scope_under_the_union_ceiling() {
-        let plan = b"mixed baked plan";
-        let (root, mut inputs, mut receipt) = rust_fixture(plan);
-        inputs["grantCeiling"] = json!("fs.read app:/data/rust\nnet.fetch https://example.test/");
-        inputs["rustGrants"] = json!("fs.read app:/data/rust");
-        inputs["javascriptGrants"] = json!("net.fetch https://example.test/");
-        receipt["grants"] = inputs["rustGrants"].clone();
-        std::fs::write(root.join("input/app.module.json"), receipt.to_string()).unwrap();
-        assert!(stage_rust_bundle(
-            &root.join("input"),
-            &root.join("out"),
-            plan,
-            &inputs,
-            "aarch64-apple-ios"
-        )
-        .is_ok());
-        receipt["grants"] = inputs["grantCeiling"].clone();
-        std::fs::write(root.join("input/app.module.json"), receipt.to_string()).unwrap();
-        assert!(
-            stage_rust_bundle(
-                &root.join("input"),
-                &root.join("out"),
-                plan,
-                &inputs,
-                "aarch64-apple-ios"
-            )
-            .is_err(),
-            "a module cannot borrow its sibling's grant"
-        );
-        receipt["grants"] = inputs["rustGrants"].clone();
-        std::fs::write(root.join("input/app.module.json"), receipt.to_string()).unwrap();
-        inputs["grantCeiling"] = inputs["javascriptGrants"].clone();
-        assert!(
-            stage_rust_bundle(
-                &root.join("input"),
-                &root.join("out"),
-                plan,
-                &inputs,
-                "aarch64-apple-ios"
-            )
-            .is_err(),
-            "source grants must fit the host ceiling"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn signed_release_requires_the_complete_real_supplemental_roster() {
-        let (mut compat, mut receipt, plan) = signed_fixture();
-        let (root, inputs, _) = rust_fixture(&plan);
-        let cards = stage_rust_bundle(
-            &root.join("input"),
-            &root.join("out"),
-            &plan,
-            &inputs,
-            "aarch64-apple-ios",
-        )
-        .unwrap();
-        for card in &cards {
-            receipt["envelope"]["assets"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({
-                "name":card["name"],"sha256":card["sha256"],"bytes":card["bytes"],
-                "url":format!("../../blobs/{}",card["sha256"].as_str().unwrap())}));
-        }
-        // A fresh process-local test key: no publisher's private key is stored.
-        let canonical = exact_update::canonical_bytes(&receipt["envelope"].to_string()).unwrap();
-        let output = crate::bun().args(["-e", r#"
-            const {generateKeyPairSync,sign}=require('node:crypto');
-            const {publicKey,privateKey}=generateKeyPairSync('ed25519');
-            process.stdout.write(JSON.stringify({public:publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('base64'),
-                signature:sign(null,Buffer.from(process.argv[1]),privateKey).toString('base64')}));
-        "#]).arg(String::from_utf8(canonical).unwrap()).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let signing: Value = serde_json::from_slice(&output.stdout).unwrap();
-        compat.inputs["keys"] = json!({"fixture":signing["public"]});
-        receipt["envelope"]["signature"] =
-            json!({"keyId":"fixture","ed25519":signing["signature"]});
-        let receipt = serde_json::to_vec(&receipt).unwrap();
-        assert!(apply_release(&mut compat, &receipt, &plan)
-            .unwrap_err()
-            .contains("complete embedded asset roster"));
-        let assets = compat.embedded["assets"].as_array_mut().unwrap();
-        assets.extend(cards);
-        assets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        apply_release(&mut compat, &receipt, &plan).unwrap();
-        assert_eq!(compat.embedded["seq"], 1);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    /// LLP 1141.001 D1: a bundled SVG image whose art is under a `mask`
-    /// loads the island module, though the plan has no `mask`; the same
-    /// logo without one, an SVG under another name and a PNG load nothing.
-    #[test]
-    #[cfg(unix)]
-    fn a_masked_svg_image_loads_the_svg_island_module() {
-        let root = std::env::temp_dir().join(format!(
-            "exact-bake-svg-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(root.join("assets/sponsors")).unwrap();
-        let art = "<path d=\"M0 0H5V5H0Z\" fill=\"#F2545B\"/>";
-        let masked = format!(
-            "<svg width=\"24\" height=\"12\" viewBox=\"0 0 24 12\" xmlns=\"http://www.w3.org/2000/svg\">\
-             <mask id=\"m\" style=\"mask-type:luminance\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"24\" height=\"12\">\
-             <path d=\"M24 0H0V12H24V0Z\" fill=\"white\"/></mask><g mask=\"url(#m)\">{art}</g></svg>"
-        );
-        let plain =
-            format!("<svg viewBox=\"0 0 24 12\" xmlns=\"http://www.w3.org/2000/svg\">{art}</svg>");
-        std::fs::write(root.join("assets/sponsors/plain.svg"), &plain).unwrap();
-        std::fs::write(root.join("assets/icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-        let plan = exact_plan::builder::PlanBuilder::new(0, 0)
-            .finish()
-            .unwrap();
-        let manifest = Manifest::read(&root).unwrap();
-        let loads = |root: &Path| {
-            let cards = asset_cards(root, &root.join("out"), &manifest).unwrap();
-            let pictures = asset_islands(root, &cards);
-            artifact_graph(&plan, &json!({}), &cards, pictures, "aarch64-apple-ios").unwrap()
-                ["loads"]
-                .clone()
-        };
-        assert_eq!(loads(&root), json!([]));
-        // The host sniffs the bytes, so a masked SVG named `.png` counts too.
-        std::fs::write(root.join("assets/sponsors/logo.png"), &masked).unwrap();
-        assert_eq!(loads(&root), json!(["svg"]));
-        std::fs::remove_file(root.join("assets/sponsors/logo.png")).unwrap();
-        std::fs::write(root.join("assets/sponsors/gold.svg"), &masked).unwrap();
-        assert_eq!(loads(&root), json!(["svg"]));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn the_embedded_roster_uses_the_copy_gate_and_refuses_symlink_assets() {
-        let root = std::env::temp_dir().join(format!(
-            "exact-bake-assets-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(root.join("assets")).unwrap();
-        std::fs::create_dir_all(root.join("deck/nested")).unwrap();
-        std::fs::write(root.join("assets/image.png"), b"image").unwrap();
-        std::fs::write(root.join("deck/nested/index.html"), b"deck").unwrap();
-        let manifest = Manifest::read(&root).unwrap();
-        let cards = asset_cards(&root, &root.join("out"), &manifest).unwrap();
-        assert_eq!(
-            cards,
-            vec![
-                json!({"name":"assets/image.png","sha256":hash(b"image"),"bytes":5}),
-                json!({"name":"deck/nested/index.html","sha256":hash(b"deck"),"bytes":4}),
-            ]
-        );
-        std::fs::write(root.join("assets/two words.png"), b"space").unwrap();
-        assert!(asset_cards(&root, &root.join("out"), &manifest)
-            .unwrap_err()
-            .contains("bake asset gate: the asset name assets/two words.png is not portable"));
-        std::fs::remove_file(root.join("assets/two words.png")).unwrap();
-        std::fs::write(root.join("outside"), b"must not be embedded").unwrap();
-        std::os::unix::fs::symlink("../outside", root.join("assets/escape")).unwrap();
-        assert!(asset_cards(&root, &root.join("out"), &manifest)
-            .unwrap_err()
-            .contains("bake asset gate"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    fn signed_fixture() -> (Compat, Value, Vec<u8>) {
-        let raw = include_bytes!("../../update/tests/it/fixtures/publisher/exact.json");
-        let head = Envelope::parse(raw).unwrap();
-        let plan = include_bytes!("../../update/tests/it/fixtures/publisher/app.plan").to_vec();
-        let key = include_str!("../../update/tests/it/fixtures/publisher/caltrain-2026.pub").trim();
-        let mut assets = head
-            .assets
-            .iter()
-            .map(|a| json!({"name":a.name,"sha256":a.sha256,"bytes":a.bytes}))
-            .collect::<Vec<_>>();
-        assets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        let compat = Compat {
-            id: head.stream.compatibility_id.clone(),
-            inputs: json!({"app":head.app_id,"trust":"production","keys":{"caltrain-2026":key},"store":{"L":"A"}}),
-            channel: head.stream.channel.clone(),
-            origin: None,
-            activate: "next-launch".into(),
-            target: "aarch64-apple-ios".into(),
-            reach: Value::Null,
-            painter: None,
-            game: false,
-            embedded: json!({"seq":0,"genesis":true,"entryDigest":null,"plan":{"sha256":head.plan.sha256,"bytes":head.plan.bytes},"assets":assets}),
-        };
-        (
-            compat,
-            json!({"envelope":serde_json::from_slice::<Value>(raw).unwrap()}),
-            plan,
-        )
-    }
-
-    #[test]
-    fn a_production_sequence_is_bound_to_a_signed_matching_complete_bundle() {
-        let (mut compat, receipt, plan) = signed_fixture();
-        apply_release(&mut compat, &serde_json::to_vec(&receipt).unwrap(), &plan).unwrap();
-        assert_eq!(compat.embedded["seq"], 1);
-        assert_eq!(compat.embedded["genesis"], false);
-        assert_eq!(compat.embedded["entryDigest"].as_str().unwrap().len(), 64);
-        let baked = Baked::from_compat(&compat.to_json(), &plan).unwrap();
-        assert_eq!(baked.embedded.compatibility_id, compat.id);
-        assert_eq!(baked.embedded.seq, 1);
-
-        let (mut wrong, _, _) = signed_fixture();
-        wrong.embedded["assets"] = json!([]);
-        assert!(
-            apply_release(&mut wrong, &serde_json::to_vec(&receipt).unwrap(), &plan)
-                .unwrap_err()
-                .contains("complete embedded asset roster")
-        );
-        let (mut wrong, _, _) = signed_fixture();
-        wrong.embedded["plan"]["sha256"] = json!("0".repeat(64));
-        assert!(
-            apply_release(&mut wrong, &serde_json::to_vec(&receipt).unwrap(), &plan)
-                .unwrap_err()
-                .contains("embedded.plan does not match")
-        );
-        let (mut wrong, mut forged, _) = signed_fixture();
-        forged["envelope"]["stream"]["seq"] = json!(41);
-        assert!(apply_release(&mut wrong, &serde_json::to_vec(&forged).unwrap(), &plan).is_err());
-        let (mut wrong, _, _) = signed_fixture();
-        wrong.channel = "another".into();
-        assert!(apply_release(&mut wrong, &serde_json::to_vec(&receipt).unwrap(), &plan).is_err());
-    }
-}
+mod launch_tests;
+#[cfg(all(test, unix))]
+mod plist_tests;
+#[cfg(test)]
+mod release_tests;
+#[cfg(test)]
+mod sources_tests;
+#[cfg(test)]
+mod tests;

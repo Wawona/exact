@@ -19,6 +19,34 @@ fn main() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
 
+    let (module, info) = naga::back::pipeline_constants::process_overrides(
+        &module,
+        &info,
+        None,
+        &Default::default(),
+    )
+    .expect("general shader constants");
+
+    let [vertex, fragment, vs_flat_fill, fs_flat_fill, vs_glyph, fs_glyph, vs_rounded_solid, fs_rounded_solid, vs_mip, fs_mip] =
+        [
+            "vs_main",
+            "fs_main",
+            "vs_flat_fill",
+            "fs_flat_fill",
+            "vs_glyph",
+            "fs_glyph",
+            "vs_rounded_solid",
+            "fs_rounded_solid",
+            "vs_mip",
+            "fs_mip",
+        ]
+        .map(|name| {
+            module
+                .entry_points
+                .iter()
+                .position(|e| e.name == name)
+                .expect(name)
+        });
     let mut metal = msl::Options {
         lang_version: (2, 0),
         fake_missing_bindings: false,
@@ -74,8 +102,26 @@ fn main() {
     fs::write(
         out.join("metal_entries.rs"),
         format!(
-            "const VERTEX: &str = {:?};\nconst FRAGMENT: &str = {:?};\n",
-            entries[0], entries[1]
+            "const VERTEX: &str = {:?};\n\
+             const FRAGMENT: &str = {:?};\n\
+             const VS_FLAT_FILL: &str = {:?};\n\
+             const FS_FLAT_FILL: &str = {:?};\n\
+             const VS_GLYPH: &str = {:?};\n\
+             const FS_GLYPH: &str = {:?};\n\
+             const VS_ROUNDED_SOLID: &str = {:?};\n\
+             const FS_ROUNDED_SOLID: &str = {:?};\n\
+             const VS_MIP: &str = {:?};\n\
+             const FS_MIP: &str = {:?};\n",
+            entries[vertex],
+            entries[fragment],
+            entries[vs_flat_fill],
+            entries[fs_flat_fill],
+            entries[vs_glyph],
+            entries[fs_glyph],
+            entries[vs_rounded_solid],
+            entries[fs_rounded_solid],
+            entries[vs_mip],
+            entries[fs_mip],
         ),
     )
     .unwrap();
@@ -93,7 +139,7 @@ fn main() {
         .map(|entry| entry.expect("HLSL entry point"))
         .collect();
     fs::write(out.join("ink.hlsl"), fixed_sampler_hlsl(&hlsl_source)).unwrap();
-    build_dxbc(&out, &entries);
+    build_dxbc(&out, [&entries[vertex], &entries[fragment]]);
 
     for entry in &module.entry_points {
         let pipeline = spv::PipelineOptions {
@@ -249,7 +295,7 @@ fn fixed_sampler_hlsl(source: &str) -> String {
 
 // The cross-check has no Windows SDK. Empty binaries refuse at device creation.
 // @ref LLP 1149 D6.1.
-fn build_dxbc(out: &Path, entries: &[String]) {
+fn build_dxbc(out: &Path, entries: [&str; 2]) {
     println!("cargo:rerun-if-env-changed=PATH");
     let windows = std::env::var("TARGET").unwrap().contains("windows");
     let mut fxc = None;
@@ -282,15 +328,7 @@ fn build_dxbc(out: &Path, entries: &[String]) {
             continue;
         }
         let result = Command::new(fxc.as_ref().unwrap())
-            .args([
-                "/nologo",
-                "/O3",
-                "/T",
-                profile,
-                "/E",
-                &entries[entry],
-                "/Fo",
-            ])
+            .args(["/nologo", "/O3", "/T", profile, "/E", entries[entry], "/Fo"])
             .arg(&path)
             .arg(out.join("ink.hlsl"))
             .output()

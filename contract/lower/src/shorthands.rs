@@ -25,7 +25,12 @@ pub(crate) fn rows(name: &str) -> &'static [StyleId] {
         "border-right" => &[BorderWidthRight, BorderStyleRight, BorderColorRight],
         "border-bottom" => &[BorderWidthBottom, BorderStyleBottom, BorderColorBottom],
         "border-left" => &[BorderWidthLeft, BorderStyleLeft, BorderColorLeft],
-        "text-decoration" => &[TextDecorationLine],
+        "text-decoration" => &[
+            TextDecorationLine,
+            TextDecorationStyle,
+            TextDecorationColor,
+            TextDecorationThickness,
+        ],
         // @ref LLP 1093 §1
         "columns" => &[ColumnWidth, ColumnCount],
         "column-rule" => &[ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor],
@@ -40,6 +45,19 @@ pub(crate) fn rows(name: &str) -> &'static [StyleId] {
         "text-box" => &[TextBoxTrim, TextBoxEdge],
         // CSS Inline Layout 3 §4: `alignment-baseline` and `baseline-shift`.
         "vertical-align" => &[VerticalAlign, BaselineShift],
+        // @ref LLP 1057.003 D5 — Scroll-driven Animations 1 §2.2.4, §3.2.4.
+        "scroll-timeline" => &[ScrollTimelineName, ScrollTimelineAxis],
+        "view-timeline" => &[ViewTimelineName, ViewTimelineAxis, ViewTimelineInset],
+        // @ref LLP 1123 D4 — the regions and edges, then `align`'s alignment.
+        "-exact-safe-area-ignore" => &[SafeAreaIgnore, SafeAreaIgnoreAlign],
+        // @ref LLP 1123 D12 — one row, its grammar checked here.
+        "-exact-safe-area-bar" => &[SafeAreaBar],
+        // @ref LLP 1123 D13 — whether reach is automatic, then its edges; and the
+        // extension, one row, its grammar checked here.
+        "-exact-safe-area-reach" => &[SafeAreaReach, SafeAreaReachEdges],
+        "-exact-safe-area-extend" => &[SafeAreaExtend],
+        // @ref LLP 1123 D14 — the edges that are soft, then those that are hard.
+        "-exact-scroll-edge-effect-style" => &[ScrollEdgeEffectSoft, ScrollEdgeEffectHard],
         _ => unreachable!("known shorthand"),
     }
 }
@@ -58,6 +76,24 @@ pub(crate) fn component(value: &Expr, name: &str, index: usize) -> Result<Expr, 
             out = if index == 0 { Expr::Str("baseline".into(), *span) } else { Expr::Number(*n, *span) };
         }
         Expr::Str(text, span) if name == "font" => out = font(text, *span)?[index].clone(),
+        Expr::Str(text, span) if name == "-exact-safe-area-ignore" => {
+            out = Expr::Str(safe_area_ignore(text, *span)?[index].clone(), *span);
+        }
+        Expr::Str(text, span) if name == "-exact-safe-area-bar" => {
+            out = Expr::Str(safe_area_bar(text, *span)?, *span);
+        }
+        Expr::Str(text, span) if name == "-exact-scroll-edge-effect-style" => {
+            out = Expr::Str(scroll_edge_effect_style(text, *span)?[index].clone(), *span);
+        }
+        Expr::Str(text, span) if name == "-exact-safe-area-reach" => {
+            out = Expr::Str(safe_area_reach(text, *span)?[index].clone(), *span);
+        }
+        Expr::Str(text, span) if name == "-exact-safe-area-extend" => {
+            out = Expr::Str(safe_area_extend(text, *span)?, *span);
+        }
+        Expr::Str(text, span) if name.ends_with("-timeline") => {
+            out = Expr::Str(timeline(name, text, *span)?[index].clone(), *span);
+        }
         Expr::Number(_, span) if name == "font" => return font("", *span).map(|_| out),
         Expr::Number(n, span) if name == "column-count" && *n < 1.0 => {
             return err("lower-attr-value", "`column-count` is a positive integer or `auto`", *span);
@@ -81,8 +117,9 @@ pub(crate) fn component(value: &Expr, name: &str, index: usize) -> Result<Expr, 
         }
         Expr::Let { body, .. } => **body = component(body, name, index)?,
         Expr::Str(text, span) => {
-            if name == "text-decoration" { out = Expr::Str(decoration(text, *span)?, *span); }
-            else {
+            if name == "text-decoration" {
+                out = Expr::Str(decoration(text, *span)?[index].clone(), *span);
+            } else {
                 let part = border(name, text, *span)?[index % 3].clone();
                 // A named width (`-exact-hairline`) stays its name: the kernel resolves it.
                 out = if index.is_multiple_of(3) && exact_kernel::style::relative::named_length(&part).is_none() {
@@ -104,6 +141,53 @@ pub(crate) fn component(value: &Expr, name: &str, index: usize) -> Result<Expr, 
             return err("lower-css-shorthand", format!("`{name}`: `{n}` is a number, and a CSS shorthand is a string{like}"), *span);
         }
         _ => return err("lower-css-shorthand", format!("`{name}` takes a literal CSS shorthand or a choice of literals; computed strings cannot be split into longhands"), value.span()),
+    }
+    Ok(out)
+}
+
+/// `scroll-timeline: <name> <axis>?` and `view-timeline: <name> [<axis> ||
+/// <inset>]?` (one timeline; a list is refused), into their longhands; an
+/// omitted axis is `block` and an omitted inset `auto`. The name and inset
+/// are the kernel's to check.
+fn timeline(name: &str, text: &str, span: Span) -> Result<Vec<String>, LowerError> {
+    let refuse = |why: &str| {
+        let example = if name == "view-timeline" {
+            "--card x 10px"
+        } else {
+            "--cols x"
+        };
+        err(
+            "lower-css-shorthand",
+            format!("`{name}`: {why}; write a name, then an optional axis, e.g. `{example}`"),
+            span,
+        )
+    };
+    if text.contains(',') {
+        return refuse("one timeline per node, not a list");
+    }
+    let words = words(text);
+    let Some((first, rest)) = words.split_first() else {
+        return refuse("an empty value");
+    };
+    let is_axis =
+        |w: &str| exact_kernel::TimelineAxis::from_name(&w.to_ascii_lowercase()).is_some();
+    let axes: Vec<usize> = (0..rest.len()).filter(|&i| is_axis(rest[i])).collect();
+    let axis = match axes[..] {
+        [] => "block".to_string(),
+        // `<axis> || <inset>`: the axis before or after the inset.
+        [i] if i == 0 || i == rest.len() - 1 => rest[i].to_ascii_lowercase(),
+        _ => return refuse("one axis, before or after the inset"),
+    };
+    let others: Vec<&str> = (0..rest.len())
+        .filter(|i| !axes.contains(i))
+        .map(|i| rest[i])
+        .collect();
+    let mut out = vec![first.to_string(), axis];
+    match (name, others.len()) {
+        ("view-timeline", 0) => out.push("auto".into()),
+        ("view-timeline", 1 | 2) => out.push(others.join(" ")),
+        (_, 0) => {}
+        _ => return refuse("more than a name and an axis"),
     }
     Ok(out)
 }
@@ -159,6 +243,20 @@ fn words(text: &str) -> Vec<&str> {
 }
 
 fn border(name: &str, text: &str, span: Span) -> Result<[String; 3], LowerError> {
+    let [width, style, color] = border_parts(name, text, span)?;
+    Ok([
+        width.unwrap_or("3px".into()),
+        style.unwrap_or("none".into()),
+        color.unwrap_or("currentcolor".into()),
+    ])
+}
+
+/// Authored components before the shorthand resets its omitted longhands.
+pub(crate) fn border_parts(
+    name: &str,
+    text: &str,
+    span: Span,
+) -> Result<[Option<String>; 3], LowerError> {
     let mut width = None;
     let mut style = None;
     let mut color = None;
@@ -230,13 +328,13 @@ fn border(name: &str, text: &str, span: Span) -> Result<[String; 3], LowerError>
                 // token is a length, which the refusal below names.
                 use exact_kernel::style::{scale, theme};
                 let length = scale::is_base(word)
-                    || crate::theme::measure_named(word) == Some(exact_tamber::Kind::Length);
+                    || crate::theme::measure_named(word) == Some(exact_forma::Kind::Length);
                 if crate::theme::scan::dotted_name(word)
                     && theme::bound()
                     && !theme::names(word)
                     && !length
                 {
-                    return err("tamber-unknown-token", format!("`{name}=\"{text}\"`: `{word}` is no token of this app's design and no role"), span);
+                    return err("forma-unknown-token", format!("`{name}=\"{text}\"`: `{word}` is no token of this app's design and no role"), span);
                 }
                 return err("lower-css-shorthand", format!("`{word}` is not an admitted `{name}` width, style or color; widths are nonnegative px/pt lengths, `-exact-hairline` or thin/medium/thick"), span);
             }
@@ -256,11 +354,7 @@ fn border(name: &str, text: &str, span: Span) -> Result<[String; 3], LowerError>
             span,
         );
     }
-    Ok([
-        width.unwrap_or("3px".into()),
-        style.unwrap_or("none".into()),
-        color.unwrap_or("currentcolor".into()),
-    ])
+    Ok([width, style, color])
 }
 
 // `columns`: `<column-width> || <column-count>`, each `auto` when not given.
@@ -394,6 +488,7 @@ const FONT_LONGHANDS: &[StyleId] = &[
     StyleId::FontFamily,
     StyleId::FontVariationSettings,
     StyleId::FontOpticalSizing,
+    StyleId::FontFeatureSettings,
 ];
 
 /// `text-box` (`normal`, or a trim and an edge in either order, each
@@ -402,6 +497,170 @@ const FONT_LONGHANDS: &[StyleId] = &[
 /// them, by CSS's grammar. A lone `cap` or `ex` is not an edge (CSS needs its
 /// under edge: `cap text`). A shorthand with no trim trims both ends; with no
 /// edge, its edge is `auto`.
+/// `-exact-safe-area-ignore: <regions>? <edges>? [align <alignment>]?` as its
+/// two rows (LLP 1123 D4): the regions and edges, and the alignment, `none`
+/// without `align`. With `align` alone it takes both regions on every edge,
+/// as naming neither does; each row's own parser checks its words.
+fn safe_area_ignore(text: &str, span: Span) -> Result<[String; 2], LowerError> {
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    let Some(at) = words.iter().position(|w| *w == "align") else {
+        return Ok([text.trim().to_string(), "none".to_string()]);
+    };
+    let [alignment] = words[at + 1..] else {
+        return err(
+            "lower-attr-value",
+            "`-exact-safe-area-ignore`'s `align` takes one alignment, last: `center`, `top`, `bottom`, `leading`, `trailing` or a corner such as `top-leading`",
+            span,
+        );
+    };
+    let regions = match words[..at].join(" ") {
+        taken if taken.is_empty() => "container keyboard".to_string(),
+        taken => taken,
+    };
+    Ok([regions, alignment.to_string()])
+}
+
+/// `-exact-safe-area-bar: none | <edge> [edge-effect] [region]` (LLP 1123
+/// D12), in that order: the row's keywords accept any set, and a bar names
+/// exactly one edge.
+fn safe_area_bar(text: &str, span: Span) -> Result<String, LowerError> {
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    let edge = ["top", "right", "bottom", "left", "start", "end"];
+    let flags = ["edge-effect", "region"];
+    let ordered = |rest: &[&str]| {
+        let at: Vec<usize> = rest
+            .iter()
+            .filter_map(|w| flags.iter().position(|f| f == w))
+            .collect();
+        at.len() == rest.len() && at.windows(2).all(|p| p[0] < p[1])
+    };
+    match words.as_slice() {
+        ["none"] => Ok("none".into()),
+        [e, rest @ ..] if edge.contains(e) && ordered(rest) => Ok(words.join(" ")),
+        _ => err(
+            "lower-attr-value",
+            "`-exact-safe-area-bar` is `none` or one edge (`top`, `right`, `bottom`, `left`, `start` or `end`), then `edge-effect` and `region` if wanted, in that order: e.g. `bottom edge-effect`",
+            span,
+        ),
+    }
+}
+
+/// Whether `words` are an `<edges>` set (LLP 1123 D13, D14): at least one of
+/// `top`, `right`, `bottom`, `left`, `start` and `end`, each once.
+fn edge_set(words: &[&str]) -> bool {
+    let edge = ["top", "right", "bottom", "left", "start", "end"];
+    !words.is_empty()
+        && words.iter().all(|w| edge.contains(w))
+        && words
+            .iter()
+            .enumerate()
+            .all(|(i, w)| !words[..i].contains(w))
+}
+
+/// `unset` for each of a shorthand's `rows`, where the value is that alone.
+fn unset<const N: usize>(text: &str) -> Option<[String; N]> {
+    (text.trim() == "unset").then(|| std::array::from_fn(|_| "unset".to_string()))
+}
+
+/// `-exact-scroll-edge-effect-style: [<edges> [automatic | soft | hard]]#` as its
+/// two rows (LLP 1123 D14), the soft edges and the hard ones, as UIKit holds a
+/// style for each edge: each item's edges in its style's row, an edge in
+/// neither automatic, each edge named once across the list.
+fn scroll_edge_effect_style(text: &str, span: Span) -> Result<[String; 2], LowerError> {
+    if let Some(rows) = unset(text) {
+        return Ok(rows);
+    }
+    let refuse = || {
+        err(
+            "lower-attr-value",
+            "`-exact-scroll-edge-effect-style` is a list of edges, each named once across it, each item ending in a style, `automatic`, `soft` or `hard`: e.g. `top bottom soft` or `top soft, bottom hard`",
+            span,
+        )
+    };
+    let (mut soft, mut hard, mut automatic, mut named) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for item in text.split(',') {
+        let words: Vec<&str> = item.split_ascii_whitespace().collect();
+        let Some((style, edges)) = words.split_last() else {
+            return refuse();
+        };
+        if !edge_set(edges) || edges.iter().any(|e| named.contains(e)) {
+            return refuse();
+        }
+        named.extend_from_slice(edges);
+        match *style {
+            "soft" => soft.extend_from_slice(edges),
+            "hard" => hard.extend_from_slice(edges),
+            "automatic" => automatic.extend_from_slice(edges),
+            _ => return refuse(),
+        }
+    }
+    // Refuse `automatic` on `start` or `end` beside a style on `left` or `right`: the rows hold an
+    // automatic edge as one in neither set, so it could not take the edge from the physical name
+    let has = |edges: &[&str], names: [&str; 2]| edges.iter().any(|e| names.contains(e));
+    if has(&automatic, ["start", "end"])
+        && (has(&soft, ["left", "right"]) || has(&hard, ["left", "right"]))
+    {
+        return err(
+            "lower-attr-value",
+            "`-exact-scroll-edge-effect-style` cannot hold `automatic` on `start` or `end` beside `soft` or `hard` on `left` or `right`: name the automatic edge `left` or `right`, or the styled one `start` or `end`",
+            span,
+        );
+    }
+    let set = |edges: &[&str]| {
+        if edges.is_empty() {
+            "none".to_string()
+        } else {
+            edges.join(" ")
+        }
+    };
+    Ok([set(&soft), set(&hard)])
+}
+
+/// `-exact-safe-area-reach: auto | none | <edges>` as its two rows (LLP 1123
+/// D13): `auto`, or `edges` with the edges named, none for `none`.
+fn safe_area_reach(text: &str, span: Span) -> Result<[String; 2], LowerError> {
+    if let Some(rows) = unset(text) {
+        return Ok(rows);
+    }
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        ["auto"] => Ok(["auto".into(), "none".into()]),
+        ["none"] => Ok(["edges".into(), "none".into()]),
+        edges if edge_set(edges) => Ok(["edges".into(), edges.join(" ")]),
+        _ => err(
+            "lower-attr-value",
+            "`-exact-safe-area-reach` is `auto`, `none`, or the edges it reaches on, each once: e.g. `top bottom`",
+            span,
+        ),
+    }
+}
+
+/// `-exact-safe-area-extend: none | <edges>` (LLP 1123 D13): the edges, each
+/// once. The host places the extension by hand at the box, so no placement
+/// word is taken.
+fn safe_area_extend(text: &str, span: Span) -> Result<String, LowerError> {
+    if text.trim() == "unset" {
+        return Ok("unset".into());
+    }
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    if words == ["none"] || edge_set(&words) {
+        return Ok(words.join(" "));
+    }
+    if words.contains(&"manual") {
+        return err(
+            "lower-attr-value",
+            "`-exact-safe-area-extend` takes no `manual`: the host always places the extension at the box's final frame (LLP 1123 D13). Name the edges alone: e.g. `top bottom`",
+            span,
+        );
+    }
+    err(
+        "lower-attr-value",
+        "`-exact-safe-area-extend` is `none`, or the edges it extends on, each once: e.g. `bottom` or `top bottom`",
+        span,
+    )
+}
+
 fn text_box(name: &str, text: &str, span: Span) -> Result<[String; 2], LowerError> {
     let refuse = |why: String| {
         err(
@@ -473,34 +732,10 @@ fn text_box(name: &str, text: &str, span: Span) -> Result<[String; 2], LowerErro
     ])
 }
 
-fn decoration(text: &str, span: Span) -> Result<String, LowerError> {
-    let tokens = words(text);
-    if tokens.is_empty() {
-        return err(
-            "lower-css-shorthand",
-            "text-decoration needs a CSS component",
-            span,
-        );
-    }
-    let mut none = false;
-    let mut underline = false;
-    let mut strike = false;
-    for word in tokens {
-        match word.to_ascii_lowercase().as_str() {
-            "none" if !none && !underline && !strike => none = true,
-            "underline" if !underline && !none => underline = true,
-            "line-through" if !strike && !none => strike = true,
-            "solid" | "currentcolor" | "auto" => {},
-            "underline-line-through" => return err("lower-css-shorthand", "`underline-line-through` is spelled `underline line-through`, CSS's two keywords (LLP 1081)", span),
-            _ => return err("lower-css-shorthand", format!("CSS text-decoration component `{word}` is not implemented; native text painters support underline and line-through with solid currentcolor at the platform's default thickness{}", crate::edits::role_hint(word, false).map(|e| format!("; {}", e.clause())).unwrap_or_default()), span),
-        }
-    }
-    match (underline, strike) {
-        (true, true) => Ok("underline line-through".into()),
-        (true, false) => Ok("underline".into()),
-        (false, true) => Ok("line-through".into()),
-        _ => Ok("none".into()),
-    }
+mod decoration;
+
+fn decoration(text: &str, span: Span) -> Result<[String; 4], LowerError> {
+    decoration::parse(text, span)
 }
 
 impl Lowerer<'_> {
@@ -558,12 +793,12 @@ impl Lowerer<'_> {
 
 /// Native interaction limits must also cover computed expressions, not only literals.
 pub(crate) fn portable_literal(value: &Expr, name: &str) -> Result<(), LowerError> {
-    match value {
-        Expr::Str(_, _) => Ok(()),
-        Expr::Ternary(_, yes, no, _) | Expr::Match { some: yes, none: no, .. } => { portable_literal(yes, name)?; portable_literal(no, name) },
-        Expr::Let { body, .. } => portable_literal(body, name),
-        _ => err("lower-css-interaction", format!("`{name}` takes a CSS keyword literal or a choice of literals so native support can be checked; computed strings cannot be checked"), value.span()),
+    for leaf in contract_checking::value_leaves(value) {
+        if !matches!(leaf, Expr::Str(..)) {
+            return err("lower-css-interaction", format!("`{name}` takes a CSS keyword literal or a choice of literals so native support can be checked; computed strings cannot be checked"), leaf.span());
+        }
     }
+    Ok(())
 }
 
 /// CSS `text-box-trim` on a block cuts its first and last formatted lines,
@@ -571,7 +806,7 @@ pub(crate) fn portable_literal(value: &Expr, name: &str) -> Result<(), LowerErro
 /// `text-box` shorthand) is a `text`'s, and its edge, inherited, may sit
 /// anywhere.
 pub(crate) fn text_box_trim_refusal(name: &str, tag: &str, module: bool) -> Option<String> {
-    (matches!(name, "text-box-trim" | "text-box") && tag != "text" && !module).then(|| {
+    (matches!(name, "text-box-trim" | "text-box") && !crate::prose::text_container(tag) && !module).then(|| {
         format!("`{name}` trims a `text`, not `{tag}`; write it on the `text` inside (`text-box-edge` may stay here: it is inherited)")
     })
 }
@@ -628,10 +863,10 @@ pub(crate) fn check_text_box(
             _ => {}
         }
     }
-    let Some(trim) = trim.filter(|_| tag == "text") else {
+    let Some(trim) = trim.filter(|_| crate::prose::text_container(tag)) else {
         return Ok(());
     };
-    if parent_tag == Some("text") {
+    if parent_tag.is_some_and(crate::prose::text_container) {
         return err(
             "lower-attr-tag",
             format!("`{}` on an inline `text` run: Exact trims a paragraph, not a run's own box; set it on the paragraph", trim.name),
@@ -670,6 +905,7 @@ fn literals(e: &Expr) -> Option<Vec<(&str, Span)>> {
         Expr::Str(s, span) => Some(vec![(s.as_str(), *span)]),
         Expr::None(_) => Some(Vec::new()),
         Expr::Ternary(_, yes, no, _) => Some([literals(yes)?, literals(no)?].concat()),
+        Expr::Let { body, .. } => literals(body),
         _ => None,
     }
 }
@@ -705,7 +941,7 @@ pub(crate) fn longhands(name: &str) -> Vec<String> {
 pub fn style_values(name: &str, value: &Expr) -> Result<Vec<(StyleId, Expr)>, LowerError> {
     match tags::attr_valued(name, value) {
         Some(tags::AttrTarget::Styles(rows)) => {
-            let split = if rows.len() > 1 {
+            let split = if crate::values::four_sided(rows) {
                 sides(name, value)?
             } else {
                 None
@@ -740,11 +976,19 @@ pub fn style_values(name: &str, value: &Expr) -> Result<Vec<(StyleId, Expr)>, Lo
 /// (`` `${pad}px 0` ``) are split in [`sides`]; a computed single value
 /// (`padding=pad`) is every side's, and a computed list that reaches a row
 /// is refused there.
-pub(crate) fn computed_list<'e>(
+pub(crate) fn computed_list(
+    l: &Lowerer<'_>,
+    scope: &Scope,
     name: &str,
-    value: &'e Expr,
-    body: &dyn Fn(&str) -> Option<&'e Expr>,
+    value: &Expr,
 ) -> Result<(), LowerError> {
+    #[derive(Clone, Copy)]
+    struct Sources<'s, 'e> {
+        fns: &'s BTreeMap<&'e str, (&'e FnDecl, &'e Expr)>,
+        derives: &'e [contract_syntax::Binding],
+        component: &'s Scope,
+        scope: Option<&'s Scope>,
+    }
     /// The `let`s in scope: each name and its value.
     type Env<'e> = Vec<(&'e str, &'e Expr)>;
     /// The texts a computed value can spell, one per way its `?:`, `match`
@@ -752,7 +996,7 @@ pub(crate) fn computed_list<'e>(
     /// when they are too many or the calls too deep to tell.
     fn texts<'e>(
         e: &'e Expr,
-        body: &dyn Fn(&str) -> Option<&'e Expr>,
+        body: Sources<'_, 'e>,
         env: &mut Env<'e>,
         depth: u8,
     ) -> Option<Vec<String>> {
@@ -803,13 +1047,45 @@ pub(crate) fn computed_list<'e>(
                 env.pop();
                 out?
             }
-            Expr::Ident(name, _) => match env.iter().rev().find(|(n, _)| n == name) {
-                Some(&(_, value)) => texts(value, body, env, depth)?,
-                None => vec!["x".into()],
-            },
-            Expr::Call(f, _, _) => match body(f) {
-                // A `fn`'s parameters are computed parts; its `let`s its own.
-                Some(b) if depth < 8 => texts(b, body, &mut Vec::new(), depth + 1)?,
+            Expr::Ident(name, _) => {
+                if let Some(i) = env.iter().rposition(|(n, _)| n == name) {
+                    texts(env[i].1, body, &mut env[..i].to_vec(), depth)?
+                } else {
+                    let mut name = name;
+                    let mut scope = body.scope;
+                    loop {
+                        let Some((contract_types::Ref::Derive(i), ty)) =
+                            scope.and_then(|s| s.lookup(name))
+                        else {
+                            break vec!["x".into()];
+                        };
+                        if *ty == Ty::Number {
+                            break vec!["x".into()];
+                        }
+                        let value = &body.derives[i as usize].expr;
+                        scope = Some(body.component);
+                        if let Expr::Ident(alias, _) = value {
+                            name = alias;
+                            continue;
+                        }
+                        if depth >= 8 {
+                            return None;
+                        }
+                        break texts(value, Sources { scope, ..body }, &mut Vec::new(), depth + 1)?;
+                    }
+                }
+            }
+            Expr::Call(f, _, _) => match body.fns.get(f.as_str()) {
+                // A function's parameters and local bindings have their own scope.
+                Some((_, b)) if depth < 8 => texts(
+                    b,
+                    Sources {
+                        scope: None,
+                        ..body
+                    },
+                    &mut Vec::new(),
+                    depth + 1,
+                )?,
                 Some(_) => return None,
                 None => vec!["x".into()],
             },
@@ -818,23 +1094,14 @@ pub(crate) fn computed_list<'e>(
     }
     // Whether a computed value may hold more than `most` values, or cannot
     // be told not to.
-    fn more<'e>(
-        e: &'e Expr,
-        body: &dyn Fn(&str) -> Option<&'e Expr>,
-        env: &mut Env<'e>,
-        most: usize,
-    ) -> bool {
+    fn more<'e>(e: &'e Expr, body: Sources<'_, 'e>, env: &mut Env<'e>, most: usize) -> bool {
         texts(e, body, env, 0)
             .is_none_or(|all| all.iter().any(|t| box_sides::values(t).len() > most))
     }
     // Where the value builds a list that is not split at compile time: a
     // literal arm and a template's own white space are ([`sides`]); a
     // `fn`'s result, a `let`'s value and a concatenation are not.
-    fn lists<'e>(
-        e: &'e Expr,
-        body: &dyn Fn(&str) -> Option<&'e Expr>,
-        env: &mut Env<'e>,
-    ) -> Option<Span> {
+    fn lists<'e>(e: &'e Expr, body: Sources<'_, 'e>, env: &mut Env<'e>) -> Option<Span> {
         match e {
             Expr::Str(..) => None,
             // Refused only where an interpolation adds a value: its white
@@ -861,18 +1128,27 @@ pub(crate) fn computed_list<'e>(
             e => more(e, body, env, 1).then(|| e.span()),
         }
     }
+    let body = Sources {
+        fns: &l.fns,
+        derives: &l.root.derives,
+        component: &l.sharing.root_scope,
+        scope: Some(scope),
+    };
     let Some(span) = lists(value, body, &mut Vec::new()) else {
         return Ok(());
     };
-    let longhands: Vec<String> = longhands(name).iter().map(|l| format!("`{l}`")).collect();
-    err(
-        "lower-css-shorthand",
-        format!(
-            "`{name}` is computed here as a list of values, which no host splits at run time; write {} (each may be computed), or a literal `{name}`",
-            longhands.join("/")
-        ),
-        span,
-    )
+    // Exact's box shorthands have no longhand attributes: only a literal value splits
+    let message = match name.starts_with("-exact-") {
+        true => format!("`{name}` is computed here as a list of values, which no host splits at run time; write a literal `{name}`, or one computed value for every side"),
+        false => {
+            let longhands: Vec<String> = longhands(name).iter().map(|l| format!("`{l}`")).collect();
+            format!(
+                "`{name}` is computed here as a list of values, which no host splits at run time; write {} (each may be computed), or a literal `{name}`",
+                longhands.join("/")
+            )
+        }
+    };
+    err("lower-css-shorthand", message, span)
 }
 
 /// A box shorthand (`padding: <length>{1,4}`, `border-color: <color>{1,4}`,
@@ -899,6 +1175,7 @@ pub(crate) fn sides(name: &str, value: &Expr) -> Result<Option<Vec<Expr>>, Lower
                     let (count, order) = match name {
                         "border-radius" => ("one to four", "top-left, top-right, bottom-right, bottom-left; no `/` elliptical radii"),
                         "gap" => ("one or two", "row, column"),
+                        "-exact-directional-layout-margins" => ("one to four", "top, leading, bottom, trailing"),
                         _ if rows == 2 => ("one or two", "x, y"),
                         _ => ("one to four", "top, right, bottom, left"),
                     };

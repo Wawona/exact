@@ -129,7 +129,8 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
         u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
     ))
 }
-pub fn lock_exclusive(file: &File) -> io::Result<()> {
+/// Takes the file's exclusive lock without waiting; `false` when another handle holds it.
+pub fn lock_exclusive(file: &File) -> io::Result<bool> {
     let mut position = OVERLAPPED::default();
     // Locking outside the token permits verify() to read it on another handle.
     position.Anonymous.Anonymous.Offset = u32::MAX - 1;
@@ -146,9 +147,14 @@ pub fn lock_exclusive(file: &File) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
     }
-    Ok(())
+    Ok(true)
 }
 
 pub struct Directory(pub File);
@@ -156,8 +162,10 @@ impl Directory {
     pub fn root(path: &str, create: bool) -> io::Result<Self> {
         let mut parts = Path::new(path).components();
         let drive = match parts.next() {
+            // `\\?\C:\…`, as `std::fs::canonicalize` spells a drive path, is the same path. The walk below
+            // refuses the `.`, `..` and `/` that the verbatim spelling leaves unnormalized.
             Some(Component::Prefix(prefix)) => match prefix.kind() {
-                Prefix::Disk(drive) => drive as char,
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive as char,
                 _ => return Err(refuse("root requires an absolute local drive path")),
             },
             _ => return Err(refuse("root must be absolute")),
@@ -184,6 +192,46 @@ impl Directory {
             }
         }
         Ok(dir)
+    }
+    /// Opens an existing normalized absolute local-drive or UNC directory
+    /// directly without walking from a drive root, while keeping owned
+    /// `NtCreateFile(..., FILE_OPEN_REPARSE_POINT)` traversal beneath it.
+    pub fn open_direct(path: &str) -> io::Result<Self> {
+        let parsed = Path::new(path);
+        if !parsed.is_absolute()
+            || path.contains('\0')
+            || path
+                .split(['/', '\\'])
+                .any(|part| part == "." || part == "..")
+            || parsed.components().any(|part| match part {
+                Component::Prefix(prefix) => !matches!(
+                    prefix.kind(),
+                    Prefix::Disk(_)
+                        | Prefix::VerbatimDisk(_)
+                        | Prefix::UNC(_, _)
+                        | Prefix::VerbatimUNC(_, _)
+                ),
+                Component::RootDir => false,
+                Component::Normal(seg) => seg.to_str().is_none_or(|s| {
+                    s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\', '\0'])
+                }),
+                Component::CurDir | Component::ParentDir => true,
+            })
+        {
+            return Err(refuse("root must be a normalized absolute path"));
+        }
+        let file = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        validate(&file)?;
+        if !file.metadata()?.is_dir() {
+            return Err(refuse(
+                "static app files cannot be symlinks or reparse points; root must be a real directory",
+            ));
+        }
+        Ok(Self(file))
     }
     pub fn child(&self, leaf: &str, create: bool) -> io::Result<Self> {
         open(
@@ -306,29 +354,6 @@ impl Directory {
         }
         names.sort();
         Ok(names)
-    }
-    pub fn visit_files(
-        &self,
-        prefix: &str,
-        visit: &mut impl FnMut(&str, &Directory, &str) -> io::Result<()>,
-    ) -> io::Result<()> {
-        for leaf in self.names()? {
-            let path = format!("{prefix}{leaf}");
-            match self.kind(&leaf)? {
-                Kind {
-                    directory: true, ..
-                } => self
-                    .child(&leaf, false)?
-                    .visit_files(&format!("{path}/"), visit)?,
-                Kind { regular: true, .. } => visit(&path, self, &leaf)?,
-                _ => {
-                    return Err(refuse(
-                        "static app files must be regular files or directories",
-                    ))
-                }
-            }
-        }
-        Ok(())
     }
     pub fn unlink(&self, leaf: &str) -> io::Result<()> {
         let file = open(&self.0, leaf, DELETE, FILE_OPEN, false)?;

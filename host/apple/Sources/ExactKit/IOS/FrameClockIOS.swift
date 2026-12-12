@@ -1,6 +1,7 @@
 // One display link for the app's life (iOS, tvOS); its users come and go.
+// Run `bun bench/scroll-pump/run.mjs` when changing how the link is scheduled.
 // @ref LLP 1009 D4 (frames only while something moves); LLP 1061 D4 (rate).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 /// The app's one `CADisplayLink`. A user asks for frames with the rate it
@@ -9,24 +10,30 @@ import UIKit
 /// motion, timers and canvases (`Frames`), a list's smooth correction
 /// (`OffsetDriver`), a navigation transition's reveal, the scroll pump's
 /// owed work, deferred heavy leaves, live SVG filters, a textarea's
-/// `resize` drag. Press feedback eases
+/// `resize` drag, a native view's picture while its box resizes. Press feedback eases
 /// on the render server and needs none. A development session's
 /// `FrameSampler` (LLP 1079) keeps its own link: it measures the cadence
 /// the display delivers, which must not be the clock's own callbacks or
 /// change with the rate the clock asks for.
 /// It asks for the highest rate any user is asking for. Users tick in the
 /// order they gave (`Order`), the session's frame first.
-final class FrameClock: NSObject {
-    static let shared = FrameClock()
+package final class FrameClock: NSObject {
+    package static let shared = FrameClock()
 
     /// A correction moves the port before the reveal and the pump read it.
-    enum Order: Int { case session, offsetDriver, navigationReveal, scroll, heavyLeaves, svgFilter, resizeGrip }
+    package enum Order: Int { case session, offsetDriver, navigationReveal, scroll, heavyLeaves, svgFilter, resizeGrip, stage, nativeResize, keysCover }
 
-    private struct User {
+    private final class User {
         weak var owner: AnyObject?
         var order: Order
         var rate: CAFrameRateRange
         var tick: (CADisplayLink) -> Void
+        init(owner: AnyObject, order: Order, rate: CAFrameRateRange, tick: @escaping (CADisplayLink) -> Void) {
+            self.owner = owner
+            self.order = order
+            self.rate = rate
+            self.tick = tick
+        }
     }
     private var users: [ObjectIdentifier: User] = [:]
     /// The users' keys in tick order, made again only when one comes or goes:
@@ -39,19 +46,30 @@ final class FrameClock: NSObject {
     var running: Bool { link.map { !$0.isPaused } ?? false }
     /// Bit `Order.rawValue` of each user asking for frames now
     var asking: UInt64 { users.values.reduce(0) { $1.owner == nil ? $0 : $0 | 1 << UInt64($1.order.rawValue) } }
-    func wants(_ owner: AnyObject) -> Bool { users[ObjectIdentifier(owner)]?.owner != nil }
+    package func wants(_ owner: AnyObject) -> Bool { users[ObjectIdentifier(owner)]?.owner != nil }
 
     /// Main thread only. `owner` takes frames at `rate` until `drop` or its
     /// release (a released owner is let go at the next frame, so an owner
     /// that may die off the main thread need not drop itself); asking again
     /// only changes its rate or tick.
-    func want(_ owner: AnyObject, _ order: Order, rate: CAFrameRateRange = .default, tick: @escaping (CADisplayLink) -> Void) {
+    package func want(_ owner: AnyObject, _ order: Order, rate: CAFrameRateRange = .default, tick: @escaping (CADisplayLink) -> Void) {
         let key = ObjectIdentifier(owner)
-        if users[key]?.order != order { self.order = nil }
-        users[key] = User(owner: owner, order: order, rate: rate, tick: tick)
+        if let existing = users[key] {
+            let sameOrder = existing.order == order
+            let sameRate = existing.rate == rate
+            existing.owner = owner
+            existing.order = order
+            existing.rate = rate
+            existing.tick = tick
+            if !sameOrder { self.order = nil }
+            if sameOrder && sameRate && link?.isPaused == false { return }
+        } else {
+            self.order = nil
+            users[key] = User(owner: owner, order: order, rate: rate, tick: tick)
+        }
         update()
     }
-    func drop(_ owner: AnyObject) {
+    package func drop(_ owner: AnyObject) {
         guard users.removeValue(forKey: ObjectIdentifier(owner)) != nil else { return }
         order = nil
         update()
@@ -59,7 +77,7 @@ final class FrameClock: NSObject {
 
     /// What something moving on screen asks for: the display's full rate,
     /// never under 60 (`screen` nil: the app's fastest).
-    static func full(on screen: UIScreen?) -> CAFrameRateRange {
+    package static func full(on screen: UIScreen?) -> CAFrameRateRange {
         let fastest = screen?.maximumFramesPerSecond
             ?? UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen.maximumFramesPerSecond }.max() ?? 60
         let m = Float(fastest)
@@ -102,6 +120,7 @@ final class FrameClock: NSObject {
     /// One frame: each user in order. A user may drop itself or another, or
     /// ask anew, during it; one dropped before its turn does not tick.
     func fire(_ link: CADisplayLink) {
+        RevealFrameClock.shared.noteDeadline(link.targetTimestamp)
         let order = self.order ?? users.sorted { ($0.value.order.rawValue, $0.key.hashValue) < ($1.value.order.rawValue, $1.key.hashValue) }.map(\.key)
         self.order = order
         for key in order {

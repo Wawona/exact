@@ -62,7 +62,25 @@ impl Resolver<'_, '_> {
         vp: Viewport,
         depth: usize,
     ) -> Option<Clip> {
-        let id = node.style.rare.clip_path.url()?;
+        let css = &node.style.rare.clip_path;
+        if css.shape_value_count() != 0 {
+            self.refused = Some("basic-shape clip-path on SVG elements is not implemented on native hosts; use a surrounding box or url(#id); ignoring this clip value");
+            return None;
+        }
+        if css.has_path() {
+            return Some(Clip {
+                shapes: bbox
+                    .filter(|&(_, _, w, h)| w > 0. && h > 0.)
+                    .map(|(x, y, _, _)| ClipShape {
+                        path: css.path().transformed(tf::translate(x, y)),
+                        even_odd: css.rule() == crate::FillRule::Evenodd,
+                    })
+                    .into_iter()
+                    .collect(),
+                then: None,
+            });
+        }
+        let id = css.url()?;
         let target = self.kernel.resolve_id(node.id, id)?;
         let clip = self.kernel.node(target)?;
         if clip.node_type != NodeType::SvgClipPath || depth > 8 {
@@ -97,8 +115,8 @@ impl Resolver<'_, '_> {
             if cs.display == Display::None || cs.visibility != Visibility::Visible {
                 continue;
             }
-            // A `use` contributes its target's shape, placed.
-            let (shape, at) = if c.node_type == NodeType::SvgUse {
+            // A `use` places its target's transformed shape.
+            let (shape, mut at) = if c.node_type == NodeType::SvgUse {
                 let Some(t) = c
                     .props
                     .str(PropId::Href)
@@ -109,7 +127,7 @@ impl Resolver<'_, '_> {
                 else {
                     continue;
                 };
-                (t, tf::translate(vp.x(cs.x), vp.y(cs.y)))
+                (t, tf::translate(vp.x(cs.x.clone()), vp.y(cs.y.clone())))
             } else if c.node_type.is_svg_shape() {
                 (c, tf::IDENTITY)
             } else {
@@ -119,6 +137,12 @@ impl Resolver<'_, '_> {
             let Some((path, _)) = self.geometry(&shape, &ss, vp) else {
                 continue;
             };
+            if c.node_type == NodeType::SvgUse {
+                let target = self
+                    .transform(&shape, &ss, vp)
+                    .map_or(tf::IDENTITY, |t| t.affine());
+                at = tf::mul(at, target);
+            }
             let m = self
                 .transform(&c, &cs, vp)
                 .map_or(tf::IDENTITY, |t| t.affine());

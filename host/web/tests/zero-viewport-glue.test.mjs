@@ -1,10 +1,10 @@
 import { expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 import vm from 'node:vm';
 import { glueDeclarations } from './glue-fixture.mjs';
 
 const source = readFileSync(new URL('../glue.js', import.meta.url), 'utf8');
-const declarations = glueDeclarations(source, ['bootNow', 'mediaChanged', 'pageChanged']);
+const declarations = glueDeclarations(source, ['bootNow', 'reportColors', 'resizeRunner', 'mediaChanged', 'pageChanged', 'toldScreenReader']);
 
 // Run the host through its ABI call. The stand-in accepts only a positive
 // viewport, then stops before DOM adoption, which the built-app test covers.
@@ -23,12 +23,12 @@ function host(width, height) {
     addEventListener: (kind, fn) => { if (kind === 'resize') listeners.push(fn); },
     requestAnimationFrame: () => {}, positionContexts: () => {},
     readOut: value => value, prepareFonts: async () => [],
-    launchLocation: () => '/', preferences: () => 0, foldBits: () => 0, now: () => 0,
+    launchLocation: () => '/', launchVisits: () => [], preferences: () => 0, foldBits: () => 0, now: () => 0,
     loadStage: async () => {}, focus: { keep: () => null }, ask: () => ({}),
-    waitForInflight: async () => true, SETTLE_DEADLINE_MS: 1000,
-    pageFacts: { bits: () => 0 }, applyBatch: () => {}, presence: { resize: x => x },
+    pageFacts: { bits: () => 0, read: () => ({ 'screen-reader': 'unknown' }), screenReaderCode: () => 0 }, applyBatch: () => {}, presence: { resize: x => x },
     wasm: {
       exact_plan: () => 1, exact_out: () => 0, exact_in: () => 0, exact_plan_fonts: () => '[]',
+      exact_set_screen_reader: () => {},
       exact_boot: (w, h) => accept('boot', w, h),
       exact_boot_plan: (_, w, h) => accept('plan', w, h),
       exact_boot_module: () => accept('module', 400, 300),
@@ -36,6 +36,7 @@ function host(width, height) {
       exact_set_page: () => { calls.push(['page']); return '{}'; },
     },
   };
+  state.host = state;
   vm.createContext(state);
   vm.runInContext(`${declarations}\nglobalThis.boot = bootNow; globalThis.media = mediaChanged; globalThis.pageChanged = pageChanged;`, state);
   return { state, calls, listeners,
@@ -108,15 +109,35 @@ test('a generation retired during inspection returns without waiting for a viewp
   expect(h.listeners).toHaveLength(0);
 });
 
-test('pre-rendered children do not authorize runner reports; a running runner receives only positive resizes', () => {
+test('pre-rendered children do not authorize reports; page facts stay live while zero-sized resizes wait', () => {
   const h = host(400, 300);
   h.state.media(); h.state.pageChanged();
   expect(h.calls).toEqual([]);
   h.state.incarnation = 1;
   for (const [width, height] of [[0, 0], [0, 300], [400, 0]]) {
     h.resize(width, height); h.state.media();
+    expect(h.calls).toEqual([['page']]);
+    h.calls.length = 0;
   }
-  expect(h.calls).toEqual([]);
   h.resize(420, 320); h.state.media(); h.state.pageChanged();
-  expect(h.calls).toEqual([['resize', 420, 320], ['page']]);
+  expect(h.calls).toEqual([['resize', 420, 320], ['page'], ['page']]);
+});
+
+// @ref LLP 1063 D6 — a boot records the size it lays the moves out at, so the first fact after it (a preference, the
+// fold) is no resize and leaves the moves under way running, while a resize after it ends them
+test('a boot records its size for the layout moves, which a fact keeps and a resize changes', async () => {
+  const h = host(400, 300), resizes = [];
+  h.state.wasm.exact_boot = () => '{}';
+  h.state.presence = { resize: batch => { resizes.push(`${h.state.innerWidth}x${h.state.innerHeight}`); return batch; }, preload() {} };
+  // (The stand-in stops before DOM adoption, which counts the incarnation; the runner runs on a booted page)
+  await h.boot().catch(() => {});
+  expect(h.state.movesSize).toBe('400x300');
+  h.state.incarnation = 1;
+  h.state.media();
+  expect(resizes).toEqual([]);
+  h.state.innerWidth = 500;
+  h.state.media();
+  expect(resizes).toEqual(['500x300']);
+  h.state.media();
+  expect(resizes).toEqual(['500x300']);
 });

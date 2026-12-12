@@ -120,6 +120,96 @@ named here pass.
     its inline boxes (an image in a paragraph's text, LLP 1011.002) in the
     same visual order, so a glyph after a box is placed past it. No
     behaviour changes.
+18. **Inline box edges.** A `<span>`'s padding, border and margin take room
+    beside its text (expo/exact#389). `Layout::add_advance_after` adds
+    advance to the cluster holding a text index and its last glyph, as
+    letter spacing does, without splitting the shaping run.
+    `Layout::add_lead` adds advance to the cluster holding a text index and
+    none to its glyphs, which the host draws past it: line breaking and
+    `calculate_content_widths` then keep a span's start room with its first
+    cluster, so it goes to the next line with its text wherever the line
+    breaks before it, after a space or between two CJK characters, as in
+    Chrome. `RangedBuilder::push_shaping_break` starts a new shaping run at
+    a text index (`shape_text`), so a ligature or kerning pair never joins
+    characters a box's room separates. Nothing changes for a layout that
+    calls none of the three.
+19. **Chosen breaks.** `BreakLines::opportunities` lists where a line may
+    end as `break_next` marks it (a wrapping text boundary outside a
+    ligature, before and after an in-flow inline box), each with the advance
+    a line ending there reaches (hanging white space left out, a soft
+    hyphen's hyphen included) and the advance the next line starts at. The
+    list stops at the first forced break (a newline cluster, U+2028 in a
+    host's hard line), its last entry that break or the layout's end.
+    `BreakLines::break_next_at` ends the next line at one of them whatever
+    the width, as Blink's `LineBreaker::SetBreakAt` does; a forced break
+    still ends the line first. The host scores the breaks of a
+    `text-wrap-style: balance` paragraph's lines before its first forced
+    break as Blink does, breaks them there, and breaks the rest with
+    `break_next` (expo/exact#437). Nothing changes for a layout that calls
+    neither. Tests: `balance_tests.rs`
+    (`the_reports_headings_break_where_chromes_scorer_breaks_them`,
+    `a_line_separator_ends_the_balanced_lines`).
+20. **Long clusters.** Font fallback counts coverage over the whole grapheme.
+    Layout stores the full glyph count and run-relative byte offset, with a
+    separate flag for an inline glyph. The painted host checks face selection,
+    glyphs and source ranges in `long_clusters_keep_their_fallback_face_glyphs_and_byte_ranges`
+    (expo/exact#1150).
+
+21. **Font fallback for combining marks.** When a pair has no canonical composition,
+    the face must cover the original characters. An empty composed form counted as
+    full coverage and made fallback stop at a face missing both glyphs (expo/exact#1203).
+
+22. **Emoji presentation.** Font selection uses Unicode emoji presentation and
+    the grapheme’s selector before shaping the original text. An authored face
+    keeps its glyph for an unqualified character. For a bare text-default
+    symbol the platform can choose the fallback presentation. A covering face
+    of the other presentation remains available when the preferred one is missing.
+
+23. **Platform advances.** A layout context can measure a resolved shaping run.
+    Its glyph advances enter the layout before clustering and line breaking.
+    Android supplies the default text paint’s metrics (LLP 1085.000 §8).
+
+24. **Platform complex-script line breaks.** `LayoutContext::set_complex_line_breaks`
+    accepts a host callback (`ComplexLineBreaks`) consulted only when the text
+    contains UAX #14 class SA characters (Thai, Lao, Khmer, Myanmar). Returned
+    byte offsets falling strictly between two SA characters enter
+    `line_boundary_positions` (skipped under `word-break: keep-all`), while
+    Patch 3's `resolve_sa` keeps UAX #14 punctuation and U+200B rules intact
+    without bundling ICU4X's +4.7 MB `complex-scripts` dictionaries
+    (expo/exact#2339).
+
+25. **Cloned inline-box break insets.** `Layout::set_clone_spans` registers
+    per-run `CloneSpan` entries (`start`, `end`, `join_start`, `join_end`) for
+    `box-decoration-break: clone` (CSS Fragmentation 3 §5.1, LLP 1093 §5).
+    `BreakLines` reserves cloned start room on continuation lines, accounts for
+    cloned end room when accepting break opportunities, adds both to
+    `LineMetrics::advance` (so alignment and layout widths stay exact), and
+    exposes them on `Line::clone_insets`; `calculate_content_widths` includes
+    them in `min` and across mandatory breaks in `max` (expo/exact#2904).
+
+26. **ASCII text analysis LUT and scratch reuse.** `analyze_text` populates a
+    128-entry ASCII `CharInfo` table once (`OnceLock` under `std`) instead of
+    querying `Properties::get` and `brackets().get` per ASCII character, and
+    reuses `LayoutContext::line_boundaries` across layouts instead of
+    allocating a `Vec<usize>` per paragraph. `build_layout` skips overwriting
+    zero-initialized `style_index` entries when a single style run with index 0
+    covers the entire text. No behaviour changes.
+
+27. **Single-style printable ASCII shaping fast path and shaper LRU.**
+    `ShapeContext` raises its shaper LRU capacity from 16 to 64 and caches a
+    95-bit printable ASCII coverage bitmask per `(blob_id, index)`. In
+    `shape_text`, `Script::Common` ASCII characters skip `Script_Extensions`
+    lookup. In `shape_item`, a uniform-style printable ASCII (`0x20..=0x7E`)
+    item whose first requested-family non-color face covers every byte in the
+    item shapes directly in one pass without per-character grapheme
+    segmentation, `CharCluster` rebuilding, `Charmap::map`, or `QueryFont`
+    cloning. No behaviour changes.
+
+28. **Cluster reservation in `push_run`.** `LayoutData::push_run` calls
+    `self.clusters.reserve(char_infos.len())` before populating clusters
+    (eliminating repeated growth reallocations on single-run paragraphs while
+    keeping amortized growth across multi-run paragraphs) and skips scanning
+    ASCII runs for `U+00AD`. No behaviour changes.
 
 `Cargo.toml` also carries the empty `[workspace]` boundary described below;
 retain it when updating. All remaining archive files are byte-for-byte upstream.

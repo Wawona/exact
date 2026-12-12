@@ -1,7 +1,13 @@
-//! Source eligibility for the centered-fill Translate/Scale photo trial.
+//! Source eligibility for the centered-fill Translate/Scale photo trial
+//! and 1-axis confined transform drags (LLP 1057.001 §4, expo/exact#2534).
 use crate::{
     BoxSizing, Dimension, Display, Kernel, NodeKey, NodeType, Overflow, PropId, StyleProps,
 };
+pub use exact_motion::{TransformClamp, TransformDragAxis, TransformDragBounds};
+
+/// The authored drag bounds invert or cannot resolve at the target's size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidTransformDragBounds;
 
 /// One coherent, generation-checked authored transform binding.
 ///
@@ -15,6 +21,45 @@ pub struct TransformDragBinding {
     pub target: NodeKey,
     /// The target's immediate clipping parent, never an inferred view ID.
     pub clip: NodeKey,
+    /// Permitted drag axes (`Both`, `X`, or `Y`), authored on `target`.
+    pub axis: TransformDragAxis,
+    /// Optional `<min> <max>` CSS `<length-percentage>` bounds along `axis`,
+    /// authored on `target` (requires `axis != Both`).
+    pub bounds: Option<TransformDragBounds>,
+}
+
+impl TransformDragBinding {
+    /// Whether this binding shares the same `(handle, target, clip)` node keys
+    /// as `other` (used when comparing wire packets that carry node keys alone).
+    pub fn same_nodes(self, other: Self) -> bool {
+        self.handle == other.handle && self.target == other.target && self.clip == other.clip
+    }
+
+    /// Resolve a [`TransformClamp`] against the target's border-box dimensions
+    /// `[width, height]` at hold begin. Returns `Ok(None)` if `axis == Both`.
+    /// Returns [`InvalidTransformDragBounds`] if the bounds invert or fail to resolve.
+    pub fn resolve_clamp(
+        self,
+        width: f64,
+        height: f64,
+    ) -> Result<Option<TransformClamp>, InvalidTransformDragBounds> {
+        if !self.axis.is_confined() {
+            return Ok(None);
+        }
+        let extent = match self.axis {
+            TransformDragAxis::X => width,
+            TransformDragAxis::Y => height,
+            TransformDragAxis::Both => return Ok(None),
+        };
+        let range = match self.bounds {
+            Some(bounds) => Some(bounds.resolve(extent).ok_or(InvalidTransformDragBounds)?),
+            None => None,
+        };
+        Ok(Some(TransformClamp {
+            axis: self.axis,
+            range,
+        }))
+    }
 }
 
 impl Kernel {
@@ -62,9 +107,12 @@ impl Kernel {
                 || s.translate_percent.y != 0.0
                 || !s.translate.x.is_finite()
                 || !s.translate.y.is_finite()
-                || !s.scale.is_finite()
-                || s.scale <= 0.0
-                || (!matching && (s.scale != 1.0 || s.translate.x != 0.0 || s.translate.y != 0.0))
+                || !s.scale.x.is_finite()
+                || !s.scale.y.is_finite()
+                || s.scale.x <= 0.0
+                || s.scale.x != s.scale.y
+                || (!matching
+                    && (s.scale.x != 1.0 || s.translate.x != 0.0 || s.translate.y != 0.0))
             {
                 return None;
             }
@@ -88,21 +136,47 @@ impl Kernel {
             || !s.transform_origin.centred()
             || !zero_insets(s)
             || !zero_insets(p)
-            || ![s.margin_top, s.margin_right, s.margin_bottom, s.margin_left]
-                .into_iter()
-                .all(zero)
-            || ![s.top, s.right, s.bottom, s.left]
-                .into_iter()
-                .all(|v| v == Dimension::Auto || zero(v))
+            || ![
+                s.margin_top.clone(),
+                s.margin_right.clone(),
+                s.margin_bottom.clone(),
+                s.margin_left.clone(),
+            ]
+            .into_iter()
+            .all(zero)
+            || ![
+                s.top.clone(),
+                s.right.clone(),
+                s.bottom.clone(),
+                s.left.clone(),
+            ]
+            .into_iter()
+            .all(|v| v == Dimension::Auto || zero(v))
             || p.overflow_x != Overflow::Hidden
             || p.overflow_y != Overflow::Hidden
         {
             return None;
         }
+        let target_props = arena.props(target.index);
+        let axis = match target_props.str(PropId::TransformDragAxis) {
+            None => TransformDragAxis::Both,
+            Some(s) => TransformDragAxis::parse(s)?,
+        };
+        let bounds = match target_props.str(PropId::TransformDragBounds) {
+            None => None,
+            Some(s) => {
+                if !axis.is_confined() {
+                    return None;
+                }
+                Some(TransformDragBounds::parse(s)?)
+            }
+        };
         Some(TransformDragBinding {
             handle,
             target,
             clip,
+            axis,
+            bounds,
         })
     }
 }
@@ -114,13 +188,13 @@ fn zero(v: Dimension) -> bool {
 fn zero_insets(s: &StyleProps) -> bool {
     // A negative padding lays out as zero.
     let none = |v: Dimension| {
-        zero(v) || matches!(v, Dimension::Points(p) | Dimension::Percent(p) if p < 0.0)
+        zero(v.clone()) || matches!(v, Dimension::Points(p) | Dimension::Percent(p) if p < 0.0)
     };
     [
-        s.padding_top,
-        s.padding_right,
-        s.padding_bottom,
-        s.padding_left,
+        s.padding_top.clone(),
+        s.padding_right.clone(),
+        s.padding_bottom.clone(),
+        s.padding_left.clone(),
     ]
     .into_iter()
     .all(none)

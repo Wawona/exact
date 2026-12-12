@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactFlights
 
 /// LLP 1013.000 D4.4 as amended (2026-10-05), on AppKit (`FlightScaleIOSTests`):
 /// a flying view that is not an image keeps its own layout and is scaled
@@ -120,11 +121,71 @@ final class FlightScaleMacTests: XCTestCase {
         XCTAssertEqual(cardLayer.affineTransform(), .identity, "unscaled again")
     }
 
+    /// A card that plays a transform animation flies by the flight's scale
+    /// alone, about its top left: the animation comes off for the flight and
+    /// goes back on, about the card's centre, when it lands.
+    func testAFlightOwnsTheTransformOfACardThatAnimatesIt() throws {
+        let p = Presenter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 402, height: 874), styleMask: [.borderless], backing: .buffered, defer: false)
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        let thumb = NodeView(id: 1, kind: "view", presenter: p)
+        p.views[1] = thumb; content.addSubview(thumb)
+        thumb.frame = NSRect(x: 300, y: 600, width: 56, height: 84)
+        let card = NodeView(id: 2, kind: "view", presenter: p)
+        p.views[2] = card; content.addSubview(card)
+        card.frame = NSRect(x: 0, y: 62, width: 402, height: 714)
+        let key = "pulse#0#transform.scale.x"
+        p.apply(wireBatch([["op": "animations", "id": 2, "specs": [["id": key, "k": "transform.scale.x", "s": 0.0, "dl": 0.0,
+            "d": 1.0, "n": -1.0, "t": [0.0, 1.0], "v": [0.5, 1.5], "c": [], "fill": 0.0]]]]))
+        let cardLayer = try XCTUnwrap(card.layer)
+        XCTAssertNotNil(cardLayer.animation(forKey: key))
+        XCTAssertEqual(cardLayer.anchorPoint, CGPoint(x: 0.5, y: 0.5))
+        var op = BatchOp(op: .flight, nodeID: 2)
+        op.payload["from"] = NSNumber(value: 1)
+        p.beginFlight(op); p.presentFlight(2, 0.5); p.flightsBatchApplied()
+        let s = 229.0 / 402.0
+        XCTAssertNil(cardLayer.animation(forKey: key), "the flight's scale is the card's whole transform")
+        XCTAssertEqual(cardLayer.anchorPoint, .zero)
+        XCTAssertEqual(cardLayer.position, .zero, "at the clip's top left")
+        XCTAssertEqual(cardLayer.affineTransform(), CGAffineTransform(scaleX: s, y: s))
+        p.landFlight(try XCTUnwrap(p.flights[2]))
+        XCTAssertNotNil(cardLayer.animation(forKey: key), "it plays again once landed")
+        XCTAssertEqual(cardLayer.anchorPoint, CGPoint(x: 0.5, y: 0.5))
+        XCTAssertEqual(cardLayer.position, CGPoint(x: card.frame.midX, y: card.frame.midY))
+        XCTAssertEqual(cardLayer.affineTransform(), .identity)
+    }
+
+    /// A card that starts to leave while it flies is released and flies on;
+    /// destroyed, nothing of the flight's hold on its transform is kept.
+    func testACardDestroyedInFlightLeavesNoAnimationStateBehind() throws {
+        let p = Presenter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 402, height: 874), styleMask: [.borderless], backing: .buffered, defer: false)
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        let thumb = NodeView(id: 1, kind: "view", presenter: p)
+        p.views[1] = thumb; content.addSubview(thumb)
+        thumb.frame = NSRect(x: 300, y: 600, width: 56, height: 84)
+        let card = NodeView(id: 2, kind: "view", presenter: p)
+        p.views[2] = card; content.addSubview(card)
+        card.frame = NSRect(x: 0, y: 62, width: 402, height: 714)
+        var op = BatchOp(op: .flight, nodeID: 2)
+        op.payload["from"] = NSNumber(value: 1)
+        p.beginFlight(op); p.presentFlight(2, 0.5); p.flightsBatchApplied()
+        p.apply(wireBatch([["op": "exit", "id": 2]]))
+        p.presentFlight(2, 0.75); p.flightsBatchApplied()
+        p.apply(wireBatch([["op": "destroy", "id": 2]]))
+        XCTAssertNil(p.flights[2])
+        XCTAssertFalse(p.boxAnimations.tracks(2))
+    }
+
     /// Caught mid-way, a flight flies on from its clip as shown, its rect and
     /// radius, with the content view unlayered as in an app: AppKit's
     /// geometry, which knows nothing of the card's scale, is the clip's.
-    /// Its place gone before it lands, it stands at its clip's top left,
-    /// unscaled at its own size, and the clip goes.
+    /// Its place gone before it lands, it goes back to the parent it flew
+    /// from, where it lay at lift or where a frame op in flight put it,
+    /// unscaled, and the clip goes, as on UIKit (`FlightScaleIOSTests`): the
+    /// flight layer takes no clicks (LLP 1156.008.001 A2).
     func testAnInterruptedFlightAndALandingWithoutItsPlace() throws {
         let p = Presenter()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 402, height: 874), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -156,7 +217,21 @@ final class FlightScaleMacTests: XCTestCase {
         XCTAssertNil(clip.superview, "the clip goes")
         XCTAssertNil(card.flightLook)
         XCTAssertEqual(card.layer?.affineTransform() ?? .identity, .identity, "unscaled")
-        XCTAssertEqual(card.frame, NSRect(x: 150, y: 144, width: 402, height: 714), "at its clip's top left, its own size")
+        XCTAssertTrue(card.superview === content, "in the parent it flew from")
+        XCTAssertEqual(card.frame, NSRect(x: 0, y: 62, width: 402, height: 714), "where it lay at lift")
+        // The flight begun from the card never lifted: landing it moves nothing.
+        p.landFlight(try XCTUnwrap(p.flights[4]))
+        XCTAssertTrue(other.superview === content)
+
+        p.beginFlight(op); p.presentFlight(2, 0.5); p.flightsBatchApplied()
+        let moved = NSRect(x: 20, y: 80, width: 300, height: 500)
+        p.applyFrame(card, moved)
+        XCTAssertTrue(card.superview is FlightClip, "a frame op in flight goes to its slot")
+        let second = try XCTUnwrap(p.flights[2])
+        second.slot?.removeFromSuperview()
+        p.landFlight(second)
+        XCTAssertTrue(card.superview === content)
+        XCTAssertEqual(card.frame, moved, "where the frame op put it")
     }
 
     /// The arriver's corners as its style says when it lands, not as they
@@ -199,7 +274,8 @@ final class FlightScaleMacTests: XCTestCase {
     /// Its clip as its style says when it lands: an image's interpolated
     /// radius, on a backing layer, clipped it, and it lands unclipped with its
     /// overflow visible; a box whose overflow changed in flight keeps the new
-    /// one, its radius on its layer only where it clips.
+    /// one, its radius on its layer only where it clips; a scroller that
+    /// reaches leaves the clip to its scroll view (`clipsItself`).
     func testALandedArriverTakesTheClipItsStyleGivesIt() throws {
         let p = Presenter()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 402, height: 874), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -236,6 +312,18 @@ final class FlightScaleMacTests: XCTestCase {
             XCTAssertEqual(card.layer?.cornerRadius ?? -1, to == "hidden" ? 18 : 0, accuracy: 0.01, "its radius on its layer only where it clips")
             card.removeFromSuperview()
         }
+        let pane = NodeView(id: 3, kind: "view", presenter: p)
+        p.views[3] = pane; content.addSubview(pane)
+        pane.frame = NSRect(x: 0, y: 62, width: 402, height: 714)
+        pane.applyStyle(["overflow_x": .string("hidden"), "overflow_y": .string("auto")]); pane.applyBoxLayer()
+        pane.setReach(NSEdgeInsets(top: 20, left: 0, bottom: 0, right: 0))
+        XCTAssertFalse(pane.clipsToBounds)
+        var fly = BatchOp(op: .flight, nodeID: 3)
+        fly.payload["from"] = NSNumber(value: 1)
+        p.beginFlight(fly); p.presentFlight(3, 0.5); p.flightsBatchApplied()
+        p.landFlight(try XCTUnwrap(p.flights[3]))
+        XCTAssertFalse(pane.clipsToBounds, "the strip its reach draws is not cut off")
+        XCTAssertEqual(pane.layer?.masksToBounds, false)
     }
 }
 #endif

@@ -11,6 +11,8 @@ use crate::{BOLD, CODE, IMAGE, ITALIC, LINK, STRIKE};
 const NO_CODE: usize = usize::MAX - 1;
 // Beyond this depth a link label stays literal; source text is never discarded.
 const MAX_LABEL_DEPTH: usize = 32;
+// CommonMark 0.31.2 §6.3 asks for at least three levels.
+const MAX_DESTINATION_DEPTH: usize = 32;
 
 pub(crate) struct Mark {
     pub range: B,
@@ -204,11 +206,46 @@ pub(crate) fn angle_destination(
         return None;
     }
     let target = cs[start + 1].0..cs[end].0;
-    let mut close = end + 1;
+    Some((title_end(cs, end + 1, hi)?, target))
+}
+
+/// The link's `)`, and the destination outside `<…>` that white space ends.
+/// `None` leaves the link to [`Scanner::destination_end`].
+pub(crate) fn titled_destination(
+    cs: &[(usize, char)],
+    start: usize,
+    hi: usize,
+) -> Option<(usize, B)> {
+    // Each unclosed link before a character is a level open there, so the
+    // bound on depth also bounds how many links read that character.
+    let mut depth = 0;
+    let mut end = start;
+    while end < hi && !cs[end].1.is_whitespace() {
+        match cs[end].1 {
+            '\\' if end + 1 < hi && cs[end + 1].1.is_ascii_punctuation() => end += 1,
+            '(' if depth == MAX_DESTINATION_DEPTH => return None,
+            '(' => depth += 1,
+            ')' if depth == 0 => return None,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    if end == start || end == hi || depth > 0 {
+        return None;
+    }
+    Some((title_end(cs, end, hi)?, cs[start].0..cs[end].0))
+}
+
+/// The link's `)`, after white space and a title, if any, from its destination's
+/// end. A failed title stops at the next opener of its kind, which bounds failed
+/// scans across links.
+fn title_end(cs: &[(usize, char)], end: usize, hi: usize) -> Option<usize> {
+    let mut close = end;
     while close < hi && matches!(cs[close].1, ' ' | '\t' | '\n' | '\r') {
         close += 1;
     }
-    if close < hi && close > end + 1 && cs[close].1 != ')' {
+    if close < hi && close > end && cs[close].1 != ')' {
         let delimiter = match cs[close].1 {
             '\'' => '\'',
             '"' => '"',
@@ -234,7 +271,7 @@ pub(crate) fn angle_destination(
             close += 1;
         }
     }
-    (close < hi && cs[close].1 == ')').then_some((close, target))
+    (close < hi && cs[close].1 == ')').then_some(close)
 }
 
 pub(crate) fn decode_destination(target: &str) -> Cow<'_, str> {
@@ -268,10 +305,15 @@ impl Scanner<'_> {
     }
 
     fn construct(&mut self, kind: u8, outer: B, inner: B, href: Option<String>) {
-        self.out
-            .hidden
-            .push((outer.start..inner.start, outer.clone()));
-        self.out.hidden.push((inner.end..outer.end, outer.clone()));
+        // A closer that spans a line break (a link's title on the next line)
+        // stays shown, its opener with it: hidden, its line break would draw
+        // an empty line.
+        if !self.source[inner.end..outer.end].contains(['\n', '\r']) {
+            self.out
+                .hidden
+                .push((outer.start..inner.start, outer.clone()));
+            self.out.hidden.push((inner.end..outer.end, outer.clone()));
+        }
         self.out.marks.push(Mark {
             range: inner.clone(),
             flags: kind,
@@ -305,7 +347,10 @@ impl Scanner<'_> {
                 '<' => self.autolink(i, hi, &mut autolink_end),
                 '!' if i + 1 < hi && self.ch(i + 1) == '[' => self.bracket(i + 1, hi, true, depth),
                 '[' => self.bracket(i, hi, false, depth),
-                'h' if i == lo || self.ch(i - 1).is_whitespace() || self.ch(i - 1) == '(' => {
+                // Past depth 0 is a link's label, where GFM links no bare URL.
+                'h' if depth == 0
+                    && (i == lo || self.ch(i - 1).is_whitespace() || self.ch(i - 1) == '(') =>
+                {
                     self.bare_url(i, hi)
                 }
                 '*' | '_' | '~' => {
@@ -335,8 +380,19 @@ impl Scanner<'_> {
         }
         let j = self.closes[i];
         if j < hi && len <= hi - j {
+            let (mut from, mut to) = (i + len, j);
+            // CommonMark 0.31.2 §6.1 strips one space from each end when both
+            // are spaces and the content is not all spaces; `construct` hides
+            // them with the backticks. A line ending is not a space here.
+            if self.ch(from) == ' '
+                && self.ch(to - 1) == ' '
+                && (from..to).any(|k| self.ch(k) != ' ')
+            {
+                from += 1;
+                to -= 1;
+            }
             let outer = self.pos(i)..self.pos(j + len);
-            self.construct(CODE, outer, self.pos(i + len)..self.pos(j), None);
+            self.construct(CODE, outer, self.pos(from)..self.pos(to), None);
             return Some(j + len);
         }
         Some(i + len)
@@ -458,10 +514,24 @@ impl Scanner<'_> {
         let (k, href) = if start < hi && self.ch(start) == '<' {
             let (k, target) = angle_destination(&self.cs, start, hi)?;
             (k, &self.source[target])
+        } else if let Some((k, target)) = titled_destination(&self.cs, start, hi) {
+            (k, &self.source[target])
         } else {
             let k = self.destination_end(j + 1, hi)?;
             let target = self.source[self.pos(j + 2)..self.pos(k)].trim();
-            (k, target.split_whitespace().next().unwrap_or(""))
+            let (href, rest) = target
+                .split_once(char::is_whitespace)
+                .unwrap_or((target, ""));
+            // CommonMark 0.31.2 §6.3: a line ending may come before the
+            // destination or between it and a title, never inside it.
+            let rest = rest.trim_start();
+            if target.contains(['\n', '\r'])
+                && !rest.is_empty()
+                && !rest.starts_with(['"', '\'', '('])
+            {
+                return None;
+            }
+            (k, href)
         };
         let href = decode_destination(href).into_owned();
         let start = if image { i - 1 } else { i };

@@ -1,30 +1,50 @@
 mod support;
 use std::fs;
-fn temp() -> std::path::PathBuf {
+
+/// Removes its directory when dropped, so a failing test leaves nothing behind.
+struct TempDir(std::path::PathBuf);
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp() -> TempDir {
     let p = std::env::temp_dir().join(format!(
         "asset-outputs-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
     fs::create_dir_all(p.join("art")).unwrap();
-    p
+    TempDir(p)
 }
 const CRATE: &str = include_str!("fixtures/crate.gltf");
 /// The crate's one texture, named by its content.
 const CRATE_TEX: &str = "textures/86b6f64da4937176.tex";
 #[test]
 fn app_cli_bakes_paths_with_spaces_and_refuses_authored_replacements() {
-    let app = std::env::temp_dir().join(format!(
+    let app = TempDir(std::env::temp_dir().join(format!(
         "asset CLI outputs {} {:?}",
         std::process::id(),
         std::thread::current().id()
-    ));
+    )));
     fs::create_dir_all(app.join("art")).unwrap();
     fs::write(app.join("art/crate.gltf"), CRATE).unwrap();
     let run = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_exact-game-bake"))
             .arg("--art")
-            .arg(&app)
+            .arg(&*app)
             .output()
             .unwrap()
     };
@@ -193,10 +213,10 @@ fn sprites_use_blocks_only_where_they_decode_exactly() {
         let authored = read(&format!("{stem}.tex"));
         for family in ["bc", "astc"] {
             let t = read(&format!("{stem}.{family}.tex"));
-            for level in 0..t.mips.len() {
+            for (level, mip) in authored.mips[..t.mips.len()].iter().enumerate() {
                 assert_eq!(
                     exact_game_bake::compress::decode(&t, level),
-                    authored.mips[level],
+                    *mip,
                     "{stem}.{family}.tex level {level} keeps the palette"
                 );
             }
@@ -293,6 +313,142 @@ fn content_equal_without_ownership_never_adopts_authored_output() {
         .contains("authored"));
     fs::remove_dir_all(app).unwrap();
 }
+
+fn interrupt_bake(update: bool) -> TempDir {
+    let app = temp();
+    let source = app.join("art/strip.png");
+    if update {
+        image::RgbaImage::from_pixel(3, 3, image::Rgba([20, 40, 60, 255]))
+            .save(&source)
+            .unwrap();
+        exact_game_bake::bake_art(&app).unwrap();
+    }
+    image::RgbaImage::from_pixel(3, 3, image::Rgba([80, 100, 120, 255]))
+        .save(&source)
+        .unwrap();
+    let expected = exact_game_bake::art(&app).unwrap();
+    fs::create_dir_all(app.join("assets")).unwrap();
+    // Fail the second atomic write after validation and the first output's rename.
+    let blocked = app.join(format!("assets/.strip.bc.tex.{}.tmp", std::process::id()));
+    fs::create_dir(&blocked).unwrap();
+    let before = fs::read(app.join("assets/strip.bc.tex")).ok();
+    let error = exact_game_bake::bake_art(&app).unwrap_err();
+    assert!(error.contains(&blocked.display().to_string()), "{error}");
+    assert_eq!(
+        fs::read(app.join("assets/strip.astc.tex")).unwrap(),
+        expected["strip.astc.tex"]
+    );
+    assert_eq!(fs::read(app.join("assets/strip.bc.tex")).ok(), before);
+    fs::remove_dir(blocked).unwrap();
+    app
+}
+
+fn finish_bake(app: &std::path::Path) {
+    let expected = exact_game_bake::art(app).unwrap();
+    exact_game_bake::bake_art(app).unwrap();
+    let manifest: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(app.join(".baked-assets.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
+    for (name, bytes) in expected {
+        assert_eq!(fs::read(app.join("assets").join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn interrupted_first_bake_resumes_its_outputs() {
+    let app = interrupt_bake(false);
+    finish_bake(&app);
+    fs::remove_dir_all(app).unwrap();
+}
+
+#[test]
+fn interrupted_update_resumes_its_outputs() {
+    let app = interrupt_bake(true);
+    finish_bake(&app);
+    fs::remove_dir_all(app).unwrap();
+}
+
+#[test]
+fn interrupted_bake_accepts_a_further_art_edit() {
+    let app = interrupt_bake(true);
+    image::RgbaImage::from_pixel(3, 3, image::Rgba([140, 160, 180, 255]))
+        .save(app.join("art/strip.png"))
+        .unwrap();
+    finish_bake(&app);
+    fs::remove_dir_all(app).unwrap();
+}
+
+#[test]
+fn interrupted_bake_prunes_outputs_when_art_is_removed() {
+    let app = interrupt_bake(true);
+    fs::remove_dir_all(app.join("art")).unwrap();
+    exact_game_bake::bake_art(&app).unwrap();
+    assert!(!app.join(".baked-assets.json").exists());
+    for name in ["strip.tex", "strip.bc.tex", "strip.astc.tex"] {
+        assert!(!app.join("assets").join(name).exists());
+    }
+    fs::remove_dir_all(app).unwrap();
+}
+
+#[test]
+fn interrupted_bake_still_refuses_authored_replacements() {
+    let app = interrupt_bake(true);
+    let manifest = fs::read(app.join(".baked-assets.json")).unwrap();
+    fs::write(app.join("assets/strip.astc.tex"), b"authored replacement").unwrap();
+    let error = exact_game_bake::bake_art(&app).unwrap_err();
+    assert!(
+        error.contains("strip.astc.tex") && error.contains("authored"),
+        "{error}"
+    );
+    assert_eq!(fs::read(app.join(".baked-assets.json")).unwrap(), manifest);
+    assert_eq!(
+        fs::read(app.join("assets/strip.astc.tex")).unwrap(),
+        b"authored replacement"
+    );
+    fs::remove_dir_all(app).unwrap();
+}
+
+#[test]
+fn concurrent_cli_bakes_share_output_ownership() {
+    let app = temp();
+    for red in [20, 80] {
+        image::RgbaImage::from_pixel(1023, 1023, image::Rgba([red, 40, 60, 255]))
+            .save(app.join("art/strip.png"))
+            .unwrap();
+        let start = std::sync::Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        std::process::Command::new(env!("CARGO_BIN_EXE_exact-game-bake"))
+                            .arg("--art")
+                            .arg(&*app)
+                            .output()
+                            .unwrap()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for output in results {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        finish_bake(&app);
+    }
+    fs::remove_dir_all(app).unwrap();
+}
+
 #[test]
 fn obsolete_manifest_refuses_before_changing_outputs() {
     let app = temp();
@@ -402,13 +558,18 @@ fn masked_coverage_survives_block_encoding() {
     let stem = name.strip_suffix(".tex").unwrap();
     let rgba = &textures[name];
     let covered = |texels: &[u8]| {
-        let n = texels.chunks_exact(4).filter(|p| p[3] >= 128).count();
+        let n = texels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] >= 128)
+            .count();
         n as f64 / (texels.len() / 4) as f64
     };
     for family in ["bc", "astc"] {
         let t = &textures[&format!("{stem}.{family}.tex")];
-        for level in 0..t.mips.len() - 2 {
-            let expected = covered(&rgba.mips[level]);
+        for (level, mip) in rgba.mips[..t.mips.len() - 2].iter().enumerate() {
+            let expected = covered(mip);
             let actual = covered(&exact_game_bake::compress::decode(t, level));
             eprintln!("{family} level {level}: {actual:.3} vs {expected:.3}");
             assert!(
@@ -530,4 +691,126 @@ fn gltf_images_under_art_textures_sample_the_one_standalone_texture() {
     let error = exact_game_bake::model(app.join("art/models/bed.gltf")).unwrap_err();
     assert!(error.contains("art/textures/"), "{error}");
     fs::remove_dir_all(app).unwrap();
+}
+
+#[cfg(unix)]
+#[path = "../../../contract/cli/tests/it/nonblocking_output.rs"]
+mod nonblocking_output;
+
+#[cfg(unix)]
+#[test]
+fn nonblocking_stdout_and_stderr_deliver_complete_output() {
+    nonblocking_output::assert_nonblocking_matches_blocking(
+        || {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_exact-game-bake"));
+            cmd.args(["--art", "/dev/null/unused"]);
+            cmd
+        },
+        nonblocking_output::Stream::Stdout,
+    );
+    nonblocking_output::assert_nonblocking_matches_blocking(
+        || std::process::Command::new(env!("CARGO_BIN_EXE_exact-game-bake")),
+        nonblocking_output::Stream::Stderr,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn generated_carrier_baker_delivers_all_output_on_nonblocking_pipes() {
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "exact-game-carrier-bake-nonblocking-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )));
+    let _ = fs::remove_dir_all(&*dir);
+    fs::create_dir_all(dir.join("logic/src")).unwrap();
+    fs::write(
+        dir.join("app.contract"),
+        "component App\n  view\n    text \"hi\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("main.level.json"), r#"{"seed":1}"#).unwrap();
+    fs::write(
+        dir.join("logic/src/lib.rs"),
+        r#"use exact_game::*;
+
+#[derive(Default, Data)]
+pub struct Level {
+    pub seed: u64,
+}
+
+pub struct CarrierFixture;
+impl Game for CarrierFixture {
+    const ID: &'static str = "carrier-fixture";
+    const LEVEL: Option<asset::Level> = Some(asset::Level::of::<Level>("main.level.json"));
+    type Args = ();
+    fn setup(_: &mut World, _: &()) {}
+    fn tick(_: &mut World, _: &Input, _: &()) {}
+}
+"#,
+    )
+    .unwrap();
+
+    let game_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("game/ root");
+    let shells_mjs = game_root.join("app/shells.mjs");
+    let prepare = std::process::Command::new("bun")
+        .arg(&shells_mjs)
+        .arg(&*dir)
+        .arg("--update-lock")
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .output()
+        .expect("run game/app/shells.mjs --update-lock");
+    assert!(
+        prepare.status.success(),
+        "prepareGame failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&prepare.stdout),
+        String::from_utf8_lossy(&prepare.stderr),
+    );
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let built = std::process::Command::new(cargo)
+        .args([
+            "build",
+            "--manifest-path",
+            dir.join(".shells/Cargo.toml").to_str().unwrap(),
+            "-p",
+            "carrier-fixture-bake",
+            "--profile",
+            "gpu-dev",
+            "--locked",
+            "--offline",
+        ])
+        .current_dir(dir.join(".shells"))
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .output()
+        .expect("build generated carrier baker");
+    assert!(
+        built.status.success(),
+        "building carrier-fixture-bake failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr),
+    );
+
+    let bin = dir.join("target/gpu-dev/carrier-fixture-bake");
+    assert!(bin.is_file(), "missing built binary {}", bin.display());
+
+    nonblocking_output::assert_nonblocking_matches_blocking(
+        || {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.arg(&*dir);
+            cmd
+        },
+        nonblocking_output::Stream::Stdout,
+    );
+    nonblocking_output::assert_nonblocking_matches_blocking_with(
+        || {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.env("RUST_BACKTRACE", "0");
+            cmd
+        },
+        nonblocking_output::Stream::Stderr,
+        nonblocking_output::strip_panic_thread_id,
+    );
 }

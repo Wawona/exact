@@ -74,27 +74,6 @@ fn refusal(id: &str, message: String, span: Span) -> CompileError {
     }
 }
 
-fn visit(nodes: &[Node], f: &mut impl FnMut(&Node)) {
-    for n in nodes {
-        f(n);
-        match n {
-            Node::Element { children, .. } | Node::Use { children, .. } => visit(children, f),
-            Node::When {
-                then, otherwise, ..
-            } => {
-                visit(then, f);
-                visit(otherwise, f);
-            }
-            Node::Each { body, .. } => visit(body, f),
-            Node::Match { some, none, .. } => {
-                visit(&some.1, f);
-                visit(none, f);
-            }
-            Node::Children { .. } => {}
-        }
-    }
-}
-
 /// A length the driver's style reader cannot resolve: `calc()` or `env()`,
 /// which the kernel lays out but the drawn box does not take.
 fn calculated(e: &Expr) -> bool {
@@ -145,6 +124,10 @@ fn attrs<'a>(tag: &str, attrs: impl IntoIterator<Item = &'a Attr>, errors: &mut 
                 "watch-surface",
                 "the watch has no GPU surface or media player; remove it from the watch entry",
             )),
+            Some(AttrTarget::DataTransfer) => errors.push(fail(
+                "watch-surface",
+                "the watch lifts nothing to drag; remove `dataTransfer` from the watch entry",
+            )),
             Some(AttrTarget::Prop(p) | AttrTarget::InvertedBoolProp(p)) if !admits_prop(p) => {
                 errors.push(fail("watch-prop", "the watch driver does not draw this prop; remove it from the watch entry"));
             }
@@ -191,27 +174,38 @@ fn remote_image(src: &Expr) -> bool {
 /// element writes itself, which win in lowering (`contract/lower/src/class.rs`).
 fn classes(file: &File, own: &[Attr], errors: &mut Vec<CompileError>) {
     for a in own.iter().filter(|a| a.name == "class") {
-        let names = match &a.value {
-            Expr::Ident(name, _) => vec![name],
-            Expr::Ternary(_, yes, no, _) => match (&**yes, &**no) {
-                (Expr::Ident(x, _), Expr::Ident(y, _)) => vec![x, y],
-                _ => {
-                    errors.push(refusal("watch-class", "choose named styles with `class=(condition ? A : B)`, so the bake can check each".into(), a.span));
-                    continue;
-                }
-            },
-            _ => {
+        let leaves = match contract_syntax::class::leaves(&a.value) {
+            Ok(leaves) => leaves,
+            Err(contract_syntax::class::ClassError::TooManyLeaves { count, limit, span }) => {
                 errors.push(refusal(
                     "watch-class",
-                    "write a style name or `class=(condition ? A : B)`, so the bake can check each"
+                    format!(
+                        "`class=` chooses among {count} style arms; at most {limit} are allowed"
+                    ),
+                    span,
+                ));
+                continue;
+            }
+            Err(contract_syntax::class::ClassError::Invalid(_)) => {
+                errors.push(refusal(
+                    "watch-class",
+                    "write a style name, `none`, or nested ternaries `class=(condition ? A : B)`, so the bake can check each"
                         .into(),
                     a.span,
                 ));
                 continue;
             }
         };
-        for name in names {
-            for style in file.styles.iter().filter(|s| &s.name == name) {
+        let mut seen: Vec<&str> = Vec::new();
+        for leaf in leaves {
+            if let contract_syntax::class::ClassLeaf::Style(name, _) = leaf {
+                if !seen.contains(&name) {
+                    seen.push(name);
+                }
+            }
+        }
+        for name in seen {
+            for style in file.styles.iter().filter(|s| s.name == name) {
                 let rows = style
                     .attrs
                     .iter()
@@ -237,7 +231,7 @@ pub fn check(file: &File) -> Result<(), Vec<CompileError>> {
         }
     }
     for c in &file.components {
-        visit(&c.view, &mut |n| {
+        Node::walk(&c.view).for_each(|n| {
             if let Node::Element {
                 tag,
                 attrs: a,
@@ -272,13 +266,10 @@ pub fn check(file: &File) -> Result<(), Vec<CompileError>> {
             }
         });
     }
-    // A style several elements apply is refused once.
-    let mut seen = HashSet::new();
-    errors.retain(|e| seen.insert((e.id.clone(), e.span, e.message.clone())));
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(errors)
+        Err(CompileError::distinct(errors, usize::MAX))
     }
 }
 
@@ -364,6 +355,7 @@ mod tests {
             let entry = crate::manifest::WatchEntry {
                 source: "watch.contract".into(),
                 component: component.into(),
+                sync: Default::default(),
             };
             crate::compile_watch(&self.0, &entry)
                 .err()
@@ -402,5 +394,33 @@ mod tests {
             ),
         ]);
         assert_eq!(app.compile("Root"), ["watch-tag"]);
+    }
+
+    /// The watch draws a route's `header` as written, so the iOS navigation
+    /// bar's rule (`lower-header-item`) is the app's main entry's alone.
+    #[test]
+    fn a_watch_entry_keeps_the_route_header_the_ios_bar_refuses() {
+        let src = "routes nav\n  home \"/\"\ncomponent Root\n  view\n    main navigationKey=`${top(nav).id}`\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}`\n          header\n            text \"Car\" role=\"heading\" aria-level=1\n            progress\n          text \"body\"\n";
+        let app = App::new(&[
+            (
+                "app.json",
+                r#"{"name":"W","app":{"id":"dev.exact.w","name":"W"},"host":{"ios":{}}}"#,
+            ),
+            ("app.contract", src),
+            ("watch.contract", src),
+        ]);
+        assert_eq!(app.compile("Root"), Vec::<String>::new());
+        let phone = crate::compile_path(&app.0.join("app.contract")).unwrap_err();
+        assert_eq!(phone.id, "lower-header-item");
+    }
+
+    #[test]
+    fn composition_events_are_refused_by_name() {
+        let src = "component Root\n  action a(v: string)\n    let x = v\n  view\n    input value=\"\" compositionstart=a compositionend=a\n";
+        let errs = check(&contract_syntax::parse(src).unwrap()).unwrap_err();
+        assert_eq!(errs.len(), 2);
+        for (e, n) in errs.iter().zip(["compositionstart", "compositionend"]) {
+            assert!(e.id == "watch-handler" && e.message.contains(n), "{e}");
+        }
     }
 }

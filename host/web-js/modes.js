@@ -6,9 +6,12 @@
 // (`data-x-pin`) over the tuple around it, and writes on the boundary every
 // inherited colour row it does not set, from the text of the nearest
 // ancestor's row when that row read a token, as the runner's implied rows
-// are (`instance/theme.rs`). It runs after each commit, a pin's change and
-// `setMode`. Like the runner's, the window's modes do not persist (§9 Q5).
-import { After, PropHooks, inflight, say } from "./rt.js";
+// are (`instance/theme.rs`); a boundary that does not set its own colour
+// names the state looks whose colour reaches it (`data-x-lc`), so it takes
+// theirs, resolved in its own modes, while one holds. It runs after each
+// commit, a pin's change and `setMode`. Like the runner's, the window's modes
+// do not persist (§9 Q5).
+import { After, PropHooks, say } from "./rt.js";
 
 // The rows by bit (`modes.rs` `CHANNELS`).
 const CH = ["color", "caret-color", "fill", "stroke", "accent-color", "text-shadow", "-webkit-text-stroke-color"];
@@ -20,6 +23,7 @@ let Axes = [], Classes = {}, Texts = [], Vars = {}, Accent = [], Names = {}, Win
 let Design = null, Structure = null, Rules = null, AccentRules = null;
 const key = d => Axes.map(([a, values], i) => `${a}=${values[d[i]]}`).join(",");
 const rendering = () => typeof document === "undefined" || !!globalThis.__exactRender;
+const observing = () => !!globalThis.MutationObserver?.prototype.takeRecords && !!globalThis.CSS?.escape;
 
 /** The digits `text`'s pins make over `base` (`bridge::pinned`): `null` for
  * none, or one naming no axis or value, or an axis twice. */
@@ -35,64 +39,127 @@ function pinned(text, base) {
 
 /** Row `j` at `e`, as the nearest element that sets it wrote it: its text
  * (`property:value`) when it read a token, null when it read none or none
- * sets it. A binding's is on its element (`Sx`), a class's in `Texts`. */
-function channel(e, j) {
+ * sets it. A binding's is on its element (`Sx`), a class's in `Texts`.
+ * `seen` takes the state looks (`data-exact-looks`) of the elements walked,
+ * that one included (`sets`: those whose `color` reaches `e`), and that
+ * element (`from`). */
+function channel(e, j, seen) {
   for (; e?.nodeType === 1; e = e.parentElement) {
+    const looks = seen && e.getAttribute("data-exact-looks");
+    if (looks) seen.sets.push(looks);
     const own = e.$xi?.[j];
-    if (own !== undefined) return own;
-    for (const c of e.classList) { const at = Classes[c]?.[j]; if (at !== undefined) return at >= 0 ? Texts[at] : null; }
+    if (own !== undefined) { if (seen) seen.from = e; return own; }
+    for (const c of e.classList) { const at = Classes[c]?.[j]; if (at !== undefined) { if (seen) seen.from = e; return at >= 0 ? Texts[at] : null; } }
   }
   return null;
 }
 
+/** A boundary that does not set its own colour takes the colour of the
+ * looks `sets` names, nearest first, while one holds (the sheet's
+ * `[data-x-lc~=…]` rules, looks.rs `colour_below`), resolved in its own
+ * modes, as a token it inherits is. Each is named by its position, so the
+ * nearest that holds wins; those past `LOOK_DEPTH` share the last. */
+const LOOK_DEPTH = 3;
+const mark = (b, sets) => {
+  const lc = sets.map((set, k) => `${Math.min(k + 1, LOOK_DEPTH)}:${set}`).join(" ") || null;
+  if (b.getAttribute("data-x-lc") === lc) return;
+  if (lc) b.setAttribute("data-x-lc", lc); else b.removeAttribute("data-x-lc");
+};
+
 /** The boundaries under `root`, in document order (the render DOM has no
  * selectors). */
 function boundaries(root, out = []) {
-  if (!rendering()) return root.querySelectorAll("[data-x-b]");
+  if (!rendering() && observing()) return root.querySelectorAll("[data-x-b]");
   for (const c of root.childNodes ?? []) if (c.nodeType === 1) { if (c.getAttribute("data-x-b") != null) out.push(c); boundaries(c, out); }
   return out;
 }
 const around = b => { for (let e = b.parentElement; e; e = e.parentElement) if (e.$xd) return e.$xd; return Win; };
 
-function apply() {
-  Pending = false;
+/** Give baked token properties back to their classes on browser and drive DOMs. */
+function clear(e, c) {
+  if (e.$xc) return;
+  e.$xc = true;
   // A page rendered ahead wrote its classes inline (rt.js `adopt`): a baked
   // value gives way to the class's `var()`; one that is a `var()` (a
   // symbol's, emit.rs) stays.
-  if (!rendering()) {
-    for (const c in Vars) for (const e of document.getElementsByClassName(c)) {
-      if (e.$xc) continue;
-      e.$xc = true;
-      // A boundary whose accent names the accent declares the companion by
-      // its tuple (`data-x-accent`), as its class does not.
-      for (const p of e.getAttribute("data-x-accent") == null ? Vars[c] : [...Vars[c], "--exact-accent"]) { const v = e.style.getPropertyValue(p); if (v && !v.includes("var(--x-")) e.style.removeProperty(p); }
+  // An accent-naming token's companion comes from its tuple, not its class.
+  for (const p of e.getAttribute("data-x-accent") == null ? Vars[c] : [...Vars[c], "--exact-accent"]) { const v = e.style.getPropertyValue(p); if (v && !v.includes("var(--x-")) e.style.removeProperty(p); }
+}
+
+let Watch = null, Bounds = new Set(), Records = [], TokenClasses = [], Selector = "";
+/** Discover only added subtrees and changed elements after the first pass.
+ * Observer delivery also schedules a pass: an exit can finish after the last commit. */
+function discover() {
+  const root = document.getElementById("exact-root") ?? document;
+  let order = false;
+  const visit = e => {
+    if (e.nodeType !== 1 || !e.isConnected) return;
+    if (e !== root && root.contains(e) && e.hasAttribute("data-x-b")) { Bounds.add(e); order = true; }
+    if (e.$xc) return;
+    // Table order, not DOM class order, decides which baked properties give way.
+    const c = TokenClasses.find(c => e.classList.contains(c));
+    if (c == null) return;
+    clear(e, c);
+  };
+  const subtree = e => { if (!e.isConnected) return; visit(e); if (e.firstElementChild) for (const b of e.querySelectorAll(Selector)) visit(b); };
+  if (!Watch) {
+    TokenClasses = Object.keys(Vars);
+    Selector = ["[data-x-b]", ...TokenClasses.map(c => `.${CSS.escape(c)}`)].join(",");
+    Watch = new MutationObserver(records => { for (const r of records) Records.push(r); schedule(); });
+    Watch.observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "data-x-b"] });
+    subtree(document);
+  } else {
+    const records = Records.concat(Watch.takeRecords()); Records = [];
+    for (const r of records) {
+      if (r.type === "attributes") visit(r.target);
+      else for (const e of r.addedNodes) if (e.nodeType === 1) subtree(e);
     }
   }
+  for (const b of Bounds) if (!root.contains(b) || !b.hasAttribute("data-x-b")) { Bounds.delete(b); delete b.$xd; }
+  // An existing boundary may have moved, even when membership did not change.
+  if (order) Bounds = new Set([...Bounds].sort((a, b) => a.compareDocumentPosition(b) & 4 ? -1 : 1));
+  return Bounds;
+}
+
+function apply() {
+  Pending = false;
+  const cached = !rendering() && observing();
+  // The agent's drive DOM has neither selectors nor mutation delivery.
+  if (!rendering() && !cached) for (const c in Vars) for (const e of document.getElementsByClassName(c)) clear(e, c);
+  const list = cached ? discover() : boundaries(document.getElementById("exact-root") ?? document);
   // Every token is a property in a development build: its boundaries take
   // the empty tuple too, so one naming the accent resolves there.
   const tuples = Axes.length > 0 || Design != null;
   if (tuples) set(document.documentElement, key(Win));
   // Document order: a boundary's tuple is known before those inside it.
-  for (const b of boundaries(document.getElementById("exact-root") ?? document)) {
+  for (const b of list) {
     const base = around(b), pin = b.getAttribute("data-x-pin");
     let d = pin == null || UNSETS.test(pin) ? base : pinned(pin, base);
     if (!d) { if (b.$xbad !== pin) say(`invalid -exact-mode value ${JSON.stringify(pin)}: an axis of the app's design and one of its values, each axis once; unset`); b.$xbad = pin; d = base; }
     else b.$xbad = undefined;
     b.$xd = d;
     if (tuples) set(b, key(d));
-    const own = Number(b.getAttribute("data-x-b")), was = b.$xs ??= [];
+    const own = Number(b.getAttribute("data-x-b")), was = b.$xs ??= [], seen = { sets: [], from: null };
     for (let j = 0; j < CH.length; j++) {
       // Its own row stands, from its CSS or a binding that sets it now.
       if (own & 1 << j || b.$xi?.[j] !== undefined) { was[j] = undefined; continue; }
-      const text = channel(b.parentElement, j);
+      const text = channel(b.parentElement, j, j === 0 ? seen : null);
       if (was[j] === text) continue;
       write(b, j, was[j], text);
       was[j] = text;
     }
+    mark(b, seen.sets);
+    b.$xfrom = was[0] == null ? null : seen.from;
   }
   globalThis.exact?.repaintPress?.(); // a held press eases over the tuples as they are now (input-glue.js)
 }
 const set = (e, k) => { if (e.getAttribute("data-x-modes") !== k) e.setAttribute("data-x-modes", k); };
+
+/** The boundaries under `el` that write again a colour `el` gives them:
+ * one it sets or one from above it, no element between setting its own. A
+ * press's colour on `el` reaches them as the input glue paints it (its
+ * `paintRule`), as it reaches the text beside them. */
+(globalThis.exact ??= {}).pressBelow = el => [...boundaries(el)].filter(b => b.$xfrom && (b.$xfrom === el || !el.contains(b.$xfrom)));
 
 /** Row `j` written again on `b` as `text` (`property:value`), over `was`. An
  * accent names the property buttons read too, unless it names the accent
@@ -119,8 +186,8 @@ function accent(b, v) {
 // (`After`), as it is built.
 function schedule() {
   if (Pending || rendering()) return;
-  Pending = true; inflight.n++;
-  queueMicrotask(() => { try { apply(); } finally { inflight.n--; } });
+  Pending = true;
+  queueMicrotask(apply);
 }
 
 /** A bound inherited colour row (`S`, `Sm` or `Sr` as `s`): its value as
@@ -177,14 +244,20 @@ const Retired = [];
 function tupleRules() {
   if (Rules) return Rules;
   Rules = new Map(); AccentRules = new Map();
+  const add = (r, suffix) => {
+    const m = /\[data-x-modes="([^"]*)"\]/.exec(r.selectorText ?? "");
+    if (!m) return;
+    const k = suffix ? (m[1] ? `${m[1]},${suffix}` : suffix) : m[1];
+    const a = /\[data-x-accent="([^"]*)"\]/.exec(r.selectorText);
+    if (a) AccentRules.set(`${k}|${a[1]}`, r); else Rules.set(k, r);
+  };
   for (const sheet of document.styleSheets ?? []) {
     let rules;
     try { rules = sheet.cssRules; } catch { continue; }
     for (const r of rules) {
-      const m = /\[data-x-modes="([^"]*)"\]/.exec(r.selectorText ?? "");
-      if (!m) continue;
-      const a = /\[data-x-accent="([^"]*)"\]/.exec(r.selectorText);
-      if (a) AccentRules.set(`${m[1]}|${a[1]}`, r); else Rules.set(m[1], r);
+      if (r.cssRules && /prefers-contrast:\s*more/.test(r.conditionText ?? "")) {
+        for (const inner of r.cssRules) add(inner, "contrast=more");
+      } else add(r, "");
     }
   }
   return Rules;
@@ -256,19 +329,25 @@ function setTokens(frame) {
     // The tint's override: the theme's `:root` rule, under an authored
     // `accent-color`'s redeclaration (LLP 1121 stage 5).
     if (t.root) { themeRule(t.prop)?.style.setProperty(t.prop, t.css[0]); continue; }
+    const appTuples = Axes.reduce((p, [, v]) => p * v.length, 1);
+    const hasContrast = t.css.length === appTuples * 2;
     t.css.forEach((css, i) => {
-      rules.get(tupleKey(i))?.style.setProperty(t.prop, css);
+      const base = tupleKey(hasContrast ? (i >> 1) : i);
+      const k = hasContrast && (i & 1) ? (base ? `${base},contrast=more` : "contrast=more") : base;
+      rules.get(k)?.style.setProperty(t.prop, css);
       // Its accent companion: the token's colour where it is one, else the
       // accent around (no companion, as the build writes none).
-      const companion = AccentRules.get(`${tupleKey(i)}|${t.prop}`)?.style;
+      const companion = AccentRules.get(`${k}|${t.prop}`)?.style;
       if (companion) { if (css.includes("--exact-accent")) companion.removeProperty("--exact-accent"); else companion.setProperty("--exact-accent", css); }
     });
   }
   Design = (globalThis.exact ??= {}).designDigest = frame.design;
   globalThis.exact.repaintPress?.(); // a held press eases over the new values (LLP 1121 D8, input-glue.js)
   // A symbol sized by a type token's property redraws its mask, as the
-  // build channel's scheme pin asks it (symbols.js listens for a resize).
+  // build channel's scheme pin asks it (image-pass.js listens for a resize);
+  // live color token updates also recolor button-face symbols.
   if (frame.tokens.some(t => t.parts) && typeof dispatchEvent === "function") dispatchEvent(new Event("resize"));
+  else globalThis.exact.refreshSymbols?.();
   return { live: "applied" };
 }
 // dev-only }
@@ -282,6 +361,7 @@ function setTokens(frame) {
  * install `exact.design`. */
 export function modes(axes, classes, texts, vars, accent, names, devDesign, devStructure) {
   Axes = axes; Classes = classes; Texts = texts; Vars = vars; Accent = accent; Names = names ?? {}; Win = axes.map(() => 0);
+  Watch?.disconnect(); Watch = null; Bounds.clear(); Records = [];
   // dev-only {
   if (devDesign != null && typeof document !== "undefined") { Design = devDesign; Structure = devStructure; Rules = null; Object.assign(globalThis.exact ??= {}, { design, designDigest: devDesign }); }
   // A dev reload's checkpoint (dev.mjs `capture`) carries the window's modes the design still has.

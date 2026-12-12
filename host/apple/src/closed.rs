@@ -12,8 +12,8 @@
 //! back inside closed ones gives them back too while it is open, since
 //! nothing under a covered box is laid out; they are covered again when no
 //! box open inside them needs them. A node that stops being one is given
-//! back here. Other hosts lay closed boxes out as before, hidden by their
-//! views.
+//! back here. AppKit can measure a dialog before showing it. Its viewport
+//! block keeps that measurement out of the page.
 //!
 //! The navigation root's tablist is covered from boot too, where a tab bar
 //! takes its place (`cover_root_tablist`).
@@ -34,13 +34,65 @@ fn closed_wait() -> bool {
         return true;
     }
     // LLP 1126 D10: watchOS has no UIKit presenter to return covered top-layer boxes.
-    cfg!(any(target_os = "ios", target_os = "tvos"))
+    cfg!(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos"
+    ))
 }
 
 /// Whether `node` is a box of the top layer: a `dialog` or a popover.
-fn top_layer(node: &exact_kernel::NodeRef<'_>) -> bool {
+pub(in crate::host) fn top_layer(node: &exact_kernel::NodeRef<'_>) -> bool {
     node.props.get(PropId::Popover).is_some()
         || node.props.str(PropId::SemanticTag) == Some("dialog")
+}
+
+/// Frame parent and derived host props (`fixedHost`, `fixedHidden`) for a `position: fixed` node
+/// (LLP 1083.001 D4).
+pub(in crate::host) fn fixed_frame_parent(
+    node: &exact_kernel::NodeRef<'_>,
+    block: bool,
+    parent_id: Option<ViewId>,
+) -> Option<ViewId> {
+    use exact_kernel::FixedContainingBlock as Cb;
+    if block {
+        return None;
+    }
+    match node.fixed_containing_block() {
+        Some(Cb::Viewport) => None,
+        Some(Cb::Block(cb) | Cb::Ancestor(cb)) => Some(cb),
+        None => parent_id,
+    }
+}
+
+pub(in crate::host) fn fixed_props(
+    node: &exact_kernel::NodeRef<'_>,
+    kernel: &exact_kernel::Kernel,
+) -> (Option<String>, Option<String>) {
+    use exact_kernel::FixedContainingBlock as Cb;
+    let parent = node.parent.unwrap_or(0);
+    let host = match node.fixed_containing_block() {
+        Some(Cb::Viewport) => Some(format!("viewport:{parent}")),
+        Some(Cb::Block(cb)) => Some(format!("block:{cb}:{parent}")),
+        Some(Cb::Ancestor(cb)) => Some(format!("cb:{cb}:{parent}")),
+        None => None,
+    };
+    let hidden = host
+        .as_ref()
+        .filter(|_| {
+            kernel
+                .arena()
+                .flags(node.key.index)
+                .has(exact_kernel::NodeFlags::HIDDEN)
+        })
+        .map(|_| "true".into());
+    (host, hidden)
+}
+
+pub(in crate::host) fn fixed_elsewhere(node: &exact_kernel::NodeRef<'_>, owner: ViewId) -> bool {
+    node.layout_position() == exact_kernel::PositionType::Fixed
+        && node.fixed_containing_block()
+            != Some(exact_kernel::FixedContainingBlock::Ancestor(owner))
 }
 
 /// The top-layer boxes this host covers while they are closed.
@@ -56,9 +108,7 @@ pub(crate) struct Closed {
 impl<D: DataSource> Host<D> {
     /// At boot, before the first layout: every top-layer box in `order`.
     pub(crate) fn close_top_layer(&mut self, order: &[ViewId]) {
-        if closed_wait() {
-            self.close_boxes(order.iter().copied());
-        }
+        self.close_boxes(order.iter().copied());
     }
 
     /// At boot, before the first layout: the navigation root's tablist
@@ -69,7 +119,8 @@ impl<D: DataSource> Host<D> {
     /// presenter takes the cover over when it installs its containers and
     /// gives it back where no tab bar shows (`NavigationIOS.swift`,
     /// `adoptBootCover`). A tablist whose author wrote `appearance: none`
-    /// keeps its box, as the presenter leaves it.
+    /// keeps its box, as the presenter leaves it; so does one that holds the
+    /// root's panels, whose routes stay in the page.
     pub(crate) fn cover_root_tablist(&mut self) {
         if !closed_wait() {
             return;
@@ -85,14 +136,25 @@ impl<D: DataSource> Host<D> {
         {
             return;
         }
-        let Some(tablist) = kernel.root_tabs(root).map(|t| t.tablist) else {
+        let Some(tabs) = kernel.root_tabs(root) else {
             return;
         };
+        let tablist = tabs.tablist;
         let authored = kernel.node(tablist).is_some_and(|n| {
             n.style.appearance == exact_kernel::Appearance::None
                 && n.style.written.has(exact_kernel::StyleId::Appearance)
         });
-        if !authored {
+        let holds_panel = tabs.panels.iter().any(|panel| {
+            let mut at = kernel.node(*panel).and_then(|n| n.parent);
+            while let Some(id) = at {
+                if id == tablist {
+                    return true;
+                }
+                at = kernel.node(id).and_then(|n| n.parent);
+            }
+            false
+        });
+        if !authored && !holds_panel {
             // A node the kernel has is always coverable.
             let _ = self
                 .runner
@@ -107,9 +169,6 @@ impl<D: DataSource> Host<D> {
         for key in receipts.iter().flat_map(|t| &t.receipt.destroyed) {
             self.forget_box(*key);
         }
-        if !closed_wait() {
-            return;
-        }
         let kernel = self.runner.kernel();
         let (mut made, mut left) = (Vec::new(), Vec::new());
         for t in receipts {
@@ -118,7 +177,7 @@ impl<D: DataSource> Host<D> {
                     continue;
                 };
                 match (top_layer(&node), self.closed.boxes.contains(key)) {
-                    (true, false) => made.push(node.id),
+                    (true, _) => made.push(node.id),
                     (false, true) => left.push((*key, node.id)),
                     _ => {}
                 }
@@ -173,6 +232,11 @@ impl<D: DataSource> Host<D> {
                 }
             }
         }
+        for &(view, cover) in &out {
+            self.runner
+                .kernel_mut()
+                .measure_dialog(view, cover != Some(HostCover::Whole));
+        }
         out
     }
 
@@ -207,6 +271,7 @@ impl<D: DataSource> Host<D> {
         for above in freed {
             let id = self.runner.kernel().node_by_key(above).map(|n| n.id);
             if let Some(id) = id {
+                self.runner.kernel_mut().measure_dialog(id, false);
                 let _ = self
                     .runner
                     .kernel_mut()
@@ -224,6 +289,16 @@ impl<D: DataSource> Host<D> {
                 continue;
             }
             let key = node.key;
+            if !closed_wait() {
+                self.runner.kernel_mut().measure_dialog(id, true);
+                continue;
+            }
+            if self.closed.boxes.contains(&key) {
+                let k = self.runner.kernel();
+                let covered = k.arena().slot_of(id).and_then(|s| k.arena().cover(s))
+                    == Some(HostCover::Whole);
+                self.runner.kernel_mut().measure_dialog(id, !covered);
+            }
             if self.closed.boxes.insert(key) {
                 let _ = self
                     .runner
@@ -298,6 +373,46 @@ component App
     #[test]
     fn a_tablist_its_author_kept_keeps_its_box() {
         assert!(!covered(&app(r#" appearance="none""#)));
+    }
+
+    #[test]
+    fn a_tablist_that_holds_the_panels_keeps_its_box() {
+        let source = r#"component App
+  state selected = "home"
+  view
+    main navigationKey=selected navigationBack="back" display="flex" flex-direction="column"
+      row role="tablist" testId="tabs"
+        button role="tab" aria-controls="panel"
+          text "Home"
+        column role="tabpanel" id="panel"
+          column navigationKey="home"
+            text "Home"
+"#;
+        assert!(!covered(source));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn measuring_an_appkit_dialog_leaves_its_scroller_at_its_own_width() {
+        let source = r#"component App
+  view
+    column height="100%"
+      scroll testId="port" width=200 height=160
+        column width="100%" box-sizing="border-box" padding="0px 24px"
+          dialog testId="notice" width="100%" height=100
+            text "Notice"
+          box height=400
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        let measurer = Box::new(MonospaceMeasurer::default());
+        let (host, _) = Host::boot(&plan, NoData, measurer, 390.0, 844.0).unwrap();
+        let k = host.runner.kernel();
+        let port = k.node_by_key(k.find_by_test_id("port")[0]).unwrap();
+        let dialog = k.node_by_key(k.find_by_test_id("notice")[0]).unwrap();
+        assert_eq!(dialog.frame.width, 390.);
+        assert_eq!(port.frame.width, 200.);
+        assert_eq!(port.content.0, port.frame.width);
+        assert!(port.content.1 > port.frame.height);
     }
 
     /// A box in a closed `dialog` is not laid out, so it does not

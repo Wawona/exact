@@ -10,10 +10,14 @@
 //   response body in `app:/data/transfers/<id>/<index>`, the URL shown
 //   without its query, the bytes counted; retired by the handler.
 // - A download to `saveTo`: the body in that file.
+// - A download over a file in `saveTo`: the body replaces it.
+// - A `saveTo` that is a folder: refused, the folder kept; a folder made
+//   there while the body is on its way: kept, the body not placed.
 // - A 404: `backgroundfetchfail`, `bad-status`.
-// - A URL no `net.fetch` line grants: refused before anything is sent.
+// - A URL no `net.fetch` line grants, or one with a user name and
+//   password: refused before anything is sent.
 // - A download held by the server and aborted: `backgroundfetchabort`,
-//   `aborted`.
+//   `aborted`; one aborted over a file in `saveTo` names no file.
 // - Nothing the journal shows carries the credential.
 //
 // usage: bun packages/background-transfer/test/apple.mjs [macos] [ios --sim <udid>]
@@ -43,9 +47,18 @@ const server = Bun.serve({ port: 0, hostname: '127.0.0.1', idleTimeout: 0, async
     heard[id] = Object.fromEntries(url.searchParams);
     return new Response('ok');
   }
+  if (url.pathname === '/form') {
+    const body = await req.arrayBuffer();
+    const parts = await new Response(body, { headers: req.headers }).formData();
+    const file = parts.get('file');
+    sent[id] = { method: req.method, bytes: body.byteLength, names: [...parts.keys()], tags: parts.getAll('tag'),
+      filename: file.name, type: file.type, file: [...new Uint8Array(await file.arrayBuffer())] };
+    return new Response(`kept ${id}`, { status: 201 });
+  }
   sent[id] = { path: url.pathname, method: req.method, body: await req.text(), token: url.searchParams.get('token'), authorization: req.headers.get('authorization') };
   if (url.pathname === '/upload') return new Response(`kept ${id}`, { status: 201, headers: { 'Content-Type': 'text/plain' } });
   if (url.pathname === '/file' && url.searchParams.get('hold')) await wait(120_000);
+  if (url.pathname === '/file' && url.searchParams.get('wait')) await wait(3_000);
   if (url.pathname === '/file') return new Response(`file ${id}`, { headers: { 'Content-Type': 'text/plain' } });
   return new Response('missing', { status: 404 });
 } });
@@ -53,7 +66,7 @@ const origin = `http://127.0.0.1:${server.port}`;
 
 function makeFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'exact-transfer-')), app = join(dir, 'bgtfixture');
-  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app], root);
+  run('bun', [resolve(root, 'scripts/exact.mjs'), 'new', app, '--with', 'ios,mac'], root);
   for (const f of ['app.contract', 'app.ts']) cpSync(join(here, 'fixture', f), join(app, f));
   rmSync(join(app, 'app.test.contract'), { force: true });
   const id = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).app.id;
@@ -69,7 +82,7 @@ for (const host of hosts.length ? hosts : ['macos']) {
   const where = host === 'ios' ? 'ios-simulator' : 'macos';
   if (host === 'ios' && !sim) throw new Error('ios: name a simulator you booted (--sim <udid>)');
   const fixture = makeFixture();
-  Object.assign(process.env, { EXACT_APP_DIR: fixture.app, EXACT2: root, EXACT_IDENTITY: process.env.EXACT_IDENTITY ?? '-' });
+  Object.assign(process.env, { EXACT_APP_DIR: fixture.app, EXACT: root, EXACT_IDENTITY: process.env.EXACT_IDENTITY ?? '-' });
   if (sim) process.env.EXACT_SIM = sim;
   try {
     run('bun', [resolve(root, 'host/apple/build.mjs'), ...(host === 'ios' ? ['--ios', '--sim', sim] : []), 'bgtfixture-apple'], root);
@@ -91,10 +104,38 @@ for (const host of hosts.length ? hosts : ['macos']) {
       const ids = await until(s, 'ids', (t) => t === '', 10_000);
       check(where, 'the handler retired it: no id is listed', ids === '', ids);
 
+      await s.tap('multipart-p1');
+      const p1 = await until(s, 'noted', (t) => t.startsWith('p1'), 60_000);
+      const wire = sent.p1;
+      check(where, 'multipart streams fields and the app file in order and counts their framing', p1.startsWith('p1 success') &&
+        wire?.method === 'POST' && wire.names.join() === 'tag,file,tag' && wire.tags.join('|') === 'private policy|' &&
+        wire.filename === 'clip.bin' && wire.type === 'application/octet-stream' && wire.file.join() === '0,255,13,10' &&
+        Number(heard.p1?.uploadTotal) === wire.bytes && Number(heard.p1?.uploaded) === wire.bytes, JSON.stringify(wire));
+      await s.tap('denied-p2');
+      const p2 = await until(s, 'started', (t) => t !== 'started', 20_000);
+      check(where, 'each multipart file needs its own read grant', p2 === 'NotAllowedError' && !sent.p2, p2);
+
       await s.tap('download-d1');
       const d1 = await until(s, 'noted', (t) => t.startsWith('d1'), 60_000);
       check(where, 'a download lands in its saveTo file', d1 === 'd1 success success  200 file d1' && heard.d1?.path === 'app:/data/saved/d1.txt' && heard.d1?.downloaded === '7',
         `${d1} ${JSON.stringify(heard.d1)}`);
+
+      await s.tap('replace-r1');
+      const r1 = await until(s, 'noted', (t) => t.startsWith('r1'), 60_000);
+      check(where, 'a download over a file in saveTo replaces it', r1 === 'r1 success success  200 file r1' && heard.r1?.path === 'app:/data/saved/r1.txt', `${r1} ${JSON.stringify(heard.r1)}`);
+
+      await s.tap('folder-f1');
+      const f1 = await until(s, 'started', (t) => t !== 'started', 20_000);
+      check(where, 'a saveTo that is a folder is refused before anything is sent', f1 === 'TypeError' && !sent.f1, f1);
+
+      await s.tap('appear-f2');
+      const f2 = await until(s, 'noted', (t) => t.startsWith('f2'), 60_000);
+      check(where, 'a folder made at saveTo is kept, the body not placed in it', f2.startsWith('f2 success success') && heard.f2?.path === '' && heard.f2?.kept === 'kept',
+        `${f2} ${JSON.stringify(heard.f2)}`);
+
+      await s.tap('userinfo-c1');
+      const c1 = await until(s, 'started', (t) => t !== 'started', 20_000);
+      check(where, 'a URL with a user name and password is refused before anything is sent', c1 !== 'started' && c1 !== 'none' && !sent.c1, c1);
 
       await s.tap('missing-m1');
       const m1 = await until(s, 'noted', (t) => t.startsWith('m1'), 60_000);
@@ -112,8 +153,16 @@ for (const host of hosts.length ? hosts : ['macos']) {
       const h1 = await until(s, 'noted', (t) => t.startsWith('h1'), 60_000);
       check(where, 'an aborted transfer ends backgroundfetchabort, aborted', aborted === 'true' && h1.startsWith('h1 abort failure aborted'), `${aborted} ${h1}`);
 
+      await s.tap('keep-k1');
+      await until(s, 'started', (t) => t === 'started', 20_000);
+      for (const end = Date.now() + 20_000; !sent.k1 && Date.now() < end;) await wait(250);
+      await s.tap('abort-k1');
+      const k1 = await until(s, 'noted', (t) => t.startsWith('k1'), 60_000);
+      check(where, 'an abort before any body names no file, though one is in saveTo', k1.startsWith('k1 abort failure aborted') && heard.k1?.path === '' && heard.k1?.body === '',
+        `${k1} ${JSON.stringify(heard.k1)}`);
+
       const journal = (await s.logs({ all: true })).lines;
-      check(where, 'the journal never shows the credential', !journal.some((l) => l.includes('secret')), journal.filter((l) => l.includes('secret')).join('\n'));
+      check(where, 'the journal never shows the credential', !journal.some((l) => /secret|private policy/.test(l)), journal.filter((l) => l.includes('secret')).join('\n'));
       if (failed()) console.log(journal.filter((l) => /transfer|wake|grant|fs|refused/.test(l)).join('\n'));
     } finally {
       await s.close();

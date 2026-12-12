@@ -2,6 +2,8 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactDialogs
+@testable import ExactNavigation
 
 /// Sheets and their navigation stacks (LLP 1075.003 §9, LLP 1035.003 D5):
 /// a second sheet waits for the first presentation, and Back inside a sheet
@@ -81,20 +83,20 @@ final class ModalStackIOSTests: XCTestCase {
         let p = session.presenter, agent = Agent(session: session)
         try press(session, "home-open-inline")
         until("the background stack settles") { !agent.nativeInFlight() }
-        let primary = try XCTUnwrap(p.navigation.primaryNavigation)
+        let primary = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let background = primary.viewControllers
         XCTAssertEqual(background.count, 2)
-        let backgroundBack = try XCTUnwrap(p.navigation.observation()["nativeBack"] as? String)
+        let backgroundBack = try XCTUnwrap(p.navigationHost.observation()["nativeBack"] as? String)
         try press(session, "inline-open-sheet")
-        until("the sheet's own navigation settles") { p.navigation.modalNavigation != nil && !agent.nativeInFlight() }
-        let secondary = try XCTUnwrap(p.navigation.modalNavigation)
+        until("the sheet's own navigation settles") { p.navigationHost.modalNavigation != nil && !agent.nativeInFlight() }
+        let secondary = try XCTUnwrap(p.navigationHost.modalNavigation)
         XCTAssertEqual(secondary.viewControllers.count, 1)
-        XCTAssertNil(p.navigation.observation()["nativeBack"] as? String, "the sheet's root cannot target Back behind it")
+        XCTAssertNil(p.navigationHost.observation()["nativeBack"] as? String, "the sheet's root cannot target Back behind it")
         try press(session, "sheet-open-long")
         until("the secondary push settles") { secondary.viewControllers.count == 2 && !agent.nativeInFlight() }
         let longKey = try XCTUnwrap((secondary.topViewController as? RouteController)?.key)
         let sheetKey = try XCTUnwrap((secondary.viewControllers.first as? RouteController)?.key)
-        let secondaryBack = try XCTUnwrap(p.navigation.observation()["nativeBack"] as? String)
+        let secondaryBack = try XCTUnwrap(p.navigationHost.observation()["nativeBack"] as? String)
         XCTAssertEqual(secondaryBack, secondary.view.accessibilityIdentifier)
         XCTAssertNotEqual(secondaryBack, backgroundBack)
         let scroll = try XCTUnwrap(try node(session, "long-scroll").scroll)
@@ -108,8 +110,8 @@ final class ModalStackIOSTests: XCTestCase {
         XCTAssertNil(agent.type(["id": Int(editor.id), "text": "Secondary draft"])["error"])
         _ = secondary.popViewController(animated: true)
         XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
-        until("Back returns within the sheet") { secondary.viewControllers.count == 2 && p.navigation.selectedKey == longKey && !agent.nativeInFlight() }
-        XCTAssertTrue(p.navigation.modalNavigation === secondary)
+        until("Back returns within the sheet") { secondary.viewControllers.count == 2 && p.navigationHost.selectedKey == longKey && !agent.nativeInFlight() }
+        XCTAssertTrue(p.navigationHost.modalNavigation === secondary)
         XCTAssertNotNil(secondary.view.window)
         let restoredScroll = try XCTUnwrap(try node(session, "long-scroll").scroll)
         XCTAssertEqual(restoredScroll.contentOffset.y, offset.y, accuracy: 0.5)
@@ -117,14 +119,62 @@ final class ModalStackIOSTests: XCTestCase {
         XCTAssertEqual(try stateSlots(session)["query"] as? String, "Secondary draft")
         _ = secondary.popViewController(animated: true)
         XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
-        until("the sheet returns to its root") { secondary.viewControllers.count == 1 && p.navigation.selectedKey == sheetKey && !agent.nativeInFlight() }
-        XCTAssertEqual(p.navigation.selectedKey, sheetKey, session.agent(#"{"op":"state"}"#))
-        XCTAssertNil(p.navigation.observation()["nativeBack"] as? String)
+        until("the sheet returns to its root") { secondary.viewControllers.count == 1 && p.navigationHost.selectedKey == sheetKey && !agent.nativeInFlight() }
+        XCTAssertEqual(p.navigationHost.selectedKey, sheetKey, session.agent(#"{"op":"state"}"#))
+        XCTAssertNil(p.navigationHost.observation()["nativeBack"] as? String)
         XCTAssertEqual(primary.viewControllers, background)
         _ = agent.back()
-        until("the sheet dismisses") { p.navigation.modalNavigation == nil && !agent.nativeInFlight() }
+        until("the sheet dismisses") { p.navigationHost.modalNavigation == nil && !agent.nativeInFlight() }
         XCTAssertEqual(primary.viewControllers, background)
-        XCTAssertEqual(p.navigation.observation()["nativeBack"] as? String, backgroundBack)
+        XCTAssertEqual(p.navigationHost.observation()["nativeBack"] as? String, backgroundBack)
+    }
+
+    /// A sheet's bar puts the recognizer for the touch that restores the focus its menus set aside on the sheet, not
+    /// on the page behind it (`MenuFocus.watch`)
+    func testASheetsBarWatchesForTheNextTouchOnTheSheet() throws {
+        guard UIApplication.shared.connectedScenes.contains(where: { $0 is UIWindowScene }) else {
+            throw missing("scene", "the secondary navigation stack uses UIKit's presented sheet")
+        }
+        let session = try fixture("sheet-bar-touch", plan: "EXACT_PUSHED_TITLE_PLAN", fullScreen: true)
+        let p = session.presenter, agent = Agent(session: session)
+        try press(session, "home-open-inline")
+        until("the background stack settles") { !agent.nativeInFlight() }
+        try press(session, "inline-open-sheet")
+        func watched(_ moment: String) throws {
+            let bar = try XCTUnwrap(p.navigationHost.modalNavigation).navigationBar
+            let page = p.port(of: bar)
+            XCTAssertFalse(page === p.viewport, "the sheet's bar is over the sheet \(moment)")
+            XCTAssertTrue((page.gestureRecognizers ?? []).contains { $0 is BarTouch }, "the sheet holds the recognizer \(moment)")
+        }
+        // As soon as the sheet holds its navigation, before a later route pass could place the recognizer
+        until("the sheet holds its navigation") { p.navigationHost.modalNavigation?.view.superview != nil }
+        try watched("from its first frame")
+        until("the sheet's own navigation settles") { !agent.nativeInFlight() }
+        try watched("once it settles")
+    }
+
+    /// A sheet dismissed while a route is pushed inside it goes whole, back to
+    /// the route beneath it, as its swipe down and a tap behind it do.
+    func testDismissingASheetFromARoutePushedInsideItLeavesTheWholeSheet() throws {
+        guard UIApplication.shared.connectedScenes.contains(where: { $0 is UIWindowScene }) else {
+            throw missing("scene", "the secondary navigation stack uses UIKit's presented sheet")
+        }
+        let session = try fixture("pushed-inside-dismissal", plan: "EXACT_PUSHED_TITLE_PLAN", fullScreen: true)
+        let p = session.presenter, agent = Agent(session: session)
+        try press(session, "home-open-inline")
+        until("the background stack settles") { !agent.nativeInFlight() }
+        let primary = try XCTUnwrap(p.navigationHost.primaryNavigation)
+        let background = primary.viewControllers
+        let inlineKey = try XCTUnwrap((primary.topViewController as? RouteController)?.key)
+        try press(session, "inline-open-sheet")
+        until("the sheet's own navigation settles") { p.navigationHost.modalNavigation != nil && !agent.nativeInFlight() }
+        let secondary = try XCTUnwrap(p.navigationHost.modalNavigation)
+        try press(session, "sheet-open-long")
+        until("the push inside the sheet settles") { secondary.viewControllers.count == 2 && !agent.nativeInFlight() }
+        XCTAssertEqual(p.modalHost.agentDismiss(), "", "the sheet is dismissed from the route pushed inside it")
+        until("the sheet dismisses") { p.navigationHost.modalNavigation == nil && !agent.nativeInFlight() }
+        XCTAssertEqual(p.navigationHost.selectedKey, inlineKey)
+        XCTAssertEqual(primary.viewControllers, background)
     }
 
     func testBackHistoryUsesTheChosenDestinationInThePrimaryStack() throws {
@@ -137,8 +187,129 @@ final class ModalStackIOSTests: XCTestCase {
             try press(session, target)
             XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
         }
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         try checkHistoryJump(session, in: nav, destination: "/inline")
+    }
+
+    func testBackHistoryMenuInThePrimaryStack() throws {
+        guard hostedWindowScene() != nil else {
+            throw missing("scene", "Back history is opened with a real long press")
+        }
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "build.mjs --test --ios starts the XCTest touch runner")
+        }
+        for authoredNavigate in [false, true] {
+            let session = try fixture("primary-back-history-menu-\(authoredNavigate)", fullScreen: true)
+            defer { session.destroy(); window?.isHidden = true }
+            for target in ["detail", "detail-chat", "chat-detail", "detail-chat"] {
+                try press(session, target)
+                XCTAssertEqual(Agent(session: session).clock(["settle": true])["settled"] as? Bool, true)
+            }
+            try checkHistoryMenu(session, in: XCTUnwrap(session.presenter.navigationHost.primaryNavigation), authoredNavigate: authoredNavigate)
+        }
+    }
+
+    func testBackHistoryMenuInThePresentedStack() throws {
+        guard hostedWindowScene() != nil else {
+            throw missing("scene", "Back history is opened inside UIKit's sheet")
+        }
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "build.mjs --test --ios starts the XCTest touch runner")
+        }
+        for authoredNavigate in [false, true] {
+            let session = try fixture("presented-back-history-menu-\(authoredNavigate)", fullScreen: true)
+            defer { session.destroy(); window?.isHidden = true }
+            let agent = Agent(session: session)
+            XCTAssertTrue(session.navigate("/detail"))
+            XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
+            let primary = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation), background = primary.viewControllers
+            XCTAssertTrue(session.navigate("/sheet"))
+            XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
+            for target in ["sheet-detail", "detail-chat", "chat-detail", "detail-chat"] {
+                try press(session, target)
+                XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
+            }
+            let secondary = try XCTUnwrap(session.presenter.navigationHost.modalNavigation)
+            try checkHistoryMenu(session, in: secondary, authoredNavigate: authoredNavigate)
+            XCTAssertTrue(session.presenter.navigationHost.modalNavigation === secondary)
+            XCTAssertEqual(primary.viewControllers, background)
+        }
+    }
+
+    private func checkHistoryMenu(_ session: ExactSession, in nav: UINavigationController, authoredNavigate: Bool) throws {
+        let original = nav.viewControllers
+        XCTAssertEqual(original.count, 5)
+        let routes = try original.map { try XCTUnwrap($0 as? RouteController) }
+        let chat = routes[2]
+        let heading = try XCTUnwrap(HeaderShape.bar(of: chat.node)?.heading)
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": heading.id, "set": ["text": ""]],
+            ["op": "props", "id": chat.node.id, "set": ["headTitle": "Conversation"]]
+        ]))
+        XCTAssertEqual(chat.navigationItem.title, "")
+        XCTAssertEqual(chat.navigationItem.backButtonTitle, "Conversation")
+        XCTAssertEqual(chat.navigationItem.backButtonDisplayMode, .minimal)
+        let root = try node(session, "navigation")
+        if !authoredNavigate { root.handlers.remove("navigate") }
+        let journalBefore = session.agent(#"{"op":"logs","since":0}"#)
+        let touch = try TouchRunner(self)
+        defer { touch.connection.cancel() }
+        func elements() throws -> [[String: Any]] {
+            try XCTUnwrap(touch.ask(["op": "tree"])["elements"] as? [[String: Any]])
+        }
+        let before = try elements()
+        let container = try XCTUnwrap(session.presenter.navigationHost.observation()["nativeBack"] as? String)
+        let owner = try XCTUnwrap(before.firstIndex { $0["identifier"] as? String == container })
+        let depth = try XCTUnwrap(before[owner]["depth"] as? Int)
+        let buttons = before.dropFirst(owner + 1).prefix { ($0["depth"] as? Int ?? 0) > depth }
+            .filter { $0["identifier"] as? String == "BackButton" && $0["type"] as? String == "Button" }
+        let back = try XCTUnwrap(buttons.count == 1 ? buttons.first : nil, "the active navigation container holds \(buttons.count) Back buttons")
+        func at(_ element: [String: Any]) throws -> [String: Any] {
+            let frame = try XCTUnwrap(element["frame"] as? [Double])
+            return try TouchRunner.aim(CGPoint(x: frame[0] + frame[2] / 2, y: frame[1] + frame[3] / 2), in: XCTUnwrap(window))
+        }
+        let window = try XCTUnwrap(window)
+        var hold = try at(back)
+        let away = try TouchRunner.aim(CGPoint(x: window.bounds.width * 0.7, y: window.bounds.height * 0.85), in: window)
+        hold.merge(["op": "drag", "to": away["point"]!, "screenTo": away["screen"]!, "press": 2.4, "hold": 0.3, "velocity": 600.0]) { _, new in new }
+        XCTAssertEqual(try touch.ask(hold)["done"] as? Bool, true)
+        XCTAssertEqual(nav.viewControllers, original, "releasing away dismisses without a pop")
+        XCTAssertEqual(session.agent(#"{"op":"logs","since":0}"#).components(separatedBy: "(back)").count,
+                       journalBefore.components(separatedBy: "(back)").count)
+        var select = try at(back)
+        select.merge(["op": "drag", "to": select["point"]!, "screenTo": select["screen"]!, "press": 0.8, "hold": 0.0, "velocity": 0.0]) { _, new in new }
+        XCTAssertEqual(try touch.ask(select)["done"] as? Bool, true)
+        let after = try elements()
+        let observations: [String: Any] = ["runtime": UIDevice.current.systemVersion, "screen": try touch.ask(["op": "screen"]),
+                                          "button": back, "dismiss": hold, "select": select, "elements": after]
+        let evidence = XCTAttachment(data: try JSONSerialization.data(withJSONObject: observations, options: [.prettyPrinted, .sortedKeys]), uniformTypeIdentifier: "public.json")
+        evidence.name = "Back history after the XCTest long press"
+        evidence.lifetime = .keepAlways
+        add(evidence)
+        guard let menu = after.firstIndex(where: { $0["type"] as? String == "Menu" }) else {
+            throw XCTSkip("UIKit exposed no Back-history menu to XCTest on \(UIDevice.current.systemVersion); the interaction is unqualified. Native stack: \(nav.viewControllers.compactMap { ($0 as? RouteController)?.key })")
+        }
+        XCTAssertEqual(nav.viewControllers, original, "opening history must not perform an adjacent Back")
+        let menuDepth = try XCTUnwrap(after[menu]["depth"] as? Int)
+        let contents = after.dropFirst(menu + 1).prefix { ($0["depth"] as? Int ?? 0) > menuDepth }
+        let rows = contents.filter { ["MenuItem", "Button"].contains($0["type"] as? String ?? "") }
+        XCTAssertEqual(Array(rows.prefix(3).compactMap { $0["label"] as? String }), ["Detail", "Conversation", "Detail"])
+        let entries = rows.filter { $0["label"] as? String == "Detail" }
+        XCTAssertEqual(entries.count, 2, "the menu contains both visits to /detail")
+        var tap = try at(XCTUnwrap(entries.last))
+        tap["op"] = "tap"
+        XCTAssertEqual(try touch.ask(tap)["done"] as? Bool, true)
+        XCTAssertEqual(Agent(session: session).clock(["settle": true])["settled"] as? Bool, true)
+        // The authored handler uses go(URL), which resolves the most recent matching visit.
+        let expected = Array(original.prefix(authoredNavigate ? 4 : 2))
+        let target = try XCTUnwrap(expected.last as? RouteController)
+        XCTAssertEqual(nav.viewControllers, expected)
+        XCTAssertEqual(session.presenter.navigationHost.selectedKey, target.key)
+        XCTAssertEqual(root.props["navigationKey"], target.key)
+        XCTAssertEqual(session.routerOp?["url"] as? String, "/detail")
+        let journalAfter = session.agent(#"{"op":"logs","since":0}"#)
+        XCTAssertEqual(journalAfter.components(separatedBy: "(follow)").count - journalBefore.components(separatedBy: "(follow)").count, authoredNavigate ? 1 : 0)
+        XCTAssertEqual(journalAfter.components(separatedBy: "(back)").count, journalBefore.components(separatedBy: "(back)").count)
     }
 
     func testBackHistoryFinishesHeaderSearchBeforeDispatching() throws {
@@ -153,7 +324,7 @@ final class ModalStackIOSTests: XCTestCase {
                 try press(session, target)
                 XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
             }
-            let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation), original = nav.viewControllers
+            let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation), original = nav.viewControllers
             let search = try XCTUnwrap(nav.topViewController?.navigationItem.searchController)
             let field = search.searchBar.searchTextField
             until("the source's search field takes focus") { field.isFirstResponder }
@@ -177,7 +348,7 @@ final class ModalStackIOSTests: XCTestCase {
                 XCTAssertEqual(nav.viewControllers, Array(original.prefix(2)))
                 XCTAssertEqual(session.routerOp?["url"] as? String, "/inline")
             }
-            XCTAssertEqual(session.presenter.navigation.selectedKey, (nav.topViewController as? RouteController)?.key)
+            XCTAssertEqual(session.presenter.navigationHost.selectedKey, (nav.topViewController as? RouteController)?.key)
             XCTAssertFalse(field.isFirstResponder)
             let slots = try stateSlots(session)
             XCTAssertEqual(slots["searchBlurs"] as? Int, 1)
@@ -208,7 +379,7 @@ final class ModalStackIOSTests: XCTestCase {
             }
             try press(session, presented ? "sheet-open-seek" : "home-open-seek")
             XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true, variant)
-            let navigation = try XCTUnwrap(presented ? session.presenter.navigation.modalNavigation : session.presenter.navigation.primaryNavigation, variant)
+            let navigation = try XCTUnwrap(presented ? session.presenter.navigationHost.modalNavigation : session.presenter.navigationHost.primaryNavigation, variant)
             let item = try XCTUnwrap(navigation.topViewController?.navigationItem, variant)
             let search = try XCTUnwrap(item.searchController, variant), field = search.searchBar.searchTextField
             until("the search field takes focus (\(variant))") { field.isFirstResponder }
@@ -263,11 +434,11 @@ final class ModalStackIOSTests: XCTestCase {
             try press(session, target)
             XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
         }
-        let primary = try XCTUnwrap(p.navigation.primaryNavigation), background = primary.viewControllers
-        let secondary = try XCTUnwrap(p.navigation.modalNavigation)
+        let primary = try XCTUnwrap(p.navigationHost.primaryNavigation), background = primary.viewControllers
+        let secondary = try XCTUnwrap(p.navigationHost.modalNavigation)
         try checkHistoryJump(session, in: secondary, destination: "/sheet", remaining: 1)
-        XCTAssertNil(p.navigation.observation()["nativeBack"] as? String)
-        XCTAssertTrue(p.navigation.modalNavigation === secondary)
+        XCTAssertNil(p.navigationHost.observation()["nativeBack"] as? String)
+        XCTAssertTrue(p.navigationHost.modalNavigation === secondary)
         XCTAssertEqual(primary.viewControllers, background)
     }
 
@@ -284,7 +455,7 @@ final class ModalStackIOSTests: XCTestCase {
             let root = try node(session, "navigation")
             if !authoredNavigate { root.handlers.remove("navigate") }
             let journalBefore = session.agent(#"{"op":"logs","since":0}"#)
-            let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+            let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
             try checkHistoryJump(session, in: nav, destination: "/detail")
             let journalAfter = session.agent(#"{"op":"logs","since":0}"#)
             XCTAssertEqual(journalAfter.components(separatedBy: "(follow)").count - journalBefore.components(separatedBy: "(follow)").count, authoredNavigate ? 1 : 0)
@@ -305,16 +476,16 @@ final class ModalStackIOSTests: XCTestCase {
                 try press(session, target)
                 XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
             }
-            let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+            let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
             let original = nav.viewControllers
             _ = nav.popToViewController(original[remaining - 1], animated: true)
             XCTAssertNotNil(nav.transitionCoordinator, "the app navigates before UIKit finishes")
             XCTAssertTrue(session.navigate("/short"))
-            let selected = session.presenter.navigation.selectedKey
+            let selected = session.presenter.navigationHost.selectedKey
             XCTAssertEqual(session.routerOp?["url"] as? String, "/short")
             XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
             XCTAssertEqual(session.routerOp?["url"] as? String, "/short")
-            XCTAssertEqual(session.presenter.navigation.selectedKey, selected)
+            XCTAssertEqual(session.presenter.navigationHost.selectedKey, selected)
             XCTAssertEqual(Array(nav.viewControllers.prefix(original.count)), original)
             XCTAssertEqual(nav.viewControllers.count, original.count + 1)
             session.destroy()
@@ -331,27 +502,27 @@ final class ModalStackIOSTests: XCTestCase {
             try press(session, target)
             XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
         }
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation), original = nav.viewControllers
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation), original = nav.viewControllers
         let destination = try XCTUnwrap(original[1] as? RouteController)
         destination.node.props["navigationKey"] = "authored-inline"
-        p.navigation.sync(wireBatch([]))
+        p.navigationHost.sync(wireBatch([]))
         _ = nav.popToViewController(destination, animated: true)
         XCTAssertEqual(agent.clock(["settle": true])["settled"] as? Bool, true)
         XCTAssertEqual(nav.viewControllers, original)
-        XCTAssertEqual(p.navigation.selectedKey, (original.last as? RouteController)?.key)
+        XCTAssertEqual(p.navigationHost.selectedKey, (original.last as? RouteController)?.key)
         XCTAssertEqual(session.routerOp?["url"] as? String, "/edit")
         XCTAssertTrue(session.agent(#"{"op":"logs","since":0}"#).contains("the destination has no router visit"))
     }
 
     private func checkHistoryJump(_ session: ExactSession, in nav: UINavigationController, destination: String, remaining: Int = 2) throws {
-        XCTAssertEqual(nav.viewControllers.count, 4, "the menu can skip more than one route")
+        XCTAssertEqual(nav.viewControllers.count, 4, "a history jump can skip more than one route")
         let expected = Array(nav.viewControllers.prefix(remaining))
         let target = try XCTUnwrap(expected.last as? RouteController)
         let popped = try XCTUnwrap(nav.popToViewController(target, animated: true))
         XCTAssertEqual(popped.count, 4 - remaining)
         XCTAssertEqual(Agent(session: session).clock(["settle": true])["settled"] as? Bool, true)
         XCTAssertEqual(nav.viewControllers, expected, "the router must not reintroduce routes UIKit skipped")
-        XCTAssertEqual(session.presenter.navigation.selectedKey, target.key)
+        XCTAssertEqual(session.presenter.navigationHost.selectedKey, target.key)
         XCTAssertEqual(session.routerOp?["url"] as? String, destination)
     }
 
@@ -359,7 +530,7 @@ final class ModalStackIOSTests: XCTestCase {
     func testTheWaitReturnsAtOnceWithNoSheetMoving() throws {
         let session = try fixture("sheet-wait-idle")
         let started = Date()
-        XCTAssertTrue(session.agentInstance.awaitModalTransitions())
+        XCTAssertTrue(session.agentInstance.awaitTransitions())
         XCTAssertLessThan(Date().timeIntervalSince(started), 0.1)
     }
 
@@ -374,7 +545,7 @@ final class ModalStackIOSTests: XCTestCase {
     /// `scripts/smoke-native.mjs` on a simulator.
     func testASheetOverAPresentingSheetWaitsAndTheAgentWaitsWithIt() throws {
         let session = try fixture("sheet-over-presenting-sheet")
-        let modals = session.presenter.modals
+        let modals = session.presenter.modalHost
         try press(session, "sheet")
         XCTAssertEqual(presented().count, 1, "Sheet is being presented")
         XCTAssertTrue(modals.inTransition)
@@ -383,8 +554,38 @@ final class ModalStackIOSTests: XCTestCase {
         XCTAssertEqual(presented().count, 1, "the menu waits while Sheet presents")
         XCTAssertEqual(modals.routes.map { $0.node.props["testId"] }, ["route-sheet"])
         let started = Date()
-        XCTAssertFalse(session.agentInstance.awaitModalTransitions(bound: 0.3), "the wait covers Sheet still presenting")
+        XCTAssertFalse(session.agentInstance.awaitTransitions(bound: 0.3), "the wait covers Sheet still presenting")
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.3)
+    }
+
+    func testUIKitDismissalWithoutDelegateCallbackRestoresBackgroundInput() throws {
+        guard hostedWindowScene() != nil else {
+            throw missing("scene", "UIKit must present and dismiss the sheet")
+        }
+        let session = try fixture("dismissal-without-delegate", fullScreen: true)
+        let presenter = session.presenter
+        let modals = presenter.modalHost
+        let agent = Agent(session: session)
+        let background = try XCTUnwrap(presenter.navigationHost.primaryOwner?.view)
+        XCTAssertTrue(background.isUserInteractionEnabled)
+        XCTAssertFalse(background.accessibilityElementsHidden)
+
+        try press(session, "sheet")
+        until("the sheet is visible") { modals.active && !agent.nativeInFlight() }
+        let sheet = try XCTUnwrap(presented().last)
+        let owner = try XCTUnwrap(sheet.presentingViewController)
+        XCTAssertFalse(background.isUserInteractionEnabled)
+        XCTAssertTrue(background.accessibilityElementsHidden)
+
+        owner.dismiss(animated: true)
+        until("the dismissed sheet no longer owns the background") { !modals.active && !agent.nativeInFlight() }
+        XCTAssertNil(owner.presentedViewController)
+        XCTAssertTrue(background.isUserInteractionEnabled)
+        XCTAssertFalse(background.accessibilityElementsHidden)
+
+        let openSheet = try node(session, "sheet")
+        XCTAssertNil(agent.tap(["id": Int(openSheet.id)])["error"])
+        until("a tap can open the sheet again") { modals.active && !agent.nativeInFlight() }
     }
 
     /// LLP 1035.001 D1: a root whose key names no route keeps what is left of
@@ -428,7 +629,7 @@ final class ModalStackIOSTests: XCTestCase {
             ["op": "children", "id": 1, "ids": [2]],
             ["op": "roots", "ids": [1]],
         ])
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         let rooms = try XCTUnwrap(session.presenter.views[2]), row = try XCTUnwrap(session.presenter.views[3])
         XCTAssertFalse(navigation.isInactiveRoute(containing: row))
         // Open the sheet: the root names its visit, which its route carries.
@@ -493,7 +694,7 @@ final class ModalStackIOSTests: XCTestCase {
             ["op": "children", "id": 1, "ids": [2, 20, 4]],
             ["op": "props", "id": 1, "set": ["navigationKey": "old"]],
         ]))
-        until("the old route is presented") { presented().count == 1 && !p.modals.inTransition }
+        until("the old route is presented") { presented().count == 1 && !p.modalHost.inTransition }
         p.dialogCommand("showModal", "form")
         until("the page dialog is over the old route") { presented().count == 2 && !p.menus.inTransition }
         let dialog = try XCTUnwrap(p.views[20])
@@ -504,11 +705,248 @@ final class ModalStackIOSTests: XCTestCase {
             ["op": "props", "id": 1, "set": ["navigationKey": "replacement"]],
         ]))
         until("the replacement route and restored dialog are both presented") {
-            p.modals.routes.last?.node.id == 6 && presented().count == 2 && !p.modals.inTransition && !p.menus.inTransition
+            p.modalHost.routes.last?.node.id == 6 && presented().count == 2 && !p.modalHost.inTransition && !p.menus.inTransition
         }
-        XCTAssertTrue(p.menus.sheets.isOpen(dialog))
-        XCTAssertTrue(p.menus.sheets.top?.presentingViewController === p.modals.owner)
-        XCTAssertEqual(p.navigation.selectedKey, "replacement")
+        XCTAssertTrue(p.dialogHost.isOpen(dialog))
+        XCTAssertTrue(p.dialogHost.top?.presentingViewController === p.modalHost.owner)
+        XCTAssertEqual(p.navigationHost.selectedKey, "replacement")
+    }
+
+    func testModalPresentRefusalRollsBackStateAndUnblocksNavigation() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "modal presentation needs a window scene") }
+        final class RefusingHostController: UIViewController {
+            var refusePresent = true
+            override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
+                if refusePresent { return }
+                super.present(viewControllerToPresent, animated: flag, completion: completion)
+            }
+        }
+        let session = ExactApp.shared.makeSession(label: "modal-refusal-rollback")
+        sessions.append(session)
+        XCTAssertNotNil(session.boot(plan: Data(), size: CGSize(width: 402, height: 874)).error)
+        let view = ExactView(session: session), host = RefusingHostController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        view.frame = host.view.bounds
+        self.window = window
+        self.host = host
+        let p = session.presenter
+        p.viewport.frame = host.view.bounds
+        session.firstDrawMs = ExactEnv.wall()
+        until("mounted") { !p.navigationHost.defersFocus }
+        func frame(_ id: Int) -> [String: Any] { ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 402.0, "h": 874.0] }
+
+        // canPresent rejects an off-window controller before even attempting present.
+        let detached = UIViewController()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationBack": "back", "navigationKey": "home"]], frame(1),
+            ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home"]], frame(2),
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        XCTAssertFalse(p.modalHost.canPresent(from: detached, route: try XCTUnwrap(p.views[2])))
+
+        // Navigate to a modal route while host.present refuses without invoking completion.
+        p.apply(wireBatch([
+            ["op": "create", "id": 3, "kind": "view", "props": ["navigationKey": "sheet", "navigationPresentation": "modal"]], frame(3),
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "props", "id": 1, "set": ["navigationKey": "sheet"]],
+        ]))
+        XCTAssertFalse(p.modalHost.inTransition, "refused present must not wedge inTransition")
+        XCTAssertFalse(p.modalHost.defersFocus, "refused present must not wedge defersFocus")
+        XCTAssertTrue(p.modalHost.controllers.isEmpty, "refused layer is rolled back")
+        XCTAssertTrue(p.navigationHost.presentedNavigations.isEmpty, "refused navigation is retired")
+        XCTAssertTrue(p.navigationHost.modalWaiting, "refused modal stays waiting for retry")
+        XCTAssertFalse(p.navigationHost.pendingSync, "waiting modal does not hold pendingSync")
+        XCTAssertFalse(p.navigationHost.defersFocus, "waiting modal does not defer focus")
+        XCTAssertTrue(try XCTUnwrap(p.navigationHost.primaryOwner?.view).isUserInteractionEnabled, "background stays interactive")
+        XCTAssertFalse(try XCTUnwrap(p.navigationHost.primaryOwner?.view).accessibilityElementsHidden, "background stays accessible")
+
+        // Navigating elsewhere while refused is not frozen by the failed modal.
+        p.apply(wireBatch([
+            ["op": "props", "id": 1, "set": ["navigationKey": "home"]],
+        ]))
+        XCTAssertFalse(p.navigationHost.modalWaiting, "leaving the modal clears modalWaiting")
+        XCTAssertEqual(p.navigationHost.selectedKey, "home")
+
+        // Retry presenting the modal while refused, then clear refusal and verify presentationCleared presents it.
+        p.apply(wireBatch([
+            ["op": "props", "id": 1, "set": ["navigationKey": "sheet"]],
+        ]))
+        XCTAssertTrue(p.navigationHost.modalWaiting)
+        host.refusePresent = false
+        p.navigationHost.presentationCleared()
+        until("the waiting modal route presents after refusal clears") {
+            p.modalHost.routes.last?.node.id == 3 && !p.modalHost.inTransition
+        }
+    }
+
+    func testModalRoutePresentsAutomaticallyAfterDialogDismisses() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "modal presentation needs a window scene") }
+        let session = ExactApp.shared.makeSession(label: "modal-after-dialog")
+        sessions.append(session)
+        XCTAssertNotNil(session.boot(plan: Data(), size: CGSize(width: 402, height: 874)).error)
+        let view = ExactView(session: session), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        view.frame = host.view.bounds
+        self.window = window
+        self.host = host
+        let p = session.presenter
+        p.viewport.frame = host.view.bounds
+        session.firstDrawMs = ExactEnv.wall()
+        func frame(_ id: Int, _ height: Double = 874) -> [String: Any] {
+            ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 402.0, "h": height]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationBack": "back", "navigationKey": "home"]], frame(1),
+            ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home"]], frame(2),
+            ["op": "create", "id": 20, "kind": "view", "props": ["semanticTag": "dialog", "id": "form"]], frame(20, 180),
+            ["op": "children", "id": 1, "ids": [2, 20]], ["op": "roots", "ids": [1]],
+        ]))
+        p.dialogCommand("showModal", "form")
+        until("the dialog is presented on the primary owner") { presented().count == 1 && !p.menus.inTransition }
+
+        // Navigate to a modal route while the dialog owns presentation.
+        p.apply(wireBatch([
+            ["op": "create", "id": 4, "kind": "view", "props": ["navigationKey": "sheet", "navigationPresentation": "modal"]], frame(4),
+            ["op": "children", "id": 1, "ids": [2, 20, 4]],
+            ["op": "props", "id": 1, "set": ["navigationKey": "sheet"]],
+        ]))
+        XCTAssertTrue(p.modalHost.controllers.isEmpty, "deferred while dialog is open")
+        XCTAssertTrue(p.navigationHost.modalWaiting)
+        XCTAssertFalse(p.navigationHost.inTransition)
+
+        // Dismiss the dialog with no further Contract batch: the modal route presents automatically.
+        p.dialogCommand("close", "form")
+        until("the deferred modal route presents automatically after dialog dismissal") {
+            p.modalHost.routes.last?.node.id == 4 && !p.modalHost.inTransition
+        }
+    }
+
+    /// A press that closes a painted (top-layer) dialog and opens a
+    /// full-screen route in one turn: the dialog leaves with no transition,
+    /// and the route presents as soon as it is gone, with no later batch.
+    func testFullScreenRoutePresentsAtOnceAfterATopLayerDialogCloses() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "modal presentation needs a window scene") }
+        let session = ExactApp.shared.makeSession(label: "fullscreen-after-top-layer")
+        sessions.append(session)
+        XCTAssertNotNil(session.boot(plan: Data(), size: CGSize(width: 402, height: 874)).error)
+        let view = ExactView(session: session), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        view.frame = host.view.bounds
+        self.window = window
+        self.host = host
+        let p = session.presenter
+        p.viewport.frame = host.view.bounds
+        session.firstDrawMs = ExactEnv.wall()
+        func frame(_ id: Int, _ height: Double = 874) -> [String: Any] {
+            ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 402.0, "h": height]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationBack": "back", "navigationKey": "home"]], frame(1),
+            ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home"]], frame(2),
+            ["op": "create", "id": 20, "kind": "view", "props": ["semanticTag": "dialog", "id": "menu"]], frame(20, 180),
+            ["op": "style", "id": 20, "style": ["background_color": [255, 255, 255, 255], "written": ["background_color"]]],
+            ["op": "children", "id": 1, "ids": [2, 20]], ["op": "roots", "ids": [1]],
+        ]))
+        p.dialogCommand("showModal", "menu")
+        until("the top-layer dialog is presented") { presented().count == 1 && !p.menus.inTransition }
+
+        p.dialogCommand("close", "menu")
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "view", "props": ["navigationKey": "food", "navigationPresentation": "fullscreen"]], frame(5),
+            ["op": "children", "id": 1, "ids": [2, 20, 5]],
+            ["op": "props", "id": 1, "set": ["navigationKey": "food"]],
+        ]))
+        until("the full-screen route presents once the dialog is gone", 2) {
+            p.modalHost.routes.last?.node.id == 5 && !p.modalHost.inTransition
+        }
+    }
+
+    /// A route covered inside a modal presentation's own stack is not inert behind
+    /// the presentation, so its header bar button stays enabled across a push and
+    /// non-animated pop under the agent (#2802).
+    func testModalHeaderButtonStaysEnabledAfterPushAndPopInsideModal() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "modal presentation needs a window scene") }
+        let session = ExactApp.shared.makeSession(label: "modal-header-push-pop")
+        sessions.append(session)
+        XCTAssertNotNil(session.boot(plan: Data(), size: CGSize(width: 402, height: 874)).error)
+        let view = ExactView(session: session), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        view.frame = host.view.bounds
+        self.window = window
+        self.host = host
+        let p = session.presenter
+        p.viewport.frame = host.view.bounds
+        session.firstDrawMs = ExactEnv.wall()
+        func frame(_ id: Int, _ height: Double = 874) -> [String: Any] {
+            ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 402.0, "h": height]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationBack": "back", "navigationKey": "list"]], frame(1),
+            ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home"]], frame(2),
+            ["op": "create", "id": 3, "kind": "view", "props": ["navigationKey": "list", "navigationPresentation": "modal"]], frame(3),
+            ["op": "create", "id": 4, "kind": "view", "props": ["semanticTag": "header"]], frame(4, 44),
+            ["op": "create", "id": 5, "kind": "button", "props": ["testId": "close", "ariaLabel": "Close"], "handlers": ["press"]], frame(5, 44),
+            ["op": "create", "id": 6, "kind": "text", "props": ["text": "Close"]], frame(6, 20),
+            ["op": "create", "id": 7, "kind": "text", "props": ["text": "List", "accessibilityRole": "heading", "accessibilityLevel": "2"]], frame(7, 24),
+            ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 4, "ids": [5, 7]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+        ]))
+        until("the modal route presents with its navigation stack") {
+            p.navigationHost.modalNavigation != nil && !p.modalHost.inTransition
+        }
+        let secondary = try XCTUnwrap(p.navigationHost.modalNavigation)
+        let home = try XCTUnwrap(p.views[2])
+        let close = try XCTUnwrap(p.views[5])
+        let listController = try XCTUnwrap(secondary.viewControllers.first)
+        XCTAssertTrue(home.inert, "background route under modal must be inert")
+        XCTAssertFalse(close.inert, "modal header button must not be inert")
+        XCTAssertEqual(listController.navigationItem.leftBarButtonItems?.first?.isEnabled, true)
+
+        // Push a detail route inside the modal stack; UIKit detaches `list` from the window.
+        p.apply(wireBatch([
+            ["op": "create", "id": 8, "kind": "view", "props": ["navigationKey": "item"]], frame(8),
+            ["op": "create", "id": 9, "kind": "view", "props": ["semanticTag": "header"]], frame(9, 44),
+            ["op": "create", "id": 10, "kind": "text", "props": ["text": "Edit", "accessibilityRole": "heading", "accessibilityLevel": "2"]], frame(10, 24),
+            ["op": "children", "id": 9, "ids": [10]],
+            ["op": "children", "id": 8, "ids": [9]],
+            ["op": "children", "id": 1, "ids": [2, 3, 8]],
+            ["op": "props", "id": 1, "set": ["navigationKey": "item"]],
+        ]))
+        until("the detail route pushes inside the modal stack") {
+            secondary.viewControllers.count == 2 && !p.navigationHost.inTransition
+        }
+        XCTAssertTrue(home.inert, "background route stays inert while pushed inside modal")
+        XCTAssertFalse(close.inert, "covered route inside the top modal's stack is not inert behind the modal")
+        XCTAssertEqual(listController.navigationItem.leftBarButtonItems?.first?.isEnabled, true)
+
+        // Pop back to `list` without animation (as the agent does) and check Close stays enabled.
+        p.apply(wireBatch([
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "remove", "id": 8],
+            ["op": "remove", "id": 9],
+            ["op": "remove", "id": 10],
+            ["op": "props", "id": 1, "set": ["navigationKey": "list"]],
+        ]))
+        until("the detail route pops back to the modal root") {
+            secondary.viewControllers.count == 1 && !p.navigationHost.inTransition
+        }
+        XCTAssertFalse(close.inert)
+        XCTAssertEqual(listController.navigationItem.leftBarButtonItems?.first?.isEnabled, true)
     }
 
 }

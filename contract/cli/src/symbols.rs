@@ -3,7 +3,7 @@
 
 use crate::{
     sources::{self, Sources},
-    CompileError, RelatedLocation,
+    CompileError,
 };
 use contract_syntax::scope::Kind;
 use contract_syntax::*;
@@ -14,7 +14,13 @@ use std::{
     path::Path,
 };
 
+mod elements;
+mod hints;
 mod partial;
+mod types;
+use elements::Element;
+pub use elements::ElementFilters;
+pub(crate) use hints::authored_action_hint;
 
 /// A component's members, in the namespace its expressions read.
 const MEMBERS: [&str; 7] = [
@@ -30,6 +36,8 @@ struct Definition {
     /// An action's inferred effects, in its component's slot order
     /// (LLP 1035.005.000 D1): what `writes` used to restate.
     writes: Option<Vec<String>>,
+    /// Its type as TypeScript, when the checker gives it one.
+    ty: Option<String>,
 }
 struct Reference {
     span: Span,
@@ -37,10 +45,14 @@ struct Reference {
 }
 type Names = BTreeMap<String, usize>;
 type Owners = BTreeMap<String, Names>;
+/// A shape's body, and its alias when it has one, by its name and the source
+/// read alone that declares it.
+type Shapes = BTreeMap<(Option<u32>, String), (Option<String>, String)>;
 #[derive(Default)]
 struct Graph {
     definitions: Vec<Definition>,
     references: Vec<Reference>,
+    elements: Vec<Element>,
     // Nested namespace keys let queries borrow names instead of allocating
     // temporary component/owner/name Strings for every lookup.
     index: BTreeMap<&'static str, BTreeMap<String, Owners>>,
@@ -51,6 +63,14 @@ struct Graph {
     /// What the syntax refused: a reference spelled as one in its scope may
     /// mean it, so it gets no edge.
     hidden: Vec<partial::Shadow>,
+    /// Whether to gather what only an editor reads (`symbols --editor`):
+    /// each definition's `type`, the `shapes` those name, and `elements`.
+    editor: bool,
+    /// Each shape a definition's type names, with its body.
+    shapes: Shapes,
+    /// The one source being read, when each is read on its own: two of them
+    /// may declare different shapes of one name.
+    alone: Option<u32>,
 }
 impl Graph {
     fn define(
@@ -82,6 +102,7 @@ impl Graph {
             component: component.map(str::to_owned),
             owner: owner.map(str::to_owned),
             writes: None,
+            ty: None,
         });
         if kind == "id" {
             self.ids.entry(name.into()).or_default().push(index);
@@ -162,9 +183,19 @@ impl Graph {
             write_symbol(&mut out, sources, definition, definition.span, None);
             count += 1;
         }
+        // Elements name no declaration, so a `name` query has none.
+        if self.editor && name.is_none() {
+            out.extend_from_slice(b"],\"elements\":[");
+            elements::write(&mut out, sources, &self.elements);
+        }
         out.extend_from_slice(b"],\"references\":[");
         count = 0;
+        // A platform match compares its single written subject in each lowered arm.
+        let mut written = std::collections::HashSet::new();
         for reference in &self.references {
+            if !written.insert((reference.span, reference.to)) {
+                continue;
+            }
             let to = match &selected {
                 Some(selected) => match selected[reference.to] {
                     Some(to) => to,
@@ -185,6 +216,9 @@ impl Graph {
             count += 1;
         }
         out.push(b']');
+        if self.editor {
+            types::write(&mut out, sources, &self.shapes);
+        }
         close(out, errors)
     }
 }
@@ -232,6 +266,10 @@ fn write_symbol(
         out.extend_from_slice(b",\"owner\":");
         quote(out, owner);
     }
+    if let (None, Some(ty)) = (to, &definition.ty) {
+        out.extend_from_slice(b",\"type\":");
+        quote(out, ty);
+    }
     if let (None, Some(writes)) = (to, &definition.writes) {
         out.extend_from_slice(b",\"writes\":[");
         for (i, name) in writes.iter().enumerate() {
@@ -274,8 +312,44 @@ pub struct PartialSymbols {
 /// value called) has no edge, nor does one to a shape or function the check
 /// refused. When loading stops, each file that parsed is read on its own.
 pub fn symbols_json(path: &Path, name: Option<&str>) -> Result<String, PartialSymbols> {
+    symbols(path, name, false, None)
+}
+
+/// [`symbols_json`] with what an editor reads (`symbols --editor`): each
+/// definition's `type`, the `shapes` those name and, without `name`, each
+/// view element (`elements`).
+pub fn editor_symbols_json(path: &Path, name: Option<&str>) -> Result<String, PartialSymbols> {
+    symbols(path, name, true, None)
+}
+
+/// A focused editor query returning authored elements that match any filter group.
+pub fn editor_elements_json(
+    path: &Path,
+    filters: &[ElementFilters<'_>],
+) -> Result<String, PartialSymbols> {
+    symbols(path, None, true, Some(filters))
+}
+
+fn symbols(
+    path: &Path,
+    name: Option<&str>,
+    editor: bool,
+    filters: Option<&[ElementFilters<'_>]>,
+) -> Result<String, PartialSymbols> {
     let nothing = |errors: Vec<CompileError>| PartialSymbols {
-        json: close(b"{\"definitions\":[],\"references\":[]".to_vec(), &errors),
+        json: close(
+            match (editor, name, filters) {
+                (_, _, Some(_)) => b"{\"elements\":[]".to_vec(),
+                (false, _, None) => b"{\"definitions\":[],\"references\":[]".to_vec(),
+                (true, Some(_), None) => {
+                    b"{\"definitions\":[],\"references\":[],\"shapes\":[]".to_vec()
+                }
+                (true, None, None) => {
+                    b"{\"definitions\":[],\"elements\":[],\"references\":[],\"shapes\":[]".to_vec()
+                }
+            },
+            &errors,
+        ),
         errors,
     };
     let unreadable = |e: std::io::Error| {
@@ -288,7 +362,11 @@ pub fn symbols_json(path: &Path, name: Option<&str>) -> Result<String, PartialSy
             related: Box::new([]),
         }])
     };
-    let src = std::fs::read_to_string(path).map_err(unreadable)?;
+    // The text `with_contract_texts` holds for the file (an editor's unsaved
+    // buffer, `symbols --stdin`), else the file's.
+    let src = sources::contract_text(path)
+        .map_or_else(|| std::fs::read_to_string(path), Ok)
+        .map_err(unreadable)?;
     let root = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -296,49 +374,85 @@ pub fn symbols_json(path: &Path, name: Option<&str>) -> Result<String, PartialSy
         .canonicalize()
         .map_err(unreadable)?;
     // As the build does, the passes after the syntax check what parsed.
+    // Refused tables are reported by the check; recovery reads without them.
+    let strings = crate::strings::load(&root, path);
+    let tables = strings.as_ref().ok().cloned().flatten();
     let mut refused = sources::Refused::default();
-    let (file, sources) = match sources::load_partial(path, &src, &root, &mut refused) {
+    let mut matches = Vec::new();
+    let mut collect = |sources: &Sources, file: &File| {
+        matches.extend(elements::lookup(sources, filters.unwrap_or_default(), file));
+    };
+    let visit = filters.map(|_| &mut collect as sources::ViewVisitor<'_>);
+    let loaded = sources::load_partial_with(path, &src, &root, &mut refused, visit, None);
+    let (file, sources) = match loaded {
         Ok(loaded) => loaded,
         Err(all) => {
             let errors = refused.join::<()>(Err(all)).unwrap_err();
             let sources = sources::read_all(path, &src, &root);
-            let json = partial::file_by_file(&sources).json(&sources, name, &errors);
+            let json = if let Some(filters) = filters {
+                let files = partial::parsed_files(&sources, parse_source_with_view_ranges);
+                let matches: Vec<_> = files
+                    .flat_map(|(_, file, _)| elements::lookup(&sources, filters, &file))
+                    .collect();
+                elements::write_filtered(&matches, &errors)
+            } else {
+                partial::file_by_file(&sources, &tables, editor).json(&sources, name, &errors)
+            };
             return Err(PartialSymbols { json, errors });
         }
     };
-    let checked = if file.components.is_empty() {
-        contract_types::check_declarations(&file)
-            .map(|shapes| (shapes, Vec::new(), None))
-            .map_err(|e| vec![sources.resolve(e.into())])
-    } else {
-        crate::strings::load(&root, path).and_then(|strings| {
+    let checked = strings.and_then(|strings| {
+        if file.components.is_empty() {
+            contract_types::check_declarations(&file, strings)
+                .map(|shapes| (shapes, Vec::new(), None))
+                .map_err(|e| vec![sources.resolve(e.into())])
+        } else {
             contract_types::check_all(&file, false, contract_lower::tags::style, strings)
                 .map(|c| (c.types.shapes, c.types.components, Some(c.expanded)))
                 .map_err(|all| {
-                    (all.into_iter().take(crate::MAX_DIAGNOSTICS))
-                        .map(|e| sources.resolve(authored_action_hint(&file, e.into())))
-                        .collect()
+                    CompileError::distinct(
+                        all.into_iter()
+                            .map(|e| sources.resolve(authored_action_hint(&file, e.into()))),
+                        crate::MAX_DIAGNOSTICS,
+                    )
                 })
-        })
-    };
+        }
+    });
     let typed = checked.is_ok();
+    let mut left_out = Vec::new();
     let ((shapes, components, expanded), errors) = match checked {
         Ok(checked) => (checked, refused.join(Ok(())).err().unwrap_or_default()),
         // A refused check's inferences may be wrong where it refused; its
         // declarations' types are checked before anything is inferred.
-        Err(all) => (
-            (partial::declared(&file), Vec::new(), None),
-            refused.join::<()>(Err(all)).unwrap_err(),
-        ),
+        Err(all) => {
+            let (shapes, out) = partial::declared(&file, &tables);
+            left_out = out;
+            (
+                (shapes, Vec::new(), None),
+                refused.join::<()>(Err(all)).unwrap_err(),
+            )
+        }
     };
+    if filters.is_some() {
+        let json = elements::write_filtered(&matches, &errors);
+        return if errors.is_empty() {
+            Ok(json)
+        } else {
+            Err(PartialSymbols { json, errors })
+        };
+    }
     let types = Types { shapes, components };
+    let aliases = types::aliases(&types.shapes, editor);
     let mut r = Resolver {
         file: &file,
         types: &types,
+        aliases: &aliases,
         typed,
+        left_out,
         whole: errors.is_empty(),
         graph: Graph {
             hidden: partial::shadows(&file, &refused.hidden),
+            editor,
             ..Graph::default()
         },
         members: None,
@@ -373,9 +487,14 @@ pub fn symbols_json(path: &Path, name: Option<&str>) -> Result<String, PartialSy
 struct Resolver<'a> {
     file: &'a File,
     types: &'a Types,
+    /// The name TypeScript knows a shape by, when not its own (`--editor`).
+    aliases: &'a types::Aliases,
     /// Whether the type check accepted the program: `types` holds only its
     /// declarations' otherwise.
     typed: bool,
+    /// Where each shape or function the check left out is declared: `types`
+    /// holds another declaration of its name, or none.
+    left_out: Vec<Span>,
     /// Whether nothing was refused.
     whole: bool,
     /// The component that is a members file's block, read on its own.
@@ -399,11 +518,33 @@ impl<'a> Resolver<'a> {
                 .define("font", &font.name, names.name(font.span), None, None);
         }
         for shape in &self.file.shapes {
-            self.graph
+            let at = self
+                .graph
                 .define("shape", &shape.name, names.name(shape.span), None, None);
+            let checked = !self.left_out.contains(&shape.span);
+            if checked {
+                self.graph.definitions[at].ty = self.shape_typescript(&shape.name);
+            }
             for field in &shape.fields {
-                self.graph
-                    .define("field", &field.name, field.span, None, Some(&shape.name));
+                let at =
+                    (self.graph).define("field", &field.name, field.span, None, Some(&shape.name));
+                let types = self.types;
+                let ty = (types.shapes.field(&shape.name, &field.name)).filter(|_| checked);
+                self.graph.definitions[at].ty = ty.and_then(|(_, ty)| self.typescript(ty, None));
+            }
+        }
+        for e in &self.file.enums {
+            let at = self
+                .graph
+                .define("enum", &e.name, names.name(e.span), None, None);
+            if !self.left_out.contains(&e.span) {
+                if let Some(values) = self.types.shapes.enums.get(&e.name) {
+                    let ty = contract_types::Ty::Enum(contract_types::EnumTy::named(
+                        e.name.clone(),
+                        values.clone(),
+                    ));
+                    self.graph.definitions[at].ty = self.typescript(&ty, None);
+                }
             }
         }
         for style in &self.file.styles {
@@ -433,8 +574,12 @@ impl<'a> Resolver<'a> {
             );
         }
         for f in &self.file.fns {
-            self.graph
+            let at = self
+                .graph
                 .define("fn", &f.name, names.name(f.span), None, None);
+            if !self.left_out.contains(&f.span) {
+                self.graph.definitions[at].ty = self.fn_typescript(&f.name, &f.params);
+            }
         }
         for (ci, c) in self.file.components.iter().enumerate() {
             if self.members != Some(ci) {
@@ -532,19 +677,11 @@ impl<'a> Resolver<'a> {
                     }
                     self.ids(children, component);
                 }
-                Node::Use { children, .. } => self.ids(children, component),
-                Node::Each { body, .. } => self.ids(body, component),
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    self.ids(then, component);
-                    self.ids(otherwise, component);
+                node => {
+                    for list in node.child_lists() {
+                        self.ids(list, component);
+                    }
                 }
-                Node::Match { some, none, .. } => {
-                    self.ids(&some.1, component);
-                    self.ids(none, component);
-                }
-                Node::Children { .. } => {}
             }
         }
     }
@@ -595,6 +732,7 @@ impl<'a> Resolver<'a> {
             self.component.map(|c| c.name.as_str()),
             self.owner.as_deref(),
         );
+        self.graph.definitions[to].ty = self.typescript(&ty, None);
         self.locals.push((name.into(), to));
         self.scope.push(vec![(name.into(), Ref::Local(0), ty)]);
     }
@@ -662,6 +800,9 @@ impl<'a> Resolver<'a> {
                 ),
                 false => Scope::default(),
             };
+            if self.typed && self.graph.editor {
+                self.member_types(c, ci == 0);
+            }
             for p in c.props.iter().chain(&c.injects) {
                 if let Some(ty) = &p.ty {
                     self.ty(ty);
@@ -673,8 +814,27 @@ impl<'a> Resolver<'a> {
             for r in &c.resources {
                 self.graph
                     .source(&r.source, self.file.names.sources[&r.span]);
-                for arg in &r.args {
-                    self.expr(arg);
+                if let Some(each) = &r.each {
+                    self.expr(&each.list);
+                    let ty = match self.infer(&each.list) {
+                        Ty::List(item) => *item,
+                        _ => Ty::Unknown,
+                    };
+                    self.local("local", &each.item, self.file.names.name(each.span), ty);
+                    if let Some(key) = &each.key {
+                        self.expr(key);
+                    }
+                    for arg in &r.args {
+                        self.expr(arg);
+                    }
+                    self.pop_local();
+                } else {
+                    for arg in &r.args {
+                        self.expr(arg);
+                    }
+                }
+                if let Some(gate) = &r.gate {
+                    self.expr(gate);
                 }
                 // `empty(…)` is the compiler's constant, not a source
                 // (LLP 1054.000.002 D2).
@@ -693,6 +853,9 @@ impl<'a> Resolver<'a> {
             }
             for m in &c.mutations {
                 self.ty(&m.shape);
+                for (name, span) in &m.refreshes {
+                    self.target(&["resource"], name, *span);
+                }
                 if let Some((name, span)) = &m.then {
                     self.name(name, self.file.names.name(*span));
                 }
@@ -725,9 +888,23 @@ impl<'a> Resolver<'a> {
                 }
                 self.name(&t.timer.1, self.file.names.name(t.timer.2));
             }
+            for q in &c.sequences {
+                for e in q
+                    .gate
+                    .iter()
+                    .chain(&q.key)
+                    .chain([&q.tracks])
+                    .chain(q.options.iter().map(|(_, e, _)| e))
+                {
+                    self.expr(e);
+                }
+                if let Some((ended, span)) = &q.ended {
+                    self.name(ended, *span);
+                }
+            }
             // A provided name is a declaration; its value reads the
             // component's scope (a bare name reads the name it spells).
-            for b in &c.provides {
+            for b in c.provides.iter().chain(&c.exposes) {
                 self.graph
                     .define("provide", &b.name, b.span, Some(c.name.as_str()), None);
                 self.expr(&b.expr);
@@ -789,6 +966,9 @@ impl<'a> Resolver<'a> {
                         self.expr(arg);
                     }
                 }
+                Stmt::Forget { target, span } => {
+                    self.target(&["state"], target, self.file.names.name(*span))
+                }
                 Stmt::Refresh { target, span } => {
                     self.target(&["resource"], target, self.file.names.name(*span))
                 }
@@ -828,11 +1008,14 @@ impl<'a> Resolver<'a> {
         for node in nodes {
             match node {
                 Node::Element {
+                    tag,
                     positional,
                     attrs,
                     children,
+                    span,
                     ..
                 } => {
+                    self.element(tag, *span, attrs);
                     for p in positional {
                         self.expr(p);
                     }
@@ -914,15 +1097,7 @@ impl<'a> Resolver<'a> {
         match (a.name.as_str(), &a.value) {
             ("id" | "testId", Expr::Str(..)) => {}
             ("font-family", Expr::Str(name, span)) => self.refer("font", name, *span, None, None),
-            ("class", Expr::Ident(name, span)) => self.refer("style", name, *span, None, None),
-            ("class", Expr::Ternary(cond, yes, no, _)) => {
-                self.expr(cond);
-                for side in [yes, no] {
-                    if let Expr::Ident(name, span) = &**side {
-                        self.refer("style", name, *span, None, None);
-                    }
-                }
-            }
+            ("class", value) => self.class_expr(value),
             ("navigationBack" | "contextTarget" | "popovertarget", Expr::Str(id, span)) => {
                 self.graph.id(id, *span)
             }
@@ -937,25 +1112,20 @@ impl<'a> Resolver<'a> {
             _ => self.expr(&a.value),
         }
     }
+    fn class_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(name, span) => self.refer("style", name, *span, None, None),
+            Expr::None(_) => {}
+            Expr::Ternary(cond, yes, no, _) => {
+                self.expr(cond);
+                self.class_expr(yes);
+                self.class_expr(no);
+            }
+            other => self.expr(other),
+        }
+    }
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) => {}
-            Expr::List(items, _) => {
-                for item in items {
-                    self.expr(item);
-                }
-            }
-            Expr::Template(parts, _) => {
-                for part in parts {
-                    if let TemplatePart::Expr(e) = part {
-                        self.expr(e);
-                    }
-                }
-            }
-            Expr::NamedArg(_, inner, _)
-            | Expr::Typed(inner, _, _)
-            | Expr::Some(inner, _)
-            | Expr::Unary(_, inner, _) => self.expr(inner),
             Expr::Ident(name, span) => self.name(name, *span),
             Expr::Member(base, field, span) => {
                 self.expr(base);
@@ -1003,15 +1173,6 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            Expr::Binary(_, lhs, rhs, _) => {
-                self.expr(lhs);
-                self.expr(rhs);
-            }
-            Expr::Ternary(cond, then, otherwise, _) => {
-                self.expr(cond);
-                self.expr(then);
-                self.expr(otherwise);
-            }
             Expr::Match {
                 subject,
                 var,
@@ -1029,385 +1190,14 @@ impl<'a> Resolver<'a> {
                 self.pop_local();
                 self.expr(none);
             }
-            // Only expansion writes a `let`; an authored tree holds none.
-            Expr::Let { value, body, .. } => {
-                self.expr(value);
-                self.expr(body);
-            }
-            // Outside `map`/`filter`, which the type pass refuses.
-            Expr::Arrow { body, .. } => self.expr(body),
-        }
-    }
-}
-
-// Expansion lifts child declarations into the root. Only the original tree
-// can say which action spellings the author can use at a failing handler.
-// Walk it on refusal only; successful compilation does no diagnostic work.
-pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> CompileError {
-    // An ambiguous call (LLP 1089 D1): the declaration it collides with.
-    if error.id == contract_syntax::inline::calls::Ambiguous::ID {
-        let found = contract_syntax::inline::calls::ambiguous(file);
-        if let Some(a) = found.into_iter().find(|a| a.span == error.span) {
-            error.related = Box::new([RelatedLocation {
-                span: a.declared,
-                file: None,
-                note: format!("the {} `{}` is declared here", a.what, a.name),
-            }]);
-        }
-        return error;
-    }
-    if !matches!(
-        error.id.as_str(),
-        "type-unknown-name" | "type-unknown-function" | "analyze-unknown-action"
-    ) {
-        return error;
-    }
-    let refused = error.message.split('`').nth(1).unwrap_or("").to_owned();
-    #[derive(Clone, Copy)]
-    struct HintContext<'a> {
-        refused: &'a str,
-        call: bool,
-        provider: bool,
-    }
-    let context = HintContext {
-        refused: &refused,
-        call: error.id == "type-unknown-function",
-        provider: false,
-    };
-    fn action_type(file: &File, ty: &Option<TypeExpr>) -> bool {
-        matches!(ty, Some(TypeExpr::Named(name, _)) if name == "action")
-            && !file.shapes.iter().any(|shape| shape.name == "action")
-    }
-    fn suggestion<'a>(
-        file: &File,
-        c: &'a Component,
-        name: &str,
-        shadowed: &[&str],
-        timer: bool,
-        call: bool,
-    ) -> Option<&'a str> {
-        if !name.is_ascii() || !(3..=64).contains(&name.len()) {
-            return None;
-        }
-        let names = c.actions.iter().map(|a| a.name.as_str()).chain(
-            c.props
-                .iter()
-                .chain(&c.injects)
-                .filter(|p| !timer && action_type(file, &p.ty))
-                .map(|p| p.name.as_str()),
-        );
-        let mut found = None;
-        for candidate in names {
-            if shadowed.contains(&candidate)
-                || (call
-                    && (matches!(candidate, "pending" | "failed" | "failure" | "path")
-                        || file.fns.iter().any(|f| f.name == candidate)))
-                || !contract_syntax::one_spelling_edit(name.as_bytes(), candidate.as_bytes())
-            {
-                continue;
-            }
-            if found.is_some_and(|old| old != candidate) {
-                return None;
-            }
-            found = Some(candidate);
-        }
-        found
-    }
-    fn view(
-        file: &File,
-        c: &Component,
-        nodes: &[Node],
-        span: Span,
-        shadowed: &mut Vec<String>,
-        context: HintContext<'_>,
-    ) -> Option<(String, Option<String>)> {
-        for node in nodes {
-            let attrs = match node {
-                Node::Element { attrs, .. } => Some((attrs, None)),
-                Node::Use { name, args, .. } => file
-                    .components
-                    .iter()
-                    .find(|target| target.name == *name)
-                    .map(|target| (args, Some(target))),
-                _ => None,
-            };
-            if let Some((attrs, target)) = attrs {
-                for attr in attrs {
-                    let is_action = match target {
-                        Some(target) => target
-                            .props
-                            .iter()
-                            .any(|p| p.name == attr.name && action_type(file, &p.ty)),
-                        None => contract_analyze::HANDLERS.contains(&attr.name.as_str()),
-                    };
-                    if is_action && attr.value.span() == span {
-                        if let Expr::Ident(name, _) | Expr::Call(name, _, _) = &attr.value {
-                            if name != context.refused
-                                || c.props.iter().chain(&c.injects).any(|p| p.name == *name)
-                            {
-                                continue;
-                            }
-                            let locals: Vec<_> = shadowed.iter().map(String::as_str).collect();
-                            return Some((
-                                name.clone(),
-                                suggestion(file, c, name, &locals, false, context.call)
-                                    .map(str::to_owned),
-                            ));
-                        }
-                    }
-                }
-            }
-            let found = match node {
-                Node::Element { children, .. } | Node::Use { children, .. } => {
-                    view(file, c, children, span, shadowed, context)
-                }
-                Node::Each {
-                    var, index, body, ..
-                } => {
-                    let names = 1 + index.is_some() as usize;
-                    shadowed.push(var.clone());
-                    shadowed.extend(index.clone());
-                    let found = view(file, c, body, span, shadowed, context);
-                    shadowed.truncate(shadowed.len() - names);
-                    found
-                }
-                Node::Match { some, none, .. } => {
-                    shadowed.push(some.0.clone());
-                    let found = view(file, c, &some.1, span, shadowed, context);
-                    shadowed.pop();
-                    found.or_else(|| view(file, c, none, span, shadowed, context))
-                }
-                Node::When {
-                    then, otherwise, ..
-                } => view(file, c, then, span, shadowed, context)
-                    .or_else(|| view(file, c, otherwise, span, shadowed, context)),
-                Node::Children { .. } => None,
-            };
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
-    // A provided value is written in the component's `provide` section,
-    // where no view local shadows an action (LLP 1035.005.000 D9).
-    fn provided(
-        file: &File,
-        c: &Component,
-        span: Span,
-        context: HintContext<'_>,
-    ) -> Option<(String, Option<String>)> {
-        let b = c.provides.iter().find(|b| b.expr.span() == span)?;
-        (context.provider && expression_name(&b.expr) == Some(context.refused)).then(|| {
-            (
-                context.refused.to_owned(),
-                suggestion(file, c, context.refused, &[], false, context.call).map(str::to_owned),
-            )
-        })
-    }
-    fn expression_name(expr: &Expr) -> Option<&str> {
-        match expr {
-            Expr::Ident(name, _) | Expr::Call(name, _, _) => Some(name),
-            _ => None,
-        }
-    }
-    fn walk<'a>(nodes: &'a [Node], visit: &mut impl FnMut(&'a Node)) {
-        for node in nodes {
-            visit(node);
-            match node {
-                Node::Element { children, .. } | Node::Use { children, .. } => {
-                    walk(children, visit)
-                }
-                Node::Each { body, .. } => walk(body, visit),
-                Node::When {
-                    then, otherwise, ..
-                } => {
-                    walk(then, visit);
-                    walk(otherwise, visit);
-                }
-                Node::Match { some, none, .. } => {
-                    walk(&some.1, visit);
-                    walk(none, visit);
-                }
-                Node::Children { .. } => {}
-            }
-        }
-    }
-    fn authored_expr(c: &Component, span: Span) -> Option<&Expr> {
-        if let Some(b) = c.provides.iter().find(|b| b.expr.span() == span) {
-            return Some(&b.expr);
-        }
-        let mut found = None;
-        walk(&c.view, &mut |node| {
-            if let Node::Element { attrs, .. } | Node::Use { args: attrs, .. } = node {
-                if let Some(a) = attrs.iter().find(|a| a.value.span() == span) {
-                    found = Some(&a.value);
-                }
-            }
-        });
-        found
-    }
-    /// What the use at `use_span` in `c`'s view is given for `name`: its
-    /// argument, or for an inject `c`'s own provided value (a section covers
-    /// the whole view, LLP 1035.005.000 D9).
-    fn supplied<'a>(
-        c: &'a Component,
-        use_span: Span,
-        name: &str,
-        inject: bool,
-    ) -> Option<&'a Expr> {
-        let mut args = None;
-        walk(&c.view, &mut |node| {
-            if let Node::Use {
-                args: given, span, ..
-            } = node
-            {
-                if *span == use_span {
-                    args = Some(given);
-                }
-            }
-        });
-        let args = args?;
-        if inject {
-            c.provides.iter().find(|b| b.name == name).map(|b| &b.expr)
-        } else {
-            args.iter().find(|a| a.name == name).map(|a| &a.value)
-        }
-    }
-    fn origin(
-        file: &File,
-        instances: &[contract_syntax::Instance],
-        mut instance: u32,
-        mut span: Span,
-        refused: &str,
-    ) -> Option<(u32, Span)> {
-        loop {
-            let site = &instances[instance as usize];
-            let c = file.components.iter().find(|c| c.name == site.component)?;
-            let expr = authored_expr(c, span)?;
-            let name = expression_name(expr)?;
-            let inject = c.injects.iter().any(|p| p.name == name);
-            if name == refused && !inject && !c.props.iter().any(|p| p.name == name) {
-                return Some((instance, span));
-            }
-            if !inject && !c.props.iter().any(|p| p.name == name) {
-                return None;
-            }
-            let mut child = instance;
-            loop {
-                let site = &instances[child as usize];
-                let parent = site.parent?;
-                let c = file
-                    .components
-                    .iter()
-                    .find(|c| c.name == instances[parent as usize].component)?;
-                if let Some(expr) = supplied(c, site.span, name, inject) {
-                    instance = parent;
-                    span = expr.span();
-                    break;
-                }
-                if !inject {
-                    return None;
-                }
-                child = parent;
-            }
-        }
-    }
-    for c in &file.components {
-        let found = if error.id == "analyze-unknown-action" {
-            c.tasks
-                .iter()
-                .find(|task| task.timer.2 == error.span)
-                .map(|task| {
-                    (
-                        task.timer.1.clone(),
-                        suggestion(file, c, &task.timer.1, &[], true, false).map(str::to_owned),
-                    )
-                })
-        } else {
-            view(file, c, &c.view, error.span, &mut Vec::new(), context)
-        };
-        if let Some((_name, candidate)) = found {
-            // A similarly spelled global function cannot repair an action-valued
-            // position. Replace only the old hint, retaining the refusal and span.
-            if let Some(at) = error.message.find("; did you mean `") {
-                error.message.truncate(at);
-            }
-            if let Some(candidate) = candidate {
-                error
-                    .message
-                    .push_str(&format!("; did you mean `{candidate}`?"));
-            }
-            return error;
-        }
-    }
-    if error.id != "analyze-unknown-action" {
-        if let Ok(expanded) = contract_syntax::expand_mapped(file) {
-            let mut sites = Vec::new();
-            walk(&expanded.root.view, &mut |node| {
-                if let Node::Element {
-                    attrs, instance, ..
-                } = node
-                {
-                    if attrs.iter().any(|a| {
-                        contract_analyze::HANDLERS.contains(&a.name.as_str())
-                            && a.value.span() == error.span
-                            && expression_name(&a.value) == Some(refused.as_str())
-                    }) {
-                        sites.push(*instance);
-                    }
-                }
-            });
-            if !sites.is_empty() {
-                if let Some(at) = error.message.find("; did you mean `") {
-                    error.message.truncate(at);
-                }
-            }
-            let mut resolved = Vec::new();
-            for instance in sites {
-                let Some((owner, span)) =
-                    origin(file, &expanded.instances, instance, error.span, &refused)
-                else {
-                    return error;
-                };
-                let c = file
-                    .components
-                    .iter()
-                    .find(|c| c.name == expanded.instances[owner as usize].component)
-                    .unwrap();
-                let context = HintContext {
-                    provider: true,
-                    ..context
-                };
-                let Some((_, Some(candidate))) = provided(file, c, span, context)
-                    .or_else(|| view(file, c, &c.view, span, &mut Vec::new(), context))
-                else {
-                    return error;
-                };
-                resolved.push((span, candidate));
-            }
-            if let Some((_, candidate)) = resolved.first() {
-                if resolved.iter().all(|(_, name)| name == candidate) {
-                    if let Some(at) = error.message.find("; did you mean `") {
-                        error.message.truncate(at);
-                    }
-                    error
-                        .message
-                        .push_str(&format!("; did you mean `{candidate}`?"));
-                    let mut related = error.related.into_vec();
-                    for (span, _) in resolved {
-                        if !related.iter().any(|r| r.span == span) {
-                            related.push(RelatedLocation {
-                                span,
-                                file: None,
-                                note: format!("the unknown action `{refused}` is supplied here"),
-                            });
-                        }
-                    }
-                    error.related = related.into_boxed_slice();
+            // Only expansion writes a `let`, and an arrow outside
+            // `map`/`filter` is the type pass's refusal: neither binds a
+            // name in an authored tree.
+            _ => {
+                for operand in expr.operands() {
+                    self.expr(operand);
                 }
             }
         }
     }
-    error
 }

@@ -80,7 +80,13 @@ fn make(n: &N, next: &mut u32, ops: &mut Vec<Op>) -> u32 {
 
 /// A 400 px wide block (id 1) holding `n` (id 2), laid out.
 fn lay_out(n: N) -> Kernel {
+    lay_out_in(n, false)
+}
+
+/// [`lay_out`], under a terminal's space rule when `cells`.
+fn lay_out_in(n: N, cells: bool) -> Kernel {
     let mut kernel = Kernel::with_monospace();
+    kernel.set_cell_spaces(cells);
     let mut ops = vec![
         Op::CreateView {
             id: 1,
@@ -1158,4 +1164,159 @@ fn the_grid_reports_each_items_area_and_places_it_as_before() {
     );
     assert_eq!(origin(absolute), Some((3.0, 3.0)), "its area's");
     assert_eq!(origin(grid), None, "no grid placed the grid");
+}
+
+/// A table's rows past the 10,000 tracks the engine allows an authored grid
+/// follow each other, 14 apart (a 12 tall row and 2 of spacing), as Chrome
+/// 156 lays out 10,010 `tr > td > div` rows: row 10,000 at y 140,002, row
+/// 10,009 at 140,128, the table 140,142 tall.
+#[test]
+fn a_tables_rows_past_ten_thousand_follow_each_other() {
+    let row = || tag("tr", vec![cell(&[], 20.0, 10.0)]);
+    let k = lay_out(tag("table", (0..10_010).map(|_| row()).collect()));
+    // 2 table; row i is 3 + 3i (tr, td, box).
+    let row_y = |i: u32| frame(&k, 3 + 3 * i)[1];
+    for (i, y) in [
+        (9_998, 139_974.0),
+        (9_999, 139_988.0),
+        (10_000, 140_002.0),
+        (10_001, 140_016.0),
+        (10_009, 140_128.0),
+    ] {
+        assert_eq!(row_y(i), y, "row {i}");
+    }
+    assert_eq!(frame(&k, 2)[3], 140_142.0, "the table's height");
+}
+
+/// Under a terminal's space rule (LLP 1101 §4) a table's spacing, its own
+/// padding and a cell's padding are whole cells, as every other padding and
+/// gap is: the UA's 2 px and 1 px are none, so rows a cell tall sit one
+/// row apart, and 12 px is a column across and a row down.
+#[test]
+fn a_tables_spacing_is_whole_cells_under_the_terminals_space_rule() {
+    let row = || tag("tr", vec![cell(&[], 8.0, 16.0), cell(&[], 8.0, 16.0)]);
+    // 2 table, 3 tr, 4 td, 5 box, 6 td, 7 box, 8 tr.
+    let k = lay_out_in(tag("table", vec![row(), row()]), true);
+    assert_eq!(frame(&k, 2), [0.0, 0.0, 16.0, 32.0], "the table");
+    assert_eq!(frame(&k, 6), [8.0, 0.0, 8.0, 16.0], "its second cell");
+    assert_eq!(frame(&k, 8), [0.0, 16.0, 16.0, 16.0], "its second row");
+    let k = lay_out_in(
+        N::Tag(
+            "table",
+            vec![
+                (StyleId::BorderSpacing, 12.0),
+                (StyleId::PaddingLeft, 12.0),
+                (StyleId::PaddingTop, 12.0),
+            ],
+            Vec::new(),
+            vec![row()],
+        ),
+        true,
+    );
+    assert_eq!(frame(&k, 2), [0.0, 0.0, 48.0, 64.0], "the spaced table");
+    assert_eq!(frame(&k, 4), [16.0, 32.0, 8.0, 16.0], "its first cell");
+    assert_eq!(frame(&k, 6), [32.0, 32.0, 8.0, 16.0], "its second cell");
+}
+
+#[path = "table/contexts.rs"]
+mod contexts;
+
+#[path = "table/place.rs"]
+mod place;
+
+#[test]
+fn a_resized_track_follows_its_header_and_releases_its_cells() {
+    let header = || tag("th", vec![N::Box(10.0, 10.0)]);
+    let mut k = lay_out(tag(
+        "table",
+        vec![
+            tag("thead", vec![tag("tr", vec![header(), header()])]),
+            tag(
+                "tbody",
+                vec![tag(
+                    "tr",
+                    vec![cell(&[], 20.0, 10.0), cell(&[], 30.0, 10.0)],
+                )],
+            ),
+        ],
+    ));
+    // 5 and 7 head the columns; 11 and 13 are the body cells.
+    let widths = |k: &Kernel| [5, 7, 11, 13].map(|id| frame(k, id)[2]);
+    let layout = |k: &mut Kernel| k.compute_layout(1, Offer::definite(400.0, 400.0)).unwrap();
+    assert_eq!(widths(&k), [22.0, 32.0, 22.0, 32.0]);
+    assert!(k.set_table_column_width(5, Some(80.0)).unwrap());
+    assert!(!k.set_table_column_width(5, Some(80.0)).unwrap());
+    layout(&mut k);
+    assert_eq!(widths(&k), [80.0, 32.0, 80.0, 32.0]);
+    k.apply(
+        0,
+        2,
+        &[Op::SetChildren {
+            id: 4,
+            children: vec![7, 5],
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    assert_eq!(widths(&k), [80.0, 22.0, 22.0, 80.0]);
+    assert!(k.set_table_column_width(5, None).unwrap());
+    layout(&mut k);
+    assert_eq!(widths(&k), [32.0, 22.0, 22.0, 32.0]);
+}
+
+/// Large `colspan` + `rowspan=0` tables track active spans sparsely and cap
+/// explicit tracks at `i16::MAX` instead of allocating O(rows × Σcolspan).
+#[test]
+fn large_colspan_rowspan_table_stays_sparse_and_capped() {
+    let wide_row = tag(
+        "tr",
+        (0..200)
+            .map(|_| cell(&[(COLSPAN, 1000), (ROWSPAN, 0)], 10.0, 10.0))
+            .collect(),
+    );
+    let mut rows = Vec::with_capacity(1_001);
+    rows.push(wide_row);
+    for _ in 0..1_000 {
+        rows.push(tag("tr", Vec::new()));
+    }
+    let k = lay_out(tag("table", rows));
+    assert_eq!(k.table_size(2), Some((1_001, i16::MAX as u32)));
+
+    // Overlapping downward spans with distinct expiries preserve exact HTML §4.9.12.1 placement.
+    // 2 table, 3 tbody:
+    // row 0 (4): td 5 (col 0, rowspan 1), td 7 (col 1, rowspan 3)
+    // row 1 (9): td 10 (colspan 2, rowspan 2 -> col 0, overlaps col 1), td 12 (col 2)
+    // row 2 (14): td 15 (skips 0..2 -> col 2)
+    // row 3 (17): td 18 (spans expired -> col 0)
+    let k = lay_out(tag(
+        "table",
+        vec![tag(
+            "tbody",
+            vec![
+                tag(
+                    "tr",
+                    vec![cell(&[], 10.0, 10.0), cell(&[(ROWSPAN, 3)], 10.0, 10.0)],
+                ),
+                tag(
+                    "tr",
+                    vec![
+                        cell(&[(COLSPAN, 2), (ROWSPAN, 2)], 10.0, 10.0),
+                        cell(&[], 10.0, 10.0),
+                    ],
+                ),
+                tag("tr", vec![cell(&[], 10.0, 10.0)]),
+                tag("tr", vec![cell(&[], 10.0, 10.0)]),
+            ],
+        )],
+    ));
+    let at = |id| {
+        let p = k.table_place(id).unwrap();
+        (p.row, p.rows, p.column, p.columns)
+    };
+    assert_eq!(at(5), (0, 1, 0, 1));
+    assert_eq!(at(7), (0, 3, 1, 1));
+    assert_eq!(at(10), (1, 2, 0, 2));
+    assert_eq!(at(12), (1, 1, 2, 1));
+    assert_eq!(at(15), (2, 1, 2, 1));
+    assert_eq!(at(18), (3, 1, 0, 1));
 }

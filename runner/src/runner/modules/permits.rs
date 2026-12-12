@@ -23,20 +23,39 @@ use super::{Decision, Json, ModulesRow, Route, Runner, Waits};
 use crate::HoldAnswer;
 use serde_json::{json, Map};
 
+pub(super) fn statuses(sub: &Json, declared: &str) -> Vec<Json> {
+    let mut out: Vec<Json> = (sub["permissionList"].as_array().into_iter().flatten())
+        .filter(|p| p["status"] == declared)
+        .cloned()
+        .collect();
+    if out.is_empty() && sub["permission"]["status"] == declared {
+        out.push(sub["permission"].clone());
+    }
+    out
+}
+
+// The web's declared field comes first, then the status of an unavailable target
+// (LLP 1133.030 D7).
+pub(super) fn fixed_state<'a>(sub: &'a Json, target: &str, field: &str) -> Option<&'a str> {
+    if target == "web" {
+        if let Some(state) = super::ceremony::at(&sub["web"], field).and_then(Json::as_str) {
+            return Some(state);
+        }
+    }
+    let restricted = &sub["targets"][target];
+    if restricted["available"] != false {
+        return None;
+    }
+    super::ceremony::at(restricted, field)
+        .or_else(|| super::ceremony::at(&sub["default"], field))?
+        .as_str()
+}
+
 impl<D: DataSource> Runner<D> {
     /// The permissions whose state `row`'s source answers (its `status`):
     /// every one of its interface's that names it.
     pub(super) fn statuses_of(&self, row: &ModulesRow) -> Vec<Json> {
-        let sub = self.substitute(row);
-        let declared = self.plan.str(row.declared);
-        let mut out: Vec<Json> = (sub["permissionList"].as_array().into_iter().flatten())
-            .filter(|p| p["status"] == declared)
-            .cloned()
-            .collect();
-        if out.is_empty() && sub["permission"]["status"] == declared {
-            out.push(sub["permission"].clone());
-        }
-        out
+        statuses(&self.substitute(row), self.plan.str(row.declared))
     }
 
     /// A `choose` ticket answered: a `type @t` answer (a comma list, or a
@@ -45,6 +64,10 @@ impl<D: DataSource> Runner<D> {
     /// implementation then answers the call, where one is bound, told the
     /// answer as the call's `preferred`: `{"typed": [ids]}` or `{"tap": c}`.
     pub(super) fn chosen(&mut self, row: &ModulesRow, token: u64, answer: &HoldAnswer) {
+        // The app's icon (`declared/app_icon.rs`): the alert's tap changes it.
+        if self.substitute(row)["appIcon"] == "set" {
+            return self.app_icon_chosen(row, token);
+        }
         let sheet = match answer {
             HoldAnswer::Value(text) => json!({ "typed": typed_list(text) }),
             HoldAnswer::Choice(c) => json!({ "tap": c }),
@@ -87,12 +110,26 @@ impl<D: DataSource> Runner<D> {
     /// A permission that requires others on this target (`requires`, LLP
     /// 1133.030 D12 item 1) reads the least of its own state and theirs:
     /// `denied`, then `prompt`, then `unknown`, then `granted`.
-    pub(super) fn permission_state(&self, name: &str) -> String {
+    pub(in crate::runner::modules) fn permission_state(&self, name: &str) -> String {
+        self.permission_state_on(name, &mut Vec::new())
+    }
+
+    /// [`Self::permission_state`] where `path` holds the permissions whose
+    /// states are reading this one's. A name already on it is not read
+    /// again: the compiler refuses a cycle within one interface, but one
+    /// through a permission another interface declares (LLP 1133.026 D19
+    /// item 2) reaches the runner.
+    fn permission_state_on(&self, name: &str, path: &mut Vec<String>) -> String {
         let declared = self.permission_or_status(name);
-        let own = self.own_permission_state(name, &declared);
-        (self.required(&declared).iter())
-            .filter(|r| *r != name)
-            .fold(own, |state, r| least(state, self.permission_state(r)))
+        path.push(name.to_owned());
+        let mut state = self.own_state_on(name, &declared, path);
+        for r in self.required(&declared) {
+            if !path.contains(&r) {
+                state = least(state, self.permission_state_on(&r, path));
+            }
+        }
+        path.pop();
+        state
     }
 
     /// Permission `name` as declared, or as a status source names it: a
@@ -161,8 +198,14 @@ impl<D: DataSource> Runner<D> {
 
     /// Permission `name`'s own state, before what it requires.
     pub(super) fn own_permission_state(&self, name: &str, declared: &Json) -> String {
-        if let Some(by) = declared["grantedBy"].as_str().filter(|by| *by != name) {
-            if self.permission_state(by) == "granted" {
+        self.own_state_on(name, declared, &mut vec![name.to_owned()])
+    }
+
+    /// [`Self::own_permission_state`], `path` as [`Self::permission_state_on`]'s.
+    fn own_state_on(&self, name: &str, declared: &Json, path: &mut Vec<String>) -> String {
+        let by = declared["grantedBy"].as_str();
+        if let Some(by) = by.filter(|by| !path.iter().any(|p| p == by)) {
+            if self.permission_state_on(by, path) == "granted" {
                 return "granted".into();
             }
         }
@@ -197,7 +240,7 @@ impl<D: DataSource> Runner<D> {
     /// Set permission `name`'s state: the permission tickets pending for it
     /// settle as `allow` or `deny` would, and every name of its module is
     /// asked again.
-    pub(super) fn set_permission(&mut self, name: &str, state: &str) {
+    pub(in crate::runner::modules) fn set_permission(&mut self, name: &str, state: &str) {
         let which = if state == "denied" { "deny" } else { "allow" };
         self.set_permission_as(name, state, which)
     }
@@ -294,9 +337,9 @@ impl<D: DataSource> Runner<D> {
                         }
                         Decision::Forward => self.release_forward(token),
                         Decision::Hold(waits) => {
-                            if let Some((held_by, origin)) = self.held_name(token, &row) {
+                            if let Some((held_by, cause)) = self.held_name(token, &row) {
                                 let hold =
-                                    self.device_hold(&row, held_by, waits, origin, name, &args);
+                                    self.device_hold(&row, held_by, waits, cause, name, &args);
                                 let deadline = timeout
                                     .filter(|_| waits == Waits::Value)
                                     .map(|t| self.now_ms + t);
@@ -307,6 +350,7 @@ impl<D: DataSource> Runner<D> {
                                     h.waits = waits;
                                     h.deadline = deadline;
                                 }
+                                self.arrival_claimed(&row, token);
                             }
                         }
                     }
@@ -421,9 +465,9 @@ impl<D: DataSource> Runner<D> {
         Some(out)
     }
 
-    /// Whether the app declares grant line `line`.
+    /// Whether the active grant scope declares grant line `line`.
     pub(super) fn declares(&self, line: &str) -> bool {
-        (self.data.grants().lines()).any(|g| g.split_whitespace().next() == Some(line))
+        (self.module_grants().lines()).any(|g| g.split_whitespace().next() == Some(line))
     }
 
     /// The grant line a request of `row` asks (`asks`, LLP 1133.018 D13 item
@@ -443,8 +487,9 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// A send that answers another source's value under the agent, raising
-    /// it while that value matches `raise.when` (LLP 1133.018 D5: write-only
-    /// raised to full): held under the raise's ticket, else that value now.
+    /// it while that value matches `raise.when` and the app declares the
+    /// optional `raise.grant` (LLP 1133.002 D7; LLP 1133.018 D5): held under
+    /// the raise's ticket, else that value now.
     /// `None` for a send that declares no raise.
     pub(super) fn decide_raise(&self, row: &ModulesRow, send: bool) -> Option<Decision> {
         let sub = self.substitute(row);
@@ -456,7 +501,11 @@ impl<D: DataSource> Runner<D> {
             return Some(Decision::Now(json!({ "error": "NotSupportedError" })));
         };
         let when = sub["raise"]["when"].as_object();
-        let matches = when.is_some_and(|w| w.iter().all(|(k, v)| value.get(k) == Some(v)));
+        let granted = sub["raise"]["grant"]
+            .as_str()
+            .is_none_or(|line| self.declares(line));
+        let matches =
+            granted && when.is_some_and(|w| w.iter().all(|(k, v)| value.get(k) == Some(v)));
         Some(match matches {
             true => Decision::Hold(Waits::Raise),
             false => Decision::Now(value),
@@ -517,11 +566,11 @@ impl<D: DataSource> Runner<D> {
     /// the agent too (LLP 1133.002 D14 step 2).
     pub(super) fn unsupported_here(&self, row: &ModulesRow) -> bool {
         let target = self.host_target();
-        (self.substitute(row)["unsupported"]
-            .as_array()
-            .into_iter()
-            .flatten())
-        .any(|t| t == target)
+        let sub = self.substitute(row);
+        if row.send && !self.implementation_here(row) {
+            return true;
+        }
+        (sub["unsupported"].as_array().into_iter().flatten()).any(|t| t == target)
     }
 }
 
@@ -552,4 +601,32 @@ fn typed_list(text: &str) -> Json {
         .ok()
         .filter(Json::is_array)
         .unwrap_or(Json::Array(listed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fixed_state, json};
+
+    #[test]
+    fn web_status_takes_precedence_on_web() {
+        let field = "permission.state";
+        let mut sub = json!({
+            "default": {"permission": {"state": "prompt"}},
+            "targets": {
+                "web": {"available": false, "permission": {"state": "denied"}},
+                "macos": {"available": false}
+            },
+            "web": {"permission": {"state": "unknown"}}
+        });
+        assert_eq!(fixed_state(&sub, "web", field), Some("unknown"));
+        assert_eq!(fixed_state(&sub, "macos", field), Some("prompt"));
+
+        sub["targets"]["web"] = json!({"available": false});
+        assert_eq!(fixed_state(&sub, "web", field), Some("unknown"));
+
+        sub.as_object_mut().unwrap().remove("web");
+        assert_eq!(fixed_state(&sub, "web", field), Some("prompt"));
+        sub["targets"]["web"]["permission"] = json!({"state": "denied"});
+        assert_eq!(fixed_state(&sub, "web", field), Some("denied"));
+    }
 }

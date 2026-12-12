@@ -1,4 +1,4 @@
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 // LLP 1057.001 §1 on UIKit, with UIKit's own relationships: rule 3's boundary
@@ -14,7 +14,7 @@ extension NodeView {
     /// Whether `gesture` is one of this node's drags, the photo's pinch or the
     /// reorder lift: the recognizers a nested press or editor keeps its touch from.
     func stopsAtPress(_ gesture: UIGestureRecognizer) -> Bool {
-        dragRecognizers.contains { $0 === gesture } || gesture === transformContact?.pinch || gesture === reorderPress
+        dragRecognizers.contains { $0 === gesture } || gesture === transformContact?.pinchRecognizer || gesture === reorderPress
     }
     /// A press handler or text input strictly between the touch and this node.
     /// A `pan` passes a press (`presses: false`): it takes the touch once it
@@ -31,10 +31,11 @@ extension NodeView {
     package func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
         // A swipe waits for the screen-edge back gesture to fail, as UIKit's
         // own swipe actions and Signal's swipe to reply do: from the edge, back wins.
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         // Only the screen-edge one: iOS 26's content pop is the same class,
         // and it waits for the swipe in turn, so waiting on it would leave neither.
-        if gesture === swipeRecognizer, let nav = other.view?.next as? UINavigationController,
+        if (gesture === swipeRecognizer || (gesture === transformRecognizer && transformRecognizer?.maximumNumberOfTouches == 1)),
+           let nav = other.view?.next as? UINavigationController,
            nav.interactivePopGestureRecognizer === other { return true }
         #endif
         guard dragRecognizers.contains(where: { $0 === gesture }), let owner = other.view as? NodeView,

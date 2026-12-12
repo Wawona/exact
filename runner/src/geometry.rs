@@ -15,7 +15,8 @@
 //! `elementFromPoint(x, y)` and `elementsFromPoint(x, y)` (LLP 1094 D10)
 //! test the same boxes front to back: the former names the first hit by its
 //! nearest `id`, the latter lists each hit's own `id`. Natively both use the
-//! kernel's boxes, transform rows and [`Scrolled`]; the web uses its hit test.
+//! kernel's boxes, transform rows and [`Scrolled`], including the host's
+//! modal-backdrop hit region; the web uses its hit test.
 //! `querySelectorAll` (LLP 1075.003 §9.1) lists nodes by a declared data word.
 //!
 //! An action runs against a read-only runner, so `frame` reads through a
@@ -24,14 +25,27 @@
 //! compiler requires `measure`'s id to be a literal, which is what lets the
 //! runner find them all first.
 
+mod hit_order;
+#[cfg(test)]
+mod hit_slop_tests;
+mod inline_frame;
 #[cfg(test)]
 mod inline_tests;
 mod intersection;
+mod links;
+mod modal;
+pub use inline_frame::InlineAnswer;
 #[cfg(test)]
 mod modal_tests;
 #[cfg(test)]
+mod placement_tests;
+#[cfg(test)]
+mod scrollport_bar_tests;
+#[cfg(test)]
 mod top_layer_tests;
-pub(crate) use intersection::{intersection, Root as IntersectionRoot};
+pub(crate) use intersection::{block_clip, intersection, Root as IntersectionRoot};
+pub use links::{GeometryLinks, PageBox, PageBoxRead, PageSpace, KERNEL};
+use modal::{behind_modal, modal_dialog, modal_live};
 
 use exact_kernel::{
     Display, Frame, Kernel, NodeFlags, NodeKey, Overflow, PointerEvents, PropId, StyleId, ViewId,
@@ -98,10 +112,21 @@ impl GeometryAnswer {
 pub type Measured = Vec<(StrId, GeometryAnswer)>;
 
 /// A native presenter's shaped inline fragments, read only when an action
-/// asks for a run. The answer is their union in viewport coordinates.
+/// asks for a run.
 pub trait InlineGeometry: std::fmt::Debug {
-    /// The last presented run, or `UNAVAILABLE` when it is not mounted.
-    fn frame(&self, view: ViewId) -> GeometryAnswer;
+    /// Line rectangles in the owning paragraph's border box (`Paragraph`),
+    /// a viewport answer (`Viewport`), or `Unavailable`.
+    fn answer(&self, kernel: &Kernel, owner: NodeKey, view: ViewId) -> InlineAnswer;
+
+    /// A textarea’s CSSOM offsets, scroll size and client size, in CSS pixels.
+    fn scroll_metrics(
+        &self,
+        _kernel: &Kernel,
+        _view: ViewId,
+        _offset: (f64, f64),
+    ) -> Option<[f64; 6]> {
+        None
+    }
 
     /// `rangeFrame`: a text field's UTF-16 range `start..end` as its field
     /// last drew it, in viewport coordinates (LLP 1114.007): a collapsed
@@ -119,6 +144,9 @@ pub trait InlineGeometry: std::fmt::Debug {
 /// LLP 1123 D2). The clip bounds reads without changing the frame's mapping.
 pub type TopLayerFrame = (ViewId, [f64; 4], Option<[f64; 4]>);
 
+/// A modal backdrop's view, viewport bounds and optional excluded rectangle.
+pub type TopLayerBackdrop = (ViewId, [f64; 4], Option<[f64; 4]>);
+
 #[derive(Debug, Clone)]
 struct TopLayerBox {
     key: NodeKey,
@@ -129,6 +157,7 @@ struct TopLayerBox {
 #[derive(Debug, Clone)]
 struct PlacedBlock {
     key: NodeKey,
+    clip_only: bool,
     rect: [f64; 4],
     within: NodeKey,
     offset: Option<[f64; 2]>,
@@ -148,6 +177,7 @@ pub struct Scrolled {
     /// The index in `top_layer` of the frontmost modal presentation's
     /// first box, as its host reports it.
     modal: Option<usize>,
+    backdrop: Option<modal::Backdrop>,
     placed: Vec<PlacedBlock>,
     pub(crate) inline: Option<std::rc::Rc<dyn InlineGeometry>>,
 }
@@ -175,6 +205,18 @@ impl Scrolled {
         }
     }
 
+    /// `view`'s offset as last noted, or the page's for `None`; zero for a
+    /// node with none noted.
+    pub fn shown(&self, kernel: &Kernel, view: Option<ViewId>) -> (f64, f64) {
+        match view {
+            None => self.page,
+            Some(view) => kernel
+                .arena()
+                .key_of(view)
+                .map_or((0.0, 0.0), |key| self.offset(key)),
+        }
+    }
+
     /// One scroller's offset, zero for a node with none noted.
     fn offset(&self, key: NodeKey) -> (f64, f64) {
         self.boxes
@@ -197,6 +239,7 @@ impl Scrolled {
             })
             .collect();
         self.modal = None;
+        self.backdrop = None;
     }
 
     /// The presenter's front-to-back-independent stack order and viewport
@@ -225,6 +268,7 @@ impl Scrolled {
                 })
         };
         self.top_layer = frames.iter().filter_map(entry).collect();
+        self.backdrop = None;
         // The boxes ignored before it are not counted
         self.modal = modal.map(|i| {
             frames[..i.min(frames.len())]
@@ -244,7 +288,11 @@ impl Scrolled {
     /// the root's parent unless the host holds the block beside it, as
     /// UIKit's tab container holds a tab's route beside its panel; the
     /// root is then shown in `within` directly, as the host's hierarchy
-    /// shows it, and the boxes between move nothing of it.
+    /// shows it, and the boxes between neither move nor clip it.
+    /// Without a host block, a placement only clips the subtree to the
+    /// rectangle: it changes neither layout nor `frame()`'s border box. Its
+    /// holder must be the direct parent and its offset absent. The rectangle
+    /// is in that parent's coordinates after scrolling, before transforms.
     /// An offset names a scrollport, even at zero: it moves the root and its
     /// subtree while the allocation's clip stays put. No offset means a pane.
     /// An absent placement forgets the rectangle. The root keeps its place
@@ -265,10 +313,14 @@ impl Scrolled {
         let Some(key) = arena.key_of(view) else {
             return;
         };
+        let clip_only = kernel.host_block(view).is_none();
         let placement = match placement {
             Some((rect, within, offset)) => {
-                let Some(within) = arena.key_of(within).filter(|_| {
-                    valid_rect(&rect) && offset.iter().flatten().all(|v| v.is_finite())
+                let Some(within) = arena.key_of(within).filter(|holder| {
+                    valid_rect(&rect)
+                        && offset.iter().flatten().all(|v| v.is_finite())
+                        && (!clip_only
+                            || (arena.parent(key.index) == Some(holder.index) && offset.is_none()))
                 }) else {
                     return;
                 };
@@ -280,6 +332,7 @@ impl Scrolled {
         if let Some((rect, within, offset)) = placement {
             self.placed.push(PlacedBlock {
                 key,
+                clip_only,
                 rect,
                 within,
                 offset,
@@ -292,7 +345,11 @@ impl Scrolled {
     /// (`place`). `None` for an open top-layer box, a node with no block or
     /// placement, or a placement whose `within` is not above the node.
     fn placement(&self, kernel: &Kernel, slot: u32, frame: Frame) -> Option<(u32, Affine)> {
+        kernel.host_block(kernel.arena().local_id(slot))?;
         let (entry, within) = self.placed_block(kernel, slot)?;
+        if entry.clip_only {
+            return None;
+        }
         let offset = entry.offset.unwrap_or([0.0; 2]);
         Some((
             within,
@@ -312,8 +369,16 @@ impl Scrolled {
             .placed
             .iter()
             .find(|entry| entry.key == arena.key(slot))?;
-        kernel.host_block(arena.local_id(slot))?;
         let within = arena.resolve(entry.within)?;
+        if entry.clip_only {
+            if arena.parent(slot) != Some(within)
+                || kernel.host_block(arena.local_id(slot)).is_some()
+            {
+                return None;
+            }
+        } else {
+            kernel.host_block(arena.local_id(slot))?;
+        }
         std::iter::successors(arena.parent(slot), |&p| arena.parent(p)).find(|&p| p == within)?;
         Some((entry, within))
     }
@@ -328,12 +393,20 @@ impl Scrolled {
     ) -> GeometryAnswer {
         let mut at = kernel.arena().slot_of(view);
         while let Some(slot) = at {
-            if self.placed_block(kernel, slot).is_some() {
+            if self
+                .placed_block(kernel, slot)
+                .is_some_and(|(entry, _)| !entry.clip_only)
+            {
                 return kernel_frame(kernel, self, view);
             }
             at = kernel.arena().parent(slot);
         }
         GeometryAnswer::of(frame, false, (0., 0.))
+    }
+
+    /// The top-layer boxes the host last reported open.
+    pub(crate) fn top_layer_keys(&self) -> impl Iterator<Item = NodeKey> + '_ {
+        self.top_layer.iter().map(|open| open.key)
     }
 
     pub(crate) fn is_open(&self, key: NodeKey) -> bool {
@@ -361,86 +434,6 @@ impl Scrolled {
     }
 }
 
-/// How a runner answers geometry: `frame` from a borrowed kernel while an
-/// action runs, `measure` from the kernel just before it (natively it lays
-/// out the engine tree). The web's pair asks the page instead and never
-/// reads the kernel, whose layout there is not the page's.
-///
-/// A host hands its reads to [`GeometryLinks::new`], and what every host
-/// shares (naming a view by its id, finding an action's `measure`s, building
-/// the record) rides along in the same value, so an artifact that links no
-/// geometry carries none of it (LLP 1047 D3).
-#[derive(Clone, Copy)]
-pub struct GeometryLinks {
-    range_frame: fn(&Kernel, &Scrolled, ViewId, u32, u32) -> GeometryAnswer,
-    frame: fn(&Kernel, &Scrolled, ViewId) -> GeometryAnswer,
-    measure: fn(&mut Kernel, &Scrolled, ViewId) -> GeometryAnswer,
-    point: fn(&Kernel, &Scrolled, f64, f64) -> Option<ViewId>,
-    points: fn(&Kernel, &Scrolled, f64, f64) -> Vec<ViewId>,
-    shown: fn(&Kernel, &Scrolled, ViewId, bool) -> bool,
-    ahead: fn(&Plan, &[u8], &mut Kernel, &Scrolled, &GeometryLinks) -> Measured,
-    read: fn(&GeometryEnv<'_>, &Plan, Stdlib, &[Value]) -> Option<Value>,
-}
-
-impl GeometryLinks {
-    /// A host's reads: `frame`, where layout put a view as last laid out,
-    /// `measure`, the view's box as if its `height` were `auto`, and
-    /// `point`, the front-most view whose box holds a viewport point, and
-    /// `points`, every such view in paint order. `shown` receives `true` on
-    /// the first candidate of each structural read, so a host can snapshot
-    /// its presentation once for the read.
-    pub const fn new(
-        frame: fn(&Kernel, &Scrolled, ViewId) -> GeometryAnswer,
-        measure: fn(&mut Kernel, &Scrolled, ViewId) -> GeometryAnswer,
-        point: fn(&Kernel, &Scrolled, f64, f64) -> Option<ViewId>,
-        points: fn(&Kernel, &Scrolled, f64, f64) -> Vec<ViewId>,
-        shown: fn(&Kernel, &Scrolled, ViewId, bool) -> bool,
-    ) -> GeometryLinks {
-        GeometryLinks {
-            range_frame: kernel_range_frame,
-            frame,
-            measure,
-            point,
-            points,
-            shown,
-            ahead: measure_ahead,
-            read,
-        }
-    }
-
-    /// A host's `rangeFrame` reader in place of [`InlineGeometry::range_frame`]
-    /// (the web's), given offsets already checked as `rangeFrame` checks them.
-    pub const fn with_range_frame(
-        mut self,
-        range_frame: fn(&Kernel, &Scrolled, ViewId, u32, u32) -> GeometryAnswer,
-    ) -> Self {
-        self.range_frame = range_frame;
-        self
-    }
-
-    /// Every `measure` in an action's `code`, answered before it runs, by
-    /// its literal id.
-    pub fn ahead(
-        &self,
-        plan: &Plan,
-        code: &[u8],
-        kernel: &mut Kernel,
-        scrolled: &Scrolled,
-    ) -> Measured {
-        (self.ahead)(plan, code, kernel, scrolled, self)
-    }
-}
-
-/// The kernel's answers: a native host's kernel is its layout, and its
-/// presenters' scroll offsets are noted in [`Scrolled`].
-pub static KERNEL: GeometryLinks = GeometryLinks::new(
-    kernel_frame,
-    kernel_measure,
-    kernel_point,
-    kernel_points,
-    kernel_shown,
-);
-
 fn kernel_frame(kernel: &Kernel, scrolled: &Scrolled, view: ViewId) -> GeometryAnswer {
     if let Some(frame) = kernel
         .arena()
@@ -450,35 +443,11 @@ fn kernel_frame(kernel: &Kernel, scrolled: &Scrolled, view: ViewId) -> GeometryA
         return client_rect(kernel, scrolled, view, frame, false);
     }
     let arena = kernel.arena();
-    if let Some(key) = arena
+    if arena
         .key_of(view)
-        .filter(|key| arena.is_inline_run(key.index))
+        .is_some_and(|key| arena.is_inline_run(key.index))
     {
-        let mut owner = key.index;
-        while arena.is_inline_run(owner) {
-            let Some(parent) = arena.parent(owner) else {
-                return GeometryAnswer::UNAVAILABLE;
-            };
-            owner = parent;
-        }
-        let Some((_, provisional)) = kernel.laid_out_frame(arena.key(owner)) else {
-            return GeometryAnswer::UNAVAILABLE;
-        };
-        let mut answer = scrolled
-            .inline
-            .as_ref()
-            .map_or(GeometryAnswer::UNAVAILABLE, |read| read.frame(view));
-        if answer.unavailable
-            || ![answer.x, answer.y, answer.width, answer.height]
-                .iter()
-                .all(|v| v.is_finite())
-            || answer.width < 0.0
-            || answer.height < 0.0
-        {
-            return GeometryAnswer::UNAVAILABLE;
-        }
-        answer.provisional |= provisional;
-        return answer;
+        return inline_frame::inline_frame(kernel, scrolled, view);
     }
     kernel
         .arena()
@@ -515,6 +484,45 @@ fn kernel_measure(kernel: &mut Kernel, scrolled: &Scrolled, view: ViewId) -> Geo
 /// at a translated card's laid-out place). The rows as committed: a
 /// transition in flight counts at its end, which a presenter, not the
 /// kernel, knows; a 3D rotation or a z translation counts by its 2D parts.
+fn client_map(kernel: &Kernel, scrolled: &Scrolled, mut slot: u32, mut at: Frame) -> Affine {
+    let arena = kernel.arena();
+    // In f64, from the kernel's f32 boxes: the offsets telescope exactly,
+    // so an untransformed box answers its frame less the scrolling, bit for
+    // bit.
+    let mut m = IDENTITY;
+    for _ in 0..=arena.depth(slot) {
+        m = mul(
+            intersection::placed_transform(kernel, scrolled, slot, at),
+            m,
+        );
+        match shown_in(kernel, scrolled, slot, at) {
+            Shown::Viewport(to) => return mul(to, m),
+            Shown::Parent(parent, to) => {
+                debug_assert!(arena.depth(parent) < arena.depth(slot));
+                m = mul(to, m);
+                slot = parent;
+                at = arena.frame(parent);
+            }
+        }
+    }
+    unreachable!("rendered ancestors end at the viewport")
+}
+
+fn mapped_rect(m: Affine, [x, y, w, h]: [f64; 4]) -> [f64; 4] {
+    let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+        .map(|(px, py)| (m[0] * px + m[2] * py + m[4], m[1] * px + m[3] * py + m[5]));
+    let (x0, y0, x1, y1) = corners.iter().fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |(a, b, c, d), (px, py)| (a.min(*px), b.min(*py), c.max(*px), d.max(*py)),
+    );
+    [x0, y0, x1, y1]
+}
+
 fn client_rect(
     kernel: &Kernel,
     scrolled: &Scrolled,
@@ -526,40 +534,10 @@ fn client_rect(
     let Some(key) = arena.key_of(view) else {
         return GeometryAnswer::UNAVAILABLE;
     };
-    // In f64, from the kernel's f32 boxes: the offsets telescope exactly,
-    // so an untransformed box answers its frame less the scrolling, bit for
-    // bit.
-    let mut m = IDENTITY;
-    let mut slot = key.index;
-    let mut at = frame;
-    loop {
-        m = mul(
-            intersection::placed_transform(kernel, scrolled, slot, at),
-            m,
-        );
-        match shown_in(kernel, scrolled, slot, at) {
-            Shown::Viewport(to) => {
-                m = mul(to, m);
-                break;
-            }
-            Shown::Parent(parent, to) => {
-                m = mul(to, m);
-                slot = parent;
-                at = arena.frame(parent);
-            }
-        }
-    }
-    let (w, h) = (f64::from(frame.width), f64::from(frame.height));
-    let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
-        .map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
-    let (x0, y0, x1, y1) = corners.iter().fold(
-        (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ),
-        |(a, b, c, d), (x, y)| (a.min(*x), b.min(*y), c.max(*x), d.max(*y)),
+    let m = client_map(kernel, scrolled, key.index, frame);
+    let [x0, y0, x1, y1] = mapped_rect(
+        m,
+        [0.0, 0.0, f64::from(frame.width), f64::from(frame.height)],
     );
     if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
         return GeometryAnswer::UNAVAILABLE;
@@ -583,14 +561,22 @@ fn own_transform(s: &exact_kernel::StyleProps, at: Frame) -> Affine {
     let (w, h) = (f64::from(at.width), f64::from(at.height));
     let (ox, oy) = s.transform_origin.resolve(at.width, at.height);
     let (ox, oy) = (f64::from(ox), f64::from(oy));
-    let turn = if s.rotate_axis.is_3d() { 0.0 } else { s.rotate };
-    let k = f64::from(s.scale);
-    let (sin, cos) = f64::from(turn).to_radians().sin_cos();
+    let turn = if s.rotate_axis.is_3d() {
+        0.0
+    } else {
+        exact_motion::rotation::presented(exact_motion::rotation::value(
+            f64::from(s.rotate),
+            s.rotate_axis.0.map(f64::from),
+        ))
+        .x
+    };
+    let (sx, sy) = (f64::from(s.scale.x), f64::from(s.scale.y));
+    let (sin, cos) = turn.to_radians().sin_cos();
     let (tx, ty) = (
         f64::from(s.translate.x) + f64::from(s.translate_percent.x) / 100.0 * w,
         f64::from(s.translate.y) + f64::from(s.translate_percent.y) / 100.0 * h,
     );
-    let (a, b, c, d) = (cos * k, sin * k, -sin * k, cos * k);
+    let (a, b, c, d) = (cos * sx, sin * sx, -sin * sy, cos * sy);
     [
         a,
         b,
@@ -648,7 +634,11 @@ pub(crate) fn shown_in(kernel: &Kernel, scrolled: &Scrolled, slot: u32, frame: F
         return Shown::Parent(within, placed);
     }
     let up = arena.frame(parent);
-    let (left, top) = scrolled.offset(arena.key(parent));
+    // A bar on its parent's scrollport stays in place as the content scrolls (LLP 1123 D12)
+    let (left, top) = match arena.on_scrollport(slot) {
+        true => (0.0, 0.0),
+        false => scrolled.offset(arena.key(parent)),
+    };
     let to = shift(
         f64::from(frame.x) - f64::from(up.x) - left,
         f64::from(frame.y) - f64::from(up.y) - top,
@@ -659,31 +649,6 @@ pub(crate) fn shown_in(kernel: &Kernel, scrolled: &Scrolled, slot: u32, frame: F
 /// Whether a host's rectangle is one: finite, of no negative size.
 fn valid_rect(rect: &[f64; 4]) -> bool {
     rect.iter().all(|v| v.is_finite()) && rect[2] >= 0.0 && rect[3] >= 0.0
-}
-
-/// The native allocation's clip in its block root's border-box coordinates.
-/// Scrolling moves content inside this fixed allocation. None for implied
-/// popover blocks, which supply layout space and allow visible overflow.
-pub(crate) fn block_clip(
-    kernel: &Kernel,
-    scrolled: &Scrolled,
-    slot: u32,
-    frame: Frame,
-) -> Option<[f64; 4]> {
-    let view = kernel.arena().local_id(slot);
-    if kernel.host_block_implied(view) {
-        return None;
-    }
-    let (w, h) = kernel.host_block_size(view)?;
-    let offset = scrolled
-        .placed_block(kernel, slot)
-        .and_then(|(entry, _)| entry.offset)
-        .unwrap_or([0.0; 2]);
-    let (x, y) = (
-        offset[0] - f64::from(frame.x),
-        offset[1] - f64::from(frame.y),
-    );
-    Some([x, y, x + f64::from(w), y + f64::from(h)])
 }
 
 /// A top-layer box replaced whole by its host has no kernel layout. Its
@@ -846,6 +811,18 @@ fn read(env: &GeometryEnv<'_>, plan: &Plan, f: Stdlib, args: &[Value]) -> Option
         ));
     }
     let id = args.first()?.as_str()?;
+    if f == Stdlib::ScrollMetrics {
+        let metrics = view_of(env.kernel, id)
+            .and_then(|view| env.kernel.node(view))
+            .filter(|node| {
+                node.node_type == exact_kernel::NodeType::TextInput
+                    && node.props.str(exact_kernel::PropId::SemanticTag) == Some("textarea")
+            })
+            .and_then(|node| (env.links.scroll_metrics)(env.kernel, env.scrolled, node.id));
+        return Some(metrics.map_or(Value::NONE, |values| {
+            Value::some(Value::record(values.map(Value::Number).into()))
+        }));
+    }
     if f == Stdlib::RangeFrame {
         let (start, end) = (args.get(1)?.as_number()?, args.get(2)?.as_number()?);
         let answer = view_of(env.kernel, id).map_or(GeometryAnswer::UNAVAILABLE, |view| {
@@ -979,12 +956,9 @@ fn data_selector(selector: &str) -> Option<(&str, &str)> {
     let rest = selector.strip_prefix("[data-")?;
     let (word, value) = rest.split_once("~=\"")?;
     let value = value.strip_suffix("\"]")?;
-    let valid = !word.is_empty()
-        && word.split('-').all(|part| {
-            let mut chars = part.chars();
-            chars.next().is_some_and(|c| c.is_ascii_lowercase())
-                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        });
+    let mut chars = word.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     (valid && !value.is_empty() && !value.chars().any(|c| matches!(c, '"' | '\\' | '\n' | '\r')))
         .then_some((word, value))
 }
@@ -1009,7 +983,7 @@ fn data_matches(
         }
         if let (Some(id), Some(dataset)) = (props.str(PropId::Id), props.str(PropId::Dataset)) {
             if !id.is_empty()
-                && crate::agent::field_str(dataset, word)
+                && crate::json::field_str(dataset, word)
                     .is_some_and(|words| words.split_ascii_whitespace().any(|v| v == value))
                 && props.bool(PropId::Inert) != Some(true)
                 && inherited_hit_state(kernel, slot).is_some()
@@ -1027,38 +1001,6 @@ fn data_matches(
         stack.extend(arena.children(slot).iter().rev());
     }
     out
-}
-
-/// The live part of the top layer starts at the frontmost modal dialog or
-/// the first box of the host's frontmost presentation (`top_layer_frames`):
-/// whichever of its routes it shows, and what is open above it.
-/// Everything else, below it in the top layer or in the document, is
-/// behind it and inert to structural reads, as UIKit's dimming view and
-/// the host's `inertBehind` make it to touch. None while no presentation
-/// is open.
-fn modal_live(kernel: &Kernel, scrolled: &Scrolled) -> Option<Vec<u32>> {
-    let arena = kernel.arena();
-    let dialog = scrolled.top_layer.iter().rposition(|open| {
-        arena
-            .resolve(open.key)
-            .is_some_and(|slot| modal_dialog(kernel, slot))
-    });
-    let from = scrolled.modal.into_iter().chain(dialog).max()?;
-    Some(
-        scrolled.top_layer[from.min(scrolled.top_layer.len())..]
-            .iter()
-            .filter_map(|open| arena.resolve(open.key))
-            .collect(),
-    )
-}
-
-/// Whether `slot` is behind an open presentation (`modal_live`).
-fn behind_modal(kernel: &Kernel, scrolled: &Scrolled, slot: u32) -> bool {
-    let Some(live) = modal_live(kernel, scrolled) else {
-        return false;
-    };
-    let arena = kernel.arena();
-    !std::iter::successors(Some(slot), |&s| arena.parent(s)).any(|s| live.contains(&s))
 }
 
 fn kernel_shown(kernel: &Kernel, scrolled: &Scrolled, view: ViewId, _: bool) -> bool {
@@ -1104,15 +1046,18 @@ fn kernel_shown(kernel: &Kernel, scrolled: &Scrolled, view: ViewId, _: bool) -> 
     }
 }
 
-/// The front-most laid-out box at viewport `(x, y)` (LLP 1094 D10): every
+/// The front-most hit at viewport `(x, y)` (LLP 1094 D10): every
 /// root from the last, each node's children front to back by LLP 1083.000's
 /// rank and then tree order, a child before its parent. Boxes are `frame`'s,
 /// through every transform (LLP 1051.000 D1, changed 2026-10-04), each
 /// tested in its own space, so a turned box answers its own shape, not its
-/// bounding box, as DOM's hit test does; a scroller or a box that clips cuts
-/// its descendants to its padding box; `pointer-events: none` and
+/// bounding box, as DOM's hit test does, and grown by its hit slop
+/// (`StyleProps::hit_slop`); a scroller or a box that clips cuts
+/// its rendering descendants to its padding box; `pointer-events: none` and
 /// `visibility` other than `visible` (both inherited) are passed over, and
-/// `display: none` takes its subtree.
+/// `display: none` takes its subtree. The front modal's host-reported
+/// backdrop is a hit where it contains the point, beneath live content
+/// boxes. Nothing behind that modal is read.
 fn kernel_point(kernel: &Kernel, scrolled: &Scrolled, x: f64, y: f64) -> Option<ViewId> {
     kernel_hits(kernel, scrolled, x, y, true).into_iter().next()
 }
@@ -1128,6 +1073,20 @@ fn kernel_hits(
     y: f64,
     first_only: bool,
 ) -> Vec<ViewId> {
+    let arena = kernel.arena();
+    let mut escapes = std::collections::HashSet::new();
+    for entry in &scrolled.placed {
+        let Some(slot) = arena.resolve(entry.key) else {
+            continue;
+        };
+        let Some((_, holder)) = scrolled.placed_block(kernel, slot) else {
+            continue;
+        };
+        escapes.extend(
+            std::iter::successors(arena.parent(slot), |&p| arena.parent(p))
+                .take_while(|&p| p != holder),
+        );
+    }
     let ranks: std::collections::HashMap<ViewId, i64> = kernel
         .paint_order()
         .into_iter()
@@ -1136,11 +1095,11 @@ fn kernel_hits(
     let walk = Point {
         kernel,
         scrolled,
+        escapes,
         ranks,
         at: (x, y),
         first_only,
     };
-    let arena = kernel.arena();
     let page = shift(-scrolled.page.0, -scrolled.page.1);
     let mut hits = Vec::new();
     // Only the open presentation and what is open above it are read
@@ -1163,9 +1122,21 @@ fn kernel_hits(
         let Some(inherited) = inherited_hit_state(kernel, slot) else {
             continue;
         };
-        walk.hits(slot, shown, inherited, true, &mut Vec::new(), &mut hits);
+        walk.hits(
+            slot,
+            Some(shown),
+            inherited,
+            true,
+            &mut Vec::new(),
+            &mut hits,
+        );
         if first_only && !hits.is_empty() {
             return hits;
+        }
+    }
+    if let Some(view) = modal::backdrop_hit(kernel, scrolled, live.as_deref(), x, y) {
+        if !hits.contains(&view) {
+            hits.push(view);
         }
     }
     if live.is_some() {
@@ -1176,7 +1147,7 @@ fn kernel_hits(
         let placed = mul(page, shift(f64::from(f.x), f64::from(f.y)));
         walk.hits(
             root,
-            placed,
+            Some(placed),
             (PointerEvents::Auto, Visibility::Visible),
             false,
             &mut Vec::new(),
@@ -1224,35 +1195,34 @@ fn inherited_hit_state(kernel: &Kernel, slot: u32) -> Option<(PointerEvents, Vis
     ))
 }
 
-fn modal_dialog(kernel: &Kernel, slot: u32) -> bool {
-    let props = kernel.arena().props(slot);
-    props.str(PropId::SemanticTag) == Some("dialog") && props.str(PropId::Popover).is_none()
-}
-
 struct Point<'a> {
     kernel: &'a Kernel,
     scrolled: &'a Scrolled,
+    // Logical ancestors a placement skips on its way to its holder.
+    escapes: std::collections::HashSet<u32>,
     ranks: std::collections::HashMap<ViewId, i64>,
     at: (f64, f64),
     first_only: bool,
 }
 
 impl Point<'_> {
-    /// `slot`'s hit, `placed` mapping its untransformed border box (its
-    /// top left at the origin) to the viewport, and `above` the boxes the
-    /// walk came through, each with the map from its local coordinates to
-    /// the viewport, which a placed block's root shown in one of them
-    /// (`shown_in`) starts from. Every clip above it holds the point, or the
-    /// walk would not have come here.
+    /// `placed` maps the border box to the viewport, or is absent when a
+    /// rendering ancestor clips the point. `above` keeps each ancestor's
+    /// map after clipping, so a placed root starts from its actual holder.
+    /// Only paths to roots that escape a clip keep walking through it;
+    /// logical order, inheritance and subtree suppression still apply.
     fn hits(
         &self,
         slot: u32,
-        placed: Affine,
+        placed: Option<Affine>,
         inherited: (PointerEvents, Visibility),
         lifted: bool,
-        above: &mut Vec<(u32, Affine)>,
+        above: &mut Vec<(u32, Option<Affine>)>,
         hits: &mut Vec<ViewId>,
     ) {
+        if placed.is_none() && !self.escapes.contains(&slot) {
+            return;
+        }
         let arena = self.kernel.arena();
         let style = arena.style(slot);
         let flags = arena.flags(slot);
@@ -1271,6 +1241,8 @@ impl Point<'_> {
             || ((props.str(PropId::NavigationKey).is_some()
                 || props.str(PropId::AccessibilityRole) == Some("tabpanel"))
                 && crate::head::inactive(self.kernel, arena.local_id(slot)))
+            // A box a native bar keeps the room of shows the bar or its accessory, which the host hit-tests (LLP 1083.000 D4)
+            || matches!(arena.cover(slot), Some(exact_kernel::HostCover::Room(_)))
         {
             return;
         }
@@ -1285,49 +1257,58 @@ impl Point<'_> {
             inherited.1
         };
         let f = native.unwrap_or_else(|| arena.frame(slot));
-        // A block's root and its subtree are reached only inside the block
-        // its host shows them in
-        if let Some(b) = block_clip(self.kernel, self.scrolled, slot, f) {
-            let at = unmap(placed, self.at);
-            if !at.is_some_and(|(x, y)| b[0] <= x && x < b[2] && b[1] <= y && y < b[3]) {
-                return;
-            }
+        let placed = placed.filter(|&m| {
+            block_clip(self.kernel, self.scrolled, slot, f).is_none_or(|b| {
+                unmap(m, self.at)
+                    .is_some_and(|(x, y)| b[0] <= x && x < b[2] && b[1] <= y && y < b[3])
+            })
+        });
+        if placed.is_none() && !self.escapes.contains(&slot) {
+            return;
         }
-        let m = mul(
-            placed,
-            if native.is_some() {
-                own_transform(style, f)
-            } else {
-                intersection::placed_transform(self.kernel, self.scrolled, slot, f)
-            },
-        );
-        let local = unmap(m, self.at);
+        let m = placed.map(|placed| {
+            mul(
+                placed,
+                if native.is_some() {
+                    own_transform(style, f)
+                } else {
+                    intersection::placed_transform(self.kernel, self.scrolled, slot, f)
+                },
+            )
+        });
+        let local = m.and_then(|m| unmap(m, self.at));
         let (width, height) = (f64::from(f.width), f64::from(f.height));
         let inside = |b: [f64; 4]| {
             local.is_some_and(|(x, y)| b[0] <= x && x < b[2] && b[1] <= y && y < b[3])
         };
-        let clips = style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
-        let border = style.border_widths_in(arena.env());
-        let clipped = clips
-            && !inside([
-                f64::from(border[3]),
-                f64::from(border[0]),
-                width - f64::from(border[1]),
-                height - f64::from(border[2]),
-            ]);
-        if !clipped && native.is_none() {
-            let mut children: Vec<(i64, usize, u32)> = arena
-                .children(slot)
-                .iter()
-                .enumerate()
-                .map(|(i, &c)| {
-                    let rank = self.ranks.get(&arena.local_id(c)).copied().unwrap_or(0);
-                    (rank, i, c)
-                })
-                .collect();
-            children.sort_unstable();
-            above.push((slot, m));
-            for &(_, _, child) in children.iter().rev() {
+        // The padding box on each axis that clips: `clip` beside `visible`
+        // clips its own axis alone (CSS Overflow 3 §3.1). A `scroll` or
+        // `list` with no `overflow-y` row scrolls on y, as the engine lays
+        // it out (`style.rs`).
+        let env = arena.env_of(slot);
+        let border = style.border_widths_in(&env).map(f64::from);
+        let ox = style.overflow_x;
+        let oy =
+            if !style.mask.has(StyleId::OverflowY) && arena.node_type(slot).scrolls_by_default() {
+                Overflow::Auto
+            } else {
+                style.overflow_y
+            };
+        let (x_clips, y_clips) = (
+            ox.computed(oy) != Overflow::Visible,
+            oy.computed(ox) != Overflow::Visible,
+        );
+        let mut clip = [border[3], border[0], width - border[1], height - border[2]];
+        if !x_clips {
+            (clip[0], clip[2]) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        if !y_clips {
+            (clip[1], clip[3]) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let clipped = (x_clips || y_clips) && !inside(clip);
+        if (!clipped || self.escapes.contains(&slot)) && native.is_none() {
+            above.push((slot, m.filter(|_| !clipped)));
+            for child in hit_order::hit_order(self.kernel, &self.ranks, slot) {
                 // Where the child is shown, in this box or the one above that
                 // holds it; a top-layer child is tested in the top layer instead
                 let Shown::Parent(holder, local) =
@@ -1339,7 +1320,14 @@ impl Point<'_> {
                     continue;
                 };
                 let inherited = (pointer, visibility);
-                self.hits(child, mul(from, local), inherited, false, above, hits);
+                self.hits(
+                    child,
+                    from.map(|from| mul(from, local)),
+                    inherited,
+                    false,
+                    above,
+                    hits,
+                );
                 if self.first_only && !hits.is_empty() {
                     above.pop();
                     return;
@@ -1347,7 +1335,11 @@ impl Point<'_> {
             }
             above.pop();
         }
-        let hit = inside([0.0, 0.0, width, height])
+        // Its own box grows by its hit slop, tested after its children and
+        // before what is behind it, as a front box's slop takes the pointer
+        // from a back box (Charlie, 2026-11-10).
+        let [t, r, b, l] = style.hit_slop(&env).map(f64::from);
+        let hit = inside([-l, -t, width + r, height + b])
             && pointer != PointerEvents::None
             && visibility == Visibility::Visible
             && !arena.is_inline_run(slot);
@@ -1359,7 +1351,7 @@ impl Point<'_> {
 
 /// The view an id names: the first live node whose `id` prop it is, as
 /// `showPicker` and `scrollIntoView` resolve names.
-fn view_of(kernel: &Kernel, id: &str) -> Option<ViewId> {
+pub(crate) fn view_of(kernel: &Kernel, id: &str) -> Option<ViewId> {
     kernel
         .find_by_id(id)
         .first()
@@ -1378,7 +1370,7 @@ fn measure_ahead(
 ) -> Measured {
     let mut answers: Measured = Vec::new();
     let mut literal = None;
-    for instruction in crate::vm::instructions(code).map_while(Result::ok) {
+    for instruction in crate::vm::instructions(plan.read_code(code).0).map_while(Result::ok) {
         match instruction.op {
             Opcode::Str => literal = Some(instruction.args[0] as u32),
             Opcode::Call

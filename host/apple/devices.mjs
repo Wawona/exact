@@ -2,29 +2,148 @@
 // device side of host/apple/build.mjs, shared with scripts/agent.mjs and the
 // smokes, which launch the same bundles.
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { homedir, networkInterfaces, tmpdir } from 'node:os';
+import { createHash, randomBytes } from 'node:crypto';
+import { constants, homedir, networkInterfaces, tmpdir } from 'node:os';
 import { createServer as createTCPServer } from 'node:net';
 import { basename, dirname, resolve } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { decodePng, encodePng } from '../../scripts/png.mjs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { decodePng, encodePng, pngDimensions } from '../../scripts/png.mjs';
+import { withSlot, withSlotSync } from '../../scripts/build-slots.mjs';
+import { signingIdentityKind } from './toolchain.mjs';
 
-const root = resolve(new URL('../..', import.meta.url).pathname);
+/** Parse a CoreSimulator runtime identifier into an integer tuple `[major, minor, patch]`. */
+export function parseRuntimeVersion(runtime) {
+  const m = /(?:iOS|tvOS|watchOS)-(\d+)-(\d+)(?:-(\d+))?/.exec(String(runtime ?? ''));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : [0, 0, 0];
+}
+
+/** Descending comparator for runtime version tuples (`17.10` sorts ahead of `17.9`). */
+export function compareRuntimeVersionDesc(a, b) {
+  const va = parseRuntimeVersion(a), vb = parseRuntimeVersion(b);
+  for (let i = 0; i < 3; i++) if (va[i] !== vb[i]) return vb[i] - va[i];
+  return 0;
+}
+
+/** Human-readable OS label from a CoreSimulator runtime identifier, e.g. `iOS 27.0`. */
+export function formatRuntime(runtime) {
+  const m = /(iOS|tvOS|watchOS)-(\d+)-(\d+)(?:-(\d+))?/.exec(String(runtime ?? ''));
+  if (!m) return String(runtime ?? '');
+  return `${m[1]} ${m[2]}.${m[3]}${m[4] ? `.${m[4]}` : ''}`;
+}
+
+export function isTargetPlatformRuntime(runtime, tv = false) {
+  return tv ? /SimRuntime\.tvOS/.test(String(runtime ?? '')) : /SimRuntime\.iOS/.test(String(runtime ?? ''));
+}
+
+/** Resolve an explicit `--sim` / `EXACT_SIM` query: exact UDID, exact name, else
+ * unambiguous case-insensitive substring strictly within the target platform's runtimes. */
+export function matchSimulatorQuery(all, pick, { tv = false, exactUdid = false } = {}) {
+  if (!pick) return null;
+  const byUdid = all.find((d) => d.udid === pick);
+  if (byUdid) return { dev: byUdid, matchedBySubstring: false };
+  if (exactUdid) throw new Error(`no ${tv ? 'tvOS' : 'iOS'} simulator with udid "${pick}" (xcrun simctl list devices available)`);
+  const byName = all.find((d) => d.name === pick);
+  if (byName) return { dev: byName, matchedBySubstring: false };
+  const query = String(pick).trim().toLowerCase();
+  const scoped = all.filter((d) => isTargetPlatformRuntime(d.runtime, tv));
+  const matches = scoped.filter((d) => d.name.toLowerCase().includes(query) || d.udid.toLowerCase().startsWith(query));
+  if (!matches.length) throw new Error(`no ${tv ? 'tvOS' : 'iOS'} simulator matching "${pick}" (xcrun simctl list devices available)`);
+  const sorted = [...matches].sort((a, b) =>
+    Number(b.state === 'Booted') - Number(a.state === 'Booted')
+    || compareRuntimeVersionDesc(a.runtime, b.runtime)
+    || a.name.localeCompare(b.name));
+  if (new Set(sorted.map((d) => d.name)).size > 1) {
+    const listed = sorted.map((d) => `${d.name} (${formatRuntime(d.runtime)}, ${d.udid})`).join(', ');
+    throw new Error(`multiple ${tv ? 'tvOS' : 'iOS'} simulators match "${pick}": ${listed}. Name one more specifically with --sim`);
+  }
+  return { dev: sorted[0], matchedBySubstring: true };
+}
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 /** Use Xcode when `xcode-select` names the Command Line Tools, which carry
  * no iOS SDK and no `simctl` (LLP 1054 O2): the iOS build failed deep in a
  * crate's build script with `SDK "iphonesimulator" cannot be located`, and a
  * driver that resolved Xcode apart from the build could not find `simctl`
  * where the build had just installed the app (shop F20, recipes F16). Every
  * `xcrun` here goes through it, the build's and the driver's alike; an
- * explicit `DEVELOPER_DIR` is kept. Said on stderr: a drive's stdout is its reply. */
+ * explicit `DEVELOPER_DIR` is kept. Said on stderr: a drive's stdout is its reply.
+ * A Swift toolchain ahead of Xcode's on PATH (swiftly's) is put behind it: its compiler is not the one the SDK's
+ * modules were built by, and the build ran `swift` by name (Swift 6.3 against Xcode 27's SDK crashed, signal 11). */
+let xcodeSwiftChecked = false;
 export function useXcode() {
   if (process.platform !== 'darwin' || process.env.DEVELOPER_DIR) return;
-  const selected = spawnSync('xcode-select', ['-p'], { encoding: 'utf8' }).stdout?.trim() ?? '';
-  const xcode = '/Applications/Xcode.app/Contents/Developer';
-  if (selected.includes('CommandLineTools') && existsSync(xcode)) {
+  const selected = spawnSync('xcode-select', ['-p'], { encoding: 'utf8' }).stdout?.trim() ?? '', xcode = developerDir();
+  if (xcode !== selected) {
     process.env.DEVELOPER_DIR = xcode;
     console.error(`host/apple: xcode-select names the Command Line Tools (${selected}); using ${xcode}`);
   }
+}
+/** The developer directory an Apple build under `env` uses (`useXcode`). */
+export function developerDir(env = process.env) {
+  if (env.DEVELOPER_DIR) return env.DEVELOPER_DIR;
+  const selected = spawnSync('xcode-select', ['-p'], { encoding: 'utf8', env }).stdout?.trim() ?? '';
+  const xcode = '/Applications/Xcode.app/Contents/Developer';
+  return selected.includes('CommandLineTools') && existsSync(xcode) ? xcode : selected;
+}
+
+/** The oldest SDK each platform's Swift host compiles against: the newest
+ * symbol it names, as the SDK declares it, behind `#available` or not (an
+ * `@available` on the host's own code is no floor: it compiles on an older SDK
+ * when every symbol it names is there). iOS: UIKit's `UIArrangementViewController`,
+ * 27.1 (IOS/ArrangementIOS.swift). tvOS: `AVAudioSession.didBecomeInactiveNotification`
+ * and its `DeactivationContext` and `ResumptionContext`, 27.0 (AudioSession.swift).
+ * macOS: `NSGlassEffectView` (Mac/NodeViewMac.swift) and WKWebView's
+ * `obscuredContentInsets` (webarm/WebArm.swift), 26.0; sound_engine.m compiles
+ * the 27 SDKs' AVAudioEngine calls only from those SDKs. A newer SDK is no
+ * promise that the host compiles; an older one certainly does not. Xcode N.M
+ * carries the N.M SDKs. */
+export const HOST_SDKS = { ios: '27.1', tvos: '27.0', macos: '26.0' };
+// Swift 6.2.4 exhausts the host's expression solver; 6.4 builds it.
+export const HOST_SWIFT = '6.4';
+/** Each SDK a build compiles with: its platform's floor and its name in a message. */
+const SDK_NAMES = { iphoneos: ['ios', 'iOS'], iphonesimulator: ['ios', 'iOS Simulator'], appletvos: ['tvos', 'tvOS'], appletvsimulator: ['tvos', 'tvOS Simulator'], macosx: ['macos', 'macOS'] };
+/** The SDK an Apple build compiles with: a device's or a simulator's (`device`), or the Mac's. */
+export const appleSdkName = (platform, device) => ({ ios: device ? 'iphoneos' : 'iphonesimulator', tvos: device ? 'appletvos' : 'appletvsimulator', macos: 'macosx' })[platform];
+
+/** Whether a build with `args` is `--embed` alone: what an embedding app links, with no Swift built. */
+export function appleEmbedOnly(args) {
+  return args.includes('--embed') && !args.includes('--archive') && !args.includes('--run') && !args.includes('--host');
+}
+/** Whether a build with `args` compiles the Swift host: neither `--embed` alone nor the Mac's painted carrier
+ *  (`--painted-benchmark`, host/apple-painted) does. */
+export const compilesSwiftHost = (args) => !appleEmbedOnly(args) && !(args.includes('--painted-benchmark') && !['--ios', '--device', '--tvos', '--watchos'].some((flag) => args.includes(flag)));
+
+/** Whether dotted version `have` is older than `need` (`27.0.1` < `27.1`; a missing part is 0). */
+export function olderVersion(have, need) {
+  const a = have.split('.').map(Number), b = need.split('.').map(Number);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) < (b[i] ?? 0);
+  return false;
+}
+
+/** Why the selected Xcode cannot compile the Swift host with SDK `sdkName`
+ * (`appleSdkName`'s), or null when it can. An SDK older than the floor is
+ * named, with the Xcode it needs and how to select one: it would fail deep in
+ * the Swift compile, after the Rust build, on a missing symbol. An SDK whose
+ * version cannot be read is said in xcrun's own words. A sufficient SDK
+ * also needs the tested Swift compiler floor. `run` runs a command
+ * (as `spawnSync`) in `developer`, the developer directory the build uses. */
+export function xcodeRefusal(sdkName, run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8' }), developer = developerDir()) {
+  const [platform, label] = SDK_NAMES[sdkName], need = HOST_SDKS[platform];
+  const probe = run('xcrun', ['--sdk', sdkName, '--show-sdk-version']), sdk = probe.status === 0 ? probe.stdout.trim() : '';
+  if (/^\d+(\.\d+)*$/.test(sdk) && !olderVersion(sdk, need)) {
+    const compiler = run('xcrun', ['swift', '--version']);
+    const version = compiler.status === 0 && /Swift version (\d+(?:\.\d+)*)/.exec(compiler.stdout ?? '')?.[1];
+    if (version && !olderVersion(version, HOST_SWIFT)) return null;
+    return `host/apple: ${version ? `Swift ${version} is too old` : `could not report the selected Swift compiler: ${compiler.stderr?.trim() || compiler.stdout?.trim() || compiler.error?.message || compiler.status}`}; the Swift host needs Swift ${HOST_SWIFT} or later. Select an Xcode or Swift toolchain providing it with DEVELOPER_DIR or TOOLCHAINS`;
+  }
+  const built = run('xcodebuild', ['-version']), xcode = `${built.status === 0 ? built.stdout.trim().split('\n')[0] : 'no Xcode'}, ${developer || 'none selected'}`;
+  if (!/^\d+(\.\d+)*$/.test(sdk)) {
+    const said = [...new Set(String(probe.stderr ?? '').split('\n').map(line => line.trim()).filter(line => /error/.test(line)))];
+    return `host/apple: the selected Xcode (${xcode}) could not report its ${label} SDK: ${said.join('; ') || sdk || `xcrun exited ${probe.status ?? probe.error?.message}`}`;
+  }
+  return `host/apple: the selected Xcode (${xcode}) has the ${label} ${sdk} SDK; the Swift host needs the ${label} ${need} SDK, which Xcode ${need} and later carry. `
+    + 'Select one for this build with DEVELOPER_DIR=/path/to/Xcode.app/Contents/Developer, or for every build with sudo xcode-select -s /path/to/Xcode.app';
 }
 const shellQuote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const read = (cmd, args, opts = {}) => { useXcode(); return spawnSync(cmd, args, { cwd: root, encoding: 'utf8', ...opts }); };
@@ -70,7 +189,10 @@ export async function withDisplay(r, path, udid, appTop = 0, { own = false, prob
   let why = own ? 'asked for the app\'s own drawing' : r.unshown?.length > 0 ? 'header nodes are struck through in it'
     : r.moving ? 'UIKit\'s motion had not settled' : null;
   if (why && !(bar > 0) && !keyboard) return keep(why);
-  const reads = displayReads(udid, gap);
+  const header = Buffer.alloc(24), fd = openSync(path, 'r');
+  try { readSync(fd, header); } finally { closeSync(fd); }
+  const appPixels = pngDimensions(header);
+  const reads = displayReads(udid, gap, { pixels: appPixels });
   try {
     const [display, again, last] = await Promise.all(reads.reads), app = decodePng(readFileSync(path));
     if (app.width !== display.width || app.height !== display.height) return keep(`the display is ${display.width}x${display.height}, the capture ${app.width}x${app.height}`);
@@ -114,32 +236,99 @@ export async function withDisplay(r, path, udid, appTop = 0, { own = false, prob
  *  is drawn in, with room for its edge. */
 const INDICATOR = 80;
 
+/** Multi-display simulators (such as iPhone Duo) refuse `simctl io screenshot` without `--display`, naming each
+ *  available display and its pixel dimensions on stderr. Parse those choices and pick the one matching `want`. */
+const simulatorDisplays = new Map();
+export function parseSimulatorDisplays(stderr) {
+  const out = [];
+  for (const m of String(stderr || '').matchAll(/--display=(\S+)\s+[^\n]*?\b(\d+)x(\d+)\b/g)) {
+    out.push({ display: m[1], width: Number(m[2]), height: Number(m[3]) });
+  }
+  return out;
+}
+function pickSimulatorDisplay(displays, want) {
+  if (!displays?.length) return null;
+  if (want?.pixels?.width > 0 && want?.pixels?.height > 0) {
+    const { width, height } = want.pixels;
+    const hit = displays.find((d) => (d.width === width && d.height === height) || (d.width === height && d.height === width));
+    if (hit) return hit.display;
+  }
+  if (want?.screen?.w > 0 && want?.screen?.h > 0) {
+    const { w, h } = want.screen;
+    const fit = (sw, sh, d) => displayScale({ w: sw, h: sh }, d) !== undefined ? Math.abs(d.width / sw - d.height / sh) : Infinity;
+    let best = null, bestErr = Infinity;
+    for (const d of displays) {
+      const err = Math.min(fit(w, h, d), fit(h, w, d));
+      if (err < bestErr) { bestErr = err; best = d; }
+    }
+    if (best) return best.display;
+  }
+  return displays[0].display;
+}
+function screenshotArgs(udid, path, { type, display } = {}) {
+  return ['simctl', 'io', udid, 'screenshot', ...(display ? [`--display=${display}`] : []), ...(type ? [`--type=${type}`] : []), path];
+}
+/** Capture the simulator's display into `path`, automatically resolving `--display=<id>` on multi-display simulators
+ *  such as iPhone Duo by matching `pixels` or `screen` dimensions. Returns the `spawnSync` result. */
+export function simulatorScreenshot(udid, path, { type, pixels, screen, timeout = 20000, run = read } = {}) {
+  const want = { pixels, screen };
+  const cached = simulatorDisplays.get(udid);
+  const firstDisplay = cached ? pickSimulatorDisplay(cached, want) : null;
+  let r = run('xcrun', screenshotArgs(udid, path, { type, display: firstDisplay }), { timeout });
+  if (r.status === 0) return r;
+  if (firstDisplay) {
+    simulatorDisplays.delete(udid);
+    r = run('xcrun', screenshotArgs(udid, path, { type }), { timeout });
+    if (r.status === 0) return r;
+  }
+  const displays = parseSimulatorDisplays(r.stderr);
+  if (!displays.length) return r;
+  simulatorDisplays.set(udid, displays);
+  const chosen = pickSimulatorDisplay(displays, want);
+  return run('xcrun', screenshotArgs(udid, path, { type, display: chosen }), { timeout });
+}
+
 /** The simulator's display read three times for `withDisplay`, started now: the second 150 ms after the first, not
  *  after it ends (each `simctl io` read is ~0.4 s, most of it the tool's own start), and the third `gap` ms after both
  *  have ended, so it is that far from either whenever their pictures were taken. `reads` are their pictures, decoded;
  *  `cancel()` stops what is still reading and removes the files. */
-function displayReads(udid, gap = 400) {
+function displayReads(udid, gap = 400, want = {}) {
   useXcode();
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-display-')), children = new Set(), timers = new Set();
   let cancelled = false;
   const later = (ms, fn) => { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timers.add(timer); };
-  const read = (name) => new Promise((done, fail) => {
+  const runOne = (shot, display) => new Promise((done, fail) => {
     if (cancelled) return fail(new Error('the display reads were cancelled'));
-    const shot = resolve(dir, name);
     let said = '';
-    const child = spawn('xcrun', ['simctl', 'io', udid, 'screenshot', '--type=png', shot], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn('xcrun', screenshotArgs(udid, shot, { type: 'png', display }), { stdio: ['ignore', 'ignore', 'pipe'] });
     children.add(child);
     const bound = setTimeout(() => child.kill('SIGKILL'), 20000);
     child.stderr.on('data', (d) => { said += d; });
     child.on('error', (e) => { clearTimeout(bound); children.delete(child); fail(e); });
     child.on('close', (status) => {
       clearTimeout(bound); children.delete(child);
-      try {
-        if (status !== 0 || !existsSync(shot)) throw new Error(`simctl io screenshot: ${said.trim().split('\n').pop() || 'failed'}`);
-        done(decodePng(readFileSync(shot)));
-      } catch (e) { fail(e); }
+      done({ status, stderr: said });
     });
   });
+  const read = async (name) => {
+    const shot = resolve(dir, name);
+    const cached = simulatorDisplays.get(udid);
+    const firstDisplay = cached ? pickSimulatorDisplay(cached, want) : null;
+    let res = await runOne(shot, firstDisplay);
+    if (res.status !== 0 && firstDisplay) {
+      simulatorDisplays.delete(udid);
+      res = await runOne(shot, null);
+    }
+    if (res.status !== 0) {
+      const displays = parseSimulatorDisplays(res.stderr);
+      if (displays.length) {
+        simulatorDisplays.set(udid, displays);
+        res = await runOne(shot, pickSimulatorDisplay(displays, want));
+      }
+    }
+    if (res.status !== 0 || !existsSync(shot)) throw new Error(`simctl io screenshot: ${res.stderr.trim().split('\n').pop() || 'failed'}`);
+    return decodePng(readFileSync(shot));
+  };
   const first = read('display.png'), second = new Promise((done) => later(150, done)).then(() => read('again.png'));
   const third = Promise.allSettled([first, second]).then(() => new Promise((done) => later(gap, done))).then(() => read('last.png'));
   const reads = [first, second, third];
@@ -161,6 +350,25 @@ function displayReads(udid, gap = 400) {
  *  `EXACT_AGENT_PADS`, a drive's game pads (LLP 1133.022 §21). */
 export function forwardedEnv(env = process.env) {
   return Object.fromEntries(['EXACT_STORE', 'EXACT_AGENT_PADS'].filter((k) => env[k]).map((k) => [k, env[k]]));
+}
+
+/** The development launch sent to devicectl. Only an explicit live drive selects the wall clock. */
+export const phoneLaunch = (extra, env = process.env) => ({ ...forwardedEnv(env), EXACT_AGENT: '1', ...extra });
+
+/** What `simctl launch` gives the app of `env`: each `SIMCTL_CHILD_` variable, without the prefix. */
+export const simulatorChildEnv = (env = process.env) =>
+  Object.fromEntries(Object.entries(env).filter(([k]) => k.startsWith('SIMCTL_CHILD_')).map(([k, v]) => [k.slice('SIMCTL_CHILD_'.length), v]));
+
+/** The environment a drive's simulator launch gives the app (agent-ios.mjs): `env`'s `SIMCTL_CHILD_` variables, then
+ * `forwardedEnv()`, then `extra`, the names the drive sets. A freshness check on the way to that launch reads it
+ * (LLP 1153.002 D2). */
+export const simulatorLaunch = (extra = {}, env = process.env) => ({ ...simulatorChildEnv(env), ...forwardedEnv(env), ...extra });
+
+/** The installed app's bundle or data directory, outside the checkout's macOS privacy protections. */
+export function simulatorAppContainer(udid, id, kind, run = read) {
+  const r = run('xcrun', ['simctl', 'get_app_container', udid, id, kind]);
+  if (r.status !== 0 || !r.stdout?.trim()) throw new Error(`simctl get_app_container: ${r.stderr || 'no container returned'}`);
+  return r.stdout.trim();
 }
 
 /** A page capture (`path`) whose area holds glass or a blur, its pixels then the display's there too: the app names
@@ -196,14 +404,51 @@ export async function withMaterials(r, path, window) {
   finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-/** The simulator's display as it is, into `path` over the app's own picture: whatever is over the app (a system
- *  permission alert, a sheet of the system's) is in it, and nothing checks it against the app's drawing. */
-export function displayAsIs(r, path, udid) {
-  const taken = read('xcrun', ['simctl', 'io', udid, 'screenshot', '--type=png', path], { timeout: 20000 });
+function displayScale(screen, { width, height }) {
+  if (!(screen?.w > 0 && screen?.h > 0 && width > 0 && height > 0)) return undefined;
+  // The two axes are rounded to whole pixels independently.
+  const low = Math.max((width - 0.5) / screen.w, (height - 0.5) / screen.h);
+  const high = Math.min((width + 0.5) / screen.w, (height + 0.5) / screen.h);
+  if (low <= high) return (low + high) / 2;
+}
+
+export async function displayPictureReply(ask, r, path, { keepPixels = false } = {}) {
+  const header = Buffer.alloc(24), fd = openSync(path, 'r');
+  try { readSync(fd, header); } finally { closeSync(fd); }
+  const dimensions = pngDimensions(header);
+  const probe = await ask({ op: 'screenshot', window: 'display', probe: true }).catch(() => null);
+  const after = probe?.error ? null : probe;
+  const front = r.front == null || after?.front == null ? "the app's focus could not be confirmed"
+    : r.front !== after.front ? 'focus changed during capture' : r.front;
+  let scale = displayScale(r.screen, dimensions);
+  // The capture can land after a rotation, or before a rotation reported by the probe.
+  if (scale === undefined && after?.screen) {
+    scale = displayScale(after.screen, dimensions);
+    r = { ...after, ...(r.moving ? { moving: r.moving } : {}), ...(r.imagesPending ? { imagesPending: r.imagesPending } : {}) };
+  }
+  const { screen, ...metadata } = r;
+  if (scale === undefined) {
+    if (keepPixels) {
+      const reason = front === true ? "the app's screen geometry could not be confirmed" : front;
+      return { front: reason, screenshot: path, w: dimensions.width, h: dimensions.height, scale: null,
+        captureSpace: 'screen', pixels: 'display',
+        note: `the capture may show another app or system overlay (${reason}); saved at native pixel size because the size in points is unavailable` };
+    }
+    const observed = screen ? `the app reports ${screen.w}×${screen.h} points` : 'the app did not report its screen size';
+    throw new Error(`display screenshot: Xcode captured ${dimensions.width}×${dimensions.height} pixels, ${observed}. Try again once the orientation settles.`);
+  }
+  if (front !== true) metadata.note = [metadata.note, `the capture may show another app or system overlay (${front})`].filter(Boolean).join('\n');
+  return { ...metadata, front, screenshot: path, w: screen.w, h: screen.h, scale, captureSpace: 'screen', pixels: 'display' };
+}
+
+/** The simulator's full display, including any system UI over the app. */
+export async function displayAsIs(ask, path, udid, { skipMotion } = {}) {
+  const r = await ask({ op: 'screenshot', window: 'display', ...(skipMotion ? { skipMotion } : {}) });
+  if (r.error) throw new Error(r.error);
+  const taken = simulatorScreenshot(udid, path, { type: 'png', screen: r.screen, timeout: 20000 });
   if (taken.status !== 0) throw new Error(`simctl io screenshot: ${(taken.stderr || '').trim().split('\n').pop() || 'failed'}`);
-  r.pixels = 'display'; r.pixelsWhy = 'the display as it is, asked for'; r.statusBar = true;
-  if (r.front !== true) r.note = `the app is not in front (${r.front}): the display shows what is over it`;
-  return r;
+  const reply = await displayPictureReply(ask, r, path);
+  return { ...reply, pixelsWhy: 'the display as it is, asked for' };
 }
 
 /** Why the display is not the app's at the points the app drew itself (`points`, window points), or null: around a
@@ -238,34 +483,89 @@ function covered(points, app, display, scale) {
 
 /** Every available simulator: { udid, name, runtime, state, type } — `type`
  *  the device type's last component (`iPhone-18-Pro`, `Apple-TV-4K-…`), which a
- *  renamed simulator keeps. */
-export function simulators() {
-  const r = read('xcrun', ['simctl', 'list', 'devices', 'available', '-j']);
-  if (r.status !== 0) throw new Error('xcrun simctl list: ' + r.stderr);
+ *  renamed simulator keeps. In the device set at `set` when given, else in the
+ *  default set (`~/Library/Developer/CoreSimulator/Devices`). */
+export function simulators(set) {
+  // A set of thousands of devices lists more than spawnSync's default 1 MiB of output
+  const r = read('xcrun', ['simctl', ...(set ? ['--set', set] : []), 'list', 'devices', 'available', '-j'], { maxBuffer: 32 * 1024 * 1024 });
+  if (r.status !== 0) throw new Error('xcrun simctl list: ' + (r.stderr || r.error?.message || '').trim());
   return Object.entries(JSON.parse(r.stdout).devices).flatMap(([runtime, list]) => list.map((d) => ({ udid: d.udid, name: d.name, runtime, state: d.state, type: d.deviceTypeIdentifier?.split('.').pop() ?? '' })));
 }
 
-/** The simulator to use — `pick` (a udid or a name; EXACT_SIM by default), else the one booted iPhone, else the iPhone Pro on the newest iOS — booted and waited for. When several are booted, the one `app` (a bundle id) is installed on, and of several so, the one the app in `dir` last used (its `.exact/simulator`, written when a simulator is named or chosen so), said on stderr; refused when that is none or several, naming how to choose: `hint`, the caller's own way. With `tv`, the same choice among Apple TVs on tvOS. An iPhone is one by its device type, not its name: a simulator renamed `work-phone` is still one. */
+/** The simulator to use — `pick` (a udid or a name; EXACT_SIM by default), else the one booted iPhone, else the iPhone Pro on the newest iOS — booted and waited for. When several are booted, the one `app` (a bundle id) is installed on, and of several so, the one the app in `dir` last used (its `.exact/simulator`, written when a simulator is named or chosen so), said on stderr; refused when that is none or several, naming how to choose: `hint`, the caller's own way. With `tv`, the same choice among Apple TVs on tvOS; with `vision`, among Apple Vision Pros on visionOS. An iPhone is one by its device type, not its name: a simulator renamed `work-phone` is still one. */
 const saidSimulator = new Set(); // a verify opens a dozen sessions: the choice is said once
-export function simulator(pick = process.env.EXACT_SIM, options = {}) { return bootSimulator(chooseSimulator(pick, options)); }
+export function simulator(pick = process.env.EXACT_SIM, options = {}) {
+  const dev = chooseSimulator(pick, options);
+  const retryBoot = options.cached && evictedBoots.delete(dev.udid);
+  try {
+    const booted = bootSimulator(dev, retryBoot, options);
+    if (options.cached) dev.state = 'Booted';
+    return { ...booted };
+  } catch (error) {
+    if (options.cached) forgetSimulator(dev.udid);
+    throw error;
+  }
+}
+
+/** Async counterpart to [simulator]: runs `simctl boot` and `bootstatus` asynchronously so SIGINT/SIGTERM
+ *  cancels a stalled boot immediately, and invokes `onBooted` / `onShutdown` as ownership changes. */
+export async function simulatorAsync(pick = process.env.EXACT_SIM, options = {}) {
+  const dev = chooseSimulator(pick, options);
+  const retryBoot = options.cached && evictedBoots.delete(dev.udid);
+  try {
+    const booted = await bootSimulatorAsync(dev, retryBoot, options);
+    if (options.cached) dev.state = 'Booted';
+    return { ...booted };
+  } catch (error) {
+    if (options.cached) forgetSimulator(dev.udid);
+    throw error;
+  }
+}
+const driveSimulators = new Map();
+const evictedBoots = new Set();
+/** A failed launch may mean the device shut down. The next launch must ask simctl again. */
+export function forgetSimulator(udid, { retryBoot = false } = {}) {
+  for (const [key, dev] of driveSimulators) if (dev.udid === udid) driveSimulators.delete(key);
+  simulatorDisplays.delete(udid);
+  if (retryBoot) evictedBoots.add(udid);
+  chosenFrom = null;
+  for (const record of keyboardNotes.keys()) if (basename(record) === `${udid}.json`) keyboardNotes.delete(record);
+  saidKeyboard.delete(udid);
+}
+let simulatorTemp;
+/** CoreSimulator is shared by processes with different TMPDIRs. Keep its display and accessibility locks together. */
+export function simulatorTempDirectory() {
+  return simulatorTemp ??= (process.platform === 'darwin' && spawnSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).stdout?.trim()) || tmpdir();
+}
 /** `simulators()` as it was a moment ago in this process: a drive chooses its simulator before it takes the store's
  *  lock and again when it launches, a fraction of a second apart. A boot here forgets it; a shutdown by another process
  *  in between fails the launch, where a fresh list would have booted it. */
 let chosenFrom = null;
 const recentSimulators = () => (chosenFrom && Date.now() - chosenFrom.at < 5000 ? chosenFrom : chosenFrom = { at: Date.now(), all: simulators() }).all;
-/** `simulator`'s choice, booting nothing: what a drive locks before it launches (agent.mjs `resolveDevice`). */
-export function chooseSimulator(pick = process.env.EXACT_SIM, { tv = false, hint = 'EXACT_SIM=<udid|name>', app, dir } = {}) {
+/** `simulator`'s choice, booting nothing: what a drive locks before it launches (agent.mjs `resolveDevice`).
+ * `cached` keeps that choice for the runner's later launches, including a test's reloads. */
+export function chooseSimulator(pick = process.env.EXACT_SIM, { tv = false, hint = 'EXACT_SIM=<udid|name>', app, dir, cached = false, rememberChoice = true, exactUdid = false } = {}) {
+  const key = pick => JSON.stringify([pick, tv, app, dir, exactUdid]);
+  const used = dir ? resolve(dir, '.exact', tv ? 'simulator-tv' : 'simulator') : null;
+  const lastUsed = () => { try { return used && readFileSync(used, 'utf8').trim(); } catch { return null; } };
+  const remember = (dev, last) => {
+    if (rememberChoice && !process.env.EXACT_SIM_NO_REMEMBER && used && dev.udid !== last) try { mkdirSync(dirname(used), { recursive: true }); writeFileSync(used, `${dev.udid}\n`); } catch { /* remembered next time, if it can be */ }
+  };
+  const kept = cached && driveSimulators.get(key(pick));
+  if (kept) {
+    if (pick) remember(kept, lastUsed());
+    return kept.state === 'Booted' ? { ...kept, cachedBooted: true } : kept;
+  }
   const all = recentSimulators();
-  const version = (d) => Number(/(?:iOS|tvOS)-(\d+)-(\d+)/.exec(d.runtime)?.slice(1).join('.') ?? 0);
   const kind = (d) => d.type || d.name.replaceAll(' ', '-');
-  const iphones = all.filter((d) => (tv ? /SimRuntime\.tvOS/.test(d.runtime) && /^Apple-TV/.test(kind(d)) : /SimRuntime\.iOS/.test(d.runtime) && /^iPhone/.test(kind(d)))).sort((a, b) => version(b) - version(a) || a.name.localeCompare(b.name));
-  let dev = pick ? all.find((d) => d.udid === pick || d.name === pick) : null;
-  if (pick && !dev) throw new Error(`no simulator ${pick} (xcrun simctl list devices available)`);
+  const iphones = all.filter((d) => (tv ? /SimRuntime\.tvOS/.test(d.runtime) && /^Apple-TV/.test(kind(d)) : /SimRuntime\.iOS/.test(d.runtime) && /^iPhone/.test(kind(d)))).sort((a, b) => compareRuntimeVersionDesc(a.runtime, b.runtime) || a.name.localeCompare(b.name));
+  const matched = pick ? matchSimulatorQuery(all, pick, { tv, exactUdid }) : null;
+  let dev = matched?.dev ?? null;
+  if (matched?.matchedBySubstring) console.error(`simulator: "${pick}" matched ${dev.name} (${formatRuntime(dev.runtime)}, ${dev.udid})`);
   // Several booted: whose is which is not this process's to guess (an install onto another drive's simulator,
   // 2026-10-09: build.mjs --ios takes --sim, not --phone, for a simulator). One booted, or none, is still chosen.
   const booted = iphones.filter((d) => d.state === 'Booted');
-  const used = dir ? resolve(dir, '.exact', tv ? 'simulator-tv' : 'simulator') : null;
-  let last = null; try { last = used && readFileSync(used, 'utf8').trim(); } catch { /* none chosen yet */ }
+  const last = lastUsed();
   // What `used` remembers: a simulator named, or one the installed-app check chose.
   let chosen = Boolean(pick);
   if (!pick && booted.length > 1) {
@@ -273,28 +573,104 @@ export function chooseSimulator(pick = process.env.EXACT_SIM, { tv = false, hint
     const mine = has.length > 1 ? has.find((d) => d.udid === last) : null;
     if (has.length === 1 || mine) {
       dev = mine ?? has[0]; chosen = true;
-      if (!saidSimulator.has(dev.udid)) { saidSimulator.add(dev.udid); console.error(`${booted.length} ${tv ? 'Apple TV' : 'iPhone'} simulators are booted; using ${dev.name} ${dev.udid}, ${mine ? `the one this app last used of those with ${app} installed` : `the one with ${app} installed`}; name another with ${hint}`); }
+      if (!saidSimulator.has(dev.udid)) { saidSimulator.add(dev.udid); console.error(`${booted.length} ${family.device} simulators are booted; using ${dev.name} ${dev.udid}, ${mine ? `the one this app last used of those with ${app} installed` : `the one with ${app} installed`}; name another with ${hint}`); }
     } else {
       const named = (d) => `${d.name} ${d.udid}${has.includes(d) ? ` (has ${app})` : ''}`;
-      throw new Error(`${booted.length} ${tv ? 'Apple TV' : 'iPhone'} simulators are booted (${booted.map(named).join(', ')})${app ? `, ${has.length ? 'several' : 'none'} with ${app} installed` : ''}: name one with ${hint}`);
+      throw Object.assign(new Error(`${booted.length} ${tv ? 'Apple TV' : 'iPhone'} simulators are booted (${booted.map(named).join(', ')})${app ? `, ${has.length ? 'several' : 'none'} with ${app} installed` : ''}: name one with ${hint}`), { code: 'EXACT_SIMULATOR_AMBIGUOUS', candidates: booted });
     }
   }
   dev ??= booted[0] ?? iphones.find((d) => /^iPhone-\d+-Pro$/.test(kind(d))) ?? iphones[0];
   if (!dev) throw new Error(`no ${tv ? 'Apple TV' : 'iPhone'} simulator on ${tv ? 'tvOS' : 'iOS'}; add one in Xcode, or name any simulator by udid or name with EXACT_SIM (or --sim)`);
-  if (used && chosen && dev.udid !== last) try { mkdirSync(dirname(used), { recursive: true }); writeFileSync(used, `${dev.udid}\n`); } catch { /* remembered next time, if it can be */ }
+  if (chosen) remember(dev, last);
+  if (cached) { driveSimulators.set(key(pick), dev); driveSimulators.set(key(dev.udid), dev); }
   return dev;
 }
+/** How long `simctl bootstatus -b` may wait for a boot to finish. Under heavy load (2026-11-27) `simctl boot`
+ *  outlasted its own 120 s limit, so the wait that follows it is longer. */
+const BOOT_WAIT_MS = 600_000;
 /** `dev` booted and waited for; `bootedHere` when this call booted it, not when another process had just done so. */
-function bootSimulator(dev) {
+function bootSimulator(dev, retryBoot, { timeoutMs = 120_000 } = {}) {
   // Booted is a boot finished (Booting is its own state): only another waits, which costs a booted one 0.2–0.5 s.
   if (dev.state === 'Booted') return dev;
-  chosenFrom = null;
-  const b = read('xcrun', ['simctl', 'boot', dev.udid]);
-  if (b.status !== 0 && !/current state: Booted/.test(b.stderr)) throw new Error('simctl boot: ' + b.stderr);
-  const s = read('xcrun', ['simctl', 'bootstatus', dev.udid, '-b']);
-  // A simulator this call booted is not left running when its boot does not finish.
-  if (s.status !== 0) { if (b.status === 0) read('xcrun', ['simctl', 'shutdown', dev.udid]); throw new Error('simctl bootstatus: ' + s.stderr); }
-  return b.status === 0 ? { ...dev, bootedHere: true } : dev;
+  return withSlotSync('sim-boot', { label: `${dev.name} (${dev.udid.slice(0, 8)})` }, () => {
+    chosenFrom = null;
+    const b = read('xcrun', ['simctl', 'boot', dev.udid], { timeout: timeoutMs });
+    // Leave a boot that outlasted its limit to `bootstatus -b`, which boots a device that is not booted and waits for it
+    const timedOut = b.error?.code === 'ETIMEDOUT';
+    if (b.status !== 0 && !timedOut && !/current state: Booted/.test(b.stderr)) {
+      const error = new Error('simctl boot: ' + (b.stderr || b.error?.message || 'failed'));
+      if (retryBoot) error.retrySimulator = true;
+      throw error;
+    }
+    const bootedHere = b.status === 0 || timedOut;
+    const s = read('xcrun', ['simctl', 'bootstatus', dev.udid, '-b'], { timeout: Math.max(timeoutMs, BOOT_WAIT_MS) });
+    // A simulator this call booted is not left running when its boot does not finish.
+    if (s.status !== 0) { if (bootedHere) read('xcrun', ['simctl', 'shutdown', dev.udid], { timeout: 15_000 }); throw bootstatusFailure(s.stderr || s.error?.message, timedOut, retryBoot); }
+    return bootedHere ? { ...dev, bootedHere: true } : dev;
+  });
+}
+/** A failed wait for a boot, saying that `simctl boot` had timed out before it when it had; such a boot is retried
+ *  as a failed `simctl boot` is. */
+function bootstatusFailure(reason, timedOut, retryBoot) {
+  const error = new Error('simctl bootstatus: ' + (reason || 'failed') + (timedOut ? ' (after `simctl boot` timed out, as it does when the Mac is short of memory or heavily loaded: free memory or wait for the load to fall, then run again)' : ''));
+  if (retryBoot && timedOut) error.retrySimulator = true;
+  return error;
+}
+
+function runCommandAsync(cmd, args, { timeoutMs = 120_000, signal } = {}) {
+  useXcode();
+  return new Promise((done) => {
+    if (signal?.aborted) return done({ status: null, stdout: '', stderr: 'aborted' });
+    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', finished = false, timedOut = false;
+    const settle = (result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      done(result);
+    };
+    const kill = (why, immediate = false) => {
+      stderr = stderr || why;
+      try { child.kill(immediate ? 'SIGKILL' : 'SIGTERM'); } catch {}
+      if (!immediate) setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 500).unref();
+    };
+    const onAbort = () => kill('aborted', signal?.reason === 'exit');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => { timedOut = true; kill(`timed out after ${timeoutMs} ms`); }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', (e) => settle({ status: null, stdout, stderr: e.message }));
+    child.on('close', (status) => settle({ status, stdout, stderr, timedOut }));
+  });
+}
+
+async function bootSimulatorAsync(dev, retryBoot, { timeoutMs = 120_000, onBootStart, onBootCleared, onBooted, onShutdown, signal } = {}) {
+  if (dev.state === 'Booted') return dev;
+  return withSlot('sim-boot', { label: `${dev.name} (${dev.udid.slice(0, 8)})`, signal }, async () => {
+    chosenFrom = null;
+    onBootStart?.();
+    const b = await runCommandAsync('xcrun', ['simctl', 'boot', dev.udid], { timeoutMs, signal });
+    // Leave a boot that outlasted its limit to `bootstatus -b`, as [bootSimulator] does
+    if (b.status !== 0 && !b.timedOut && !/current state: Booted/.test(b.stderr)) {
+      if (!signal?.aborted) onBootCleared?.();
+      const error = new Error('simctl boot: ' + (b.stderr || 'failed'));
+      if (retryBoot) error.retrySimulator = true;
+      throw error;
+    }
+    const bootedHere = b.status === 0 || b.timedOut;
+    if (bootedHere) onBooted?.(); else onBootCleared?.();
+    const s = await runCommandAsync('xcrun', ['simctl', 'bootstatus', dev.udid, '-b'], { timeoutMs: Math.max(timeoutMs, BOOT_WAIT_MS), signal });
+    if (s.status !== 0) {
+      if (bootedHere) {
+        const down = read('xcrun', ['simctl', 'shutdown', dev.udid], { timeout: 15_000 });
+        if (down.status === 0) onShutdown?.();
+      }
+      throw bootstatusFailure(s.stderr, b.timedOut, retryBoot);
+    }
+    return bootedHere ? { ...dev, bootedHere: true } : dev;
+  });
 }
 
 /** Bring Simulator.app up showing `dev`, so a person watching sees what is
@@ -316,7 +692,10 @@ export function showSimulator(dev, background = false) {
  *  the same size and time (simctl install keeps both). A drive then skips the install, 0.3–0.5 s of each launch. The
  *  bundle's container is looked in first where `simctl get_app_container` last said it was (~0.1 s, each drive): a
  *  reinstall or a removal takes that directory away, and any other answer asks simctl again. */
-export function installedAlready(udid, id, bundle, executable, { records = resolve(homedir(), '.cache/exact/simulator-installs') } = {}) {
+export function installedAlready(udid, id, bundle, executable, options) {
+  return !!matchingInstall(udid, id, bundle, executable, options);
+}
+function matchingInstall(udid, id, bundle, executable, { records = resolve(homedir(), '.cache/exact/simulator-installs'), container } = {}) {
   const same = (installed) => {
     try {
       return [executable, 'receipt.json', '_CodeSignature/CodeResources'].every((file) => {
@@ -325,13 +704,14 @@ export function installedAlready(udid, id, bundle, executable, { records = resol
       });
     } catch { return false; }
   };
+  if (container && same(container)) return container;
   const record = resolve(records, `${udid}-${id}`);
-  try { if (same(readFileSync(record, 'utf8'))) return true; } catch { /* none remembered */ }
+  try { const installed = readFileSync(record, 'utf8'); if (same(installed)) return installed; } catch { /* none remembered */ }
   const r = read('xcrun', ['simctl', 'get_app_container', udid, id, 'app']);
-  if (r.status !== 0) return false;
+  if (r.status !== 0) return null;
   const installed = r.stdout.trim();
   try { mkdirSync(records, { recursive: true }); writeFileSync(record, installed); } catch { /* asked again next time */ }
-  return same(installed);
+  return same(installed) ? installed : null;
 }
 
 /** The build of `id` installed on a simulator: its bundle's path, its receipt's `build.trust` (`unreceipted` with
@@ -360,8 +740,9 @@ export function replacedNote(udid, app, replaced, release) {
  *  Both share the bundle id, so a later benchmark or person would otherwise find the development build with no way
  *  back (euxy port). Nothing is reinstalled for the drive: that is the person's call. A clone that cannot be made
  *  throws, and nothing is installed. A drive's later sessions find the development build and copy nothing. */
-export function keepInstalledRelease(udid, id, bundle, executable, { records = resolve(homedir(), '.cache/exact/simulator-releases') } = {}) {
-  if (installedAlready(udid, id, bundle, executable)) return { install: false };
+export function keepInstalledRelease(udid, id, bundle, executable, { records = resolve(homedir(), '.cache/exact/simulator-releases'), installRecords, container } = {}) {
+  const matching = matchingInstall(udid, id, bundle, executable, { records: installRecords, container });
+  if (matching) return { install: false, container: matching };
   const { installed, trust, what } = installedBuild(udid, id) ?? {};
   if (!installed || trust === 'development') return { install: true };
   // Copied beside the older copy first, which a failed copy leaves in place.
@@ -377,6 +758,7 @@ export function keepInstalledRelease(udid, id, bundle, executable, { records = r
   return { install: true, note: `the simulator had ${id}'s ${what} installed; this drive installed its development build over it (one bundle id). Put it back with: xcrun simctl install ${udid} ${shellQuote(copy)}` };
 }
 
+const keyboardNotes = new Map();
 /** A simulator's software keyboard for a drive: shown for a focused field, as a person's iPhone shows it. Once a Device
  *  Hub has attached the Mac's keyboard, the device keeps `com.apple.keyboard.preferences` `AutomaticMinimizationEnabled
  *  = 1` and minimizes its software keyboard behind it (LLP 1078, "The pushed route's keyboard, found"). Read and
@@ -407,17 +789,19 @@ export function softwareKeyboard(udid, { owned = false, records = resolve(homedi
   writeFileSync(record, JSON.stringify({ pid: process.pid, value: 1 }));
   if (defaults('delete').status !== 0) { rmSync(record, { force: true }); return { cleared: false, note: 'the simulator\'s software keyboard is minimized and could not be shown (simctl spawn defaults delete failed)', restore() {} }; }
   let restored = false;
-  return { cleared: true, note: null, restore() { if (!restored) restored = putBack(); } };
+  return { cleared: true, note: null, restore() { if (!restored) restored = putBack(); return restored; } };
 }
 const saidKeyboard = new Set(); // the hidden keyboard's note, once a process: a smoke or verify opens many sessions
 /** `open()`'s carrier with the software keyboard shown for a focused field on a simulator this drive booted
  *  (`softwareKeyboard`), its setting put back when the drive closes, fails to open, or the driver exits (a killed
  *  drive's, by the next drive on that simulator); on any other simulator, the note that the keyboard may be hidden. */
-export async function withSoftwareKeyboard(dev, open, { records = resolve(homedir(), '.cache/exact/simulator-keyboard') } = {}) {
+export async function withSoftwareKeyboard(dev, open, { records = resolve(homedir(), '.cache/exact/simulator-keyboard'), strictRestore = false } = {}) {
   // On a simulator another booted the setting is only read, for the note: beside the launch, not before it (~0.2 s).
   if (!dev.bootedHere) {
-    keyboardLeft(dev.udid, resolve(records, `${dev.udid}.json`), (verb) => read('xcrun', keyboardArgs(dev.udid, verb), { timeout: 20000 }));
-    const said = saidKeyboard.has(dev.udid) ? null : new Promise((done) => {
+    const record = resolve(records, `${dev.udid}.json`);
+    if (existsSync(record)) keyboardNotes.delete(record);
+    keyboardLeft(dev.udid, record, (verb) => read('xcrun', keyboardArgs(dev.udid, verb), { timeout: 20000 }));
+    const said = keyboardNotes.get(record) ?? new Promise((done) => {
       useXcode();
       let out = '';
       const child = spawn('xcrun', keyboardArgs(dev.udid, 'read'), { stdio: ['ignore', 'pipe', 'ignore'] });
@@ -430,6 +814,7 @@ export async function withSoftwareKeyboard(dev, open, { records = resolve(homedi
         done();
       });
     });
+    keyboardNotes.set(record, said);
     let carrier;
     try { carrier = await open(); } finally { if (!carrier) await said; }
     const close = carrier.close.bind(carrier);
@@ -440,12 +825,18 @@ export async function withSoftwareKeyboard(dev, open, { records = resolve(homedi
   if (keyboard.note && !saidKeyboard.has(dev.udid)) { saidKeyboard.add(dev.udid); console.error(`note: ${keyboard.note}`); }
   const restore = () => keyboard.restore();
   process.once('exit', restore);
-  const done = () => { restore(); process.off('exit', restore); };
+  const done = () => { const ok = restore(); process.off('exit', restore); return ok; };
   let carrier;
   try { carrier = await open(); } catch (e) { done(); throw e; }
   if (!keyboard.cleared) { done(); return carrier; }
   const close = carrier.close.bind(carrier);
-  carrier.close = async (...args) => { try { return await close(...args); } finally { done(); } };
+  carrier.restoreSync = done;
+  carrier.close = async (...args) => {
+    let failed = false;
+    try { return await close(...args); }
+    catch (e) { failed = true; throw e; }
+    finally { const ok = done(); if (strictRestore && !ok && !failed) throw new Error('simctl spawn defaults write failed'); }
+  };
   return carrier;
 }
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
@@ -467,6 +858,19 @@ export function crashReports(name, since, { bundleId, udid, dir = resolve(homedi
   return names.filter((f) => f.startsWith(name + '-') && /\.(ips|crash)$/.test(f))
     .map((f) => resolve(dir, f)).filter((f) => at(f) >= since && ours(f)).sort((a, b) => at(b) - at(a));
 }
+/** Launch the Mac executable and preserve how it ended for the build command's caller. */
+export function runMac(binary, env, { stdio = 'inherit', say = console.error } = {}) {
+  const crashed = crashWatch(basename(binary), dirname(binary));
+  const result = spawnSync(binary, [], { env, stdio });
+  if (result.error) say(`${binary}: launch failed: ${result.error.message}`);
+  if (result.signal) {
+    say(`${binary}: killed by ${result.signal}`);
+    const fatal = ['SIGABRT', 'SIGSEGV', 'SIGBUS', 'SIGILL', 'SIGFPE', 'SIGTRAP', 'SIGSYS'].includes(result.signal);
+    for (const line of crashed(fatal ? 5000 : 0)) say(line);
+  }
+  return result.status ?? (result.signal ? 128 + (constants.signals[result.signal] ?? 0) : 1);
+}
+
 /** A crash report as one shape, whichever form it is in: its bundle id, time,
  *  the paths that place it on a simulator, how the process ended and why (the
  *  exception, the termination, the app-specific message, such as a Swift
@@ -541,6 +945,20 @@ export function crashWatch(name, bundle, scope) {
 
 
 // ---------------------------------------------------------------- a phone: devicectl, a profile, an identity
+
+/** Startup can fail before the app's first line; keep devicectl's evidence and
+ * distinguish a reported lock from a prompt the carrier cannot observe. */
+export function phoneStartupFailure(reason, lines) {
+  const details = [reason, ...lines.filter(line => !reason.includes(line))].join('\n');
+  const silent = lines.length ? '' : '\nthe app printed nothing';
+  if (/FBSOpenApplication[^\n]*\bLocked\b|\breason:\s*Locked\b|(?:device|iPhone|iPad) is locked|\bDeviceLocked\b/i.test(details)) {
+    return `the iPhone is locked: unlock it and run again\n${details}${silent}`;
+  }
+  const prompt = /No route to host|EHOSTUNREACH|waiting for foreground/i.test(details)
+    ? "\nApple's local-network prompt may be waiting on the phone. Allow Local Network there, including a prompt left by another app, then run again."
+    : '';
+  return `${details}${silent}${prompt}\nUnlock the phone and keep the app in the foreground; the phone must reach this Mac on the same LAN.`;
+}
 
 /** One launch, one phone connection; reject other peers before any agent request.
  * The token crosses via the paired device's launch environment, not a public URL. */
@@ -645,34 +1063,64 @@ export function developmentLaunchEnvironment(args, environment = process.env) {
   return { ...environment, EXACT_DEV_PLAN: url.href };
 }
 
+/** The environment under a development or distribution signature, in the spelling the entitlement requires. */
+export const signedEnvironment = (debuggable, name = 'aps-environment') => name === 'com.apple.developer.icloud-container-environment'
+  ? (debuggable ? 'Development' : 'Production') : (debuggable ? 'development' : 'production');
+
+/** Whether profile `p` allows entitlement `name` as the build signs it under `p`: a supplied value must fit its
+ * allowed values, including wildcard prefixes. CloudKit and push environments follow the signature. */
+export function allowsEntitlement(p, name, values = {}) {
+  if (name === 'aps-environment') return p.aps === signedEnvironment(p.dev);
+  if (!p.entitlements.includes(name)) return false;
+  const expected = name === 'com.apple.developer.icloud-container-environment' ? signedEnvironment(p.dev, name) : values[name];
+  if (expected === undefined) return !name.startsWith('com.apple.developer.icloud-');
+  const allowed = p.entitlementValues?.[name];
+  const candidates = Array.isArray(allowed) ? allowed : [allowed];
+  return (Array.isArray(expected) ? expected : [expected]).every(value => candidates.some(candidate =>
+    candidate === value || (typeof candidate === 'string' && candidate.endsWith('*') && value.startsWith(candidate.slice(0, -1)))));
+}
+
+/** What `p` lacks of `required`, each as a refusal names it. */
+export const lacks = (p, required = [], values = {}) => required.filter((name) => !allowsEntitlement(p, name, values)).map((name) => name === 'aps-environment' && p.aps
+  ? `aps-environment ${signedEnvironment(p.dev)} (it allows ${p.aps ?? 'no value'}, and this build signs ${signedEnvironment(p.dev)} under a ${p.dev ? 'development' : 'distribution'} profile)`
+  : name);
+
 /** Whether a profile allows every entitlement in `required` (a grant's
  * signing entitlements, LLP 1069.008.000 D4). */
-export const allows = (p, required = []) => !!p && required.every((name) => p.entitlements.includes(name));
+export const allows = (p, required = [], values = {}) => !!p && lacks(p, required, values).length === 0;
 
-/** What a profile that lacks a grant's entitlement needs, said once. */
+/** What a profile that lacks a required entitlement needs, said once. */
 const missing = (bundle, required, why) => new Error(required.includes('com.apple.developer.web-browser')
   ? `browser-device-profile: ${required.join(', ')} required by ${bundle}, and ${why}. Request Apple's managed default-browser approval, enable it for this App ID, then install a profile that grants it (or name it with EXACT_PROFILE).`
+  : required.includes('com.apple.developer.kernel.increased-memory-limit')
+  ? `memory-device-profile: ${required.join(', ')} required by ${bundle} (app.json's host.ios.increasedMemoryLimit${required.length > 1 ? ' and its grants' : ''}), and ${why}. In the Apple Developer portal, enable Increased Memory Limit${required.length > 1 ? ' and the grants\' capabilities' : ''} for the App ID ${bundle}, then install a profile that grants ${required.length > 1 ? 'them' : 'it'} (or name it with EXACT_PROFILE).`
   : `grant-device-profile: ${required.join(', ')} ${required.length > 1 ? 'are' : 'is'} needed by this app's grants, and ${why} (a team wildcard never allows HealthKit). In the Apple Developer portal, register the App ID ${bundle} with that capability, make a development profile for it that includes this phone, and install it (or name it with EXACT_PROFILE).`);
 
-/** A development profile on this Mac covering the phone and the bundle id (the team's wildcard or the id itself, under the profile's App ID prefix, which an older team's App IDs keep apart from its team id), unexpired; EXACT_PROFILE names one.
+/** A development profile on this Mac covering the phone and the bundle id (the team's wildcard or the id itself, under the profile's App ID prefix, which an older team's App IDs keep apart from its team id), unexpired; DEVELOPMENT_TEAM restricts the team, and EXACT_PROFILE overrides that choice.
  * With `required` (a grant's signing entitlements), only one that allows them all, which is one for the id itself. */
-export function profile(udid, bundle, required = [], { installed = installedProfiles(), named = process.env.EXACT_PROFILE ? decodeProfile(process.env.EXACT_PROFILE) : null } = {}) {
+export function profile(udid, bundle, required = [], { installed = installedProfiles(), named = process.env.EXACT_PROFILE ? decodeProfile(process.env.EXACT_PROFILE) : null, team = process.env.DEVELOPMENT_TEAM?.trim(), phoneName = udid, values = {} } = {}) {
   if (named) {
     if (!iosProfile(named)) throw new Error(`EXACT_PROFILE (${named.name}) is not an iOS profile; its platform is ${named.platforms.join(', ')}`);
-    if (!allows(named, required)) throw missing(bundle, required, `EXACT_PROFILE (${named.name}) does not allow ${required.length > 1 ? 'them' : 'it'}`);
+    if (!allows(named, required, values)) throw missing(bundle, required, `EXACT_PROFILE (${named.name}) does not allow ${required.length > 1 ? 'them' : 'it'}`);
     return named;
   }
-  const covering = coveringProfiles(udid, bundle, installed);
-  if (!covering.length) throw new Error(`no development provisioning profile on this Mac covers ${bundle} on this phone (${udid}); run any app on it from Xcode once with team signing, or name one with EXACT_PROFILE`);
-  const found = covering.filter((p) => allows(p, required));
+  const covering = coveringProfiles(udid, bundle, installed, team);
+  if (!covering.length) throw missingDevelopmentProfile(udid, bundle, team, phoneName);
+  const found = covering.filter((p) => allows(p, required, values));
   if (!found.length) throw missing(bundle, required, `no development profile on this Mac for ${bundle} on this phone allows ${required.length > 1 ? 'them' : 'it'}`);
   return found[0];
 }
 
+/** A missing development profile, naming what Xcode must sign to create one. */
+export function missingDevelopmentProfile(udid, bundle, team, phoneName = udid) {
+  const phone = phoneName && phoneName !== udid ? `${phoneName}, ${udid}` : udid;
+  return new Error(`no development provisioning profile on this Mac${team ? ` for team ${team} (DEVELOPMENT_TEAM)` : ''} covers ${bundle} on this phone (${phone}); in Xcode, run a project with bundle ID ${bundle}${team ? ` and team ${team}` : ' and your team'} on that phone with Automatically manage signing enabled, then retry (or ${team ? "unset DEVELOPMENT_TEAM to take any team's profile, or " : ''}name a profile with EXACT_PROFILE)`);
+}
+
 /** The unexpired development profiles on this Mac that cover the phone and the bundle id (the team's wildcard or
  * the id itself), the longest-lived first. */
-export function coveringProfiles(udid, bundle, installed = installedProfiles()) {
-  return profilesFor(bundle, installed).filter((p) => iosProfile(p) && p.dev && !profileMisfit(p, udid)).sort(byExpiry);
+export function coveringProfiles(udid, bundle, installed = installedProfiles(), team = null) {
+  return profilesFor(bundle, installed).filter((p) => (!team || p.team === team) && iosProfile(p) && p.dev && !profileMisfit(p, udid)).sort(byExpiry);
 }
 /** The profile for a bundle the app embeds under an App ID of its own (its App Clip), chosen as `entryProfiles`
  * chooses the widget extension's: for `bundle` itself or the team's wildcard, of the app's profile's (`like`) team,
@@ -681,7 +1129,7 @@ export function coveringProfiles(udid, bundle, installed = installedProfiles()) 
  * the longest-lived. Or a refusal naming what each profile for the id lacked. */
 export function embeddedProfile(udid, bundle, like, required = [], installed = installedProfiles()) {
   const candidates = profilesFor(bundle, installed).filter(iosProfile).sort(byExpiry);
-  const why = candidates.map((p) => [p, profileMisfit(p, udid, like) ?? (allows(p, required) ? null : `does not allow ${required.filter((name) => !p.entitlements.includes(name)).join(', ')}`)]);
+  const why = candidates.map((p) => [p, profileMisfit(p, udid, like) ?? (allows(p, required) ? null : `does not allow ${lacks(p, required).join(', ')}`)]);
   const found = why.find(([, reason]) => !reason)?.[0];
   if (found) return found;
   throw new Error(`host/apple: no ${METHODS[like.method]} profile on this Mac covers ${bundle} as the app's (${like.name}) does: ${why.length ? why.map(([p, reason]) => `"${p.name}" ${reason}`).join('; ') : 'none is for it'}. In the Apple Developer portal, register the App ID ${bundle}${required.length ? ` with ${required.join(', ')}` : ''}, make a ${METHODS[like.method]} profile for it of team ${like.team}${udid ? ' that includes this phone' : ''}, and install it.`);
@@ -690,9 +1138,8 @@ export const byExpiry = (a, b) => b.expires - a.expires;
 export const iosProfile = p => !p.platforms?.length || p.platforms.includes('iOS');
 /** The profiles among `installed` whose App ID is `bundle` itself or its team's wildcard. */
 export const profilesFor = (bundle, installed) => installed.filter((p) => p.appId === `${p.prefix}.*` || p.appId === `${p.prefix}.${bundle}`);
-/** How a profile distributes, from what it carries: a debugger (development), named devices (Ad Hoc), every device
- * (enterprise), or none of those (the App Store). */
-export const METHODS = { development: 'development', adhoc: 'Ad Hoc', enterprise: 'enterprise', appstore: 'App Store' };
+/** How a profile distributes: development, iOS Ad Hoc or enterprise, Mac Developer ID, or the App Store. */
+export const METHODS = { development: 'development', adhoc: 'Ad Hoc', enterprise: 'enterprise', developerid: 'Developer ID', appstore: 'App Store' };
 /** Why `p` cannot sign on `udid`, or null when it can: its expiry, and with a phone named, that phone (an App Store
  * profile names none). `like`, another profile (the app's, when `p` is for its extension), asks for its team, App
  * ID prefix and method too, and that `p` name the phone, or, for an archive, every device `like` names. */
@@ -710,50 +1157,126 @@ export function profileMisfit(p, udid, like = null) {
 /** Every `.mobileprovision` or `.provisionprofile` Xcode or a download installed, decoded once per process (a hundred of them is two seconds). */
 let decoded = null;
 export function installedProfiles() {
-  const dirs = ['Library/Developer/Xcode/UserData/Provisioning Profiles', 'Library/MobileDevice/Provisioning Profiles'].map((d) => resolve(homedir(), d)).filter(existsSync);
+  const dirs = [...(process.env.EXACT_PROFILE_DIR ? [resolve(process.env.EXACT_PROFILE_DIR)] : []), ...['Library/Developer/Xcode/UserData/Provisioning Profiles', 'Library/MobileDevice/Provisioning Profiles'].map((d) => resolve(homedir(), d))].filter(existsSync);
   return decoded ??= dirs.flatMap((d) => readdirSync(d).filter((f) => /\.(mobileprovision|provisionprofile)$/.test(f)).map((f) => decodeProfile(resolve(d, f))));
 }
 
-/** The fields of a `.mobileprovision` this script reads (it is a CMS-signed XML plist). */
-export function decodeProfile(path) {
-  const xml = read('security', ['cms', '-D', '-i', path]).stdout ?? '';
+/** The fields of a `.mobileprovision` or `.provisionprofile` this script reads (a CMS-signed XML plist). */
+export function decodeProfile(path, os = process.platform, { read: readProfile = read } = {}) {
+  const result = os === 'linux' ? readProfile('openssl', ['smime', '-verify', '-inform', 'DER', '-in', path, '-noverify'])
+    : readProfile('security', ['cms', '-D', '-i', path]);
+  if (os === 'linux' && result.status !== 0) throw new Error(`host/apple: cannot decode provisioning profile ${path}: ${result.stderr || result.error?.message}`);
+  const xml = result.stdout ?? '';
   const str = (key) => new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`).exec(xml)?.[1];
   const strings = (key) => [...(new RegExp(`<key>${key}</key>\\s*<array>([\\s\\S]*?)</array>`).exec(xml)?.[1] ?? '').matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]);
   const team = /<key>TeamIdentifier<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(xml)?.[1];
   const devices = strings('ProvisionedDevices');
+  const platforms = strings('Platform'), mac = platforms.length > 0 && platforms.every(p => p === 'OSX');
   const expires = /<key>ExpirationDate<\/key>\s*<date>([^<]*)<\/date>/.exec(xml)?.[1];
   // The keys of its Entitlements whose value is not `false`: what it allows.
   const allowed = /<key>Entitlements<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(xml)?.[1] ?? '';
   const entitlements = [...allowed.matchAll(/<key>([^<]+)<\/key>\s*(<false\/>)?/g)].filter((m) => !m[2]).map((m) => m[1]);
+  const entitlementValues = Object.fromEntries([...allowed.matchAll(/<key>([^<]+)<\/key>\s*<(string|array)>([\s\S]*?)<\/\2>/g)]
+    .map(([, key, type, value]) => [key, type === 'string' ? value : [...value.matchAll(/<string>([^<]*)<\/string>/g)].map(m => m[1])]));
   const appId = str('application-identifier') ?? str('com.apple.application-identifier');
   // What an app with widgets or Live Activities needs of it (LLP 1126.001 WP13): the App Groups it grants, the
   // Keychain groups (the team's `<prefix>.*`, usually) and the push environment.
-  const dev = /<key>(?:com.apple.security.)?get-task-allow<\/key>\s*<true\/>/.test(xml), enterprise = /<key>ProvisionsAllDevices<\/key>\s*<true\/>/.test(xml);
-  return { path, name: str('Name'), team, appId, prefix: appId?.split('.')[0], devices, dev, expires: new Date(expires ?? 0), entitlements, platforms: strings('Platform'),
-    method: dev ? 'development' : devices.length ? 'adhoc' : enterprise ? 'enterprise' : 'appstore',
-    groups: strings('com.apple.security.application-groups'), keychain: strings('keychain-access-groups'), aps: str('aps-environment') ?? null };
+  // Mac development profiles name devices; their unrestricted debugger entitlement need not be in the profile.
+  // Developer ID covers all devices, and the App Store names none (Apple TN3125):
+  // https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles
+  const dev = mac ? devices.length > 0 : /<key>(?:com\.apple\.security\.)?get-task-allow<\/key>\s*<true\/>/.test(xml);
+  const allDevices = /<key>ProvisionsAllDevices<\/key>\s*<true\/>/.test(xml);
+  const aps = mac ? str('com.apple.developer.aps-environment') ?? str('aps-environment')
+    : str('aps-environment') ?? str('com.apple.developer.aps-environment');
+  const certificates = [...(/<key>DeveloperCertificates<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(xml)?.[1] ?? '').matchAll(/<data>([\s\S]*?)<\/data>/g)]
+    .map(m => createHash('sha1').update(Buffer.from(m[1].replace(/\s/g, ''), 'base64')).digest('hex').toUpperCase());
+  return { path, certificates, name: str('Name'), team, appId, prefix: appId?.split('.')[0], devices, dev, expires: new Date(expires ?? 0), entitlements, entitlementValues, platforms,
+    method: dev ? 'development' : devices.length ? 'adhoc' : allDevices ? (mac ? 'developerid' : 'enterprise') : 'appstore',
+    groups: strings('com.apple.security.application-groups'), keychain: strings('keychain-access-groups'), aps: aps ?? null };
 }
 
-/** The Apple Development identity (its SHA-1) for a team, from the keychain; EXACT_IDENTITY names one. */
-export function identity(team) {
-  if (process.env.EXACT_IDENTITY) return process.env.EXACT_IDENTITY;
-  const valid = [...(read('security', ['find-identity', '-v', '-p', 'codesigning']).stdout ?? '').matchAll(/\d+\) ([0-9A-F]{40}) "(Apple Development: [^"]+)"/g)].map((m) => ({ sha1: m[1], name: m[2] }));
-  const pems = (read('security', ['find-certificate', '-a', '-c', 'Apple Development', '-p']).stdout ?? '').split('-----END CERTIFICATE-----').filter((c) => c.includes('BEGIN CERTIFICATE'));
-  for (const pem of pems) {
-    const x = read('openssl', ['x509', '-noout', '-subject', '-fingerprint', '-sha1'], { input: pem + '-----END CERTIFICATE-----\n' }).stdout ?? '';
-    const sha1 = /Fingerprint=([0-9A-F:]+)/i.exec(x)?.[1].replace(/:/g, '');
-    const ou = /OU\s*=\s*([A-Z0-9]+)/.exec(x)?.[1];
-    const id = valid.find((v) => v.sha1 === sha1);
-    if (id && ou === team) return id.sha1;
+/** Valid Apple Development certificates, newest expiry first, with the team from the certificate's OU. */
+export function developmentIdentities({ read: readSigning = read } = {}) {
+  const valid = new Set([...(readSigning('security', ['find-identity', '-v', '-p', 'codesigning']).stdout ?? '').matchAll(/\d+\) ([0-9A-F]{40}) "Apple Development: /g)].map(m => m[1]));
+  if (!valid.size) return [];
+  const pems = (readSigning('security', ['find-certificate', '-a', '-c', 'Apple Development', '-p']).stdout ?? '').split('-----END CERTIFICATE-----').filter(c => c.includes('BEGIN CERTIFICATE'));
+  return pems.flatMap(pem => {
+    const x = readSigning('openssl', ['x509', '-noout', '-subject', '-fingerprint', '-sha1', '-enddate'], { input: pem + '-----END CERTIFICATE-----\n' }).stdout ?? '';
+    const sha1 = /Fingerprint=([0-9A-F:]+)/i.exec(x)?.[1].replace(/:/g, '').toUpperCase();
+    const team = /OU\s*=\s*([A-Z0-9]+)/.exec(x)?.[1];
+    const expires = Date.parse(/notAfter=(.+)/.exec(x)?.[1] ?? '') || 0;
+    return valid.has(sha1) && team ? [{ sha1, team, expires }] : [];
+  }).sort((a, b) => b.expires - a.expires || a.sha1.localeCompare(b.sha1));
+}
+
+const x509Sha1 = (pem, readSigning) => {
+  const x = pem ? readSigning('openssl', ['x509', '-noout', '-fingerprint', '-sha1'], { input: pem }).stdout : '';
+  return /Fingerprint=([0-9A-F:]+)/i.exec(x ?? '')?.[1].replace(/:/g, '').toUpperCase() ?? null;
+};
+
+/** SHA-1 fingerprint of a PKCS#12 file passed to `rcodesign`, or `null` when unreadable. */
+export function pkcs12Fingerprint(selected, { env = process.env, read: readSigning = read } = {}) {
+  if (typeof selected !== 'string' || !selected || !env.EXACT_APPLE_SIGN_PASSWORD_FILE) return null;
+  const file = resolve(selected), password = resolve(env.EXACT_APPLE_SIGN_PASSWORD_FILE);
+  try { if (!statSync(file).isFile()) return null; } catch { return null; }
+  return x509Sha1(readSigning('openssl', ['pkcs12', '-in', file, '-clcerts', '-nokeys', '-passin', `file:${password}`]).stdout, readSigning);
+}
+
+/** Portable signing identity for receipts: fingerprints only a PKCS#12 file passed to
+ * `rcodesign` (`kind === 'p12'`); macOS keychain selectors and ad-hoc signing pass through
+ * unchanged without probing the working directory or querying `security`. */
+export function receiptIdentity(selected, { env = process.env, read: readSigning = read, platform = process.platform, kind = signingIdentityKind(selected, platform) } = {}) {
+  if (kind !== 'p12') return selected;
+  const sha1 = pkcs12Fingerprint(selected, { env, read: readSigning });
+  if (!sha1) throw new Error(`host/apple: cannot read SHA-1 fingerprint from PKCS#12 signing file ${selected}`);
+  return sha1;
+}
+
+/** Refuse a certificate excluded by any profile in the signed bundle. Selectors name a keychain certificate
+ * on macOS or a PKCS#12 file on Linux (`rcodesign`); only the public certificate is read. */
+export function profileIdentity(selected, profiles, { env = process.env, read: readSigning = read, selector = 'EXACT_IDENTITY', platform = process.platform, kind = signingIdentityKind(selected, platform) } = {}) {
+  if (!profiles.length) return selected;
+  let fingerprint = selected?.toUpperCase();
+  if (kind === 'ad-hoc') {
+    fingerprint = null;
+  } else if (kind === 'p12') {
+    fingerprint = pkcs12Fingerprint(selected, { env, read: readSigning }) ?? (/^[0-9A-F]{40}$/.test(fingerprint ?? '') ? fingerprint : null);
+  } else if (!/^[0-9A-F]{40}$/.test(fingerprint ?? '')) {
+    fingerprint = x509Sha1(readSigning('security', ['find-certificate', '-c', selected ?? '', '-p']).stdout, readSigning);
   }
-  throw new Error(`no valid "Apple Development" identity for team ${team} in the keychain (security find-identity -v -p codesigning); name one with EXACT_IDENTITY=<sha1>`);
+  const excluded = profiles.find(p => !p.certificates?.includes(fingerprint));
+  if (excluded) throw new Error(`host/apple: profile "${excluded.name}" does not authorize ${selected} in DeveloperCertificates; choose an authorized certificate with ${selector} or install matching profiles`);
+  return selected;
 }
 
-/** The first valid "Apple Development" identity in the keychain (EXACT_IDENTITY names one), or null: the macOS binary is then ad-hoc signed. */
+/** The team's newest valid Apple Development identity authorized by every profile; EXACT_IDENTITY is checked too. */
+export function identity(team, { env = process.env, read: readSigning = read, profiles = [], platform = process.platform } = {}) {
+  if (env.EXACT_IDENTITY) return profileIdentity(env.EXACT_IDENTITY, profiles, { env, read: readSigning, platform });
+  const selected = developmentIdentities({ read: readSigning }).find(id => id.team === team && profiles.every(p => p.certificates?.includes(id.sha1)));
+  if (selected) return selected.sha1;
+  throw new Error(`no valid "Apple Development" identity for team ${team}${profiles.length ? ` authorized by profiles ${profiles.map(p => '"' + p.name + '"').join(', ')}` : ''} in the keychain (security find-identity -v -p codesigning); name one with EXACT_IDENTITY=<sha1>`);
+}
+
+/** The selected team's newest certificate, or the sole team's when no team is selected.
+ * EXACT_MAC_PROFILE overrides DEVELOPMENT_TEAM; EXACT_IDENTITY overrides both. Null leaves profile-based team
+ * selection to the build, which must refuse unresolved ambiguity (LLP 1018 D7). */
 export function macIdentity() {
   if (process.env.EXACT_IDENTITY) return process.env.EXACT_IDENTITY;
-  const m = /\d+\) ([0-9A-F]{40}) "Apple Development: /.exec(read('security', ['find-identity', '-v', '-p', 'codesigning']).stdout ?? '');
-  return m ? m[1] : null;
+  const profile = process.env.EXACT_MAC_PROFILE ? decodeProfile(process.env.EXACT_MAC_PROFILE) : null;
+  const team = profile?.team ?? process.env.DEVELOPMENT_TEAM?.trim();
+  if (team) return identity(team, { profiles: profile ? [profile] : [] });
+  const ids = developmentIdentities();
+  return new Set(ids.map(id => id.team)).size === 1 ? ids[0].sha1 : null;
+}
+
+/** This Mac's Provisioning UDID, which a Mac development profile names; on Apple silicon it is not the hardware UUID. */
+export function macHardwareID(readOut = (command, args) => read(command, args).stdout ?? '') {
+  try {
+    const hardware = JSON.parse(readOut('system_profiler', ['SPHardwareDataType', '-json']));
+    const id = hardware.SPHardwareDataType?.find(row => row.provisioning_UDID)?.provisioning_UDID;
+    if (id) return id;
+  } catch { /* Older system_profiler versions may supply only IOPlatformUUID. */ }
+  return /"IOPlatformUUID"\s*=\s*"([^"]+)"/.exec(readOut('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice']))?.[1] ?? null;
 }
 
 /** Every orientation: an iPad app supports them all, as its multitasking requires. Without this key iPad reads

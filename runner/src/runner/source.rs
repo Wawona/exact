@@ -1,7 +1,51 @@
 //! Data-source boundary (LLP 1004 D4, LLP 1027 D4–D5).
+pub use super::time::Changed;
 use crate::request::{Answer, Dispatch, Outcome, Placement, Work};
 use crate::store::Store;
 use exact_plan::{Plan, Value};
+
+/// Whether a data source whose own id is `named` (a Rust `fn app_id`, app.ts's
+/// `appId`) is the app `app` (LLP 1030.008 D2): it names none, the app, or
+/// under a selected variant its `base`, the unsuffixed `app.id`. Such a
+/// source takes `app` as its id; any other id is another app's. The web
+/// build's rule is `namesApp` (scripts/variants.mjs), held to this one by the
+/// cases they share.
+pub fn names_app(named: &str, app: &str, base: Option<&str>) -> bool {
+    named.is_empty() || named == app || base == Some(named)
+}
+
+#[cfg(test)]
+#[test]
+fn rust_and_javascript_share_app_identity_cases() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../../scripts/fixtures/app-identity.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let id = |key: &str| case[key].as_str();
+        assert_eq!(
+            names_app(id("named").unwrap(), id("app").unwrap(), id("base")),
+            case["namesApp"].as_bool().unwrap(),
+            "{case}"
+        );
+    }
+}
+
+/// Selects the resources to refresh after a host announcement.
+#[derive(Clone, Copy)]
+pub enum ResourceChange<'a> {
+    /// Readers watching this topic in their last answer.
+    Topic(&'a str),
+    /// Readers watching any of these topics, announced together: each is
+    /// asked once, however many of them it watches.
+    Topics(&'a [String]),
+    /// Readers of this source, for every argument list.
+    Source(&'a str),
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for ResourceChange<'a> {
+    fn from(topic: &'a T) -> Self {
+        Self::Topic(topic.as_ref())
+    }
+}
 
 /// Stops a source's running call from another thread (LLP 1048.000 D10: a
 /// render's deadline). The call ends as a refusal, as one that threw does,
@@ -69,10 +113,50 @@ pub struct Native(std::sync::Arc<NativeSlots>);
 #[derive(Default)]
 pub struct NativeSlots {
     handler: std::sync::Mutex<Option<NativeHandler>>,
-    hosted: std::sync::Mutex<Option<NativeHandler>>,
+    hosted: std::sync::Mutex<Hosted>,
     hosted_call: std::sync::Mutex<Option<NativeCall>>,
     announce: std::sync::Mutex<Option<Announce>>,
     sync: std::sync::Mutex<Option<SyncAnswers>>,
+    background: std::sync::Mutex<BackgroundClock>,
+}
+
+/// Cumulative wall time this runner's page spent backgrounded or frozen:
+/// excluded from a data-module turn's wall backstop so OS process suspension
+/// in the background never refuses work within its CPU budget (#2654).
+#[derive(Default)]
+struct BackgroundClock {
+    total: std::time::Duration,
+    since: Option<std::time::Instant>,
+}
+
+impl BackgroundClock {
+    fn set(&mut self, in_background: bool, now: std::time::Instant) {
+        match (self.since, in_background) {
+            (None, true) => self.since = Some(now),
+            (Some(start), false) => {
+                self.total = self
+                    .total
+                    .saturating_add(now.saturating_duration_since(start));
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn elapsed_at(&self, now: std::time::Instant) -> std::time::Duration {
+        match self.since {
+            Some(start) => self
+                .total
+                .saturating_add(now.saturating_duration_since(start)),
+            None => self.total,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Hosted {
+    app: Option<NativeHandler>,
+    packages: Option<NativeHandler>,
 }
 
 /// Each module's synchronous form, by `extension.name`: the runner's answer
@@ -93,13 +177,54 @@ pub type NativeCall = std::sync::Arc<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + 
 /// JSON body and the reply to send when it is done.
 pub type NativeHandler = std::sync::Arc<dyn Fn(Vec<u8>, crate::Reply) + Send + Sync>;
 
+thread_local! {
+    static LIBRARY_LOAD_TIME: std::cell::Cell<std::time::Duration> = const {
+        std::cell::Cell::new(std::time::Duration::ZERO)
+    };
+}
+
 impl Native {
+    /// The host's library mapping inside this thread's synchronous calls
+    /// (LLP 1067.000.001 D7), excluded only from a turn's wall backstop.
+    pub fn record_library_load(time: std::time::Duration) {
+        LIBRARY_LOAD_TIME.with(|total| total.set(total.get().saturating_add(time)));
+    }
+
+    /// Cumulative mapping time on the calling thread, independent of its source.
+    pub fn library_load_time() -> std::time::Duration {
+        LIBRARY_LOAD_TIME.with(std::cell::Cell::get)
+    }
+
+    /// Record whether this runner's page is backgrounded or frozen so its data
+    /// turns exclude OS-suspended wall intervals from their wall backstop (#2654).
+    pub fn set_background(&self, in_background: bool) {
+        self.set_background_at(in_background, std::time::Instant::now());
+    }
+
+    fn set_background_at(&self, in_background: bool, now: std::time::Instant) {
+        self.0
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set(in_background, now);
+    }
+
+    /// Cumulative wall time this runner's page has spent backgrounded or frozen
+    /// up to `now`, including an ongoing background interval.
+    pub fn background_time_at(&self, now: std::time::Instant) -> std::time::Duration {
+        self.0
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed_at(now)
+    }
+
     /// Fill the slot (activation) or empty it (unload).
     pub fn set(&self, handler: Option<NativeHandler>) {
         *self.0.handler.lock().unwrap_or_else(|e| e.into_inner()) = handler;
     }
 
-    /// The handler now: the source's own, else the host's app module.
+    /// The source's handler, then the host's app module, then the package shell.
     pub fn handler(&self) -> Option<NativeHandler> {
         let own = self
             .0
@@ -108,8 +233,24 @@ impl Native {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         own.or_else(|| {
+            let hosted = self.0.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            hosted.app.as_ref().or(hosted.packages.as_ref()).cloned()
+        })
+    }
+
+    /// The handler for a module's (package's) calls: the host's app module,
+    /// where packages live, before the source's own. A data module's native
+    /// module (a Rust library in the slot, LLP 1154 D3) answers its own
+    /// `native.later` through [`Native::handler`], so it cannot shadow every
+    /// package when the app links both.
+    pub fn extension_handler(&self) -> Option<NativeHandler> {
+        let hosted = {
+            let hosted = self.0.hosted.lock().unwrap_or_else(|e| e.into_inner());
+            hosted.packages.as_ref().or(hosted.app.as_ref()).cloned()
+        };
+        hosted.or_else(|| {
             self.0
-                .hosted
+                .handler
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
@@ -121,7 +262,16 @@ impl Native {
     /// source leaves it, and it answers when the source has no handler of
     /// its own. `None` removes it.
     pub fn host(&self, handler: Option<NativeHandler>) {
-        *self.0.hosted.lock().unwrap_or_else(|e| e.into_inner()) = handler;
+        self.0.hosted.lock().unwrap_or_else(|e| e.into_inner()).app = handler;
+    }
+
+    /// A separate package dispatcher, including on a shell with no app data module.
+    pub fn host_packages(&self, handler: Option<NativeHandler>) {
+        self.0
+            .hosted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .packages = handler;
     }
 
     /// The app module's synchronous call, beside [`Native::host`]; `None`
@@ -142,10 +292,13 @@ impl Native {
             let named = serde_json::from_slice::<serde_json::Value>(body)
                 .ok()
                 .and_then(|v| {
+                    let (extension, sync) = Native::sync_form(&v)?;
                     Some(format!(
-                        "{}.{}",
-                        v.get("extension")?.as_str()?,
-                        v.get("sync")?.as_str()?
+                        "{extension}.{sync}{}",
+                        v["owner"]
+                            .as_str()
+                            .map(|s| format!("#{s}"))
+                            .unwrap_or_default()
                     ))
                 });
             let Some(key) = named else { return call(body) };
@@ -159,6 +312,18 @@ impl Native {
                 None => Ok(br#"{"error":"NotSupportedError"}"#.to_vec()),
             }
         }))
+    }
+
+    /// A module's (package's) synchronous form, `{"extension", "sync",
+    /// "args"}`: its extension and sync names, or `None` for any other
+    /// request, such as an app's own `native.call` that carries an
+    /// `extension` field. [`Native::hosted_call`] answers by it and a source
+    /// with a native module of its own sends the host only what it accepts.
+    pub fn sync_form(request: &serde_json::Value) -> Option<(&str, &str)> {
+        Some((
+            request.get("extension")?.as_str()?,
+            request.get("sync")?.as_str()?,
+        ))
     }
 
     /// The modules' synchronous answers now (the runner's).
@@ -177,6 +342,7 @@ impl Native {
             .hosted
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .app
             .is_some()
     }
 
@@ -233,6 +399,8 @@ pub struct InFlight<'a> {
     pub source: &'a str,
     /// The arguments it asks with.
     pub args: &'a [Value],
+    /// The request's fetch within its answer's set (LLP 1162 D2).
+    pub fetch: Option<u64>,
     /// The continuation token the source handed out for it, when it is one
     /// (`None` for a fetch or storage request, or where a forwarder can no
     /// longer tell): what tells two calls with equal arguments apart.
@@ -271,28 +439,74 @@ pub struct Overlaid {
     pub keep: Vec<u64>,
 }
 
-/// What a request answers: a resource or a mutation, by its index in the
-/// plan. The runner keeps at most one request in flight per target (LLP
-/// 1016 D5), so an executor that parks a call until its reply comes keys
-/// it by target: two targets may ask one source with equal arguments.
+/// A data module's report (LLP 1175 D3): a plain HTTP request a listener for
+/// its global's error events made while it was dispatched. No answer waits
+/// for it. The runner runs it as module work ([`DataSource::take_reports`]),
+/// with the authority its own records give `by`.
+#[derive(Debug)]
+pub struct Report {
+    /// The source's token for the reply ([`DataSource::module_delivery`]).
+    pub token: u64,
+    /// The request, with no reach yet: the runner stamps it.
+    pub request: crate::request::Request,
+    /// Whose turn the listener interrupted.
+    pub by: Reporter,
+}
+
+/// Whose turn a report was made in, as the source knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reporter {
+    /// The answer for this target was running when the event was dispatched.
+    Answer(Target),
+    /// A tool's handler was running.
+    Tool,
+    /// No answer was: a background round, a module turn, or a step of an
+    /// answer outside its own turn.
+    None,
+}
+
+/// What a request answers: a runtime resource row, a plan mutation, or one
+/// send of a `parallel` mutation. The runner keeps one answer
+/// in flight per target, with a set of requests for a resource (LLP 1162 D2).
+/// Two targets may ask one source with equal arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
-    /// `plan.resources[i]`.
+    /// A declared resource or a runtime member of a resource over a list.
     Resource(usize),
     /// `plan.mutations[i]`.
     Mutation(usize),
+    /// Send `n` of `plan.mutations[m]`, a `parallel` mutation (LLP 1161.000
+    /// D5): numbered when the send is made, in send order, and the same
+    /// through its continuations. Each send is its own request in flight.
+    Sent(usize, u64),
 }
 
 impl Target {
-    /// `Resource(3)`, `Mutation(0)`: what `{:?}` writes, without `core::fmt`
-    /// (a module call's key carries it, on a first press's path).
+    /// `Resource(3)`, `Mutation(0)`, `Sent(0, 7)`: what `{:?}` writes,
+    /// without `core::fmt` (a module call's key carries it, on a first
+    /// press's path).
     pub fn text(self) -> String {
         match self {
             Target::Resource(i) => exact_num::text!("Resource({})", i),
             Target::Mutation(i) => exact_num::text!("Mutation({})", i),
+            Target::Sent(m, n) => exact_num::text!("Sent({}, {})", m, n),
+        }
+    }
+
+    /// The mutation a send answers, whether it is the mutation's one
+    /// request or one of a parallel mutation's.
+    pub fn mutation(self) -> Option<usize> {
+        match self {
+            Target::Mutation(m) | Target::Sent(m, _) => Some(m),
+            Target::Resource(_) => None,
         }
     }
 }
+
+/// A source may combine an unasked queue tail with a newer send to that
+/// same source. Return arguments that preserve the pair's final state and
+/// effects, or `None` to keep both. The merger never reads or writes the store.
+pub type QueuedSendReplacer = fn(&str, &[Value], &[Value]) -> Option<Vec<Value>>;
 
 /// Borrowed bytes of one pinned snapshot cohort (LLP 1126 D8).
 #[derive(Clone, Copy)]
@@ -307,9 +521,121 @@ pub struct SnapshotModule<'a> {
     pub kind: &'a str,
 }
 
-/// The app's data source: the one seam through which computation enters
-/// (LLP 1004 D4). Implemented once, in Rust, by the app's data crate.
-pub trait DataSource {
+// Keep the leaf defaults and the complete wrapper contract in one declaration.
+macro_rules! data_source_self {
+    (mut $this:ident) => {
+        $this
+    };
+    ($this:ident) => {
+        $this
+    };
+}
+
+macro_rules! data_source {
+    (
+        required {
+            $(
+                $(#[$required_doc:meta])*
+                fn $required:ident(&$r_receiver:ident $($r_self:ident)?
+                    $(, $r_arg:ident: $r_type:ty)* $(,)?) -> $r_result:ty;
+            )*
+        }
+        $(
+            $(#[$doc:meta])*
+            fn $name:ident(&$receiver:ident $($this:ident)?
+                $(, $arg:ident: $arg_type:ty)* $(,)?) $(-> $result:ty)?
+                $(where Self: $bound:ident,)? $body:block
+        )*
+        defaults {
+            $(
+                $(#[$new_doc:meta])*
+                fn $new:ident(&mut $new_self:ident $(, $new_arg:ident: $new_type:ty)*)
+                    -> $new_result:ty $new_body:block
+            )*
+        }
+    ) => {
+        /// The app's data source: the one seam through which computation enters
+        /// (LLP 1004 D4). Leaves implement this trait; sources that wrap another
+        /// implement [`DataSourceWrapper`] to handle host capabilities explicitly.
+        pub trait DataSource: 'static {
+            $(
+                $(#[$new_doc])*
+                fn $new(&mut $new_self, $($new_arg: $new_type),*) -> $new_result $new_body
+            )*
+            $(
+                $(#[$required_doc])*
+                fn $required(&$r_receiver $($r_self)?, $($r_arg: $r_type),*) -> $r_result;
+            )*
+            $(
+                $(#[$doc])*
+                fn $name(&$receiver $($this)?, $($arg: $arg_type),*) $(-> $result)?
+                    $(where Self: $bound,)? $body
+            )*
+        }
+
+        /// A composing or forwarding source handles every data-source method.
+        /// Implementations forward, translate, or explicitly refuse each call.
+        /// The request-set methods default to the single-request seam (LLP 1162 D2).
+        /// Queue merging is opt-in. The remaining defaults are for leaves.
+        ///
+        /// ```compile_fail,E0046
+        /// use exact_runner::{DataError, DataSourceWrapper, Value};
+        /// struct Incomplete;
+        /// impl DataSourceWrapper for Incomplete {
+        ///     fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+        ///         Ok(Value::Unit)
+        ///     }
+        /// }
+        /// ```
+        pub trait DataSourceWrapper {
+            $(
+                $(#[$new_doc])*
+                fn $new(&mut $new_self, $($new_arg: $new_type),*) -> $new_result $new_body
+            )*
+            $(
+                $(#[$required_doc])*
+                fn $required(&$r_receiver $($r_self)?, $($r_arg: $r_type),*) -> $r_result;
+            )*
+            $(
+                $(#[$doc])*
+                fn $name(&$receiver $($this)?, $($arg: $arg_type),*) $(-> $result)?
+                    $(where Self: $bound,)?;
+            )*
+        }
+
+        impl<T: DataSourceWrapper + ?Sized + 'static> DataSource for T {
+            $(
+                fn $new(&mut $new_self, $($new_arg: $new_type),*) -> $new_result {
+                    <T as DataSourceWrapper>::$new($new_self, $($new_arg),*)
+                }
+            )*
+            $(
+                fn $required(&$r_receiver $($r_self)?, $($r_arg: $r_type),*) -> $r_result {
+                    <T as DataSourceWrapper>::$required(
+                        data_source_self!($r_receiver $($r_self)?), $($r_arg),*
+                    )
+                }
+            )*
+            $(
+                fn $name(&$receiver $($this)?, $($arg: $arg_type),*) $(-> $result)?
+                    $(where Self: $bound,)? {
+                    <T as DataSourceWrapper>::$name(
+                        data_source_self!($receiver $($this)?), $($arg),*
+                    )
+                }
+            )*
+        }
+    };
+}
+
+data_source! {
+    required {
+        /// Answer a resource's or a mutation's request now. `args` are the
+        /// resource's argument expressions evaluated against current state, or
+        /// a `send`'s arguments. Bake and every in-process source use this.
+        fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError>;
+    }
+
     /// Prepare a disposable, read-only snapshot refresh before activation.
     /// Bytecode and its receipt come from the app's pinned generation, never
     /// from a separately selected update (LLP 1126.000 WP5).
@@ -342,6 +668,32 @@ pub trait DataSource {
         let _ = owner;
     }
 
+    /// This source answers a process that renders the web's pages, at build
+    /// or while serving: what it renders must be what the browser's bundle
+    /// reads, so a setting a launch may give reads the build's value (LLP
+    /// 1153.002 D2). Called before activation; a wrapper passes it on.
+    fn render_web(&mut self) {}
+
+    /// Whether the module serving `source` has latched ambient clock or
+    /// `Math.random()` taint (`(clock, entropy)`; LLP 1195.000 D2.5).
+    fn ambient_taint(&self, _source: &str) -> (bool, bool) {
+        (false, false)
+    }
+
+    /// A reply the runner dropped because its ticket was no longer pending
+    /// (a let-go worker or ordered turn; LLP 1069.005 D2). A source whose
+    /// turn ran against a separate store records any dropped draws of
+    /// randomness and ambient clock reads on `store` here.
+    fn dropped_reply(&mut self, store: &mut Store, outcome: &Outcome) {
+        let _ = (store, outcome);
+    }
+
+    /// Whether an abandoned turn is still running off the runner's thread, so
+    /// its realm must not be reused warm before that work finishes.
+    fn abandoned_work_in_flight(&self) -> bool {
+        false
+    }
+
     /// Host-selected application directories. Configuration records paths only;
     /// implementations must defer opening storage until after first pixel.
     fn configure_storage(
@@ -365,7 +717,9 @@ pub trait DataSource {
 
     /// Take native work for an executor-local continuation exactly once. The
     /// closure owns its inputs and runs on the host worker, never the renderer.
-    /// Missing or consumed tokens are refused by that executor.
+    /// Missing or consumed tokens are refused by that executor. A source that
+    /// hands one out declares it ([`crate::HostWork`]), which the bake reads
+    /// to link the executor into an Apple production binary (LLP 1047.001 D12).
     fn continuation(&mut self, token: u64) -> Option<Box<dyn FnOnce() -> Outcome + Send>> {
         let _ = token;
         None
@@ -466,7 +820,10 @@ pub trait DataSource {
     /// go. A call this source set aside is dropped unless `let_go` names it;
     /// after a `refused` commit, one whose request is in flight again is put
     /// back instead, and its replacement dropped. A source that forwards
-    /// `background` forwards this and `module_landed`.
+    /// `background` forwards this and `module_landed`. `store` is the Store
+    /// as committed when the requests were let go, read-only and outside a
+    /// worker's ordered set (LLP 1027.002 Change 2): nothing here may depend on
+    /// what a turn still in flight could change.
     fn keep_sent(
         &mut self,
         store: &Store,
@@ -484,13 +841,15 @@ pub trait DataSource {
     /// delivered under the token it returns ([`DataSource::module_landed`]),
     /// and returns the answer's continuation, in which the timer runs. `None`
     /// leaves the answer waiting for the reply. A source that forwards
-    /// `keep_sent` forwards this.
+    /// `keep_sent` forwards this. `fetch` names the request within a
+    /// resource's set, whose wake times may differ (LLP 1162 D2).
     fn timer_before_reply(
         &mut self,
         store: &Store,
         in_flight: InFlight<'_>,
+        fetch: Option<u64>,
     ) -> Option<(u64, crate::request::Request)> {
-        let _ = (store, in_flight);
+        let _ = (store, in_flight, fetch);
         None
     }
 
@@ -507,6 +866,15 @@ pub trait DataSource {
         Ok(())
     }
 
+    /// The reports the module made since the last take (LLP 1175 D3). The
+    /// runner takes them after every call into the source and runs each as
+    /// module work, its reply delivered under its token
+    /// ([`DataSource::module_delivery`]). A source that forwards
+    /// `module_landed` forwards this.
+    fn take_reports(&mut self) -> Vec<Report> {
+        Vec::new()
+    }
+
     /// The module's background storage now, or `None` for a source that
     /// has none (LLP 1097 D8).
     fn background_state(&self) -> Option<BackgroundState> {
@@ -517,6 +885,10 @@ pub trait DataSource {
     /// D8): console output, including a refused answer's turn, plus failed
     /// storage and unhandled rejections. The runner writes them to the
     /// journal after each answer and reply, and after a background round.
+    /// A line the app's `console` wrote is marked with its method
+    /// ([`Console::mark`](crate::Console::mark)): the runner journals it as
+    /// `console: …` and hands it to the host's sink
+    /// ([`Runner::set_console`](crate::Runner::set_console), LLP 1027.009).
     fn take_logs(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -532,10 +904,37 @@ pub trait DataSource {
         Vec::new()
     }
 
+    /// Resume one untargeted tool invocation by the request the runner holds.
+    fn parse_tool(
+        &mut self,
+        fetch: Option<u64>,
+        continuation: Option<u64>,
+        store: &mut Store,
+        source: &str,
+        args: &[Value],
+        outcome: Outcome,
+    ) -> Result<Answer, DataError> {
+        let _ = (fetch, continuation);
+        self.parse(store, source, args, outcome)
+    }
+
+    /// The module owning `source`; an empty name selects background work.
+    fn module_identity(&self, source: &str) -> Option<super::ModuleIdentity> {
+        let _ = source;
+        None
+    }
+
     /// The host's wake, for a source that hears an abort off the host's
     /// thread (a worker's let-go): it calls `wake` after it has one to take.
     fn abort_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         let _ = wake;
+    }
+
+    /// Receive a handle for announcing topic changes from any thread
+    /// (LLP 1016.002). Called once the host installs a wake on the runner.
+    /// A source that wraps another forwards this to its inner source(s).
+    fn changes(&mut self, changed: Changed) {
+        let _ = changed;
     }
 
     /// Activate deferred logic after first pixel; binary-bound sources do nothing.
@@ -578,15 +977,12 @@ pub trait DataSource {
         ))
     }
 
-    /// Answer a resource's or a mutation's request now. `args` are the
-    /// resource's argument expressions evaluated against current state, or
-    /// a `send`'s arguments. Bake and every in-process source use this.
-    fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError>;
-
     /// The app identity, reverse-DNS (LLP 1023 D5) — the one declaration:
     /// bake writes it into the plan header, and boot refuses a plan whose
     /// header names a different app. Empty is unnamed — a fixture or a
-    /// stand-in — and unnamed matches anything.
+    /// stand-in — and unnamed matches anything. An app's generated entry
+    /// gives an unnamed source its manifest's `app.id`
+    /// (`exact_logic::Swappable::named`), which names its storage.
     fn app_id(&self) -> &str {
         ""
     }
@@ -672,6 +1068,16 @@ pub trait DataSource {
         ""
     }
 
+    /// Optional binary-bound Rust entry point, without activating this source (LLP 1162.000 D2).
+    fn launch(&self) -> Option<crate::request::Launch> {
+        None
+    }
+
+    /// Checked process-start definitions, without activating this source (LLP 1162.000 D2).
+    fn preloads(&self) -> &[crate::request::Preload] {
+        &[]
+    }
+
     /// Identity of replaceable logic, if any. A changed identity invalidates
     /// carried resource answers, but not slots, the clock, or app secrets.
     /// Rust sources remain binary-bound and return `None`.
@@ -679,10 +1085,17 @@ pub trait DataSource {
         None
     }
 
-    /// The plan this source answers for — once, at boot, after the identity
-    /// gate and before any answer (LLP 1027 D2). An executor that marshals
-    /// by the plan's declared shapes reads the `sources` table here; a Rust
-    /// crate has nothing to learn and ignores it.
+    /// The plan this source answers for: at each boot, after the identity
+    /// gate ([`Plan::is_app`]) and before any answer (LLP 1027 D2). An
+    /// executor that marshals by the plan's declared shapes reads the
+    /// `sources` table here; a Rust crate has nothing to learn and ignores it.
+    ///
+    /// A source can be bound more than once. A host that loads one ahead of
+    /// its boot binds it first, behind the same gate, so what a module reads
+    /// of the plan as it loads is what its boot binds; a source kept from one
+    /// boot to the next is bound at each. So binding replaces what an earlier
+    /// binding learned, and binding the plan a source already holds changes
+    /// nothing.
     fn bind(&mut self, plan: &Plan) {
         let _ = plan;
     }
@@ -786,11 +1199,11 @@ pub trait DataSource {
     /// Run one draw request (LLP 1056 D4). The runner keeps one Rust
     /// recorder per canvas generation and passes it as `ctx`; the default
     /// draws with [`DataSource::draw_2d`] into it and answers now. A source
-    /// with its own recorders (TypeScript) records with its own, keyed by
-    /// the request's canvas and generation, and may answer
-    /// [`super::Drawn::Later`], delivering through
-    /// [`super::Runner::canvas_reply`]. A source that forwards forwards this
-    /// too.
+    /// with its own recorders keys them by canvas and generation. It may
+    /// answer [`super::Drawn::Later`] and deliver the reply through
+    /// [`super::Runner::canvas_reply`]. If the source lost the requested
+    /// recorder, [`super::Drawn::Lost`] tells the runner to retire that
+    /// generation and start a fresh one.
     fn draw(
         &mut self,
         request: &super::DrawRequest<'_>,
@@ -811,6 +1224,44 @@ pub trait DataSource {
     fn canvases_retired(&mut self, retired: &[(u64, u32)]) {
         let _ = retired;
     }
+
+    defaults {
+        /// Optional queue-tail replacement for sources hosted by the embedded
+        /// runner. The browser's queue keeps sends in FIFO order.
+        /// `None` asks for the default rule. Return the same rule for a
+        /// given argument throughout the source instance's lifetime.
+        /// Worker placement reads each rule once per bind and combines
+        /// according to that first read even if the source changes it.
+        fn queued_send_replacer(&mut self, source: Option<&str>) -> Option<QueuedSendReplacer> {
+            let _ = source;
+            None
+        }
+
+        /// Requests made by the last `Later` answer for `target`, after its
+        /// first request, in order. Taken once per turn (LLP 1162 D2).
+        /// A source forwarding request sets forwards this too.
+        fn more_for(&mut self, target: Target) -> Vec<crate::Request> {
+            let _ = target;
+            Vec::new()
+        }
+
+        /// Deliver a reply naming its request's [`crate::Request::fetch`]
+        /// (LLP 1162 D2). `None` keeps the answer in flight without new work;
+        /// it is valid only for a resource with other requests still out.
+        /// A source forwarding request sets forwards this too.
+        fn parse_fetch_for(
+            &mut self,
+            target: Target,
+            fetch: Option<u64>,
+            store: &mut Store,
+            source: &str,
+            args: &[Value],
+            outcome: Outcome
+        ) -> Result<Option<Answer>, DataError> {
+            let _ = fetch;
+            self.parse_for(target, store, source, args, outcome).map(Some)
+        }
+    }
 }
 
 /// A Contract app without application data has no sources to answer.
@@ -827,8 +1278,12 @@ pub enum DataError {
     UnknownSource(String),
     BadArguments(String),
     Unavailable(String),
-    /// Build-time storage cannot answer; use the resource placeholder until activation.
-    DeferredAtBake(String),
+    /// A build-time call cannot answer; use the resource placeholder until activation.
+    DeferredAtBake {
+        message: String,
+        /// An invalid option needs a build warning; ordinary deferral does not.
+        warning: bool,
+    },
     /// The seam to a loaded Rust module could not carry the call (an
     /// answer over its bound, a trap): the source is there but cannot
     /// answer now. A resource asked this fails; it does not refuse the
@@ -855,11 +1310,123 @@ impl std::fmt::Display for DataError {
             Self::UnknownSource(name) => write!(f, "unknown source: {name}"),
             Self::BadArguments(reason)
             | Self::Unavailable(reason)
-            | Self::DeferredAtBake(reason)
+            | Self::DeferredAtBake {
+                message: reason, ..
+            }
             | Self::Interface(reason)
             | Self::Overrun(reason)
             | Self::Failed(_, reason, _) => f.write_str(reason),
         }
+    }
+}
+
+mod boxed;
+
+#[cfg(test)]
+mod native_tests {
+    #[test]
+    fn a_module_call_reaches_the_host_module_beside_a_source_native_module() {
+        let slot = super::Native::default();
+        let tag = |t: &'static str| -> super::NativeHandler {
+            std::sync::Arc::new(move |_body, reply: crate::Reply| {
+                reply.send(crate::Outcome::Response(crate::Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: t.as_bytes().to_vec(),
+                }))
+            })
+        };
+        let run = |h: Option<super::NativeHandler>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.expect("a handler")(Vec::new(), crate::Reply::new(move |o| tx.send(o).unwrap()));
+            match rx.recv().unwrap() {
+                crate::Outcome::Response(r) => String::from_utf8(r.body).unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(slot.extension_handler().is_none());
+        slot.set(Some(tag("source")));
+        assert_eq!(
+            run(slot.extension_handler()),
+            "source",
+            "no host module: the source's own answers"
+        );
+        slot.host(Some(tag("host")));
+        assert_eq!(
+            run(slot.extension_handler()),
+            "host",
+            "packages live in the host's module"
+        );
+        assert_eq!(
+            run(slot.handler()),
+            "source",
+            "the source's own native.later stays its own"
+        );
+        slot.host_packages(Some(tag("packages")));
+        slot.set(None);
+        assert_eq!(run(slot.handler()), "host");
+        assert_eq!(run(slot.extension_handler()), "packages");
+        slot.host(None);
+        assert!(!slot.hosted());
+        assert_eq!(run(slot.handler()), "packages");
+        slot.host(Some(tag("another host")));
+        assert!(slot.hosted());
+        assert_eq!(run(slot.handler()), "another host");
+        assert_eq!(run(slot.extension_handler()), "packages");
+        slot.host_packages(None);
+        assert_eq!(run(slot.extension_handler()), "another host");
+        slot.host(None);
+        assert!(slot.handler().is_none());
+    }
+
+    #[test]
+    fn background_time_tracks_completed_and_ongoing_intervals() {
+        use std::time::{Duration, Instant};
+        let slot = super::Native::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let t2 = t0 + Duration::from_secs(7);
+        let t3 = t0 + Duration::from_secs(10);
+        let t4 = t0 + Duration::from_secs(14);
+        assert_eq!(slot.background_time_at(t1), Duration::ZERO);
+        slot.set_background_at(true, t1);
+        // Repeated entry is idempotent; an in-flight read counts up to `now`.
+        slot.set_background_at(true, t1 + Duration::from_secs(1));
+        assert_eq!(slot.background_time_at(t2), Duration::from_secs(5));
+        // A clone (e.g. a worker module's slot) observes the same interval.
+        let worker = slot.clone();
+        assert_eq!(worker.background_time_at(t2), Duration::from_secs(5));
+        slot.set_background_at(false, t2);
+        slot.set_background_at(false, t3);
+        assert_eq!(slot.background_time_at(t3), Duration::from_secs(5));
+        // A second interval adds to the first.
+        slot.set_background_at(true, t3);
+        assert_eq!(slot.background_time_at(t4), Duration::from_secs(9));
+    }
+}
+
+/// A data source that answers no application queries, carrying only an app's
+/// identity and grants. Used by production embedded builds whose `app.ts`
+/// reaches no TypeScript code, allowing the linker to strip the JS engine.
+#[derive(Clone, Default)]
+pub struct GrantsData {
+    /// App identity for runtime grants and storage scoping.
+    pub app: String,
+    /// Declared grants string for the embedded app.
+    pub grants: String,
+}
+
+impl DataSource for GrantsData {
+    fn app_id(&self) -> &str {
+        &self.app
+    }
+    fn grants(&self) -> &str {
+        &self.grants
+    }
+    fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+        Err(DataError::Unavailable(format!(
+            "{source}: no application data source is linked"
+        )))
     }
 }
 
@@ -870,7 +1437,11 @@ mod target_tests {
     #[test]
     fn a_target_text_is_its_debug_text() {
         for i in [0, 1, 9, 10, 4_294_967_295, usize::MAX] {
-            for target in [Target::Resource(i), Target::Mutation(i)] {
+            for target in [
+                Target::Resource(i),
+                Target::Mutation(i),
+                Target::Sent(i, i as u64),
+            ] {
                 assert_eq!(target.text(), format!("{target:?}"));
             }
         }

@@ -5,7 +5,7 @@
 //! subset explicit. The same parser serves literals, runtime writes and wire
 //! decode; the web only excludes the few valid forms Taffy cannot run.
 
-use cssparser::{serialize_identifier, Parser, ParserInput, Token};
+use cssparser::{serialize_identifier, Parser, Token};
 #[cfg(not(target_arch = "wasm32"))]
 use taffy::prelude::{
     auto, fit_content, fr, length, line, max_content, min_content, minmax, percent, span,
@@ -32,8 +32,9 @@ use super::{
 use crate::error::{DecodeError, StyleValueError};
 use crate::wire::codec::{Reader, Writer};
 
-/// The grid grammars, once linked ([`link`]). Only a wasm artifact reads
-/// this table; native hosts and the compiler call the parsers directly.
+/// The grid grammars, once linked ([`link`]). A wasm artifact reads this
+/// table, whose value forms are the grammar's; a native one keeps its value
+/// forms and reads only the two parsers ([`NATIVE`]).
 #[cfg(target_arch = "wasm32")]
 struct Parsers {
     tracks: fn(&str, bool) -> Option<GridTracks>,
@@ -50,11 +51,23 @@ struct Parsers {
 #[cfg(target_arch = "wasm32")]
 static LINKED: std::sync::OnceLock<Parsers> = std::sync::OnceLock::new();
 
-/// Link CSS grid's grammars (LLP 1047 D2, linked by use). A web artifact
-/// links them when its plan binds any grid row, and admission refuses such a
-/// plan before boot when they are absent (D6). Native artifacts and the
-/// compiler parse directly.
+/// A native artifact's grid parsers, once linked: tracks and placement. The
+/// kernel's own tests parse directly.
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+type NativeParsers = (
+    fn(&str, bool) -> Option<GridTracks>,
+    fn(&str) -> Option<GridPlacement>,
+);
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+static NATIVE: std::sync::OnceLock<NativeParsers> = std::sync::OnceLock::new();
+
+/// Link CSS grid's grammars (LLP 1047 D2, linked by use). An artifact links
+/// them when its plan binds any grid row (on Apple, with the grid algorithm,
+/// LLP 1047.001 D10), and admission refuses such a plan before boot when
+/// they are absent (D6). The compiler and [`crate::Kernel::new`] link them.
 pub fn link() {
+    #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+    let _ = NATIVE.set((GridTracks::check, GridPlacement::check));
     #[cfg(target_arch = "wasm32")]
     let _ = LINKED.set(Parsers {
         tracks: GridTracks::check,
@@ -70,7 +83,7 @@ pub fn link() {
 }
 
 /// A minimum breadth in `minmax()` (CSS does not admit a flexible minimum).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GridTrackMin {
     /// Layout points.
     Points(f32),
@@ -87,7 +100,7 @@ pub enum GridTrackMin {
 }
 
 /// A maximum breadth in `minmax()`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GridTrackMax {
     /// A flexible fraction of the free space.
     Fr(f32),
@@ -115,7 +128,7 @@ pub enum GridFitContent {
 }
 
 /// One non-repeated CSS grid track.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum GridTrack {
     /// A flexible fraction of the free space.
     Fr(f32),
@@ -181,6 +194,8 @@ pub struct GridTracks {
     finite: bool,
     #[cfg(target_arch = "wasm32")]
     valid: bool,
+    #[cfg(target_arch = "wasm32")]
+    several: bool,
 }
 
 impl Default for GridTracks {
@@ -195,6 +210,8 @@ impl Default for GridTracks {
             finite: true,
             #[cfg(target_arch = "wasm32")]
             valid: true,
+            #[cfg(target_arch = "wasm32")]
+            several: false,
         }
     }
 }
@@ -211,9 +228,11 @@ impl GridTracks {
         #[cfg(not(target_arch = "wasm32"))]
         let line_names: Vec<Vec<String>> = vec![Vec::new(); tracks.len().saturating_add(1)];
         #[cfg(target_arch = "wasm32")]
-        let finite = tracks.iter().copied().all(track_finite);
+        let finite = tracks.iter().cloned().all(track_finite);
         #[cfg(target_arch = "wasm32")]
-        let valid = tracks.len() <= MAX_GRID_TRACKS && tracks.iter().copied().all(track_valid);
+        let valid = tracks.len() <= MAX_GRID_TRACKS && tracks.iter().cloned().all(track_valid);
+        #[cfg(target_arch = "wasm32")]
+        let several = tracks.len() > 1;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             components: tracks.into_iter().map(GridTrackComponent::Single).collect(),
@@ -224,6 +243,8 @@ impl GridTracks {
             finite,
             #[cfg(target_arch = "wasm32")]
             valid,
+            #[cfg(target_arch = "wasm32")]
+            several,
         }
     }
 
@@ -243,7 +264,9 @@ impl GridTracks {
         return LINKED
             .get()
             .and_then(|parsers| (parsers.tracks)(text, canonical));
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        return NATIVE.get().and_then(|(tracks, _)| tracks(text, canonical));
+        #[cfg(all(not(target_arch = "wasm32"), test))]
         Self::check(text, canonical)
     }
 
@@ -260,6 +283,8 @@ impl GridTracks {
         #[cfg(target_arch = "wasm32")]
         let finite = components.iter().all(component_finite);
         let valid = tracks_valid(&components, &line_names, &css);
+        #[cfg(target_arch = "wasm32")]
+        let several = components_several(&components);
         let value = Self {
             #[cfg(not(target_arch = "wasm32"))]
             components,
@@ -270,6 +295,8 @@ impl GridTracks {
             finite,
             #[cfg(target_arch = "wasm32")]
             valid,
+            #[cfg(target_arch = "wasm32")]
+            several,
         };
         valid.then_some(value)
     }
@@ -343,9 +370,31 @@ impl GridTracks {
         return false;
         #[cfg(not(target_arch = "wasm32"))]
         self.components.iter().any(|c| match c {
-            GridTrackComponent::Single(t) => track_reads_rem(*t),
-            GridTrackComponent::Repeat(r) => r.tracks.iter().copied().any(track_reads_rem),
+            GridTrackComponent::Single(t) => track_reads_rem(t.clone()),
+            GridTrackComponent::Repeat(r) => r.tracks.iter().cloned().any(track_reads_rem),
         })
+    }
+
+    /// Whether a track's calculation holds a viewport unit (`vw`, `vh`, `vmin`, `vmax`, …).
+    pub(crate) fn reads_viewport(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return false;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.components.iter().any(|c| match c {
+            GridTrackComponent::Single(t) => track_reads_viewport(t.clone()),
+            GridTrackComponent::Repeat(r) => r.tracks.iter().cloned().any(track_reads_viewport),
+        })
+    }
+
+    /// Whether the template can make two or more tracks: it names two or
+    /// more, a fixed `repeat()` naming its tracks once for each repetition,
+    /// or it repeats automatically (`auto-fill`, `auto-fit`), where the
+    /// container's size decides the count.
+    pub fn several(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.several;
+        #[cfg(not(target_arch = "wasm32"))]
+        components_several(&self.components)
     }
 
     /// `count` equal `1fr` tracks.
@@ -374,6 +423,24 @@ impl GridTracks {
         #[cfg(not(target_arch = "wasm32"))]
         self.line_names.clone()
     }
+}
+
+/// `GridTracks::several` of a template's components. A wasm kernel keeps no
+/// components, so it keeps this answer from the parse.
+fn components_several(components: &[GridTrackComponent]) -> bool {
+    let mut named = 0usize;
+    for component in components {
+        named = named.saturating_add(match component {
+            GridTrackComponent::Single(_) => 1,
+            GridTrackComponent::Repeat(GridRepeat {
+                count: GridRepeatCount::Count(count),
+                tracks,
+                ..
+            }) => usize::from(*count).saturating_mul(tracks.len()),
+            GridTrackComponent::Repeat(_) => return true,
+        });
+    }
+    named > 1
 }
 
 fn tracks_valid(components: &[GridTrackComponent], line_names: &[Vec<String>], css: &str) -> bool {
@@ -423,7 +490,9 @@ fn tracks_valid(components: &[GridTrackComponent], line_names: &[Vec<String>], c
 #[cfg(not(target_arch = "wasm32"))]
 fn component_to_taffy(value: &GridTrackComponent, env: &Env) -> TaffyComponent<String> {
     match value {
-        GridTrackComponent::Single(track) => TaffyComponent::Single(track_to_taffy(*track, env)),
+        GridTrackComponent::Single(track) => {
+            TaffyComponent::Single(track_to_taffy(track.clone(), env))
+        }
         GridTrackComponent::Repeat(repeat) => TaffyComponent::Repeat(TaffyRepeat {
             count: match repeat.count {
                 GridRepeatCount::Count(n) => TaffyRepeatCount::Count(n),
@@ -431,14 +500,14 @@ fn component_to_taffy(value: &GridTrackComponent, env: &Env) -> TaffyComponent<S
                 GridRepeatCount::AutoFit => TaffyRepeatCount::AutoFit,
             },
             tracks: (repeat.tracks.iter())
-                .map(|t| track_to_taffy(*t, env))
+                .map(|t| track_to_taffy(t.clone(), env))
                 .collect(),
             line_names: repeat.line_names.clone(),
         }),
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum GridTrackMaxExpanded {
     Track(GridTrackMax),
     FitContentPoints(f32),
@@ -498,20 +567,20 @@ fn max_from_taffy(value: TaffyMax) -> Option<GridTrackMaxExpanded> {
         TaffyMax::MaxContent => GridTrackMaxExpanded::Track(GridTrackMax::MaxContent),
         TaffyMax::FitContentPx(v) => GridTrackMaxExpanded::FitContentPoints(v),
         TaffyMax::FitContentPercent(v) => GridTrackMaxExpanded::FitContentPercent(v * 100.0),
-        TaffyMax::Calc(_) => return None,
+        TaffyMax::Calc(_) | TaffyMax::FitContentCalc(_) => return None,
     })
 }
 
 fn component_finite(value: &GridTrackComponent) -> bool {
     match value {
-        GridTrackComponent::Single(track) => track_finite(*track),
-        GridTrackComponent::Repeat(repeat) => repeat.tracks.iter().copied().all(track_finite),
+        GridTrackComponent::Single(track) => track_finite(track.clone()),
+        GridTrackComponent::Repeat(repeat) => repeat.tracks.iter().cloned().all(track_finite),
     }
 }
 
 fn component_valid(value: &GridTrackComponent) -> bool {
     match value {
-        GridTrackComponent::Single(track) => track_valid(*track),
+        GridTrackComponent::Single(track) => track_valid(track.clone()),
         GridTrackComponent::Repeat(repeat) => {
             !repeat.tracks.is_empty()
                 && repeat.line_names.len() == repeat.tracks.len().saturating_add(1)
@@ -521,7 +590,7 @@ fn component_valid(value: &GridTrackComponent) -> bool {
                     .flatten()
                     .all(|name| valid_grid_ident(name))
                 && !matches!(repeat.count, GridRepeatCount::Count(0))
-                && repeat.tracks.iter().copied().all(track_valid)
+                && repeat.tracks.iter().cloned().all(track_valid)
         }
     }
 }
@@ -559,7 +628,7 @@ fn component_css(value: &GridTrackComponent) -> String {
             let components = repeat
                 .tracks
                 .iter()
-                .copied()
+                .cloned()
                 .map(GridTrackComponent::Single)
                 .collect::<Vec<_>>();
             format!(
@@ -584,8 +653,8 @@ fn line_names_css(names: &[String]) -> String {
 
 fn component_is_fixed(value: &GridTrackComponent) -> bool {
     match value {
-        GridTrackComponent::Single(track) => track_is_fixed(*track),
-        GridTrackComponent::Repeat(repeat) => repeat.tracks.iter().copied().all(track_is_fixed),
+        GridTrackComponent::Single(track) => track_is_fixed(track.clone()),
+        GridTrackComponent::Repeat(repeat) => repeat.tracks.iter().cloned().all(track_is_fixed),
     }
 }
 
@@ -620,6 +689,17 @@ fn track_reads_rem(value: GridTrack) -> bool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn track_reads_viewport(value: GridTrack) -> bool {
+    let min = |m| matches!(m, GridTrackMin::Calc(c) if c.reads_viewport());
+    let max = |m| matches!(m, GridTrackMax::Calc(c) if c.reads_viewport());
+    match value {
+        GridTrack::Calc(c) => c.reads_viewport(),
+        GridTrack::MinMax(lo, hi) => min(lo) || max(hi),
+        _ => false,
+    }
+}
+
 fn track_finite(value: GridTrack) -> bool {
     match value {
         GridTrack::Fr(v) | GridTrack::Points(v) | GridTrack::Percent(v) => v.is_finite(),
@@ -633,7 +713,7 @@ fn track_finite(value: GridTrack) -> bool {
 }
 
 fn track_valid(value: GridTrack) -> bool {
-    track_finite(value)
+    track_finite(value.clone())
         && match value {
             GridTrack::Fr(v) | GridTrack::Points(v) | GridTrack::Percent(v) => v >= 0.0,
             GridTrack::FitContent(GridFitContent::Points(v) | GridFitContent::Percent(v)) => {
@@ -650,7 +730,7 @@ fn scalar(value: f32, suffix: &str) -> String {
 }
 
 fn track_css(value: &GridTrack) -> String {
-    match *value {
+    match value.clone() {
         GridTrack::Fr(v) => scalar(v, "fr"),
         GridTrack::Points(v) => scalar(v, "px"),
         GridTrack::Percent(v) => scalar(v, "%"),
@@ -843,7 +923,9 @@ impl GridPlacement {
     pub fn parse(text: &str) -> Option<Self> {
         #[cfg(target_arch = "wasm32")]
         return LINKED.get().and_then(|parsers| (parsers.placement)(text));
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(test)))]
+        return NATIVE.get().and_then(|(_, placement)| placement(text));
+        #[cfg(all(not(target_arch = "wasm32"), test))]
         Self::check(text)
     }
 
@@ -1036,8 +1118,7 @@ impl PlacementPart {
 }
 
 fn placement_tokens(text: &str) -> Option<(GridLine, Option<GridLine>)> {
-    let mut input = ParserInput::new(text);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(text);
     let mut parts = [PlacementPart::default(), PlacementPart::default()];
     let mut side = 0usize;
     while !parser.is_exhausted() {
@@ -1087,7 +1168,7 @@ fn check_set_dynamic(
                 .ok_or(StyleValueError::UnknownEnumValue { style: id })?;
         }
         StyleId::GridTemplateColumns | StyleId::GridTemplateRows => {
-            let parsed = GridTracks::check(&value.css_text(id)?, false)
+            let parsed = GridTracks::parse(&value.css_text(id)?)
                 .ok_or(StyleValueError::BadGridTracks { style: id })?;
             if id == StyleId::GridTemplateColumns {
                 style.rare.grid_template_columns = parsed;
@@ -1096,7 +1177,7 @@ fn check_set_dynamic(
             }
         }
         StyleId::GridColumn | StyleId::GridRow => {
-            let parsed = GridPlacement::check(&value.css_text(id)?)
+            let parsed = GridPlacement::parse(&value.css_text(id)?)
                 .ok_or(StyleValueError::BadGridPlacement { style: id })?;
             if id == StyleId::GridColumn {
                 style.rare.grid_column = parsed;
@@ -1194,8 +1275,7 @@ fn check_encode(style: &StyleProps, mask: StyleMask, writer: &mut Writer) {
 }
 
 fn parse_css_idents(text: &str) -> Option<Vec<String>> {
-    let mut input = ParserInput::new(text);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(text);
     let mut words = Vec::new();
     while !parser.is_exhausted() {
         match parser.next().ok()?.clone() {
@@ -1318,6 +1398,9 @@ mod tests {
             "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
             "repeat(2, minmax(calc(20% + 10px), max(30%, 120px)))",
             "clamp(20px, 25%, 80px) max(10px, 20%)",
+            "min(1vw, 20px)",
+            "clamp(160px, 20vw, 280px) 1fr",
+            "10vw minmax(15vh, 1fr)",
             "calc(10px - 20px)",
             "calc(NaN * 1px)",
             "min(1e100px, 20%)",
@@ -1328,7 +1411,7 @@ mod tests {
         }
         for value in [
             "var(--track)",
-            "min(1vw, 20px)",
+            "min(1cqw, 20px)",
             "min(1em, 20px)",
             "min(1cm, 20px)",
             "minmax(min(1fr, 2fr), 20px)",

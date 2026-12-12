@@ -1,3 +1,4 @@
+import { symbolSheet } from './glue-fixture.mjs';
 // LLP 1121 stage 14 C2: an icon whose SVG fills even-odd draws its holes on
 // the web. Its element is marked `data-symbol-evenodd` (element.rs, or the JS
 // target's `draw`, which reads the form's `evenodd:` marker), and each
@@ -5,12 +6,16 @@
 // the mask's `<path>`s with `fill-rule="evenodd"`: a ring of two squares
 // wound alike is clear in its middle. The same path as a nonzero icon is
 // filled through, as before. Measured from the screen, in each engine.
-import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { expect } from 'bun:test';
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
+import { decodePng } from '../../../scripts/png.mjs';
 import { withLook } from '../look.mjs';
 import { glueDeclarations } from './glue-fixture.mjs';
+import { engineTests } from '../../../scripts/coverage.mjs';
+
+const engineTest = await engineTests();
 
 const ROOT = resolve(import.meta.dir, '../../..');
 // Two squares wound alike in a 24 box: even-odd leaves the inner one clear.
@@ -19,15 +24,14 @@ const img = (id, rule) => `<img id="${id}" data-symbol-source="symbol:icon||0 0 
 const content = `<div style="display:flex;gap:16px;padding:16px">${img('odd', 'evenodd')}${img('nonzero', 'nonzero')}</div>`;
 // Each runtime's painter, its module's other parts stood in for.
 const RUNTIMES = {
-  'host/web/glue.js': ['const views = new Map([...document.querySelectorAll("#exact-root img")].entries()), log = () => {};', ['tintFit', 'refreshSymbols'], 'refreshSymbols();'],
-  'host/web-js/symbols.js': ['const All = true, journal = [], clock = { now: 0 }, appSource = () => {}, Images = new Set(document.querySelectorAll("#exact-root img")), image = e => Images.add(e);', ['inked', 'refresh'], 'refresh();'],
+  'host/web/glue.js': ['const views = new Map([...document.querySelectorAll("#exact-root img")].entries()), log = () => {}, host = {};', ['tintFit', 'refreshSymbols'], 'refreshSymbols();'],
+  'host/web-js/symbols.js': ['const All = true, journal = [], clock = { now: 0 }, appSource = () => {}, Images = new Set(document.querySelectorAll("#exact-root img")), image = e => Images.add(e), ScaleDown = new Set(), taken = () => {};', ['refresh'], 'refresh();'],
 };
 
-for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand, names, run]] of Object.entries(RUNTIMES)) test(`${engine}: an even-odd icon draws its hole, a nonzero one is filled through (${file})`, async () => {
+for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand, names, run]] of Object.entries(RUNTIMES)) engineTest[engine](`${engine}: an even-odd icon draws its hole, a nonzero one is filled through (${file})`, async () => {
   const source = readFileSync(resolve(ROOT, file), 'utf8');
-  const style = source.match(/'(@property --exact-tint[^']*)'/)[1];
   const html = withLook(readFileSync(resolve(ROOT, 'host/web/index.html'), 'utf8'))
-    .replace('<div id="exact-root"></div>', `<style>${style} #exact-root img { --exact-tint: rgb(255, 0, 0) !important; }</style><div id="exact-root">${content}</div>`)
+    .replace('<div id="exact-root"></div>', `<style>#exact-root img { --exact-tint: rgb(255, 0, 0) !important; }</style><div id="exact-root">${content}</div>`)
     .replace('<script type="module" src="./glue.js"></script>', `<script>${stand} ${glueDeclarations(source, names)} globalThis.paint = () => { ${run} };</script>`);
   const suite = await suiteBrowser(engine, { timeout: 10000 });
   try {
@@ -60,11 +64,38 @@ for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand
   }
 }, 20000);
 
+// Firefox forces the inherited foreground and paints a literal currentColor
+// background even though it lacks preserve-parent-color.
+for (const [file, [stand, names, run]] of Object.entries(RUNTIMES)) engineTest.firefox(`forced-colour masks follow disabled button ink (${file})`, async () => {
+  const source = readFileSync(resolve(ROOT, file), 'utf8');
+  const browser = await suiteBrowser('firefox');
+  try {
+    const page = await browser.newPage({ forcedColors: 'active', colorScheme: 'light' });
+    await page.setContent(`<!doctype html><style>
+      ${symbolSheet()}
+      #exact-root { display: flex; width: max-content; }
+      button { border: 0; padding: 0; }
+      img, svg { display: block; }
+      </style><div id="exact-root">
+        <button disabled>${img('mask', 'evenodd')}</button>
+        <button disabled><svg width="48" height="48" viewBox="0 0 24 24">
+          <path d="${ring}" fill="currentColor" fill-rule="evenodd"/>
+        </svg></button>
+      </div><script>${stand} ${glueDeclarations(source, names)} ${run}</script>`);
+    await page.waitForFunction(() => document.getElementById('mask').naturalWidth > 0);
+    const { width, data } = decodePng(await page.locator('#exact-root').screenshot());
+    const pixel = (x, y = 8) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 4)];
+    expect(pixel(48 + 8)).not.toEqual(pixel(48 + 24, 24));
+    expect(pixel(8)).toEqual(pixel(48 + 8));
+    expect(pixel(24, 24)).toEqual(pixel(48 + 24, 24));
+  } finally { await browser.close(); }
+}, 10000);
+
 // The JS target's `iconForm` reads a source form as exact_kernel::Icon::parse does: each shared case
 // (kernel/tests/fixtures/icon-forms.json, which contract/cli/tests/it/icon_forms.rs holds Icon::parse to). And `draw` puts
 // it on the element: an even-odd form marked so, a nonzero one as before, one that is no icon drawing
 // nothing (no path, viewBox or rule).
-test('symbols.js iconForm and draw read a form as Icon::parse does', async () => {
+engineTest.chromium('symbols.js iconForm and draw read a form as Icon::parse does', async () => {
   const source = readFileSync(resolve(ROOT, 'host/web-js/symbols.js'), 'utf8'), suite = await suiteBrowser('chromium', { timeout: 10000 });
   const { cases } = JSON.parse(readFileSync(resolve(ROOT, 'kernel/tests/fixtures/icon-forms.json'), 'utf8'));
   try {
@@ -88,8 +119,8 @@ test('symbols.js iconForm and draw read a form as Icon::parse does', async () =>
 // runtime as its host changes it (the JS target's `draw`; the web host's element.rs attributes, swapped
 // as a props batch swaps them), its painter run after each. The ring and its middle are sampled each
 // time: the mask is rebuilt with the new `fill-rule`, and the previous rule's attribute is gone.
-for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand, names, run]] of Object.entries(RUNTIMES)) test(`${engine}: an icon whose rule changes is drawn by its new rule (${file})`, async () => {
-  const source = readFileSync(resolve(ROOT, file), 'utf8'), style = source.match(/'(@property --exact-tint[^']*)'/)[1];
+for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand, names, run]] of Object.entries(RUNTIMES)) engineTest[engine](`${engine}: an icon whose rule changes is drawn by its new rule (${file})`, async () => {
+  const source = readFileSync(resolve(ROOT, file), 'utf8');
   const js = file.endsWith('symbols.js');
   const declarations = glueDeclarations(source, js ? [...names, 'iconForm', 'draw'] : [...names, 'applyProps']);
   // The web host's side: element.rs's attributes for each rule (tests/it/icon_rule.rs holds them), and
@@ -99,7 +130,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand
     const props = (rule) => ({ 'data-symbol-source': 'symbol:icon||0 0 24 24|' + (rule === 'evenodd' ? 'evenodd:' : '') + '${ring}|icons/flip.svg', 'data-symbol-path': '${ring}', 'data-symbol-fill': '', ['data-symbol-' + rule]: '', 'data-symbol-viewbox': '0 0 24 24', alt: '' });
     const diff = (was, now) => [Object.fromEntries(Object.entries(now).filter(([k, v]) => was[k] !== v)), Object.keys(was).filter((k) => !(k in now))];`;
   const html = withLook(readFileSync(resolve(ROOT, 'host/web/index.html'), 'utf8'))
-    .replace('<div id="exact-root"></div>', `<style>${style} #exact-root img { --exact-tint: rgb(255, 0, 0) !important; }</style><div id="exact-root"><div style="padding:16px">${img('flip', 'nonzero')}</div></div>`)
+    .replace('<div id="exact-root"></div>', `<style>#exact-root img { --exact-tint: rgb(255, 0, 0) !important; }</style><div id="exact-root"><div style="padding:16px">${img('flip', 'nonzero')}</div></div>`)
     .replace('<script type="module" src="./glue.js"></script>', `<script>const Table = {}; ${stand} ${js ? '' : host} ${declarations} globalThis.paint = () => { ${run} }; globalThis.to = (rule) => { const e = document.getElementById('flip');
       if (${js}) { const form = 'icon||0 0 24 24|' + (rule === 'evenodd' ? 'evenodd:' : '') + '${ring}|icons/flip.svg'; e.setAttribute('data-symbol-source', 'symbol:' + form); draw(e, form); }
       else { const [set, clear] = diff(props(globalThis.rule ?? 'nonzero'), props(rule)); applyProps(e, set, clear); }
@@ -128,7 +159,7 @@ for (const engine of ['chromium', 'firefox', 'webkit']) for (const [file, [stand
       await page.evaluate((r) => { globalThis.to(r); globalThis.paint(); }, rule);
       await page.waitForFunction(() => [...document.images].every((e) => e.complete));
       await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-      const marks = await page.evaluate(() => { const e = document.getElementById('flip'); return [e.hasAttribute('data-symbol-nonzero'), e.hasAttribute('data-symbol-evenodd'), decodeURIComponent(e.symbolMask).match(/fill-rule="([a-z]+)"/)[1]]; });
+      const marks = await page.evaluate(() => { const e = document.getElementById('flip'); return [e.hasAttribute('data-symbol-nonzero'), e.hasAttribute('data-symbol-evenodd'), decodeURIComponent(e.symbolMask).match(/fill-rule='([a-z]+)'/)[1]]; });
       seen.push([rule, ...marks, await red(8, 8), await red(24, 24)]);
     }
     expect(seen).toEqual([

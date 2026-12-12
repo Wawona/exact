@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreImage
 import QuartzCore
 @testable import ExactKit
+@testable import ExactImages
 
 /// LLP 1100 D5, D8: an HDR picture decodes as HDR when its display can
 /// show it and `dynamic-range-limit` allows it; its layer asks for that
@@ -21,10 +22,10 @@ final class HDRImageTests: XCTestCase {
             let unknown = try XCTUnwrap(CGImageCreateCopyWithContentHeadroom(0, image))
             // Some OS versions immediately synthesize the BT.2100 default
             // on a zero-tagged CGImage; exercise an actual reported zero too.
-            XCTAssertEqual(RasterImage.headroom(reported: 0, space: space), 1000 / 203, accuracy: 0.001)
-            XCTAssertEqual(RasterImage.headroom(reported: 1, space: space), 1)
-            XCTAssertEqual(RasterImage.headroom(reported: 0, space: CGColorSpace(name: CGColorSpace.sRGB)), 0)
-            XCTAssertEqual(RasterImage.headroom(of: unknown), 1000 / 203, accuracy: 0.001)
+            XCTAssertEqual(ImageHeadroom.of(reported: 0, space: space), 1000 / 203, accuracy: 0.001)
+            XCTAssertEqual(ImageHeadroom.of(reported: 1, space: space), 1)
+            XCTAssertEqual(ImageHeadroom.of(reported: 0, space: CGColorSpace(name: CGColorSpace.sRGB)), 0)
+            XCTAssertEqual(ImageHeadroom.of(unknown), 1000 / 203, accuracy: 0.001)
             XCTAssertNoThrow(try HDRPlatformProbe.requireHDRHeadroom(0, space: space, file: "untagged BT.2100"))
             XCTAssertThrowsError(try HDRPlatformProbe.requireHDRHeadroom(1, space: space, file: "SDR headroom"))
         }
@@ -42,10 +43,8 @@ final class HDRImageTests: XCTestCase {
     }
     private func decode(_ file: String, variant: UInt32?) throws -> (RasterMetadata, RasterDecodePlan, RasterImage) {
         let (bytes, metadata) = try header(file)
-        var pixel = Int(max(metadata.naturalSize.width, metadata.naturalSize.height))
-        var plan = try? RasterDecodePlan(metadata: metadata, maxPixel: pixel, variant: variant)
-        while plan == nil, pixel > 1 { pixel /= 2; plan = try? RasterDecodePlan(metadata: metadata, maxPixel: pixel, variant: variant) }
-        let fitted = try XCTUnwrap(plan)
+        let pixel = min(1024, Int(max(metadata.naturalSize.width, metadata.naturalSize.height)))
+        let fitted = try RasterDecodePlan(metadata: metadata, maxPixel: pixel, variant: variant)
         return (metadata, fitted, try RasterImage.decode(bytes, metadata: metadata, plan: fitted, charge: HDRTestCharge()))
     }
 
@@ -211,8 +210,7 @@ final class HDRImageTests: XCTestCase {
         let bitmap = try XCTUnwrap(node.raster?.image)
         XCTAssertTrue(bitmap.isHDR)
         node.applyImageLayer()
-        let clip = try XCTUnwrap(node.imageLayer)
-        let content = try XCTUnwrap(clip.sublayers?.first)
+        let content = try XCTUnwrap(node.imageContentLayer)
         XCTAssertTrue((content.contents as AnyObject?) === bitmap.image)
         let images = try XCTUnwrap(loader.diagnostics["images"] as? [[String: Any]])
         let color = try XCTUnwrap(images.first?["color"] as? [String: Any])
@@ -238,22 +236,24 @@ final class HDRImageTests: XCTestCase {
 
         node.flightLook = nil
         node.applyImageLayer()
-        XCTAssertNil(flying.contents)
-        XCTAssertEqual(flying.preferredDynamicRange, .standard)
-        XCTAssertEqual(flying.contentsHeadroom, 0)
-        XCTAssertEqual(flying.sublayers?.first?.preferredDynamicRange, .constrainedHigh)
+        let landed = try XCTUnwrap(node.imageContentLayer)
+        XCTAssertTrue((landed.contents as AnyObject?) === bitmap.image)
+        XCTAssertEqual(landed.preferredDynamicRange, .constrainedHigh)
+        XCTAssertEqual(landed.contentsHeadroom, CGFloat(bitmap.headroom))
     }
     #endif
 
-    /// The budget's ladder: an HDR plan costs 8 bytes a pixel; the 4096²
-    /// fixture can't have one at full size, and its SDR rendition is 4.
+    /// An HDR plan costs 8 bytes a pixel and its SDR rendition 4. Planning
+    /// computes their costs; admission holds them to the session's budget.
     func testAnHDRPlanCostsEightBytesAPixel() throws {
         let metadata = try header("gainmap-huge.jpg").1
         let hdr = try RasterDecodePlan(metadata: metadata, maxPixel: 1024, variant: RasterVariant.hdr)
         let sdr = try RasterDecodePlan(metadata: metadata, maxPixel: 1024)
         XCTAssertEqual(hdr.bytesPerPixel, 8)
         XCTAssertEqual(sdr.bytesPerPixel, 4)
-        XCTAssertThrowsError(try RasterDecodePlan(metadata: metadata, maxPixel: 4096, variant: RasterVariant.hdr))
+        let full = try RasterDecodePlan(metadata: metadata, maxPixel: 4096, variant: RasterVariant.hdr)
+        XCTAssertEqual(full.outputBytes, 4096 * 4096 * 8)
+        XCTAssertGreaterThan(full.peakBytes, 192 * 1024 * 1024)
     }
 }
 

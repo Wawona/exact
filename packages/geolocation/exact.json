@@ -36,8 +36,8 @@
     },
     "GeolocationStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
-      "accuracy": "enum<precise|approximate|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
+      "accuracy": "enum<unknown|precise|approximate>",
       "apple": "option<AppleStatus>",
       "android": "option<AndroidStatus>"
     }
@@ -116,6 +116,7 @@
       "substitute": {
         "answers": "geolocationStatus",
         "raise": {
+          "grant": "device.geolocation",
           "when": {
             "accuracy": "approximate"
           },

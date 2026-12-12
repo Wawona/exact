@@ -6,6 +6,7 @@
 //! fails; and the declared list, value and admission forms answer under
 //! the agent, the value app-wide.
 
+use crate::source::{boxed, Source};
 use exact_runner::{agent, CallOrigin, Runner, Value};
 use std::path::{Path, PathBuf};
 
@@ -61,10 +62,10 @@ impl exact_runner::DataSource for NoData {
     }
 }
 
-fn boot(plan: exact_plan::Plan) -> Runner<NoData> {
+fn boot(plan: exact_plan::Plan) -> Runner<Source> {
     Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -72,19 +73,19 @@ fn boot(plan: exact_plan::Plan) -> Runner<NoData> {
     .unwrap()
 }
 
-fn logs(r: &Runner<NoData>) -> String {
+fn logs(r: &Runner<Source>) -> String {
     agent::handle(r, r#"{"op":"logs"}"#)
 }
 
-fn state(r: &Runner<NoData>) -> serde_json::Value {
+fn state(r: &Runner<Source>) -> serde_json::Value {
     serde_json::from_str(&agent::handle(r, r#"{"op":"state"}"#)).unwrap()
 }
 
-fn slot(r: &Runner<NoData>, name: &str) -> String {
+fn slot(r: &Runner<Source>, name: &str) -> String {
     format!("{:?}", r.slot(name))
 }
 
-fn tap(r: &mut Runner<NoData>, ticket: u64, choice: Option<&str>) -> String {
+fn tap(r: &mut Runner<Source>, ticket: u64, choice: Option<&str>) -> String {
     let choice = choice
         .map(|c| format!(r#","choice":"{c}""#))
         .unwrap_or_default();
@@ -94,7 +95,7 @@ fn tap(r: &mut Runner<NoData>, ticket: u64, choice: Option<&str>) -> String {
 }
 
 /// The host's part: held module work run, events delivered.
-fn pump(r: &mut Runner<NoData>) {
+fn pump(r: &mut Runner<Source>) {
     for out in r.take_requests() {
         let token = out.request.continuation.expect("held work");
         if let exact_runner::Dispatch::Run(exact_runner::Work::Now(work)) = r.dispatch_work(token) {
@@ -109,7 +110,7 @@ fn pump(r: &mut Runner<NoData>) {
 }
 
 /// Run the nested component's action named `suffix`, by its lifted name.
-fn act_nested(r: &mut Runner<NoData>, suffix: &str) {
+fn act_nested(r: &mut Runner<Source>, suffix: &str) {
     let plan = r.plan();
     let names: Vec<String> = (plan.actions.iter())
         .map(|a| plan.str(a.name).to_owned())
@@ -121,7 +122,7 @@ fn act_nested(r: &mut Runner<NoData>, suffix: &str) {
     r.act(&name, Vec::new()).unwrap();
 }
 
-fn permission_ticket(r: &Runner<NoData>) -> u64 {
+fn permission_ticket(r: &Runner<Source>) -> u64 {
     (r.device_holds().iter())
         .find(|h| h.capability == "permission")
         .unwrap_or_else(|| panic!("no permission ticket: {}", logs(r)))
@@ -202,6 +203,168 @@ fn the_fixture_compiles_its_statements_and_its_root_events() {
         plan.types[s.ty.0 as usize].kind == exact_plan::TypeKind::Unit
     };
     assert!(unit("ring") && unit("clearCount") && unit("silence"));
+}
+
+#[test]
+fn module_event_attributes_resolve_imports_despite_local_bindings() {
+    let app = App::new("event-scope");
+    for (imported, attribute) in [("chime as heardChime", "heardChime"), ("chime", "chime")] {
+        for (binding, children) in [
+            ("", ""),
+            ("  state chime = false\n", ""),
+            ("  derive chime = false\n", ""),
+            ("  action chime\n    heard = \"local\"\n", ""),
+            (
+                "",
+                "      for chime in [\"one\"] key=chime\n        text chime\n",
+            ),
+        ] {
+            app.write(
+                "app.contract",
+                &format!(
+                    "use {imported} from \"@fixture/bell\"\ncomponent App\n  state heard = \"\"\n{binding}  action hear(tag)\n    heard = tag\n  view\n    column {attribute}=hear\n      text heard\n{children}"
+                ),
+            );
+            let plan = app
+                .compile()
+                .unwrap_or_else(|e| panic!("{imported}, {binding:?}, {children:?}: {e:?}"));
+            assert_eq!(plan.module_events.len(), 1);
+            let event = &plan.module_events[0];
+            assert_eq!(plan.str(event.extension), "bell");
+            assert_eq!(plan.str(event.declared), "chime");
+            assert_eq!(plan.str(plan.action(event.action).name), "hear");
+            let mut r = boot(plan);
+            r.raise_module_event("bell", "chime", r#"["delivered"]"#, CallOrigin::Device)
+                .unwrap();
+            pump(&mut r);
+            assert!(slot(&r, "heard").contains("delivered"), "{}", logs(&r));
+        }
+    }
+}
+
+#[test]
+fn module_event_attributes_require_the_name_in_the_files_scope() {
+    let app = App::new("event-missing-use");
+    for imported in ["chime as heardChime", "clearCount"] {
+        app.write(
+            "app.contract",
+            &format!(
+                "use {imported} from \"@fixture/bell\"\ncomponent App\n  state heard = \"\"\n  action hear(tag: string)\n    heard = tag\n  view\n    column chime=hear\n      text heard\n"
+            ),
+        );
+        let all = app
+            .compile()
+            .err()
+            .unwrap_or_else(|| panic!("compiled `chime=hear` after `use {imported}`"));
+        assert!(
+            all.iter()
+                .any(|e| e.id == "lower-unknown-attr" && e.message.contains("`chime`")),
+            "{imported}: {all:?}"
+        );
+    }
+}
+
+#[test]
+fn module_event_attributes_do_not_capture_same_files_component_arguments() {
+    let app = App::new("event-component-arguments");
+    for (imported, argument) in [("chime as heardChime", "heardChime"), ("chime", "chime")] {
+        app.write(
+            "app.contract",
+            &format!(
+                r#"use {imported} from "@fixture/bell"
+component App
+  state heard = ""
+  action hear(tag: string)
+    heard = tag
+  view
+    column {argument}=hear
+      Label({argument}="ordinary prop")
+component Label
+  props
+    {argument}: string
+  view
+    text {argument}
+"#
+            ),
+        );
+        let plan = app
+            .compile()
+            .unwrap_or_else(|e| panic!("{imported}: {e:?}"));
+        assert_eq!(plan.module_events.len(), 1);
+        let r = boot(plan);
+        assert!(agent::handle(&r, r#"{"op":"tree"}"#).contains("ordinary prop"));
+    }
+}
+
+#[test]
+fn module_event_attributes_do_not_capture_another_files_component_arguments() {
+    let app = App::new("event-file-scope");
+    app.write(
+        "app.contract",
+        r#"use chime from "@fixture/bell"
+use Wrapper from "./wrapper.contract"
+component App
+  state heard = ""
+  action hear(tag: string)
+    heard = tag
+  view
+    column chime=hear
+      Wrapper()
+"#,
+    );
+    app.write(
+        "wrapper.contract",
+        r#"component Wrapper
+  view
+    Label(chime="ordinary prop")
+component Label
+  props
+    chime: string
+  view
+    text chime
+"#,
+    );
+    let plan = app.compile().unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(plan.module_events.len(), 1);
+    let r = boot(plan);
+    assert!(agent::handle(&r, r#"{"op":"tree"}"#).contains("ordinary prop"));
+}
+
+#[test]
+fn module_event_aliases_keep_root_and_handler_checks() {
+    let app = App::new("event-alias-refused");
+    for (ty, view, id, name) in [
+        (
+            "string",
+            "    column\n      text heardChime=hear \"nested\"\n",
+            "contract-event-root",
+            "heardChime",
+        ),
+        (
+            "string",
+            "    column heardChime=hear again=hear\n      text heard\n",
+            "contract-event-root",
+            "again",
+        ),
+        (
+            "number",
+            "    column heardChime=hear\n      text heard\n",
+            "contract-event-handler",
+            "heardChime",
+        ),
+    ] {
+        app.write(
+            "app.contract",
+            &format!(
+                "use chime as heardChime, chime as again from \"@fixture/bell\"\ncomponent App\n  state chime = false\n  state heard = \"\"\n  action hear(tag: {ty})\n    heard = \"heard\"\n  view\n{view}"
+            ),
+        );
+        let all = app.compile().unwrap_err();
+        assert!(
+            all.iter().any(|e| e.id == id && e.message.contains(name)),
+            "{ty}, {view:?}: {all:?}"
+        );
+    }
 }
 
 #[test]
@@ -446,7 +609,7 @@ fn the_device_s_origin_follows_its_requests_answers_and_thens() {
     app.write("app.contract", LATER);
     let mut r = Runner::boot(
         app.compile().unwrap_or_else(|e| panic!("{e:?}")),
-        Later,
+        boxed(Later),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -575,7 +738,7 @@ fn an_app_wide_value_is_one_app_s() {
     let boot_as = |id: &'static str| {
         let mut r = Runner::boot(
             app.compile().unwrap(),
-            Named(id),
+            boxed(Named(id)),
             exact_kernel::Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -587,7 +750,7 @@ fn an_app_wide_value_is_one_app_s() {
     let mut one = boot_as("com.example.one");
     let two = boot_as("com.example.two");
     one.act("badge", Vec::new()).unwrap();
-    let read = |r: &Runner<Named>| -> serde_json::Value {
+    let read = |r: &Runner<Source>| -> serde_json::Value {
         serde_json::from_str::<serde_json::Value>(&agent::handle(r, r#"{"op":"state"}"#)).unwrap()
             ["count"]
             .clone()
@@ -595,5 +758,34 @@ fn an_app_wide_value_is_one_app_s() {
     assert_eq!(
         (read(&one), read(&two)),
         (serde_json::json!(3), serde_json::Value::Null)
+    );
+}
+
+#[test]
+fn a_devices_event_runs_its_action_without_the_person_for_the_geometry_fence() {
+    // `chime` is the device's (`emit`), so an action it runs that focuses by a geometry fact is
+    // refused as a task's would be (LLP 1123 D6)
+    let app = App::new("fence");
+    app.write(
+        "app.contract",
+        r#"use chime from "@fixture/bell"
+shape G
+  available: bool
+component App
+  resource g = exactGeometry("hero") as shape G
+  action hear(v: string)
+    if g.available
+      focus("name")
+  view
+    column chime=hear id="hero"
+      input aria-label="Name" id="name"
+"#,
+    );
+    let errors = app.compile().expect_err("refused");
+    let fenced = errors.iter().find(|e| e.id == "bake-geometry-feedback");
+    let message = fenced.map(|e| e.message.as_str()).unwrap_or_default();
+    assert!(
+        message.contains("`chime` runs `hear` without the person"),
+        "{errors:?}"
     );
 }

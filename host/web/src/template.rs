@@ -3,18 +3,23 @@
 //! the live host and the document writer use ([`tag_for`], [`props_for`],
 //! [`crate::css::css_text`], [`host_css`]). The web build's JS target compiles a
 //! plan's static rows through this at build, so its stylesheet is this
-//! host's CSS, never a second mapping — but for `rem` and `em`, which it
-//! writes as authored ([`crate::css::css_text_relative`]): the page keeps no
-//! kernel to re-resolve them when a font size changes, and the browser does.
+//! host's CSS, with font-relative lengths retained for the browser to resolve
+//! ([`crate::css::css_text_relative`]).
 
-use super::{browser_kernel, font_names, host_css, in_button, props_for, svg_props, tag_for};
+use super::{browser_kernel, host_css, in_button, props_for, svg_props, tag_for};
 use exact_kernel::{Kernel, SortedMap, ViewId};
 use exact_plan::Plan;
 
-pub use super::element::attribute_rows;
+pub use super::element::{
+    as_popover_position, attribute_rows, attributes_by_data, button_size_words, image_decoding,
+    is_native_button, omits_empty, tab_stop, tags_by_data,
+};
+pub use super::fonts::font_names;
 // A node's state looks as page rules (LLP 1121 D8), for the JS target's sheet.
 use super::mode::looks;
-pub use super::mode::looks::rules as look_rules;
+pub use super::mode::looks::{
+    colour_below as look_colour_below, marked as look_marks, rules as look_rules,
+};
 
 /// An element as the live host would create it.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +35,9 @@ pub struct Parts {
     /// Its host-known state looks' declarations (LLP 1121 D8), for
     /// [`look_rules`].
     pub looks: Vec<(u8, String)>,
+    /// Authored width media rules `(canonical_query, css_declarations)` in
+    /// source cascade order (LLP 1048.003 D3).
+    pub media: Vec<(String, String)>,
 }
 
 /// The kernel the web host keeps: no layout engine.
@@ -39,7 +47,7 @@ pub fn kernel() -> Kernel {
 
 /// [`Parts`] for `id` in `kernel`, or `None` for a view it does not hold.
 pub fn parts(kernel: &Kernel, plan: &Plan, id: ViewId) -> Option<Parts> {
-    parts_with(kernel, plan, id, false, false)
+    parts_with(kernel, plan, id, false, false, Default::default())
 }
 
 /// [`parts`], for a node a build knows has nothing the template leaves out
@@ -53,6 +61,7 @@ pub fn parts_with(
     id: ViewId,
     may_fold: bool,
     child_may_fold: bool,
+    bound_press: exact_kernel::StyleMask,
 ) -> Option<Parts> {
     let node = kernel.node(id)?;
     let tag = tag_for(&node, in_button(kernel, &node));
@@ -69,7 +78,14 @@ pub fn parts_with(
         &|from, target| kernel.resolve_id(from, target),
         &node.facts(),
     );
-    let (mut text, skipped) = crate::css::css_text_relative(&style, &font_names(plan));
+    // Mark a node whose class writes `opacity`: one that computes to 1 then reads as the
+    // author's, not the default, which the dim check cannot tell apart. A token's value is
+    // resolved only in the page, so every written row is marked; a value other than 1 fails
+    // the dim's own check anyway.
+    if style.mask.has(exact_kernel::StyleId::Opacity) {
+        props.insert("data-exact-opacity".into(), String::new());
+    }
+    let (mut text, skipped) = crate::css::css_text_in(&style, &font_names(plan), true, bound_press);
     crate::css::text_style::fills(&node.facts(), &mut text);
     let css = super::element::contents(
         host_css(kernel, &node, text, tag),
@@ -89,5 +105,6 @@ pub fn parts_with(
         looks: looks::declarations(node.looks(), |l| {
             crate::css::css_text_relative(l, &font_names(plan)).0
         }),
+        media: Vec::new(),
     })
 }

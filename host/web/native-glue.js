@@ -1,3 +1,5 @@
+import { loadOnce } from './load-once.js';
+
 // Native modules on the web (@ref LLP 1024 D2–D5, D7; LLP 1067 D5): the host
 // half of the app's module table. Loaded after first paint for an app with a
 // module artifact (`./modules/index.js`, the app's `modules/web/`), whose
@@ -19,6 +21,7 @@
 // once (a reload reuses the definitions), and the module renders into the
 // element it is given. Events are copied, checked against the instance's
 // nonce, and dispatched after the batch that caused them, never inside it.
+const PACKAGE_LIFETIME = true;
 const ABI = 1;
 // The runner's dispatch codes for EventKind ordinals 0–8 (hover: over 2, off 3).
 const DISPATCH = [0, 1, 2, 4, 5, 6, 7, 8, 9];
@@ -27,29 +30,29 @@ const NAMES = ['press', 'change', 'hover', 'focus', 'blur', 'key', 'submit', 'lo
 // The app's module artifact, loaded once for the page: its views' table
 // here, and its `later(request)` for `native.later` (pageNative, below).
 const artifactUrl = () => new URL('./modules/index.js', document.baseURI).href;
-const artifact = () => globalThis.exact.nativeArtifact ??= new Promise((resolve, reject) => {
+const fetched = () => loadOnce(globalThis.exact, 'nativeArtifact', () => new Promise((resolve, reject) => {
   const attempt = globalThis.exact.nativeAttempt ?? 0;
   globalThis.exact.nativeAttempt = attempt + 1;
   const url = new URL(artifactUrl());
-  // Failed module fetches are cached by the browser too. A retry gets a fresh
-  // URL; a late result from an older attempt cannot answer the new one.
+  // Failed module fetches are cached by the browser too: a retry gets a fresh
+  // URL. A late answer to an attempt that timed out settles nothing.
   if (attempt) url.searchParams.set('exact-native-retry', attempt);
-  const script = document.createElement('script');
-  const finish = (error, table) => {
-    clearTimeout(timer); removeEventListener('error', failed); script.remove();
-    if (globalThis.exact.nativeTable === loaded) globalThis.exact.nativeTable = null;
-    if (error) reject(error); else resolve(table);
-  };
-  const loaded = (token, table) => { if (token === attempt) finish(null, table); };
-  const failed = e => { if (e.filename === url.href) finish(new Error(`${url}: ${e.message}`)); };
-  const timer = setTimeout(() => finish(new Error(`the module artifact ${url} did not load in 10 s`)), 10000);
-  script.type = 'module';
-  globalThis.exact.nativeTable = loaded;
-  script.textContent = `import * as table from ${JSON.stringify(url.href)}; globalThis.exact.nativeTable?.(${attempt}, table);`;
-  script.onerror = () => finish(new Error(`the module artifact ${url} did not load`));
-  addEventListener('error', failed);
-  document.head.append(script);
-}).catch(error => { globalThis.exact.nativeArtifact = null; throw error; });
+  const timer = setTimeout(() => reject(new Error(`the module artifact ${url} did not load in 10 s`)), 10000);
+  // A dynamic import, not an injected inline script, which a page whose
+  // `script-src` is `'self'` refuses (CSP Level 3).
+  import(url.href).then(
+    table => { clearTimeout(timer); resolve(table); },
+    error => { clearTimeout(timer); reject(new Error(`the module artifact ${url} did not load: ${error?.message ?? error}`)); });
+}));
+// A rendered JavaScript page's capture script may still be loading the artifact (web-js/capture.js `nativeLoad`).
+// A load begun then would share its fetch, so one failure would be both's and nothing would ask again. This waits
+// for that load instead, as long as for a load of its own, then takes the module it connected or loads from a fresh
+// URL: that load failed, or is given up.
+const artifact = () => globalThis.exact.nativeArtifact || !globalThis.exact.nativeLoad ? fetched() : new Promise(done => {
+  const timer = setTimeout(() => { globalThis.exact.nativeAttempt ||= 1; done(); }, 10000);
+  const settled = () => { clearTimeout(timer); done(); };
+  globalThis.exact.nativeLoad.then(settled, settled);
+}).then(fetched);
 
 // The artifact itself, for the page module's hatches (LLP 1075.003.000).
 globalThis.exact.nativeModule = artifact;
@@ -59,12 +62,13 @@ globalThis.exact.nativeModule = artifact;
 // by the app's artifact, which such a tag does not load.
 globalThis.exact.nativeHost = ({ dispatch, log, packages = null }) => {
   let table = null, failure = null, nonce = 0, loaded = null;
+  const loads = {};
   const waiting = new Set();
   const defines = (globalThis.exact.nativeDefines ??= { count: 0 });
   const say = (line) => { log(`native ${line}`); };
   const url = artifactUrl();
   const define = (tag) => { if (!customElements.get(tag)) { customElements.define(tag, class extends HTMLElement {}); defines.count += 1; } };
-  const load = () => artifact().then((m) => {
+  const load = () => loadOnce(loads, 'table', () => artifact().then((m) => {
     if (m.abi !== ABI) throw Object.assign(new Error(`module ABI ${m.abi}, host ABI ${ABI}`), { state: 'unavailable' });
     if (!m.roster || typeof m.create !== 'function' || typeof m.setProps !== 'function' || typeof m.destroy !== 'function') {
       throw Object.assign(new Error(`${url} is not a module table (abi, roster, create, setProps, destroy)`), { state: 'unavailable' });
@@ -72,7 +76,7 @@ globalThis.exact.nativeHost = ({ dispatch, log, packages = null }) => {
     for (const tag of Object.keys(m.roster)) define(tag);
     table = m;
     say(`loaded ${url}: ${Object.keys(m.roster).join(', ')} (abi ${m.abi})`);
-  }).catch((error) => {
+  }), (error) => {
     failure = error;
     say(`unavailable: ${error.message}`);
   }).finally(() => { for (const el of waiting) attachNow(el); waiting.clear(); });
@@ -98,21 +102,23 @@ globalThis.exact.nativeHost = ({ dispatch, log, packages = null }) => {
   }
   // Props replace the whole aggregate; a refusal keeps the last accepted.
   function observe(el, st, live, set) {
-    st.observer = new MutationObserver(() => {
+    const update = () => {
       const next = el.getAttribute('data-nativeviewprops') ?? '{}';
       if (next === st.props || !live()) return;
       try { set(next); st.props = next; if (st.state === 'error') { st.state = 'ready'; delete st.error; } }
       catch (error) { fail(st, 'error', `props refused: ${error?.message ?? error}`); }
-    });
+    };
+    st.observer = new MutationObserver(update);
     st.observer.observe(el, { attributes: true, attributeFilter: ['data-nativeviewprops'] });
+    if (PACKAGE_LIFETIME && st.package) update(); // Props may have changed while the factory loaded.
   }
   function attachNow(el) {
     const st = el.exactNative;
     if (!st || st.destroyed) return;
-    if (failure) return fail(st, failure.state ?? 'unavailable', failure.message);
+    if (failure) return st.missingFactory ? fail(st, 'error', st.missingFactory) : fail(st, failure.state ?? 'unavailable', failure.message);
     // The name is a table key, checked again on plan bytes (D2, D5).
     if (!/^[a-z][a-z0-9_]*(-[a-z][a-z0-9_]*)+$/.test(st.name)) return fail(st, 'error', `refused module name ${JSON.stringify(st.name)}`);
-    if (!Object.hasOwn(table.roster, st.name)) return fail(st, 'error', `the module artifact has no factory for ${st.name}`);
+    if (!Object.hasOwn(table.roster, st.name)) return fail(st, 'error', st.missingFactory ?? `the module artifact has no factory for ${st.name}`);
     const mine = ++nonce;
     st.nonce = mine;
     const { live, event } = events(el, st, mine);
@@ -133,6 +139,7 @@ globalThis.exact.nativeHost = ({ dispatch, log, packages = null }) => {
     const mine = ++nonce;
     st.nonce = mine;
     const { live, event } = events(el, st, mine);
+    if (PACKAGE_LIFETIME) st.package = true;
     const handlers = Object.fromEntries(NAMES.map((name, kind) => [name, (payload) => event(kind, payload)]));
     // An event the package declares beyond the nine (LLP 1133.021 §9 item 2)
     // rides the message kind; the plan's handler decodes its arguments.
@@ -143,10 +150,11 @@ globalThis.exact.nativeHost = ({ dispatch, log, packages = null }) => {
       st.handle = handle; st.package = true; st.props = props; st.state = 'ready'; delete st.error;
       say(`${st.name} #${st.id}: ready (a package's view)`);
       observe(el, st, live, (next) => handle.setProps?.(JSON.parse(next)));
-    }, (error) => { st.nonce = 0; fail(st, 'error', `create refused: ${error?.message ?? error}`); });
+    }, (error) => { if (PACKAGE_LIFETIME && !live()) return; st.nonce = 0; fail(st, 'error', `create refused: ${error?.message ?? error}`); });
   }
   return {
     attach(el) {
+      if (PACKAGE_LIFETIME && el.exactNative.destroyed) return;
       say(`${el.exactNative.name} #${el.exactNative.id}: loading`);
       if (packages?.serves(el.exactNative.name)) return attachPackage(el);
       if (!loaded || failure) { failure = null; loaded = load(); }
@@ -174,7 +182,10 @@ globalThis.exact.nativeHost = ({ dispatch, log, packages = null }) => {
 //                                                   // `agent`: substitute device
 //                                                   // input (LLP 1067.000 Q7);
 //                                                   // `now()`: the page's clock,
-//                                                   // the agent's under the agent
+//                                                   // the agent's under the agent,
+//                                                   // the time since navigation
+//                                                   // until a rendered page's
+//                                                   // runtime has loaded
 //
 // Connected after first paint, independently of whether anything calls later.
 globalThis.exact.pageNative = async (present, { changed, ready, generation, agent = false, now = () => performance.now() }) => {
@@ -189,12 +200,23 @@ globalThis.exact.pageNative = async (present, { changed, ready, generation, agen
     const pending = [...topics]; topics.clear();
     for (const [topic, owner] of pending) if (owner === generation()) changed(topic);
   }
-  module.connect?.({ agent, now, changed(topic) {
+  const announce = (topic) => {
     topics.set(String(topic), generation());
     // Like the native host's wake: enqueue during the producer's turn and
     // drain once on the host's next turn, one commit per distinct topic.
     if (scheduled === null) scheduled = setTimeout(drain, 0);
-  } });
+  };
+  // A rendered JavaScript page connects the module before its runtime loads
+  // (web-js/capture.js), so `connect` runs once for the page: the session
+  // takes that connection, and first the topics announced before it. A module
+  // connected here heard no act that the runtime dispatches a copy of
+  // (web-js/page-checkpoint.js `early`), so its `replayed()` is false.
+  const early = globalThis.exact.nativeTopics;
+  if (early) {
+    globalThis.exact.nativeChanged = announce;
+    for (const topic of early) announce(topic);
+    early.clear();
+  } else module.connect?.({ agent, now, changed: announce, replayed: () => false });
   const decoder = new TextDecoder();
   return {
     drain,

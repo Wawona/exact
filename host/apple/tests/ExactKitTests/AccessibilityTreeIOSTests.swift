@@ -5,11 +5,62 @@ import XCTest
 
 /// `tree --ax` on UIKit (LLP 1080.002 §3 stage 2): the walk reports what
 /// UIKit exposes after the host's own assignments, joins each element to
-/// its view, excludes only by documented properties, and flags a modal
-/// view's leak by UIKit's rule. UIKit, so a simulator runs it:
+/// its view, and flags a modal view's leak by UIKit's rule. UIKit, so a
+/// simulator runs it:
 ///   bun host/apple/build.mjs --test --ios
 final class AccessibilityTreeIOSTests: XCTestCase {
     private var window: UIWindow!
+
+    func testANamedGroupExposesItsChildrenWithoutCombiningThem() throws {
+        let p = try fixture()
+        p.apply(wireBatch([["op": "props", "id": 4, "set": [
+            "accessibilityRole": "group", "accessibilityLabel": "Pump assembly"]]]))
+        let box = try XCTUnwrap(p.views[4])
+        XCTAssertFalse(box.isAccessibilityElement)
+        XCTAssertEqual(box.accessibilityContainerType, .semanticGroup)
+        let ax = p.axElements(roots: [p.viewport])
+        let group = try XCTUnwrap(element(ax, "box"))
+        XCTAssertEqual(group["role"] as? String, "group")
+        XCTAssertEqual(group["name"] as? String, "Pump assembly")
+        XCTAssertEqual(element(ax, "inside")?["parent"] as? Int, group["i"] as? Int)
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["accessibilityRole": "list"], "clear": ["accessibilityLabel"]]]))
+        XCTAssertEqual(box.accessibilityContainerType, .list)
+        let listed = p.axElements(roots: [p.viewport])
+        let list = try XCTUnwrap(element(listed, "box"))
+        XCTAssertEqual(list["role"] as? String, "list")
+        XCTAssertEqual(element(listed, "inside")?["parent"] as? Int, list["i"] as? Int)
+        p.apply(wireBatch([["op": "props", "id": 4, "clear": ["accessibilityRole"]]]))
+        XCTAssertEqual(box.accessibilityContainerType, .none)
+        let ungrouped = p.axElements(roots: [p.viewport])
+        XCTAssertNil(element(ungrouped, "box"))
+        XCTAssertNotNil(element(ungrouped, "inside"))
+    }
+
+    /// A native view's accessibility element with a non-finite frame (infinite,
+    /// NaN, or overflowing coordinate rounding) is reported without a frame
+    /// instead of crashing JSONSerialization.
+    func testNonFiniteAccessibilityFramesAreOmittedInsteadOfCrashingJson() throws {
+        let p = try fixture()
+        let drawn = UIView(frame: CGRect(x: 200, y: 0, width: 60, height: 60))
+        let cases: [(String, CGRect)] = [
+            ("Infinite", CGRect(x: -1e38, y: -1e38, width: CGFloat.infinity, height: .infinity)),
+            ("NaN", CGRect(x: CGFloat.nan, y: 0, width: 60, height: 60)),
+            ("Overflow", CGRect(x: -1e308, y: 0, width: 60, height: 60)),
+        ]
+        drawn.accessibilityElements = cases.map { name, rect in
+            let element = UIAccessibilityElement(accessibilityContainer: drawn)
+            element.accessibilityLabel = name
+            element.accessibilityFrame = rect
+            return element
+        }
+        try XCTUnwrap(p.views[4]).addSubview(drawn)
+        let ax = p.axElements(roots: [p.viewport])
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: ax))
+        for (name, _) in cases {
+            let found = try XCTUnwrap(elements(ax).first { $0["name"] as? String == name }, name)
+            XCTAssertNil(found["frame"], name)
+        }
+    }
 
     func testLabelledImagesExposeTheirTraitAndDecorativeImagesStayHidden() throws {
         let p = try fixture()
@@ -68,6 +119,82 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual(image.accessibilityValue, image.rangeValueText)
     }
 
+    /// A `spinbutton`'s value is its number, whatever its bounds, as WebKit
+    /// on iOS speaks one and `UIPickerView`'s adjustable column its row ("3");
+    /// ARIA gives the role no default bounds. A slider's is a percentage of
+    /// its range, as `UISlider` speaks its own ("30%").
+    func testASpinbuttonSpeaksItsNumberAndASliderItsPercentage() throws {
+        let p = try fixture()
+        func range(_ id: UInt32, _ props: [String: String]) -> NodeView {
+            let node = NodeView(id: id, kind: "view", presenter: p)
+            p.views[node.id] = node
+            p.root.addSubview(node)
+            node.frame = CGRect(x: 0, y: 300 + CGFloat(id - 40) * 30, width: 100, height: 24)
+            node.applyProps(set: props, clear: [])
+            return node
+        }
+        let bounded = range(40, ["accessibilityRole": "spinbutton", "accessibilityLabel": "Quantity",
+                                 "accessibilityValueNow": "3", "accessibilityValueMin": "1", "accessibilityValueMax": "99"])
+        let unbounded = range(41, ["accessibilityRole": "spinbutton", "accessibilityValueNow": "3"])
+        let slider = range(42, ["accessibilityRole": "slider", "accessibilityValueNow": "30"])
+        XCTAssertTrue(bounded.isAccessibilityElement)
+        XCTAssertEqual(bounded.accessibilityValue, "3", "not 2%, its place between 1 and 99")
+        XCTAssertEqual(unbounded.accessibilityValue, "3", "not 3%, as if bounded by 0 and 100")
+        XCTAssertNil(unbounded.rangeNumbers?.min)
+        XCTAssertNil(unbounded.rangeNumbers?.max)
+        XCTAssertEqual(slider.accessibilityValue, NumberFormatter.localizedString(from: 0.3, number: .percent))
+        bounded.applyProps(set: ["accessibilityValueNow": "2.5"], clear: [])
+        XCTAssertEqual(bounded.accessibilityValue, NumberFormatter.localizedString(from: 2.5, number: .decimal))
+        bounded.applyProps(set: ["accessibilityValueText": "3 tickets"], clear: [])
+        XCTAssertEqual(bounded.accessibilityValue, "3 tickets", "`aria-valuetext` first")
+    }
+
+    /// A drawn `slider` or `spinbutton` is adjustable, and VoiceOver's
+    /// increment and decrement are the keys WebKit sends an ARIA range: down
+    /// and up at the node, ArrowRight and ArrowLeft for a slider (swapped where
+    /// its `direction` is `rtl`, which the document's sets unless the node says
+    /// its own), ArrowUp and ArrowDown for a vertical one and a spin button. A
+    /// `progressbar` is not adjustable, nor a node whose role goes.
+    func testADrawnSliderOrSpinbuttonStepsByItsKeys() throws {
+        let p = try fixture()
+        let node = NodeView(id: 40, kind: "view", presenter: p)
+        p.views[node.id] = node
+        p.root.addSubview(node)
+        node.frame = CGRect(x: 0, y: 300, width: 200, height: 30)
+        node.handlers = ["key", "keyup"]
+        var heard: [String] = []
+        p.onKey = { id, press in heard.append("\(id):\(press.up ? "up" : "down"):\(press.chord):\(press.code)") }
+        node.applyProps(set: ["accessibilityRole": "slider", "accessibilityValueNow": "30"], clear: [])
+        XCTAssertTrue(node.accessibilityTraits.contains(.adjustable))
+        node.accessibilityIncrement()
+        node.accessibilityDecrement()
+        XCTAssertEqual(heard, ["40:down:ArrowRight:ArrowRight", "40:up:ArrowRight:ArrowRight", "40:down:ArrowLeft:ArrowLeft", "40:up:ArrowLeft:ArrowLeft"])
+        func keys(_ step: () -> Void) -> [String] {
+            heard = []
+            step()
+            return heard.filter { $0.contains(":down:") }.map { String($0.split(separator: ":")[2]) }
+        }
+        p.apply(wireBatch([["op": "language", "lang": "ar", "dir": "rtl"]]))
+        XCTAssertEqual(keys { node.accessibilityIncrement(); node.accessibilityDecrement() }, ["ArrowLeft", "ArrowRight"])
+        // The node's own computed `direction` wins over the document's.
+        node.applyStyle(["direction": "ltr"])
+        XCTAssertEqual(keys { node.accessibilityIncrement(); node.accessibilityDecrement() }, ["ArrowRight", "ArrowLeft"])
+        p.apply(wireBatch([["op": "language", "lang": "en", "dir": "ltr"]]))
+        node.applyStyle(["direction": "rtl"])
+        XCTAssertEqual(keys { node.accessibilityIncrement(); node.accessibilityDecrement() }, ["ArrowLeft", "ArrowRight"])
+        node.applyProps(set: ["accessibilityOrientation": "vertical"], clear: [])
+        XCTAssertEqual(keys { node.accessibilityIncrement(); node.accessibilityDecrement() }, ["ArrowUp", "ArrowDown"])
+        node.applyProps(set: ["accessibilityRole": "spinbutton"], clear: ["accessibilityOrientation"])
+        XCTAssertTrue(node.accessibilityTraits.contains(.adjustable))
+        XCTAssertEqual(keys { node.accessibilityIncrement(); node.accessibilityDecrement() }, ["ArrowUp", "ArrowDown"])
+        node.applyProps(set: ["accessibilityRole": "progressbar"], clear: [])
+        XCTAssertFalse(node.accessibilityTraits.contains(.adjustable))
+        XCTAssertEqual(keys { node.accessibilityIncrement() }, [])
+        node.applyProps(set: ["accessibilityRole": "slider"], clear: [])
+        node.applyProps(set: [:], clear: ["accessibilityRole"])
+        XCTAssertFalse(node.accessibilityTraits.contains(.adjustable))
+    }
+
     /// A native control is named by `aria-labelledby` as by `aria-label`
     /// (accname), and follows the text it names.
     func testANativeCheckboxIsNamedByTheTextItsLabelledbyNames() throws {
@@ -83,6 +210,26 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual(control.accessibilityLabel, "Notify me")
         p.apply(wireBatch([["op": "props", "id": 21, "set": ["text": "Email me"]]]))
         XCTAssertEqual(control.accessibilityLabel, "Email me")
+    }
+
+    /// A name read from another element goes with its reference, and a role that later shows the view to VoiceOver
+    /// shows it with no name left from it
+    func testANameReadFromAnotherElementGoesWithItsReference() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 20, "kind": "view", "props": ["accessibilityLabelledBy": "notify"]],
+            ["op": "create", "id": 21, "kind": "text", "props": ["id": "notify", "text": "Notify me"]],
+            ["op": "children", "id": 4, "ids": [5, 20, 21]],
+            ["op": "frame", "id": 20, "x": 110.0, "y": 0.0, "w": 100.0, "h": 22.0],
+            ["op": "frame", "id": 21, "x": 220.0, "y": 0.0, "w": 100.0, "h": 22.0],
+        ]))
+        let view = try XCTUnwrap(p.views[20])
+        XCTAssertEqual(view.accessibilityLabel, "Notify me")
+        p.apply(wireBatch([["op": "props", "id": 20, "clear": ["accessibilityLabelledBy"]]]))
+        XCTAssertEqual(view.accessibilityLabel ?? "", "", "the name goes with its reference")
+        p.apply(wireBatch([["op": "props", "id": 20, "set": ["accessibilityRole": "button"]]]))
+        XCTAssertTrue(view.isAccessibilityElement, "a button VoiceOver reads")
+        XCTAssertEqual(view.accessibilityLabel ?? "", "", "with no name left from the reference")
     }
 
     func testImageExposureFollowsItsReferencedCaptionsArrivalAndRemoval() throws {
@@ -180,7 +327,9 @@ final class AccessibilityTreeIOSTests: XCTestCase {
     /// Two buttons (one named, one an image with no name) and a column.
     private func fixture() throws -> Presenter {
         let p = Presenter()
-        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window = hostedWindowScene().map { UIWindow(windowScene: $0) } ?? UIWindow(frame: frame)
+        window.frame = frame
         p.viewport.frame = window.bounds
         window.addSubview(p.viewport)
         window.makeKeyAndVisible()
@@ -204,6 +353,68 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         return p
     }
     private func elements(_ ax: [String: Any]) -> [[String: Any]] { ax["elements"] as? [[String: Any]] ?? [] }
+
+    /// A tablist's tabs are hidden by the host while a segmented control draws their words: what the
+    /// tablist labels, and a live region that holds it, read the same once the control is adopted.
+    func testATablistASegmentedControlDrawsStillNamesAndSpeaks() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 29, "kind": "view", "props": ["accessibilityLive": "polite"]],
+            ["op": "create", "id": 30, "kind": "view", "props": ["id": "views"]],
+            ["op": "create", "id": 31, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 32, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 33, "kind": "text", "props": ["text": "One"]],
+            ["op": "create", "id": 34, "kind": "text", "props": ["text": "Two"]],
+            ["op": "create", "id": 35, "kind": "control", "props": ["type": "checkbox", "accessibilityLabelledBy": "views"], "handlers": ["change"]],
+            ["op": "children", "id": 31, "ids": [33]], ["op": "children", "id": 32, "ids": [34]],
+            ["op": "children", "id": 30, "ids": [31, 32]], ["op": "children", "id": 29, "ids": [30]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 29, 35]],
+            ["op": "frame", "id": 29, "x": 0, "y": 220, "w": 250, "h": 40],
+            ["op": "frame", "id": 30, "x": 0, "y": 0, "w": 250, "h": 40],
+            ["op": "frame", "id": 35, "x": 0, "y": 270, "w": 22, "h": 22],
+        ]))
+        let live = try XCTUnwrap(p.views[29]), tab = try XCTUnwrap(p.views[31]), control = try XCTUnwrap(p.controls.controls[35])
+        func reads(_ when: String) {
+            p.syncAccessibility()
+            XCTAssertEqual(control.accessibilityLabel, "One Two", when)
+            XCTAssertEqual(live.liveText, "One Two", when)
+        }
+        XCTAssertNil(p.segments.control(of: 30))
+        XCTAssertFalse(tab.isHidden)
+        reads("as authored")
+        p.apply(wireBatch([["op": "props", "id": 30, "set": ["accessibilityRole": "tablist"]]], segments: [segmented(30, [31, 32])]))
+        XCTAssertNotNil(p.segments.control(of: 30))
+        XCTAssertTrue(tab.isHidden)
+        reads("drawn by the segmented control")
+    }
+
+    func testProjectedSegmentsJoinTheirAuthoredTabsAndStaySuppressedWithTheirOwner() throws {
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit's segments need its accessibility runtime") }
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 30, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 31, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "testId": "one"]],
+            ["op": "create", "id": 32, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "testId": "two"]],
+            ["op": "create", "id": 33, "kind": "text", "props": ["text": "One"]],
+            ["op": "create", "id": 34, "kind": "text", "props": ["text": "Two"]],
+            ["op": "children", "id": 31, "ids": [33]], ["op": "children", "id": 32, "ids": [34]],
+            ["op": "children", "id": 30, "ids": [31, 32]], ["op": "children", "id": 1, "ids": [2, 3, 4, 30]],
+            ["op": "frame", "id": 30, "x": 0, "y": 220, "w": 250, "h": 40],
+        ], segments: [segmented(30, [31, 32])]))
+        let control = try XCTUnwrap(p.segments.control(of: 30))
+        control.layoutIfNeeded()
+        func projected() -> [[String: Any]] { elements(p.axElements(roots: [p.viewport])).filter { ($0["name"] as? String).map(["One", "Two"].contains) == true } }
+        let shown = projected()
+        XCTAssertEqual(Set(shown.compactMap { $0["id"] as? UInt32 }), [31, 32])
+        XCTAssertEqual(Set(shown.compactMap { $0["testId"] as? String }), ["one", "two"])
+        XCTAssertTrue(shown.allSatisfy { $0["via"] as? String == "owner" })
+        for prop in ["accessibilityElementsHidden", "inert"] {
+            p.apply(wireBatch([["op": "props", "id": 30, "set": [prop: "true"]]]))
+            XCTAssertTrue(projected().isEmpty)
+            p.apply(wireBatch([["op": "props", "id": 30, "clear": [prop]]]))
+            XCTAssertEqual(projected().count, 2)
+        }
+    }
     private func element(_ ax: [String: Any], _ testId: String) -> [String: Any]? { elements(ax).first { $0["testId"] as? String == testId } }
 
     /// LLP 1115.000 D11.6: a `link` is a link to VoiceOver. The tag lowers
@@ -257,10 +468,11 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         let row = try XCTUnwrap(p.views[40])
         XCTAssertEqual(row.accessibilityLabel, "Signal WhatsApp Ada")
         XCTAssertEqual(element(p.axElements(roots: [p.viewport]), "row")?["name"] as? String, "Signal WhatsApp Ada", "`tree --ax` reads the same name")
-        XCTAssertEqual(row.accessibleText, "Ada", "its words are the text it shows")
+        XCTAssertEqual(row.drawnContent, "Ada", "its words are the text it shows")
     }
 
     func testElementsAreUIKitsAnswersJoinedToTheirViews() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "UIKit computes an element's accessibility frame only in a window a scene holds") }
         let p = try fixture()
         let ax = p.axElements(roots: [p.viewport])
         XCTAssertEqual(ax["source"] as? String, "uikit")
@@ -320,6 +532,21 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertNotNil(element(p.axElements(roots: [p.viewport]), "inside"), "a point on both axes is enough")
     }
 
+    /// UIKit's accessibility enters an empty view that tells it to ignore its frame, as SwiftUI's containers do.
+    func testAnEmptyContainerThatHasUIKitIgnoreItsFrameKeepsItsSubtree() throws {
+        let p = try fixture()
+        let holder = InvalidFrameContainer(frame: CGRect(x: 0, y: 100, width: 0, height: 0))
+        holder.addSubview(try XCTUnwrap(p.views[5]))
+        p.viewport.addSubview(holder)
+        holder.ignoresInvalidFrames = true
+        XCTAssertNotNil(element(p.axElements(roots: [p.viewport]), "inside"))
+        holder.clipsToBounds = true
+        XCTAssertNil(element(p.axElements(roots: [p.viewport]), "inside"), "an empty view that clips shows nothing under it")
+        holder.clipsToBounds = false
+        holder.ignoresInvalidFrames = false
+        XCTAssertNil(element(p.axElements(roots: [p.viewport]), "inside"), "an empty view that does not is out with its subtree")
+    }
+
     func testAZeroScaleOrFullyTransparentContainerIsAbsentFromTheSettledTree() throws {
         let p = try fixture(), box = try XCTUnwrap(p.views[4])
         box.transform = CGAffineTransform(scaleX: 0, y: 0)
@@ -358,13 +585,19 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual(leak["outsideModal"] as? Bool, true)
         XCTAssertEqual(leak["via"] as? String, "none")
         XCTAssertEqual(element(ax, "inside")?["outsideModal"] as? Bool, false, "inside the modal view")
-        // A modal view UIKit owns is reported, and its sibling rule is not guessed.
+        // A modal view UIKit owns, which covers the window as a presentation's dimming view does, is reported, and its
+        // sibling rule is not guessed.
         box.accessibilityViewIsModal = false
-        let dimming = UIView()
+        let dimming = UIView(frame: p.viewport.bounds)
         dimming.accessibilityViewIsModal = true
         p.viewport.addSubview(dimming)
         let kit = p.axElements(roots: [p.viewport])
         XCTAssertNotNil(element(kit, "named"))
+        let kitModal = try XCTUnwrap(kit["modal"] as? [String: Any])
+        XCTAssertEqual(kitModal["present"] as? Bool, true)
+        XCTAssertTrue(kitModal["id"] is NSNull, "a modal view that is no node of the session's")
+        let limits = (kit["coverage"] as? [String: Any])?["excluded"] as? [[String: Any]] ?? []
+        XCTAssertTrue(limits.contains { ($0["reason"] as? String)?.hasPrefix("a modal view UIKit owns") == true }, "the sibling rule is reported as not reproduced")
         XCTAssertEqual((kit["coverage"] as? [String: Any])?["complete"] as? Bool, false)
     }
 
@@ -454,6 +687,32 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual(p.announcedModal?.id, 8)
     }
 
+    func testOnlyAnOpaqueFullCoverDisqualifiesAnAuthoredModal() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "props": ["accessibilityRole": "dialog", "accessibilityModal": "true"]],
+            ["op": "create", "id": 12, "kind": "view", "props": ["testId": "cover"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 10, 12]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 100.0, "w": 200.0, "h": 100.0],
+            ["op": "frame", "id": 12, "x": 180.0, "y": 180.0, "w": 40.0, "h": 40.0],
+        ]))
+        let modal = try XCTUnwrap(p.views[10]), cover = try XCTUnwrap(p.views[12])
+        XCTAssertTrue(modal.accessibilityViewIsModal, "an empty overlapping corner covers nothing")
+        p.apply(wireBatch([["op": "frame", "id": 12, "x": 0.0, "y": 100.0, "w": 200.0, "h": 100.0]]))
+        XCTAssertTrue(modal.accessibilityViewIsModal, "a full-size transparent sibling covers nothing")
+        p.apply(wireBatch([["op": "style", "id": 12, "style": ["background_color": [0, 0, 0, 255], "visibility": "hidden"]]]))
+        XCTAssertTrue(cover.cssVisibilityHidden)
+        XCTAssertTrue(modal.accessibilityViewIsModal, "visibility:hidden is not a cover")
+        p.apply(wireBatch([["op": "style", "id": 12, "style": ["background_color": [0, 0, 0, 255], "visibility": "visible"]]]))
+        XCTAssertFalse(modal.accessibilityViewIsModal, "a fully opaque painted cover hides the dialog")
+        p.apply(wireBatch([["op": "style", "id": 12, "style": ["background_color": [0, 0, 0, 128], "visibility": "visible"]]]))
+        XCTAssertTrue(modal.accessibilityViewIsModal, "a translucent cover leaves the dialog exposed")
+        p.apply(wireBatch([["op": "style", "id": 12, "style": ["background_color": [0, 0, 0, 255], "visibility": "visible"]]]))
+        XCTAssertFalse(modal.accessibilityViewIsModal)
+        p.apply(wireBatch([["op": "frame", "id": 12, "x": 180.0, "y": 180.0, "w": 40.0, "h": 40.0]]))
+        XCTAssertTrue(modal.accessibilityViewIsModal, "a painted corner leaves the dialog exposed")
+    }
+
     /// The post itself: once per change of the innermost modal, never for an
     /// unchanged batch, and once when the only modal is destroyed with no
     /// reference left to it (LLP 1080.003 D2).
@@ -486,7 +745,7 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         _ = box
         // A projected element (a swipe cell, here a declared owner) lives
         // outside its view's subtree; the scope is the joined ids, so it stays.
-        final class Projected: UIAccessibilityElement, AgentOwned { var agentViewId: UInt32? { 5 } }
+        final class Projected: UIAccessibilityElement, InspectionOwned { var inspectionViewId: UInt32? { 5 } }
         let projected = Projected(accessibilityContainer: try XCTUnwrap(p.views[2]))
         projected.isAccessibilityElement = true
         projected.accessibilityLabel = "Projected"
@@ -525,7 +784,7 @@ final class AccessibilityTreeIOSTests: XCTestCase {
     func testAnOwnedElementJoinsItsDeclaredViewAndASecureValueIsOmitted() throws {
         let p = try fixture()
         let box = try XCTUnwrap(p.views[4])
-        final class Owned: UIAccessibilityElement, AgentOwned { var agentViewId: UInt32? { 5 } }
+        final class Owned: UIAccessibilityElement, InspectionOwned { var inspectionViewId: UInt32? { 5 } }
         let owned = Owned(accessibilityContainer: box)
         owned.accessibilityLabel = "Declared"
         owned.isAccessibilityElement = true
@@ -580,6 +839,27 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual(p.views[34]?.accessibilityLabel ?? "", "")
     }
 
+    /// A box's extension view (LLP 1123 D13), hidden from accessibility, spends none of the walk's visits: a box whose
+    /// plain children fill the visit budget exactly (`axElements`: five visits an element, and 64) is walked whole,
+    /// before it extends and after.
+    func testABoxsExtensionSpendsNoneOfTheBudget() throws {
+        guard #available(iOS 26, *) else { throw XCTSkip("UIBackgroundExtensionView needs iOS 26") }
+        let p = try fixture()
+        let budget = 5 * 1 + 64, kids = (0..<(budget - 1)).map { 100 + $0 }
+        p.apply(wireBatch([["op": "create", "id": 6, "kind": "view", "props": ["testId": "outer"]]]
+            + kids.flatMap { id -> [[String: Any]] in
+                [["op": "create", "id": id, "kind": "view", "props": ["testId": "plain-\(id)"]],
+                 ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 10.0, "h": 10.0]]
+            }
+            + [["op": "children", "id": 6, "ids": kids], ["op": "children", "id": 1, "ids": [2, 3, 4, 6]],
+               ["op": "frame", "id": 6, "x": 0.0, "y": 200.0, "w": 400.0, "h": 100.0]]))
+        let box = try XCTUnwrap(p.views[6])
+        XCTAssertNil(p.axElements(roots: [box], limit: 1)["truncated"], "the box and its children fill the visits")
+        box.setExtension(UIEdgeInsets(top: 20, left: 0, bottom: 0, right: 0))
+        XCTAssertNotNil(box.boxExtension)
+        XCTAssertNil(p.axElements(roots: [box], limit: 1)["truncated"], "and the box's extension spends none")
+    }
+
     func testACycleIsCutAndBudgetsBoundTheWalk() throws {
         let p = try fixture()
         let box = try XCTUnwrap(p.views[4])
@@ -610,6 +890,45 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual((out["coverage"] as? [String: Any])?["complete"] as? Bool, false)
         if #available(iOS 18, *) { XCTAssertTrue((ax["observes"] as? [String])?.contains("expanded") == true) }
         else { XCTAssertFalse((ax["observes"] as? [String])?.contains("expanded") == true) }
+    }
+}
+
+private final class InvalidFrameContainer: UIView {
+    var ignoresInvalidFrames = false
+    @objc func _accessibilityOverridesInvalidFrames() -> Bool { ignoresInvalidFrames }
+}
+
+/// Each input's field has a `UITextField`'s traits: no adjustable trait for
+/// a number input, as the Mac's fields offer a stepper's actions only on one
+/// (`FieldAccessibilityOfferMacTests`).
+final class FieldTraitsIOSTests: XCTestCase {
+    func testEachInputsFieldHasAUITextFieldsTraits() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let inputs: [(id: Int, props: [String: String])] = [
+            (11, ["accessibilityLabel": "Plain"]),
+            (12, ["type": "search", "accessibilityLabel": "Search"]),
+            (13, ["accessibilityRole": "combobox", "accessibilityExpanded": "false", "accessibilityLabel": "Combo"]),
+            (14, ["type": "number", "min": "0", "max": "10", "value": "3", "accessibilityLabel": "Number"]),
+        ]
+        var ops: [[String: Any]] = [["op": "create", "id": 1, "kind": "view"], ["op": "roots", "ids": [1]],
+                                    ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0]]
+        for (i, input) in inputs.enumerated() {
+            ops.append(["op": "create", "id": input.id, "kind": "input", "handlers": ["input"], "props": input.props])
+            ops.append(["op": "frame", "id": input.id, "x": 10.0, "y": 10.0 + Double(i) * 40, "w": 280.0, "h": 32.0])
+        }
+        ops.append(["op": "children", "id": 1, "ids": inputs.map(\.id)])
+        p.apply(wireBatch(ops))
+        p.syncAccessibility()
+        let plain = UITextField().accessibilityTraits
+        for input in inputs {
+            let field = try XCTUnwrap(p.views[UInt32(input.id)]?.field, input.props["accessibilityLabel"]!)
+            XCTAssertEqual(field.accessibilityTraits, plain, input.props["accessibilityLabel"]!)
+        }
     }
 }
 #endif

@@ -25,8 +25,10 @@ exact-num = { path = "../num" }
 exact-plan = { path = "../plan" }
 exact-route = { path = "../route" }
 sha2 = "0.10"
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 
 [dev-dependencies]
 # Compiles every app's Contract source for the incremental-equals-full test.
 contract = { path = "../contract/cli" }
+# The format data a table bakes, for the locales oracle (LLP 1054.000.003 D6).
+contract-lower = { path = "../contract/lower" }

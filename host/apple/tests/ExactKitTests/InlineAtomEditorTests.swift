@@ -127,13 +127,12 @@ final class InlineAtomEditorMacTests: XCTestCase {
         presenter.session = session
         let node = NodeView(id: 3, kind: "textarea", presenter: presenter)
         node.frame = NSRect(x: 0, y: 0, width: 500, height: 300)
-        node.makeTextArea()
         node.props["markup"] = "markdown"
         node.props["value"] = text
         node.props["atoms"] = kinds
         node.props["atomFaces"] = face
         node.handlers = ["input", "atompress"]
-        node.applyTextArea()
+        node.applyTextArea(value: node.props["value"])
         node.layoutTextArea()
         let window = NSWindow(contentRect: node.frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -255,7 +254,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         let (node, f, window) = editor(source + " and " + second)
         defer { window.close() }
         let page = NodeView(id: 1, kind: "view", presenter: presenter), wrapper = NodeView(id: 2, kind: "view", presenter: presenter)
-        let after = NodeView(id: 4, kind: "view", presenter: presenter)
+        let after = button(4, "After", 300)
         page.frame = NSRect(x: 0, y: 0, width: 500, height: 400)
         wrapper.frame = NSRect(x: 0, y: 0, width: 500, height: 300)
         after.frame = NSRect(x: 0, y: 300, width: 500, height: 100)
@@ -278,7 +277,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         XCTAssertTrue(f.atomElements[1].accessibilityPerformPress())
         XCTAssertEqual(f.selectedRange(), f.atomElements[1].range, "VO-Space presses the atom VoiceOver is on")
         // A second item beside the field in the wrapper: the wrapper hosts them.
-        let beside = NodeView(id: 5, kind: "view", presenter: presenter)
+        let beside = button(5, "Beside", 60)
         wrapper.addSubview(beside)
         XCTAssertTrue(node.atomHost === wrapper)
     }
@@ -287,13 +286,12 @@ final class InlineAtomEditorMacTests: XCTestCase {
     private func field(_ id: UInt32, _ text: String) -> (NodeView, TextArea) {
         let node = NodeView(id: id, kind: "textarea", presenter: presenter)
         node.frame = NSRect(x: 0, y: 0, width: 400, height: 60)
-        node.makeTextArea()
         node.props["markup"] = "markdown"
         node.props["value"] = text
         node.props["atoms"] = kinds
         node.props["atomFaces"] = faces
         node.handlers = ["input", "atompress"]
-        node.applyTextArea()
+        node.applyTextArea(value: node.props["value"])
         node.layoutTextArea()
         let f = node.textArea as! TextArea
         node.restyleMarkup()
@@ -362,20 +360,151 @@ final class InlineAtomEditorMacTests: XCTestCase {
         sv.documentView = document
         scroller.addSubview(sv)
         scroller.scroll = sv
-        window.contentView = scroller
+        let page = NodeView(id: 5, kind: "view", presenter: presenter)
+        page.frame = scroller.frame
+        window.contentView = page
+        page.addSubview(scroller)
+        page.addSubview(button(6, "After", 370))
         node.removeFromSuperview()
-        document.addSubview(button(2, "Heading", 0))
         node.frame.origin.y = 40
         document.addSubview(node)
         document.addSubview(button(4, "Send", 350))
-        XCTAssertTrue(node.atomHost === scroller)
-        XCTAssertFalse((scroller.accessibilityChildren() ?? []).contains { $0 is AtomElement }, "not after the whole scroll area")
-        let children = sv.accessibilityChildren() ?? []
-        let text = try XCTUnwrap(children.lastIndex { ($0 as? NSView)?.isDescendant(of: node) == true }, "\(children)")
-        let send = try XCTUnwrap(children.firstIndex { ($0 as? NSButtonCell)?.title == "Send" || ($0 as? NSButton)?.title == "Send" }, "\(children)")
-        XCTAssertTrue(children[text + 1] as AnyObject === f.atomElements[0], "\(children)")
-        XCTAssertLessThan(text + 1, send)
-        XCTAssertTrue(f.atomElements[0].accessibilityParent() as AnyObject === sv)
+        for material in ["ultra-thin", "glass", ""] {
+            node.applyProps(set: material.isEmpty ? [:] : ["backgroundMaterial": material], clear: material.isEmpty ? ["backgroundMaterial"] : [])
+            XCTAssertTrue(node.atomHost === scroller, material)
+            XCTAssertTrue(node.atomParent as AnyObject === sv, material)
+            XCTAssertFalse((page.accessibilityChildren() ?? []).contains { $0 is AtomElement }, material)
+            XCTAssertFalse((scroller.accessibilityChildren() ?? []).contains { $0 is AtomElement }, "not after the whole scroll area")
+            let children = sv.accessibilityChildren() ?? []
+            let text = try XCTUnwrap(children.lastIndex { ($0 as? NSView)?.isDescendant(of: node) == true }, "\(children)")
+            let send = try XCTUnwrap(children.firstIndex { ($0 as? NSButtonCell)?.title == "Send" || ($0 as? NSButton)?.title == "Send" }, "\(children)")
+            XCTAssertTrue(children[text + 1] as AnyObject === f.atomElements[0], "\(children)")
+            XCTAssertEqual(text + 2, send)
+            XCTAssertTrue(f.atomElements[0].accessibilityParent() as AnyObject === sv)
+        }
+    }
+
+    func testHiddenFieldsDoNotExposeAtomsThroughAVisibleHost() throws {
+        for exclusion in ["display", "aria-hidden", "host-hidden"] {
+            for hideAncestor in [false, true] {
+                let (node, f, window) = editor()
+                defer { window.close(); session?.destroy(); session = nil }
+                let page = NodeView(id: 1, kind: "view", presenter: presenter)
+                page.frame = window.contentView!.frame
+                window.contentView = page
+                let scroller = NodeView(id: 2, kind: "view", presenter: presenter)
+                scroller.frame = page.bounds
+                let sv = ChainingScrollView(frame: scroller.bounds)
+                sv.pointerOwner = scroller
+                let document = FlippedView(frame: scroller.bounds)
+                sv.documentView = document
+                scroller.addSubview(sv)
+                scroller.scroll = sv
+                page.addSubview(scroller)
+                page.addSubview(button(4, "After", 310))
+                let wrapper = NodeView(id: 5, kind: "view", presenter: presenter)
+                wrapper.frame = document.bounds
+                document.addSubview(wrapper)
+                wrapper.addSubview(node)
+                document.addSubview(button(6, "Send", 310))
+                let hiddenNode = hideAncestor ? wrapper : node
+                let atom = try XCTUnwrap(f.atomElements.first)
+                let frame = atom.accessibilityFrame()
+                let point = NSPoint(x: frame.midX, y: frame.midY)
+                for hidden in [true, false, true] {
+                    if exclusion == "display" { hiddenNode.applyStyle(["display": .string(hidden ? "none" : "block")]) }
+                    else if exclusion == "aria-hidden" { hiddenNode.applyProps(set: ["accessibilityElementsHidden": hidden ? "true" : "false"], clear: []) }
+                    else { hiddenNode.setAccessibilityHidden(hidden) }
+                    let context = "\(exclusion), ancestor: \(hideAncestor), hidden: \(hidden)"
+                    XCTAssertEqual(atom.isAccessibilityElement(), !hidden, context)
+                    XCTAssertTrue(f.atomElement(atScreen: point) === (hidden ? nil : atom), context)
+                    XCTAssertFalse((page.accessibilityChildren() ?? []).contains { $0 is AtomElement }, context)
+                    let children = sv.accessibilityChildren() ?? []
+                    XCTAssertEqual(children.filter { $0 is AtomElement }.count, hidden ? 0 : 1, context)
+                    if !hidden {
+                        XCTAssertTrue(node.atomHost === scroller, context)
+                        XCTAssertTrue(node.atomParent as AnyObject === sv, context)
+                        XCTAssertTrue(atom.accessibilityParent() as AnyObject === sv, context)
+                        let text = try XCTUnwrap(children.lastIndex { ($0 as? NSView)?.isDescendant(of: node) == true }, context)
+                        XCTAssertTrue(children[text + 1] as AnyObject === atom, context)
+                        let send = try XCTUnwrap(children.firstIndex { ($0 as? NSButtonCell)?.title == "Send" || ($0 as? NSButton)?.title == "Send" }, context)
+                        XCTAssertEqual(text + 2, send, context)
+                    }
+                }
+            }
+        }
+    }
+
+    /// A sibling VoiceOver does not see leaves the scroll area one item: the
+    /// atoms go outside it, to the page or, when the scrolling node is the
+    /// outermost, beside its scroll view.
+    func testHiddenSiblingsDoNotMakeAScrollingAtomHost() throws {
+        for exclusion in ["display", "aria-hidden"] {
+            for (nested, paged) in [(false, true), (true, true), (false, false), (true, false)] {
+                let (node, f, window) = editor(source + " and [Other](t3-citation:2)")
+                defer { window.close(); session?.destroy(); session = nil }
+                let page = NodeView(id: 1, kind: "view", presenter: presenter)
+                page.frame = window.contentView!.frame
+                let scroller = NodeView(id: 2, kind: "view", presenter: presenter)
+                scroller.frame = page.bounds
+                let sv = ChainingScrollView(frame: scroller.bounds)
+                sv.pointerOwner = scroller
+                let document = FlippedView(frame: scroller.bounds)
+                sv.documentView = document
+                scroller.addSubview(sv)
+                scroller.scroll = sv
+                if paged {
+                    window.contentView = page
+                    page.addSubview(scroller)
+                } else { window.contentView = scroller }
+                // The outermost node, which lists the atoms when the sibling is hidden.
+                let outer = paged ? page : scroller
+                let wrapper = NodeView(id: 5, kind: "view", presenter: presenter)
+                wrapper.frame = document.bounds
+                document.addSubview(wrapper)
+                wrapper.addSubview(node)
+                let sibling = button(6, "Beside", 310)
+                if nested {
+                    let transparent = NodeView(id: 7, kind: "view", presenter: presenter)
+                    transparent.frame = document.bounds
+                    document.addSubview(transparent)
+                    transparent.addSubview(sibling)
+                } else { document.addSubview(sibling) }
+
+                for hidden in [true, false, true] {
+                    if exclusion == "display" { sibling.applyStyle(["display": .string(hidden ? "none" : "block")]) }
+                    else { sibling.applyProps(set: ["accessibilityElementsHidden": hidden ? "true" : "false"], clear: []) }
+                    let context = "\(exclusion), nested: \(nested), paged: \(paged), hidden: \(hidden)"
+                    XCTAssertTrue(node.atomHost === (hidden ? outer : scroller), context)
+                    let parent = hidden ? NSAccessibility.unignoredAncestor(of: outer) : sv
+                    XCTAssertTrue(node.atomParent as AnyObject === parent as AnyObject, context)
+                    let parentChildren = (parent as? NSView)?.accessibilityChildren() ?? (parent as? NSWindow)?.accessibilityChildren() ?? []
+                    let listed = hidden ? outer.accessibilityChildren() ?? [] : sv.accessibilityChildren() ?? []
+                    let text = try XCTUnwrap(listed.lastIndex { child in
+                        guard let view = child as? NSView else { return false }
+                        return view === sv || view.isDescendant(of: node)
+                    }, context)
+                    for (offset, atom) in f.atomElements.enumerated() {
+                        XCTAssertEqual(listed.firstIndex { $0 as AnyObject === atom }, text + offset + 1, context)
+                        XCTAssertTrue(atom.accessibilityParent() as AnyObject === parent as AnyObject, context)
+                        XCTAssertTrue(parentChildren.contains { $0 as AnyObject === atom }, context)
+                    }
+                    if hidden {
+                        XCTAssertEqual(listed.count, text + f.atomElements.count + 1, context)
+                    } else {
+                        let nextIndex = try XCTUnwrap(listed.firstIndex { child in
+                            let view = (child as? NSView) ?? (child as? NSCell)?.controlView
+                            return view?.isDescendant(of: sibling) == true
+                        }, context)
+                        XCTAssertEqual(nextIndex, text + f.atomElements.count + 1, context)
+                    }
+                    let innerAtoms = (sv.accessibilityChildren() ?? []).filter { $0 is AtomElement }
+                    XCTAssertEqual(innerAtoms.count, hidden ? 0 : 2, context)
+                    let outerAtoms = (outer.accessibilityChildren() ?? []).filter { $0 is AtomElement }
+                    XCTAssertEqual(outerAtoms.count, hidden ? 2 : 0, context)
+                }
+            }
+        }
     }
 
     /// A pill is its atom's element where assistive technology points: the
@@ -548,7 +677,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
             let (node, f, window) = editor(faces: iconFace(direction))
             defer { window.close() }
             node.props["paragraphDirs"] = "rtl"
-            node.applyTextArea()
+            node.applyTextArea(value: nil)
             let manager = try XCTUnwrap(f.textLayoutManager)
             var drawn: (AtomAttachment, [NSAttributedString.Key: Any])?
             manager.enumerateTextLayoutFragments(from: manager.documentRange.location, options: [.ensuresLayout]) { fragment in
@@ -677,7 +806,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
     }
 
     func testTheTooltipIsAskedOfTheTextViewAndFollowsARewrap() throws {
-        let (_, f, window) = editor("Ask about this long line of words before it " + cite + " now")
+        let (node, f, window) = editor("Ask about this long line of words before it " + cite + " now")
         defer { window.close() }
         let element = try XCTUnwrap(f.atomElements.first)
         let old = try XCTUnwrap(f.atomFrames().first).frame
@@ -685,7 +814,8 @@ final class InlineAtomEditorMacTests: XCTestCase {
         XCTAssertEqual(tip(CGPoint(x: old.midX, y: old.midY)), "The quoted passage")
         XCTAssertEqual(tip(CGPoint(x: old.maxX + 40, y: old.midY)), "", "beside it, no tooltip")
         // A narrower width rewraps the line: the pill moves, the tooltip with it.
-        f.setFrameSize(NSSize(width: 160, height: f.frame.height))
+        node.frame.size.width = 160
+        node.layoutTextArea()
         let moved = try XCTUnwrap(f.atomFrames().first).frame
         XCTAssertNotEqual(moved.origin, old.origin, "rewrapped")
         XCTAssertEqual(tip(CGPoint(x: moved.midX, y: moved.midY)), "The quoted passage")
@@ -715,7 +845,7 @@ final class InlineAtomEditorMacTests: XCTestCase {
         defer { window.close() }
         XCTAssertEqual(f.atomElements.count, 1)
         node.props["markup"] = nil
-        node.applyTextArea()
+        node.applyTextArea(value: nil)
         XCTAssertNil(f.markup)
         XCTAssertTrue(f.atomElements.isEmpty, "no element for an atom that is not drawn")
         XCTAssertEqual(f.view(f, stringForToolTip: 0, point: .zero, userData: nil), "")
@@ -747,6 +877,49 @@ final class InlineAtomEditorMacTests: XCTestCase {
         f.setSelectedRange(NSRange(location: a, length: b - a))
         f.copyPlainText(nil)
         XCTAssertEqual(board.string(forType: .string), "A quote")
+    }
+
+    func testPressAtomGuardsStaleRangesFocusMutationsAndDisabledOrInertFields() throws {
+        let (node, f, window) = editor()
+        defer { window.close() }
+        presenter.views[node.id] = node
+        let atomRange = NSRange(location: a, length: b - a)
+        let staleElement = try XCTUnwrap(f.atomElements.first)
+
+        // Disabled and inert fields neither focus, select, nor press atoms.
+        window.makeFirstResponder(nil)
+        f.setSelectedRange(NSRange(location: 0, length: 0))
+        node.props["disabled"] = "true"
+        node.applyTextArea(value: nil)
+        XCTAssertFalse(f.pressAtom(atomRange))
+        XCTAssertFalse(staleElement.accessibilityPerformPress())
+        XCTAssertFalse(window.firstResponder === f)
+        XCTAssertEqual(f.selectedRange(), NSRange(location: 0, length: 0))
+
+        node.props["disabled"] = nil
+        node.props["inert"] = "true"
+        node.applyTextArea(value: nil)
+        presenter.inputGates.refresh([node])
+        XCTAssertFalse(f.isSelectable, "inert clears isSelectable on macOS")
+        XCTAssertFalse(f.pressAtom(atomRange))
+        XCTAssertFalse(staleElement.accessibilityPerformPress())
+        XCTAssertFalse(window.firstResponder === f)
+
+        // Synchronous focus handler clearing the value must not throw NSRangeException.
+        node.props["inert"] = nil
+        node.handlers.insert("focus")
+        node.applyTextArea(value: nil)
+        presenter.inputGates.refresh([node])
+        XCTAssertTrue(f.isSelectable)
+        presenter.onFocus = { [weak node] id in
+            guard id == 3, let node else { return }
+            node.props["value"] = ""
+            node.applyTextArea(value: node.props["value"])
+        }
+        XCTAssertFalse(f.pressAtom(atomRange))
+
+        // Retained AtomElement whose range is now out of bounds returns false without throwing.
+        XCTAssertFalse(staleElement.accessibilityPerformPress())
     }
 }
 #else
@@ -999,6 +1172,38 @@ final class InlineAtomEditorIOSTests: XCTestCase {
         f.insertText("x")
         XCTAssertEqual(f.text, "Ask xnow")
     }
+
+    func testPressAtomGuardsStaleRangesFocusMutationsAndDisabledOrInertFields() throws {
+        let (p, node, f) = field()
+        let atomRange = NSRange(location: a, length: b - a)
+        let staleElement = try XCTUnwrap(node.accessibilityElements?.compactMap { $0 as? AtomElement }.first)
+
+        // Disabled and inert fields neither focus, select, nor press atoms.
+        _ = f.resignFirstResponder()
+        f.selectedRange = NSRange(location: 0, length: 0)
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["disabled": "true"]]]))
+        XCTAssertFalse(f.pressAtom(atomRange))
+        XCTAssertFalse(staleElement.accessibilityActivate())
+        XCTAssertFalse(f.isFirstResponder)
+        XCTAssertEqual(f.selectedRange, NSRange(location: 0, length: 0))
+
+        p.apply(wireBatch([["op": "props", "id": 2, "clear": ["disabled"], "set": ["inert": "true"]]]))
+        XCTAssertFalse(f.pressAtom(atomRange))
+        XCTAssertFalse(staleElement.accessibilityActivate())
+        XCTAssertFalse(f.isFirstResponder)
+
+        // Synchronous focus handler clearing the value must not throw NSRangeException.
+        p.apply(wireBatch([["op": "props", "id": 2, "clear": ["inert"]]]))
+        node.handlers.insert("focus")
+        p.onFocus = { [weak p] id in
+            guard id == 2, let p else { return }
+            p.apply(wireBatch([["op": "props", "id": 2, "set": ["value": ""]]]))
+        }
+        XCTAssertFalse(f.pressAtom(atomRange))
+
+        // Retained AtomElement whose range is now out of bounds returns false without throwing.
+        XCTAssertFalse(staleElement.accessibilityActivate())
+    }
 }
 #endif
 
@@ -1047,7 +1252,7 @@ final class InlineAtomReaderTests: XCTestCase {
         XCTAssertEqual(drawn.first { $0.href.hasPrefix(MarkupRuns.atomScheme) }?.text, "\u{202F}\u{2066}A\u{00A0}quote\u{00A0}40%\u{2069}\u{202F}")
         let node = NodeView(id: 2, kind: "text", presenter: Presenter())
         node.props = ["text": source, "markup": "markdown", "atoms": kinds, "atomFaces": named]
-        XCTAssertEqual(node.accessibleText, "Ask Image attachment, quote now")
+        XCTAssertEqual(node.spokenContent, "Ask Image attachment, quote now")
         node.updateTextAccessibility()
         #if os(macOS)
         XCTAssertEqual(node.accessibilityLabel(), "Ask Image attachment, quote now", "its element reads it so, not its source")
@@ -1055,7 +1260,7 @@ final class InlineAtomReaderTests: XCTestCase {
         XCTAssertEqual(node.accessibilityLabel, "Ask Image attachment, quote now", "its element reads it so, not its source")
         #endif
         node.props["atomFaces"] = faces
-        XCTAssertEqual(node.accessibleText, "Ask A quote now", "without one, its label")
+        XCTAssertEqual(node.spokenContent, "Ask A quote now", "without one, its label")
     }
 
     /// A face's paint is drawn over its kind's, for the appearance drawn in;

@@ -14,7 +14,7 @@
 // does by the field's delegate, which refuses the edit or Return of a key a
 // handler prevented. A software keyboard's Backspace is the delegate's
 // deletion before the caret.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 final class PromptField: NSObject, UITextFieldDelegate {
@@ -35,8 +35,11 @@ final class PromptField: NSObject, UITextFieldDelegate {
     }
     private var restoring: Snapshot?
     private var relocating = false
-    /// The alert's own delegate for the field, which answers what this does
-    /// not.
+    /// The delegate UIKit gave the field, which answers what this does not.
+    /// UIKit keeps it as long as the field, which alone calls this delegate,
+    /// and its class answers the same at each call: unlike an app's delegate
+    /// (`ForwardingDelegate`), it needs no strong hold and no unconditional
+    /// forwarding.
     private weak var alertDelegate: UITextFieldDelegate?
     /// What Return chooses when the input itself does not take it: the
     /// prompt's first action that is not destructive (`MenuHost`).
@@ -89,6 +92,12 @@ final class PromptField: NSObject, UITextFieldDelegate {
                 field.smartDashesType = own.smartDashesType
             }
             if said("spellcheck") { field.spellCheckingType = own.spellCheckingType }
+            if said("writingSuggestions") {
+                field.inlinePredictionType = own.inlinePredictionType
+                #if os(iOS)
+                if #available(iOS 18.0, *) { field.writingToolsBehavior = own.writingToolsBehavior }
+                #endif
+            }
             if said("enterKeyHint") { field.returnKeyType = own.returnKeyType }
         } else {
             field.placeholder = node.props["placeholder"]
@@ -106,9 +115,9 @@ final class PromptField: NSObject, UITextFieldDelegate {
 
     /// The input's props were written (`NodeView.applyProps`): its value, as
     /// into its own field (a composition stands), and its enablement.
-    func write() {
+    func write(value: String?) {
         guard let node, let field, presenter?.views[node.id] === node else { return }
-        if let value = node.props["value"] { node.writeValue(value, into: field) }
+        if let value { node.writeValue(value, into: field) }
         field.isEnabled = !node.disabled
     }
 
@@ -172,7 +181,7 @@ final class PromptField: NSObject, UITextFieldDelegate {
         guard let node = live(), let field else { return }
         node.typedText(field.text ?? "")
         // The page's value written while text was marked waited (`writeValue`).
-        if field.markedTextRange == nil, let held = node.pendingValue { node.writeValue(held, into: field) }
+        if field.markedTextRange == nil, let held = node.pendingValue { node.writeValue(held, into: field, heldFilter: node.pendingFiltered) }
         node.applyFieldDirection() // a `direction` that came while it composed (LLP 1001 §1)
     }
 

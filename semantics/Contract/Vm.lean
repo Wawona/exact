@@ -12,10 +12,10 @@ instruction-aligned jumps; the decoder checks the same). Each step is one
 iteration of the runner's loop: a callback body's end (collect what the run
 left, start the next item or finish the list), else the instruction at `pc`.
 
-What the model leaves out are the runner's resource bounds (string length,
-value size and depth, list steps): a program that hits one traps on the
-runner and not here, as in `Contract.Eval`. The roster is `Contract.stdlib`,
-the semantics' own, so a `Call` means what `eval` means by the entry.
+This instruction model leaves out the runner's resource bounds, as
+`Contract.Eval` does. `Contract.VmRows` adds them around `step` when it models
+an executable-row evaluation. The roster is `Contract.stdlib`, the
+semantics' own, so a `Call` means what `eval` means by the entry.
 -/
 import Contract.Eval
 
@@ -70,6 +70,11 @@ inductive Instr where
   | failureResource (r : Nat)
   | failedMutation (m : Nat)
   | failureMutation (m : Nat)
+  /-- `current(x)` (LLP 1161.001 D1): whether resource `r` shows an answer
+  to its current call arguments. -/
+  | currentResource (r : Nat)
+  /-- Call `fns` row `fn` with locals window starting at `base` (LLP 1005 §1). -/
+  | callFn (fn : Nat) (base : Nat)
   deriving Repr, BEq, Inhabited, DecidableEq
 
 abbrev Code := List Instr
@@ -123,6 +128,9 @@ structure Env where
   mutationSlots : List Nat := []
   pendingResources : List Bool := []
   failedResources : List Bool := []
+  /-- Whether each resource shows an answer to its current call arguments
+  (the runner's `current_resources`). -/
+  currentResources : List Bool := []
   /-- Why each failed resource failed, (code, message, reason), as the
   runner's `failed_why`: read only while `failedResources` holds. -/
   failures : List (Option (String × String × String)) := []
@@ -392,6 +400,10 @@ def exec (size : Nat) (env : Env) (i : Instr) (m : Machine) : Out :=
     match env.resources[r]? with
     | Option.some (Option.some _) => push (.bool (env.failedResources[r]?.getD false))
     | _ => .error .pending
+  | .currentResource r =>
+    match env.resources[r]? with
+    | Option.some (Option.some _) => push (.bool (env.currentResources[r]?.getD false))
+    | _ => .error .pending
   | .failureResource r =>
     match env.resources[r]? with
     | Option.some (Option.some _) => push (failureValue env r)
@@ -419,6 +431,7 @@ def exec (size : Nat) (env : Env) (i : Instr) (m : Machine) : Out :=
     if !m.cbs.isEmpty then .error .malformed
     else .ok (.done (m.stack.head?.getD .unit) m.fx)
   | .nativeProps _ => .error (.unsupported "NativeProps")
+  | .callFn _ _ => .error .malformed
   | .map off | .filter off =>
     let stop := m.pc + 1 + off
     if stop > size then .error .badJump else do
@@ -511,7 +524,8 @@ def opcodes : List (String × List Operand) :=
    ("DropLocal", []), ("Return", []), ("Send", [.idx, .str, .u16]), ("Refresh", [.idx]),
    ("PendingResource", [.idx]), ("PendingMutation", [.idx]), ("FailedResource", [.idx]),
    ("NativeProps", [.u32]), ("LoadIndex", [.u16]), ("Map", [.u32]), ("Filter", [.u32]),
-   ("FailureResource", [.idx]), ("FailedMutation", [.idx]), ("FailureMutation", [.idx])]
+   ("FailureResource", [.idx]), ("FailedMutation", [.idx]), ("FailureMutation", [.idx]),
+   ("CurrentResource", [.idx]), ("CallFn", [.idx, .u16])]
 
 /-- What decoding needs from the plan besides the bytes: its string pool,
 each type's (name, field count), and the roster in wire order with each
@@ -625,6 +639,8 @@ def decode (pool : Pool) (bs : ByteArray) : Except String Code := do
       | "FailureResource" => pure (.failureResource a0)
       | "FailedMutation" => pure (.failedMutation a0)
       | "FailureMutation" => pure (.failureMutation a0)
+      | "CurrentResource" => pure (.currentResource a0)
+      | "CallFn" => pure (.callFn a0 a1)
       | "NativeProps" => pure (.nativeProps a0)
       | "Map" => do pure (.map (← off a0))
       | "Filter" => do pure (.filter (← off a0))
@@ -660,5 +676,7 @@ def Instr.text : Instr → String
   | .failureResource r => s!"FailureResource {r}"
   | .failedMutation m => s!"FailedMutation {m}"
   | .failureMutation m => s!"FailureMutation {m}"
+  | .currentResource r => s!"CurrentResource {r}"
+  | .callFn f b => s!"CallFn {f} {b}"
 
 end Contract.Vm

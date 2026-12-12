@@ -69,7 +69,7 @@
     },
     "SpeechRecognitionStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
       "inputs": "enum<track|microphone|file>[]",
       "local": "bool",
       "apple": "option<AppleRecognitionStatus>",
@@ -90,6 +90,11 @@
         "*": "device.speech-recognition",
         "track": "device.microphone",
         "microphone": "device.microphone"
+      },
+      "derives": {
+        "android": {
+          "device.microphone": "android.permission.RECORD_AUDIO"
+        }
       },
       "origin": {
         "whenAny": [
@@ -188,12 +193,17 @@
       "substitute": {
         "default": {
           "available": true,
+          "state": "prompt",
           "inputs": [
             "track",
             "microphone",
             "file"
           ],
           "local": true
+        },
+        "targets": {
+          "macos": { "inputs": ["track", "file"] },
+          "ios": { "inputs": ["track", "file"] }
         }
       }
     }

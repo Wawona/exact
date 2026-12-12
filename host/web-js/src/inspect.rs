@@ -97,8 +97,9 @@ pub fn table(plan: &Plan, sites: &Sites) -> Result<String, String> {
             });
             // Literal as the runner's `node` says (`vm::is_literal`); the
             // value, as the emitter reads it.
-            let literal = binding.and_then(|b| style::literal(plan, plan.code(b.expr)));
-            let dynamic = binding.is_some_and(|b| !exact_runner::vm::is_literal(plan.code(b.expr)));
+            let literal = binding.and_then(|b| style::binding_literal(plan, &b));
+            let dynamic =
+                binding.is_some_and(|b| !exact_runner::vm::is_literal(plan, plan.code(b.expr)));
             // A platform text style that gives the row where no own row
             // does (an expression's row cleared falls back to it too).
             if !view.style.mask.has(row) {
@@ -199,7 +200,7 @@ pub fn table(plan: &Plan, sites: &Sites) -> Result<String, String> {
                 (Some(v @ exact_plan::str_value!()), false) => json!(v.text()),
                 (Some(v), false) => {
                     let mut s = String::new();
-                    agent::untyped_json(v, &mut s);
+                    exact_runner::json::untyped_json(v, &mut s);
                     json!(s)
                 }
                 _ => Json::Null,
@@ -213,7 +214,7 @@ pub fn table(plan: &Plan, sites: &Sites) -> Result<String, String> {
                 json!({ "tuples": values })
             };
             // A length relative to the element's or the root's font (`em`,
-            // `rem`) or to the display (a hairline), as the kernel parses it:
+            // `rem`), the viewport or the display (a hairline), as the kernel parses it:
             // the page reads it from the element, whose font and display are
             // the instance's. (A text style's size is its ramp at the 16 px
             // root: a limit.)
@@ -224,6 +225,7 @@ pub fn table(plan: &Plan, sites: &Sites) -> Result<String, String> {
                         exact_kernel::style::relative::Unit::Em
                             | exact_kernel::style::relative::Unit::Rem
                             | exact_kernel::style::relative::Unit::Hairline
+                            | exact_kernel::style::relative::Unit::Viewport(_)
                             | exact_kernel::style::relative::Unit::Ramp(_),
                         _
                     ))

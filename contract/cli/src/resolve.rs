@@ -64,6 +64,18 @@ pub(crate) fn resolve(
     app_root: &Path,
     consulted: &mut Vec<PathBuf>,
 ) -> Result<Resolved, Refusal> {
+    resolve_with(spec, dir, from, app_root, None, consulted)
+}
+
+/// [`resolve`], also admitting `Origin::App` targets inside `real` (LLP 1091 D9).
+pub(crate) fn resolve_with(
+    spec: &str,
+    dir: &Path,
+    from: &Origin,
+    app_root: &Path,
+    real: Option<&Path>,
+    consulted: &mut Vec<PathBuf>,
+) -> Result<Resolved, Refusal> {
     if spec.starts_with("exact:") {
         return BUILTINS
             .iter()
@@ -85,7 +97,7 @@ pub(crate) fn resolve(
             });
     }
     if spec.starts_with("./") || spec.starts_with("../") {
-        return relative(spec, dir, from, app_root, consulted);
+        return relative(spec, dir, from, app_root, real, consulted);
     }
     if spec.starts_with('/') || spec.contains('\\') || spec.is_empty() {
         return Err((
@@ -117,6 +129,7 @@ fn relative(
     dir: &Path,
     from: &Origin,
     app_root: &Path,
+    real: Option<&Path>,
     consulted: &mut Vec<PathBuf>,
 ) -> Result<Resolved, Refusal> {
     let Some(root) = from.root(app_root) else {
@@ -136,14 +149,16 @@ fn relative(
         ));
     }
     let target = dir.join(spec);
+    let app = *from == Origin::App;
+    let inside = |p: &Path| p.starts_with(root) || (app && real.is_some_and(|r| p.starts_with(r)));
     // Watched by the path written (without its `.` segments, as watchers
     // name it): creating it, or retargeting a link there, builds again.
     // Both ways a watcher may name it: folded, as Node's `resolve` folds
     // `..`, and as written, through any link before the `..`. A folded path
-    // that leaves the root names no file of this program (a link before the
-    // `..` led back inside), so it is not recorded.
+    // outside what `inside` admits names no file of this program (a link
+    // before the `..` led back inside), so it is not recorded.
     let folded = lexical(&target);
-    if folded.starts_with(root) {
+    if inside(&folded) {
         consulted.push(folded);
     }
     consulted.push(
@@ -158,7 +173,7 @@ fn relative(
             format!("{}: {e}", target.display()),
         )
     })?;
-    if !key.starts_with(root) {
+    if !inside(&key) {
         let what = match from {
             Origin::Package { name, .. } => format!("the package `{name}`"),
             _ => "the app directory".to_owned(),
@@ -173,19 +188,19 @@ fn relative(
     })
 }
 
-/// `path` with its `.` and `..` segments folded as written, the way a
-/// watcher names the file (Node's `resolve`): the path to watch, not the
-/// file to read, which resolution canonicalizes.
-fn lexical(path: &Path) -> PathBuf {
+/// `path` with its `.` and `..` segments folded as written, no link followed.
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(std::path::Component::RootDir) => {}
+                _ => out.push(".."),
+            },
             other => out.push(other),
         }
     }
@@ -206,13 +221,11 @@ fn contract_file(spec: &str, key: &Path, in_package: bool) -> Result<(), Refusal
     }
 }
 
-/// `@exact/<name>`'s directory in the checkout this compiler was built
-/// from, when it is one of its standard modules.
+/// `@exact/<name>`'s directory in the checkout in use, when it is one of its
+/// standard modules.
 fn standard_module(name: &str) -> Option<PathBuf> {
     let short = name.strip_prefix("@exact/")?;
-    let at = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages")
-        .join(short);
+    let at = crate::root::sdk_root().join("packages").join(short);
     let at = at.canonicalize().ok()?;
     at.join("exact.json").is_file().then_some(at)
 }
@@ -286,7 +299,7 @@ fn package(spec: &str, dir: &Path, consulted: &mut Vec<PathBuf>) -> Result<Resol
                     root.display()
                 ),
                 // One of the SDK's standard modules (LLP 1133.001 D8): by a
-                // path into the checkout this compiler was built from.
+                // path into the checkout in use.
                 None => match standard_module(&name) {
                     Some(at) => format!(
                         "no package `{name}` in a `node_modules` above {}: it is exact2's standard module; `exact add {}` (bun {}/scripts/exact.mjs add {} <app>) writes `\"{name}\": \"file:{}\"` into the app's `package.json` and installs it",
@@ -389,7 +402,7 @@ fn package(spec: &str, dir: &Path, consulted: &mut Vec<PathBuf>) -> Result<Resol
 }
 
 /// Where a package's design is (LLP 1121 D11): the file its
-/// `package.json`'s `"tamber"` names (`named`), else `<name>.tamber` beside
+/// `package.json`'s `"forma"` names (`named`), else `<name>.forma` beside
 /// its entry (what `exports` maps `.` to, or `index.contract`), where
 /// `<name>` is its namespace; and the package's own name (its
 /// `package.json`'s, whatever name a `use` installed it under). The file
@@ -404,7 +417,7 @@ pub(crate) fn package_design(root: &Path, manifest: &Path) -> Option<PackageDesi
     let json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
     let name = json["name"].as_str()?.to_owned();
-    if let Some(named) = json["tamber"].as_str() {
+    if let Some(named) = json["forma"].as_str() {
         return Some(PackageDesign {
             path: lexical(&root.join(named)),
             named: true,
@@ -415,7 +428,7 @@ pub(crate) fn package_design(root: &Path, manifest: &Path) -> Option<PackageDesi
     let dir = lexical(&root.join(entry.strip_prefix("./").unwrap_or(&entry)))
         .parent()?
         .to_path_buf();
-    let path = dir.join(format!("{}.tamber", namespace(&name)));
+    let path = dir.join(format!("{}.forma", namespace(&name)));
     Some(PackageDesign {
         path,
         named: false,
@@ -475,6 +488,12 @@ fn condition(target: &serde_json::Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lexical_preserves_leading_parent_segments() {
+        assert_eq!(lexical(Path::new("../../a/../b")), Path::new("../../b"));
+        assert_eq!(lexical(Path::new("a/../../b")), Path::new("../b"));
+    }
 
     #[test]
     fn exports_map_a_subpath_through_a_string_an_object_or_a_condition() {

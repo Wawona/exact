@@ -1,4 +1,5 @@
 //! @ref LLP 1038 D2/D3, D5/D6 — compiled declarations, visits and keyed screens.
+use crate::source::{boxed, Read, Source};
 use exact_kernel::{Kernel, PropId};
 use exact_plan::Plan;
 use exact_runner::{agent, DataError, DataSource, Runner, Value};
@@ -41,17 +42,17 @@ impl DataSource for Data {
         }
     }
 }
-fn boot(plan: Plan, launch: &str) -> Runner<Data> {
+fn boot(plan: Plan, launch: &str) -> Runner<Source> {
     Runner::boot(
         plan,
-        Data::default(),
+        boxed(Data::default()),
         Kernel::with_monospace(),
         Default::default(),
         launch,
     )
     .unwrap()
 }
-fn state(r: &Runner<Data>) -> Json {
+fn state(r: &Runner<Source>) -> Json {
     serde_json::from_str(&agent::state(r)).unwrap()
 }
 fn selected(nav: &Json) -> &Vec<Json> {
@@ -64,7 +65,7 @@ fn selected(nav: &Json) -> &Vec<Json> {
         .as_array()
         .unwrap()
 }
-fn rows(r: &Runner<Data>) -> Vec<(String, u32)> {
+fn rows(r: &Runner<Source>) -> Vec<(String, u32)> {
     let root = r.kernel().roots()[0];
     r.kernel()
         .node(root)
@@ -77,7 +78,7 @@ fn rows(r: &Runner<Data>) -> Vec<(String, u32)> {
         })
         .collect()
 }
-fn assert_rows(r: &Runner<Data>) {
+fn assert_rows(r: &Runner<Source>) {
     let s = state(r);
     let entries = selected(&s["slots"]["nav"]);
     let ids: Vec<_> = entries.iter().map(|e| e["id"].to_string()).collect();
@@ -119,7 +120,7 @@ fn interview_table_shapes_roundtrip_and_launch_fill() {
         serde_json::from_str(include_str!("../../../../route/tests/corpus.json")).unwrap();
     let actual: Vec<_> = plan.routes.iter().map(|r| json!({"name":plan.str(r.name),"pattern":plan.str(r.pattern),"parent":r.parent.map(|p|p.0),"tab":r.tab,"notfound":r.notfound})).collect();
     assert_eq!(json!(actual), corpus["tables"]["interview"]["routes"]);
-    let baked = contract::bake(plan, Data::default()).unwrap();
+    let baked = contract::bake(plan, boxed(Data::default())).unwrap();
     for (url, names) in [
         ("/", vec!["home"]),
         ("/prompt/5/write", vec!["prompts", "question", "write"]),
@@ -157,12 +158,12 @@ fn interview_table_shapes_roundtrip_and_launch_fill() {
         assert!(r.take_router_change().is_none());
         if url == "/" {
             assert!(
-                r.data_ref().asked.is_empty(),
+                r.source_ref::<Data>().asked.is_empty(),
                 "same baked arguments use the cache"
             );
         } else {
             assert_eq!(
-                r.data_ref().asked,
+                r.source_ref::<Data>().asked,
                 vec![vec![Value::list(vec![Value::str("5"), Value::str("5")])]]
             );
             assert_eq!(s["resources"]["questions"], json!(["5", "5"]));
@@ -757,6 +758,240 @@ component App
 }
 
 #[test]
+fn a_navigation_root_must_be_the_apps_first_element() {
+    let pair =
+        "main navigationKey=\"home\" navigationBack=\"back\"\n  column navigationKey=\"home\"";
+    let indent = |view: &str| {
+        view.lines()
+            .map(|line| format!("  {line}\n"))
+            .collect::<String>()
+    };
+    let mut accepted = Vec::new();
+    for (view, expected) in [
+        (format!("column\n{}", indent(pair)), "lower-route-place"),
+        (
+            format!("column\n  text \"First\"\n{}", indent(pair)),
+            "lower-route-place",
+        ),
+        (format!("column\n{pair}"), "lower-one-root"),
+        (
+            format!("main navigationKey=\"outer\"\n{}", indent(pair)),
+            "lower-route-place",
+        ),
+        (
+            format!(
+                "main navigationKey=\"outer\"\n  column navigationKey=\"outer\"\n{}",
+                indent(&indent(pair))
+            ),
+            "lower-route-place",
+        ),
+        (format!("if true\n{}", indent(pair)), "lower-root-region"),
+    ] {
+        let source = format!("component App\n  view\n{}", indent(&indent(&view)));
+        match contract::compile(&source) {
+            Ok(_) => accepted.push(source),
+            Err(error) => {
+                assert_eq!(error.id, expected, "{error}\n{source}");
+                if expected == "lower-route-place" {
+                    assert!(error.message.contains("first element"), "{error}");
+                }
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "misplaced roots compiled: {accepted:#?}"
+    );
+    let empty_back = format!(
+        "component App\n  view\n    column\n{}",
+        indent(&indent(&indent(
+            &pair.replace("navigationBack=\"back\"", "navigationBack=\"\"")
+        )))
+    );
+    let error = contract::compile(&empty_back).unwrap_err();
+    assert_eq!(error.id, "lower-route-place", "{error}");
+}
+
+#[test]
+fn an_unlinked_tablist_does_not_change_an_ordinary_roots_route_placement() {
+    for tab in [
+        "button role=\"tab\"\n  text \"Home\"",
+        "button role=\"tab\" aria-controls=\"other\"\n  text \"Home\"",
+        "column\n  button role=\"tab\" aria-controls=\"panel\"\n    text \"Home\"",
+    ] {
+        let tab: String = tab
+            .lines()
+            .map(|line| format!("        {line}\n"))
+            .collect();
+        let source = format!(
+            "component App\n  view\n    main navigationKey=\"home\"\n      header\n        text \"Home\" role=\"heading\"\n      column navigationKey=\"home\"\n        text \"Home\"\n      row role=\"tablist\"\n{tab}      column role=\"tabpanel\" id=\"panel\"\n"
+        );
+        let (result, warnings) = contract::compile_warned(&source);
+        result.unwrap_or_else(|error| panic!("{error}\n{source}"));
+        assert!(
+            warnings.iter().all(|w| w.id != "lower-header-routeless"),
+            "{warnings:?}\n{source}"
+        );
+    }
+}
+
+#[test]
+fn a_linked_panel_inside_a_tablist_still_makes_the_root_tabbed() {
+    let source = r#"component App
+  view
+    main navigationKey="home"
+      column navigationKey="home"
+        header
+          text "Home" role="heading"
+      row role="tablist"
+        button role="tab" aria-controls="panel"
+          text "Home"
+        column role="tabpanel" id="panel"
+"#;
+    let error = contract::compile(source).unwrap_err();
+    assert_eq!(error.id, "lower-route-place", "{error}");
+    assert!(
+        error.message.contains("beside the root's tabpanels"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_a_linked_tabpanel_can_hold_navigation_routes() {
+    let mut accepted = Vec::new();
+    for tabs in [
+        "",
+        "      row role=\"tablist\"\n        button role=\"tab\"\n          text \"Home\"\n",
+        "      row role=\"tablist\"\n        button role=\"tab\" aria-controls=\"other\"\n          text \"Home\"\n",
+        "      row role=\"tablist\"\n        button role=\"tab\" aria-controls=\"other\"\n          text \"Home\"\n      column role=\"tabpanel\" id=\"other\"\n",
+    ] {
+        let source = format!(
+            "component App\n  view\n    main navigationKey=\"home\"\n      header\n        text \"Home\" role=\"heading\"\n{tabs}      column role=\"tabpanel\" id=\"panel\"\n        column navigationKey=\"home\"\n"
+        );
+        let (result, warnings) = contract::compile_warned(&source);
+        assert!(
+            warnings.iter().any(|w| w.id == "lower-header-routeless"),
+            "{warnings:?}\n{source}"
+        );
+        match result {
+            Ok(_) => accepted.push(source),
+            Err(error) => assert_eq!(error.id, "lower-route-place", "{error}\n{source}"),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unlinked panels compiled: {accepted:#?}"
+    );
+}
+
+#[test]
+fn literal_and_computed_tab_links_allow_panel_routes() {
+    for (control, id) in [
+        ("\"panel\"", "\"panel\""),
+        ("(shown ? \"panel\" : \"other\")", "\"panel\""),
+        ("\"panel\"", "(shown ? \"panel\" : \"other\")"),
+    ] {
+        let source = format!(
+            "component App\n  state shown = true\n  view\n    main navigationKey=\"home\"\n      header\n        text \"Home\" role=\"heading\"\n      row role=\"tablist\"\n        button role=\"tab\" aria-controls={control}\n          text \"Home\"\n      column role=\"tabpanel\" id={id}\n        column navigationKey=\"home\"\n"
+        );
+        let (result, warnings) = contract::compile_warned(&source);
+        result.unwrap_or_else(|error| panic!("{error}\n{source}"));
+        assert!(
+            warnings.iter().all(|w| w.id != "lower-header-routeless"),
+            "{warnings:?}\n{source}"
+        );
+    }
+}
+
+#[test]
+fn computed_tab_roles_keep_both_navigation_placements_possible() {
+    for computed in [1, 2, 4, 7] {
+        let role = |bit, literal| {
+            if computed & bit != 0 {
+                format!("(shown ? \"{literal}\" : \"group\")")
+            } else {
+                format!("\"{literal}\"")
+            }
+        };
+        let (list, tab, panel) = (role(1, "tablist"), role(2, "tab"), role(4, "tabpanel"));
+        for route in ["      ", "        "] {
+            let source = format!(
+                "component App\n  state shown = true\n  view\n    main navigationKey=\"home\"\n      header\n        text \"Home\" role=\"heading\"\n      row role={list}\n        button role={tab} aria-controls=\"panel\"\n          text \"Home\"\n      column role={panel} id=\"panel\"\n{route}column navigationKey=\"home\"\n"
+            );
+            let (result, warnings) = contract::compile_warned(&source);
+            result.unwrap_or_else(|error| panic!("{error}\n{source}"));
+            assert!(
+                warnings.iter().all(|w| w.id != "lower-header-routeless"),
+                "{warnings:?}\n{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn literal_role_mismatches_do_not_link_panels() {
+    for (list, tab, panel, control) in [
+        ("group", "tab", "tabpanel", "panel"),
+        ("tablist", "group", "tabpanel", "panel"),
+        ("tablist", "tab", "group", "panel"),
+        ("tablist", "tab", "tabpanel", "other"),
+    ] {
+        let source = format!(
+            "component App\n  view\n    main navigationKey=\"home\"\n      row role=\"{list}\"\n        button role=\"{tab}\" aria-controls=\"{control}\"\n          text \"Home\"\n      column role=\"{panel}\" id=\"panel\"\n        column navigationKey=\"home\"\n"
+        );
+        let error = contract::compile(&source).unwrap_err();
+        assert_eq!(error.id, "lower-route-place", "{error}\n{source}");
+    }
+}
+
+#[test]
+fn only_the_first_linked_tablists_panels_hold_routes() {
+    let source = r#"component App
+  view
+    main navigationKey="home"
+      header
+        text "Home" role="heading"
+      row role="tablist"
+        button role="tab" aria-controls="panel-a"
+          text "A"
+      row role="tablist"
+        button role="tab" aria-controls="panel-b"
+          text "B"
+      column role="tabpanel" id="panel-a"
+      column role="tabpanel" id="panel-b"
+        column navigationKey="home"
+"#;
+    let (result, warnings) = contract::compile_warned(source);
+    assert_eq!(result.unwrap_err().id, "lower-route-place");
+    assert!(warnings.iter().any(|w| w.id == "lower-header-routeless"));
+    let dynamic = source.replace("component App", "component App\n  state shown = true");
+    for source in [
+        dynamic.replacen(
+            "role=\"tablist\"",
+            "role=(shown ? \"tablist\" : \"group\")",
+            1,
+        ),
+        dynamic
+            .replacen(
+                "      row role=\"tablist\"",
+                "      if shown\n        row role=\"tablist\"",
+                1,
+            )
+            .replacen(
+                "        button role=\"tab\" aria-controls=\"panel-a\"\n          text \"A\"",
+                "          button role=\"tab\" aria-controls=\"panel-a\"\n            text \"A\"",
+                1,
+            ),
+        source.replacen("aria-controls=\"panel-a\"", "aria-controls=\"missing\"", 1),
+        source
+            .replace("id=\"panel-a\"", "id=\"panel-c\"")
+            .replace("id=\"panel-b\"", "id=\"panel-a\""),
+    ] {
+        contract::compile(&source).unwrap_or_else(|error| panic!("{error}\n{source}"));
+    }
+}
+
+#[test]
 fn a_root_with_a_key_and_no_back_control_named_is_the_navigation_root() {
     // @ref LLP 1116 D6, LLP 1115 D5 — `navigationBack` is optional: the
     // first root with a `navigationKey` is the navigation root, naming the
@@ -995,4 +1230,159 @@ fn coalesced_router_changes_keep_latest_visits_and_all_retired_ids() {
     assert_eq!(change.visits, visits);
     assert!(change.visits.iter().any(|(_, url)| url == "/post/b"));
     assert!(!change.visits.iter().any(|(id, _)| *id == retired));
+}
+
+/// expo/exact#414: a route literal has one spelling, the one a browser sends.
+/// An escape of a character a path carries as itself, or one in lower case,
+/// would make a route the router matches apart from the URL a host serves the
+/// same page at; the refusal names the spelling to write.
+#[test]
+fn a_route_literal_spells_its_escapes_as_a_browser_sends_them() {
+    let source = |pattern: &str| {
+        format!("routes nav\n  home \"/\"\n  item \"{pattern}\"\n  notfound\ncomponent App\n  view\n    text top(nav).name\n")
+    };
+    for pattern in [
+        "/item/caf%C3%A9",
+        "/item/café",
+        "/a%20b",
+        "/a%2Fb",
+        "/100%25",
+        "/a%3Ab",
+        "/a%3Fb",
+    ] {
+        assert!(contract::compile(&source(pattern)).is_ok(), "{pattern}");
+    }
+    for (pattern, said, spelled) in [
+        (
+            "/item/%41",
+            "`%41` escapes `A`, which a URL carries as itself",
+            "/item/A",
+        ),
+        (
+            "/a%7Eb",
+            "`%7E` escapes `~`, which a URL carries as itself",
+            "/a~b",
+        ),
+        (
+            "/item/caf%c3%a9",
+            "a browser writes `%c3` as `%C3`",
+            "/item/caf%C3%A9",
+        ),
+        ("/x%2f%41", "a browser writes `%2f` as `%2F`", "/x%2FA"),
+    ] {
+        let error = contract::compile(&source(pattern)).unwrap_err();
+        assert_eq!(error.id, "route-pattern", "{pattern}");
+        assert!(
+            error.message.starts_with(&format!("route item: {said};"))
+                && error.message.ends_with(&format!("write `{spelled}`")),
+            "{pattern}: {}",
+            error.message
+        );
+    }
+}
+
+/// The not-found screen's way home is the root route's pattern as a value,
+/// so a quote in that pattern neither ends its `href` nor drops the screen.
+#[test]
+fn a_quote_in_the_root_route_keeps_the_not_found_screen() {
+    let source = "routes nav\n  home \"/say\\\"hi\\\"\"\n  index \"/\"\ncomponent App\n  view\n    main navigationKey=`${top(nav).id}` width=\"100%\" height=\"100%\"\n      for e in stack(nav) key=e.id\n        column navigationKey=`${e.id}` position=\"absolute\" inset=0\n          if e.name == \"home\"\n            text \"Home\" testId=\"home\"\n";
+    let plan = contract::compile(source).unwrap();
+    let r = boot(plan, "/absent");
+    let k = r.kernel();
+    assert_eq!(k.find_by_test_id("not-found").len(), 1);
+    let link = k.find_by_test_id("not-found-home")[0];
+    assert_eq!(
+        k.node_by_key(link).unwrap().props.str(PropId::Href),
+        Some("/say\"hi\"")
+    );
+}
+
+#[test]
+fn route_external_policy_lowers_and_validates_fallbacks() {
+    use exact_plan::ExternalPolicy;
+    // Default-deny allowlist with table fallback; implicit `notfound` inherits both.
+    let src = r#"routes nav external=none fallback=notifUnknown
+  home "/"
+  notifItem "/notifications/item/:id" external=link
+  notifUnknown "/notifications/unknown" external=link
+  transfer "/transfer"
+component App
+  view
+    main navigationKey=`${top(nav).id}`
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}`
+          text e.url
+"#;
+    let plan = exact_plan::Plan::decode(&contract::compile(src).unwrap().encode()).unwrap();
+    assert_eq!(plan.routes_external, "none");
+    assert_eq!(plan.routes_external_fallback, Some(exact_plan::RoutesId(2)));
+    assert_eq!(plan.routes[0].external, ExternalPolicy::None);
+    assert_eq!(
+        plan.routes[0].external_fallback,
+        Some(exact_plan::RoutesId(2))
+    );
+    assert_eq!(plan.routes[1].external, ExternalPolicy::Link);
+    assert_eq!(plan.routes[1].external_fallback, None);
+    assert_eq!(plan.routes[2].external, ExternalPolicy::Link);
+    assert_eq!(plan.routes[3].external, ExternalPolicy::None);
+    assert_eq!(
+        plan.routes[3].external_fallback,
+        Some(exact_plan::RoutesId(2))
+    );
+    let nf = plan
+        .routes
+        .iter()
+        .find(|r| r.notfound)
+        .expect("implicit notfound");
+    assert_eq!(nf.external, ExternalPolicy::None);
+    assert_eq!(nf.external_fallback, Some(exact_plan::RoutesId(2)));
+
+    // Opt-out mode with per-route fallback and explicit `notfound external=link`.
+    let opt_out = r#"routes nav
+  home "/"
+  safe "/safe"
+  transfer "/transfer" external=none fallback=safe
+  secret "/secret" external=none
+  notfound external=link
+component App
+  view
+    text top(nav).url
+"#;
+    let plan2 = contract::compile(opt_out).unwrap();
+    assert_eq!(plan2.routes_external, "");
+    assert_eq!(plan2.routes[0].external, ExternalPolicy::Link);
+    assert_eq!(plan2.routes[2].external, ExternalPolicy::None);
+    assert_eq!(
+        plan2.routes[2].external_fallback,
+        Some(exact_plan::RoutesId(1))
+    );
+    assert_eq!(plan2.routes[3].external, ExternalPolicy::None);
+    assert_eq!(plan2.routes[3].external_fallback, None);
+    assert_eq!(plan2.routes[4].external, ExternalPolicy::Link);
+
+    // Compile-time rejections.
+    let bad_cases = [
+        // Quoted string instead of bare word.
+        "routes nav\n  home \"/\"\n  secret \"/secret\" external=\"none\"\ncomponent App\n  view\n    text \"x\"\n",
+        // Unknown external word.
+        "routes nav\n  home \"/\"\n  secret \"/secret\" external=push\ncomponent App\n  view\n    text \"x\"\n",
+        // Unknown fallback route name.
+        "routes nav\n  home \"/\"\n  secret \"/secret\" external=none fallback=missing\ncomponent App\n  view\n    text \"x\"\n",
+        // Parameterized fallback route.
+        "routes nav\n  home \"/\"\n  item \"/item/:id\"\n  secret \"/secret\" external=none fallback=item\ncomponent App\n  view\n    text \"x\"\n",
+        // Fallback target itself is `external=none`.
+        "routes nav external=none fallback=other\n  home \"/\"\n  other \"/other\"\ncomponent App\n  view\n    text \"x\"\n",
+        // Fallback target is `notfound`.
+        "routes nav\n  home \"/\"\n  secret \"/secret\" external=none fallback=notfound\n  notfound\ncomponent App\n  view\n    text \"x\"\n",
+        // `fallback=` on an `external=link` route.
+        "routes nav\n  home \"/\"\n  item \"/item\" external=link fallback=home\ncomponent App\n  view\n    text \"x\"\n",
+        // Header `fallback=` when no route has `external=none`.
+        "routes nav fallback=home\n  home \"/\"\ncomponent App\n  view\n    text \"x\"\n",
+        // Unknown field on `routes` header.
+        "routes nav render=build\n  home \"/\"\ncomponent App\n  view\n    text \"x\"\n",
+    ];
+    for bad in bad_cases {
+        let err = contract::compile(bad).unwrap_err();
+        assert_eq!(err.id, "lower-route-field", "{bad}: {err}");
+    }
 }

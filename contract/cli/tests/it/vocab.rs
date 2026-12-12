@@ -1,8 +1,12 @@
 //! LLP 1086 D3: `contract vocab` lists what the compiler admits, from its
 //! own lookups, and refuses a name as the compiler would.
 
+use crate::scratch::Scratch;
+use crate::source::{boxed, NoData};
 use serde_json::Value;
 use std::process::{Command, Output};
+
+mod entries;
 
 fn vocab(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_contract"))
@@ -17,12 +21,71 @@ fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 
-/// An event record an arity refusal names (`ScrollEvent`) and a grammar word
-/// a recipe answers (`sequence`, `keyframes`) are one lookup each: euxy ports
-/// 19 and 20 grepped the guides for them.
+#[test]
+fn a_closed_output_pipe_ends_quietly() {
+    for args in [
+        &["--help"][..],
+        &["vocab"],
+        &["vocab", "--all"],
+        &["vocab", "--json"],
+        &["symbols", "apps/shelf/app.contract"],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_contract"))
+            .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn other_output_errors_still_fail() {
+    let output = Command::new(env!("CARGO_BIN_EXE_contract"))
+        .args(["vocab", "--json"])
+        .stdout(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert!(error.starts_with("contract: stdout:"), "{error}");
+}
+
+#[test]
+fn time_names_numeric_instant_sources() {
+    let out = stdout(&vocab(&["time"]));
+    let json: Value = serde_json::from_str(&stdout(&vocab(&["--json", "time"]))).unwrap();
+    for note in [out.as_str(), json["tag"]["note"].as_str().unwrap()] {
+        assert!(!note.contains("date("), "{note}");
+        for expected in ["epoch milliseconds", "data module", "exactTime()"] {
+            assert!(note.contains(expected), "{note}");
+        }
+        for repair in [
+            "datetime=event.at",
+            "datetime=(wall.epochAtZero + performanceNow())",
+        ] {
+            assert!(note.contains(repair), "{note}");
+        }
+    }
+}
+
+/// An event record an arity refusal names (`ScrollEvent`) and a word a
+/// recipe answers (`sequence`, `keyframes`, `exactDelivery`) are one lookup
+/// each.
 #[test]
 fn event_records_and_recipe_words_answer_in_one_lookup() {
-    let out = stdout(&vocab(&["ScrollEvent", "sequence", "keyframes"]));
+    let names = ["ScrollEvent", "sequence", "keyframes", "exactDelivery"];
+    let out = stdout(&vocab(&names));
     assert!(
         out.contains(
             "ScrollEvent: an event record, its fields scrollLeft: number, scrollTop: number"
@@ -33,14 +96,11 @@ fn event_records_and_recipe_words_answer_in_one_lookup() {
         out.contains("\n  `scroll=act` calls `action act(scrollLeft: number, scrollTop: number)`"),
         "{out}"
     );
-    assert!(
-        out.contains("sequence: the recipe docs/recipes/sequencer.md"),
-        "{out}"
-    );
-    assert!(
-        out.contains("keyframes: the recipe docs/recipes/motion.md"),
-        "{out}"
-    );
+    let recipes = ["sequencer", "motion", "over-the-air-updates"];
+    for (word, recipe) in names[1..].iter().zip(recipes) {
+        let line = format!("{word}: the recipe docs/recipes/{recipe}.md");
+        assert!(out.contains(&line), "{out}");
+    }
     let json: Value =
         serde_json::from_str(&stdout(&vocab(&["--json", "MIDIMessageEvent"]))).unwrap();
     assert_eq!(
@@ -77,6 +137,35 @@ fn a_handler_leads_with_the_action_it_calls() {
     // A record that depends on the element (a field's `InputEvent`) is no one signature.
     let out = stdout(&vocab(&["selectionchange"]));
     assert!(!out.contains("`selectionchange=act` calls"), "{out}");
+}
+
+/// The same signature as data, for a tool that types a handler without
+/// reading prose: `params`, and `record` when the event has one.
+#[test]
+fn a_handler_names_its_parameters_and_record_as_data() {
+    let all: Value = serde_json::from_str(&stdout(&vocab(&["--json", "--all"]))).unwrap();
+    let handler = |name: &str| {
+        (all["attributes"].as_array().unwrap().iter())
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .clone()
+    };
+    let press = handler("press");
+    assert_eq!(
+        (&press["params"], &press["record"]),
+        (&serde_json::json!([]), &serde_json::json!("MouseEvent"))
+    );
+    let scroll = handler("scroll");
+    assert_eq!(
+        scroll["params"],
+        serde_json::json!([
+            { "name": "scrollLeft", "type": "number" },
+            { "name": "scrollTop", "type": "number" },
+        ])
+    );
+    // A handler whose parameters depend on its element has neither.
+    let change = handler("change");
+    assert!(change.get("params").is_none() && change.get("calls").is_none());
 }
 
 /// LLP 1116.009 D6: a builder guessed a colour role (tip-splitter), so a colour property's entry lists the roles it takes:
@@ -222,6 +311,13 @@ fn a_handler_and_a_tag_say_what_they_are() {
     let column = stdout(&vocab(&["column"]));
     assert!(column.contains("column: tag, View"), "{column}");
     assert!(column.contains("flex_direction: column"), "{column}");
+    // A tag lists the card's attributes and events for it, from every line naming it.
+    let textarea = stdout(&vocab(&["textarea"]));
+    assert!(textarea.contains(" autocorrect spellcheck "), "{textarea}");
+    assert!(textarea.contains(" rows markup\n"), "{textarea}");
+    let json: Value = serde_json::from_str(&stdout(&vocab(&["--json", "textarea"]))).unwrap();
+    let attributes = json["attributes"].as_array().unwrap();
+    assert!(attributes.iter().any(|a| a == "spellcheck"), "{json}");
 }
 
 /// LLP 1116.003 D2.2: when a route's `header` becomes the iOS navigation
@@ -302,6 +398,26 @@ fn an_unknown_name_gets_the_compilers_suggestion_and_exit_1() {
 }
 
 #[test]
+fn text_path_refusal_names_the_supported_svg_text() {
+    for args in [vec!["textPath"], vec!["textPath", "--json"]] {
+        let output = vocab(&args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let refusal = if args.contains(&"--json") {
+            let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+            doc["refused"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(refusal.contains("`textPath` (text on a path)"), "{refusal}");
+        assert!(refusal.contains("LLP 1055.000 §4, stage 11"), "{refusal}");
+        assert!(
+            refusal.contains("use `text` with `x` and `y` inside `svg`, with `tspan` for runs"),
+            "{refusal}"
+        );
+    }
+}
+
+#[test]
 fn json_lists_everything_and_one_entry() {
     let doc: Value = serde_json::from_str(&stdout(&vocab(&["--json"]))).unwrap();
     let names = |key: &str| -> Vec<String> {
@@ -334,64 +450,62 @@ fn json_lists_everything_and_one_entry() {
 #[test]
 fn contextual_attributes_are_refused_elsewhere() {
     let cases = [
-        ("datetime", "view", "datetime=0"),
-        ("format", "view", "format=\"relative\""),
-        ("start", "view", "start=0"),
-        ("end", "view", "end=1"),
-        ("sandbox", "view", "sandbox=\"allow-scripts\""),
-        ("src", "view", "src=\"https://example.com\""),
-        ("load", "view", "load=done"),
-        ("message", "view", "message=got"),
-        ("document", "view", "document=true"),
-        ("historyswipe", "view", "historyswipe=done"),
-        ("reachstart", "view", "reachstart=done"),
-        ("reachend", "view", "reachend=done"),
-        ("text-transform", "input", "text-transform=\"uppercase\""),
-        ("transform", "view", "transform=\"skewX(10deg)\""),
-        ("selectionchange", "view", "selectionchange=done"),
-        ("beforeinput", "view", "beforeinput=done"),
-        ("name", "view", "name=\"station\""),
-        ("markup", "view", "markup=\"markdown\""),
+        (
+            "audiovisualBackgroundPlaybackPolicy",
+            "view",
+            "\"continue\"",
+        ),
+        ("datetime", "view", "0"),
+        ("format", "view", "\"relative\""),
+        ("start", "view", "0"),
+        ("end", "view", "1"),
+        ("sandbox", "view", "\"allow-scripts\""),
+        ("src", "view", "\"https://example.com\""),
+        ("decoding", "view", "\"sync\""),
+        ("load", "view", "done"),
+        ("message", "view", "got"),
+        ("document", "view", "true"),
+        ("historyswipe", "view", "done"),
+        ("keyboardgeometrychange", "view", "done"),
+        ("reachstart", "view", "done"),
+        ("reachend", "view", "done"),
+        ("text-transform", "input", "\"uppercase\""),
+        ("transform", "view", "\"skewX(10deg)\""),
+        ("selectionchange", "view", "done"),
+        ("beforeinput", "view", "done"),
+        ("compositionstart", "view", "got"),
+        ("compositionend", "view", "got"),
+        ("name", "view", "\"station\""),
+        ("markup", "view", "\"markdown\""),
         (
             "metadata",
             "view",
-            "metadata=MediaMetadata(title=\"a\", artist=\"\", album=\"\", artwork=\"\")",
+            "MediaMetadata(title=\"a\", artist=\"\", album=\"\", artwork=\"\")",
         ),
-        ("seekbackward", "view", "seekbackward=done"),
-        ("seekforward", "view", "seekforward=done"),
-        ("seekto", "view", "seekto=done"),
-        ("previoustrack", "view", "previoustrack=done"),
-        ("nexttrack", "view", "nexttrack=done"),
-        ("stop", "view", "stop=done"),
-        ("seekbackwardOffset", "view", "seekbackwardOffset=15"),
-        ("seekforwardOffset", "view", "seekforwardOffset=15"),
-        ("colspan", "view", "colspan=2"),
-        ("rowspan", "view", "rowspan=2"),
-        ("scope", "view", "scope=\"col\""),
-        ("partition", "view", "partition=\"persist:work\""),
-        ("zoom", "view", "zoom=1.5"),
-        ("currententrychange", "view", "currententrychange=done"),
-        ("navigatesuccess", "view", "navigatesuccess=done"),
-        ("navigateerror", "view", "navigateerror=done"),
-        ("newwindow", "view", "newwindow=done"),
-        ("download", "view", "download=done"),
-        ("capture", "view", "capture=done"),
-        ("userpromptopened", "view", "userpromptopened=done"),
-        (
-            "apple.allowsBackForwardNavigationGestures",
-            "view",
-            "apple.allowsBackForwardNavigationGestures=true",
-        ),
-        (
-            "apple.allowsMagnification",
-            "view",
-            "apple.allowsMagnification=true",
-        ),
-        (
-            "apple.inactiveSchedulingPolicy",
-            "view",
-            "apple.inactiveSchedulingPolicy=\"throttle\"",
-        ),
+        ("seekbackward", "view", "done"),
+        ("seekforward", "view", "done"),
+        ("seekto", "view", "done"),
+        ("previoustrack", "view", "done"),
+        ("nexttrack", "view", "done"),
+        ("stop", "view", "done"),
+        ("seekbackwardOffset", "view", "15"),
+        ("seekforwardOffset", "view", "15"),
+        ("colspan", "view", "2"),
+        ("rowspan", "view", "2"),
+        ("scope", "view", "\"col\""),
+        ("partition", "view", "\"persist:work\""),
+        ("zoom", "view", "1.5"),
+        ("currententrychange", "view", "done"),
+        ("navigatesuccess", "view", "done"),
+        ("navigateerror", "view", "done"),
+        ("newwindow", "view", "done"),
+        ("download", "view", "done"),
+        ("capture", "view", "done"),
+        ("userpromptopened", "view", "done"),
+        ("apple.allowsBackForwardNavigationGestures", "view", "true"),
+        ("apple.allowsMagnification", "view", "true"),
+        ("apple.magnification", "view", "2"),
+        ("apple.inactiveSchedulingPolicy", "view", "\"throttle\""),
     ];
     let listed: Vec<&str> = contract_lower::vocab::CONTEXTUAL
         .iter()
@@ -399,18 +513,18 @@ fn contextual_attributes_are_refused_elsewhere() {
         .collect();
     let tested: Vec<&str> = cases.iter().map(|(n, _, _)| *n).collect();
     assert_eq!(listed, tested, "every CONTEXTUAL entry needs a case");
-    for (name, tag, attr) in cases.iter().chain([&("robots", "view", "robots=\"x\"")]) {
-        let source =
-            format!("component App\n  action done\n    let x = 1\n  action got(data: string)\n    let y = data\n  view\n    {tag} {attr}\n");
+    for (name, tag, val) in cases.iter().chain([&("robots", "view", "\"x\"")]) {
+        let source = format!(
+            "component App\n  action done\n    let x = 1\n  action got(data: string)\n    let y = data\n  view\n    {tag} {name}={val}\n"
+        );
         let error = contract::compile(&source).unwrap_err();
-        let id = if matches!(*name, "reachstart" | "reachend") {
-            "lower-collection-edge"
-        } else if *name == "historyswipe" {
-            "lower-navigate-root"
-        } else {
-            "lower-attr-tag"
+        let id = match *name {
+            "reachstart" | "reachend" => "lower-collection-edge",
+            "historyswipe" => "lower-navigate-root",
+            "keyboardgeometrychange" => "lower-keyboardgeometrychange-root",
+            _ => "lower-attr-tag",
         };
-        assert_eq!(error.id, id, "{tag} {attr}: {error}");
+        assert_eq!(error.id, id, "{tag} {name}={val}: {error}");
     }
 }
 
@@ -419,7 +533,7 @@ fn collection_edges_name_the_required_shape_and_the_plain_feed_alternative() {
     for event in ["reachstart", "reachend"] {
         let output = stdout(&vocab(&[event]));
         assert!(
-            output.contains("only on `list virtualized=true` with one direct `each`"),
+            output.contains("only on `list virtualized=true` with one direct `for`"),
             "{output}"
         );
         assert!(
@@ -468,7 +582,8 @@ fn the_host_commands_are_listed_and_answer_by_name() {
 fn a_function_shows_its_signature_rules_and_example() {
     let out = stdout(&vocab(&["formatNumber"]));
     assert!(out.starts_with("formatNumber: standard function\n  signature: formatNumber(number, \"compact\" | \"decimal\" | \"currency\" | \"percent\"[, \"USD\" | "), "{out}");
-    assert!(out.contains("Intl.NumberFormat(\"en-US\")"), "{out}");
+    assert!(out.contains("Intl.NumberFormat"), "{out}");
+    assert!(out.contains("format locale"), "{out}");
     assert!(
         out.contains("example: `formatNumber(1481.47, \"currency\", \"USD\")` is `\"$1,481.47\"`"),
         "{out}"
@@ -549,7 +664,7 @@ fn the_functions_are_listed_and_in_the_json() {
         "{all}"
     );
     assert!(
-        all.contains("compiler intrinsics:\n  pending, failed, failure, path"),
+        all.contains("compiler intrinsics:\n  pending, current, failed, failure, path"),
         "{all}"
     );
     let doc: Value = serde_json::from_str(&stdout(&vocab(&["--json"]))).unwrap();
@@ -572,7 +687,7 @@ fn the_functions_are_listed_and_in_the_json() {
     assert!(one["function"]["rules"][0]["example"]
         .as_str()
         .unwrap()
-        .contains("Sep 21, 2026"));
+        .contains("`formatDate(\"2026-10-16\", 0, \"medium\")` is `\"Oct 16, 2026\"`"));
 }
 
 /// The grammar's table is the roster's: every standard function has a row
@@ -614,19 +729,9 @@ fn every_function_has_rows_and_every_written_example_holds() {
         "routes nav\n  home \"/\"\n  item \"/item/:id\"\n\ncomponent App\n  view\n    main\n{views}"
     );
     let plan = contract::compile(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    struct NoData;
-    impl exact_runner::DataSource for NoData {
-        fn query(
-            &mut self,
-            source: &str,
-            _: &[exact_runner::Value],
-        ) -> Result<exact_runner::Value, exact_runner::DataError> {
-            Err(exact_runner::DataError::UnknownSource(source.into()))
-        }
-    }
     let r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -718,16 +823,20 @@ fn no_name_prints_the_card_and_all_prints_every_table() {
         "parseNumber(text) -> option<number>",
         "formatNumber(n,",
         "tags: attributes; on events",
-        "input: value type inputmode min max step",
+        "input textarea: value placeholder maxlength inputmode",
+        "input: type min max step",
         "parts: use X from \"exact:content\"",
         "EmptyState(symbol=\"symbol:sparkles\"",
         "test steps",
         "expect text \"id\"",
-        "ops: a target is a testId",
+        "ops:\ntree [<target>|--ax]",
+        "tap up (testId, exact text or label)",
         "tap <target>",
         "persist",
         "negative `min` gives the pad its ± key",
-        "symbol roles: back close",
+        "symbol roles (\"symbol:<role>\"; * has a <role>-fill",
+        "): back close",
+        "bookmark* document",
         "idioms with code",
     ] {
         assert!(card.contains(want), "{want} missing:\n{card}");
@@ -779,8 +888,7 @@ fn every_content_part_ends_with_one_working_call() {
         .filter_map(|l| l.strip_prefix("component "))
         .collect();
     assert_eq!(parts.len(), 9, "{parts:?}");
-    let dir = std::env::temp_dir().join(format!("exact-parts-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-parts-{}", std::process::id()));
     let path = dir.join("app.contract");
     let mut failures = Vec::new();
     for part in &parts {
@@ -913,6 +1021,21 @@ fn the_grammars_words_each_answer_in_under_a_kilobyte() {
     assert!(stepper.contains("appearance=\"textfield\""), "{stepper}");
 }
 
+#[test]
+fn titlebar_vocab_explains_routes_that_withhold_their_bars() {
+    let answer = stdout(&vocab(&["titlebar"]));
+    assert!(answer.contains("navigationBar=\"none\""), "{answer}");
+    assert!(
+        answer.contains("single-location") && answer.contains("root header"),
+        "{answer}"
+    );
+    assert!(
+        answer.contains("hides") && answer.contains("history"),
+        "{answer}"
+    );
+    assert!(answer.contains("window-controls-overlay"), "{answer}");
+}
+
 /// Each concept's answer holds the repair whole: the concepts D5.1 names
 /// each carry code, every `contract` block they print compiles with no
 /// diagnostic, and no name answers for two concepts.
@@ -928,12 +1051,12 @@ fn every_concepts_code_compiles_and_its_names_are_its_own() {
             names.push(n);
         }
     }
-    let dir = std::env::temp_dir().join(format!("exact-concepts-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = Scratch::new(format!("exact-concepts-{}", std::process::id()));
     let path = dir.join("app.contract");
     let mut failures = Vec::new();
     for name in [
         "scroll",
+        "edges",
         "loading",
         "plural",
         "choice",
@@ -960,9 +1083,13 @@ fn every_concepts_code_compiles_and_its_names_are_its_own() {
         "menu",
         "menubar",
         "::placeholder",
+        "::backdrop",
+        "view-transition",
         "glass",
+        "titlebar",
         "haptics",
         "toast",
+        "live",
         "var",
     ] {
         let one: Value = serde_json::from_str(&stdout(&vocab(&["--json", name]))).unwrap();
@@ -999,14 +1126,24 @@ fn menu_bar_attributes_explain_the_fixed_removal_ids() {
     }
 }
 
-/// LLP 1104 D3: `::placeholder` answers with its block, and so does the
-/// name an author guesses for it; the part's declaration is no attribute.
+/// LLP 1104 D3, LLP 1035.001 D11: `::placeholder` and `::backdrop` answer
+/// with their blocks, and so do the names an author guesses for them; a
+/// part's declaration is no attribute.
 #[test]
-fn placeholder_answers_with_its_block() {
-    for name in ["::placeholder", "placeholder-color"] {
+fn parts_answer_with_their_blocks() {
+    let (colour, background) = ("admits `color` alone", "admits `background-color` alone");
+    for (name, part, admits) in [
+        ("::placeholder", "::placeholder", colour),
+        ("placeholder-color", "::placeholder", colour),
+        ("::backdrop", "::backdrop", background),
+        ("scrim", "::backdrop", background),
+    ] {
         let out = stdout(&vocab(&[name]));
-        assert!(out.contains("::placeholder (a concept)"), "{name}: {out}");
-        assert!(out.contains("admits `color` alone"), "{name}: {out}");
+        assert!(
+            out.contains(&format!("{part} (a concept)")),
+            "{name}: {out}"
+        );
+        assert!(out.contains(admits), "{name}: {out}");
         assert!(!out.contains("native module"), "{name}: {out}");
     }
     let all: Value = serde_json::from_str(&stdout(&vocab(&["--json"]))).unwrap();
@@ -1218,22 +1355,12 @@ fn symbol_lists_the_roles() {
 /// draws only the other caller's (LLP 1121 stage 9 H, theme2 02:15).
 #[test]
 fn an_empty_symbol_name_is_no_symbol() {
-    struct NoData;
-    impl exact_runner::DataSource for NoData {
-        fn query(
-            &mut self,
-            source: &str,
-            _: &[exact_runner::Value],
-        ) -> Result<exact_runner::Value, exact_runner::DataError> {
-            Err(exact_runner::DataError::UnknownSource(source.into()))
-        }
-    }
     let src = "component App\n  view\n    column testId=\"root\"\n      Row(symbol=\"\")\n      Row(symbol=\"close\")\n\ncomponent Row\n  props\n    symbol: string\n  view\n    row\n      if symbol != \"\"\n        image `symbol:${symbol}`\n      text \"a\"\n";
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
-    let plan = contract::bake(plan, NoData).unwrap();
+    let plan = contract::bake(plan, boxed(NoData)).unwrap();
     let r = exact_runner::Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -1266,10 +1393,10 @@ fn an_empty_symbol_name_is_no_symbol() {
     // by an empty `sf/` is (Astra's and Grok's round 1).
     let rows = |lead: &str| {
         let src = format!("component App\n  action go\n  view\n    column testId=\"root\" width=402 height=874\n      list appearance=\"auto\" testId=\"list\" flex=1\n        section\n          button press=go\n            image \"{lead}\"\n            text \"Reply\"\n");
-        let plan = contract::bake(contract::compile(&src).unwrap(), NoData).unwrap();
+        let plan = contract::bake(contract::compile(&src).unwrap(), boxed(NoData)).unwrap();
         let mut r = exact_runner::Runner::boot(
             plan,
-            NoData,
+            boxed(NoData),
             exact_kernel::Kernel::with_monospace(),
             Default::default(),
             "/",
@@ -1344,4 +1471,20 @@ fn an_iframe_takes_a_frame_name() {
             "{refused}: {error:?}"
         );
     }
+}
+
+/// expo/exact#488: a builder looking up right to left found CSS's
+/// `direction`, not the strings table that sets the page's `lang` and `dir`.
+#[test]
+fn right_to_left_leads_to_the_strings_table() {
+    for name in ["rtl", "dir", "right-to-left"] {
+        let out = stdout(&vocab(&[name]));
+        assert!(out.contains("rtl (a concept)"), "{name}: {out}");
+        assert!(
+            out.contains("\"strings\": { \"base\": \"ur\" }"),
+            "{name}: {out}"
+        );
+    }
+    let out = stdout(&vocab(&["direction"]));
+    assert!(out.contains("`contract vocab rtl`"), "{out}");
 }

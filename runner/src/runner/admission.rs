@@ -2,7 +2,7 @@
 //! a separate failure queue. Supersession drops them with the old ticket.
 use super::{CommitReceipt, DataSource, Outcome, Runner, RunnerError, Target};
 use crate::failure::Failure;
-use crate::FailureKind;
+use crate::{FailureKind, Value};
 
 impl<D: DataSource> Runner<D> {
     /// Ask `which` resources again in one commit — what a host fact that
@@ -34,14 +34,27 @@ impl<D: DataSource> Runner<D> {
         which: Vec<usize>,
         what: &str,
     ) -> Result<CommitReceipt, RunnerError> {
+        self.commit_asks(which, what, None, &[])
+    }
+
+    pub(super) fn commit_asks(
+        &mut self,
+        which: Vec<usize>,
+        what: &str,
+        kept: Option<(usize, bool)>,
+        waiting: &[usize],
+    ) -> Result<CommitReceipt, RunnerError> {
         let what = format!("{what} ({} asked again)", which.len());
         let was_poisoned = self.poisoned;
-        let checkpoint = self.checkpoint(false);
+        let checkpoint = self.checkpoint();
         self.refresh_next.extend(which);
+        self.refresh_next.sort_unstable();
+        self.refresh_next.dedup();
         let result = if self.poisoned {
             Err(RunnerError::Poisoned)
         } else {
-            self.settle(false)
+            let ordinary = kept.and_then(|(i, refresh)| (!refresh).then_some(i));
+            self.settle_with_read(false, ordinary, waiting)
                 .and_then(|_| self.gate_step())
                 .and_then(|_| self.update())
         };
@@ -49,9 +62,16 @@ impl<D: DataSource> Runner<D> {
         self.arm_next(result.is_ok());
         self.log_outcome(&what, &result, was_poisoned);
         match result {
-            Err(e) if !self.poisoned && !self.reconciling.is_empty() => {
+            Err(e) if !self.poisoned && (kept.is_some() || !self.reconciling.is_empty()) => {
+                if let Some((i, _)) = kept {
+                    self.owe(&[i]);
+                }
                 let owed = std::mem::take(&mut self.reconciling);
                 self.give_up(&owed, &e);
+                if let Some((i, _)) = kept {
+                    self.resources[i].failed_args =
+                        self.settled.as_ref().map(|s| s.resource_args[i].clone());
+                }
                 self.commit_again(Vec::new(), "the reads a refused commit owed")
             }
             result => result,
@@ -63,18 +83,20 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn give_up(&mut self, owed: &[usize], why: &RunnerError) {
         for &i in owed {
             self.inspect_request(i);
-            self.failed_args[i] = self.resources[i].as_ref().map(|s| s.args.clone());
+            self.resources[i].failed_args =
+                self.resources[i].state.as_ref().map(|s| s.args.clone());
             let failure = Failure::error(format!(
                 "the commit that asked it again was refused: {why:?}"
             ));
             self.count_failure(i);
             self.alert(super::lines::failed_now(
-                self.plan.str(self.plan.resources[i].name),
+                self.plan.str(self.resource_row(i).name),
                 &failure.message,
             ));
-            self.failed_why[i] = Some(failure);
-            self.awaiting[i] = false;
+            self.resources[i].failed_why = Some(failure);
+            self.resources[i].awaiting = false;
             self.refresh_next.retain(|r| *r != i);
+            self.forget_untraced(i);
             // An older ask still in flight would answer over the failure
             self.forget_ticket(Target::Resource(i));
         }
@@ -82,19 +104,19 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Record a host admission refusal on a still-current ticket. Repeating
-    /// refusals cannot grow a queue: there is at most one ticket per target.
-    pub fn refuse_request(&mut self, ticket: u64, reason: &'static str, ordered: bool) {
+    /// refusals cannot grow a queue: each request already has its ticket.
+    pub fn refuse_request(&mut self, ticket: u64, reason: impl Into<String>, ordered: bool) {
         if let Some(pending) = self.pending.iter_mut().find(|p| p.ticket == ticket) {
-            pending.refusal = Some((reason, ordered));
+            pending.refusal = Some((reason.into(), ordered));
         } else if self.is_background(ticket) {
             // The module's background round: settled through its own
             // completion, so its ticket is let go and, if ordered, the host's
             // fence lifts once it has (a host would otherwise wait on it).
-            self.background.refusal = Some((ticket, reason, ordered));
+            self.background.refusal = Some((ticket, reason.into(), ordered));
         } else if self.is_tool(ticket) {
-            self.refuse_tool(ticket, reason, ordered);
+            self.refuse_tool(ticket, reason.into(), ordered);
         } else if self.is_module_work(ticket) {
-            self.refuse_module_work(ticket, reason, ordered);
+            self.refuse_module_work(ticket, reason.into(), ordered);
         }
     }
 
@@ -142,6 +164,7 @@ impl<D: DataSource> Runner<D> {
             }
             false
         });
+        self.match_failed_requests();
     }
 
     /// Collect the module's aborted fetches now: a host calls this after the
@@ -161,9 +184,9 @@ impl<D: DataSource> Runner<D> {
 
     /// A request let go while it may still run (a newer send replaced it),
     /// kept so the app's abort still cancels it, until its reply comes: at
-    /// most 256, the oldest let go first. Once each: a refused commit puts
-    /// the request back without undoing this, and may retire it again. (A
-    /// native host drops a let-go request's reply, so its record waits for
+    /// most 256, the oldest let go first. A refused commit restores this
+    /// list with its requests. (A native host drops a let-go request's reply,
+    /// so its record waits for
     /// the cap; there the app's abort can only come in the turn that
     /// replaced it, as the prelude settles a let-go call's fetches.)
     pub(super) fn note_retired(&mut self, p: &super::PendingReq) {
@@ -202,12 +225,25 @@ impl<D: DataSource> Runner<D> {
     pub fn take_aborted_answer(&mut self) -> Option<(u64, Outcome)> {
         while !self.module_aborts.is_empty() {
             let ticket = self.module_aborts.remove(0);
+            // A pump may answer the abort before it takes queued requests.
+            self.requests.retain(|r| r.ticket != ticket);
+            self.remove_held_fetch(ticket);
             self.explicit_aborts.push(ticket);
             // Kept module work is answered aborted too: its cancelled reply
             // never comes, and the let-go answer's continuation hears this
             // (LLP 1146 D2) as a browser's aborted fetch rejects.
-            if !self.pending.iter().any(|p| p.ticket == ticket) && !self.is_module_work(ticket) {
+            if !self.holds(ticket) {
+                self.failed_tickets.remove(&ticket);
                 continue;
+            }
+            if let Some(message) = self.failed_tickets.get(&ticket) {
+                return Some((
+                    ticket,
+                    Outcome::Failed {
+                        kind: FailureKind::Refused,
+                        message: message.clone(),
+                    },
+                ));
             }
             return Some((
                 ticket,
@@ -220,14 +256,28 @@ impl<D: DataSource> Runner<D> {
         None
     }
 
+    /// Put back aborted answers a host took and did not apply (a fulfil
+    /// before them was refused): uncancelled, they wait for the next pump,
+    /// in the order taken. Tickets that are not taken aborts are ignored.
+    pub fn requeue_aborted_answers(&mut self, tickets: &[u64]) {
+        let mut back: Vec<u64> = (tickets.iter().copied())
+            .filter(|t| self.explicit_aborts.contains(t))
+            .collect();
+        self.explicit_aborts.retain(|t| !back.contains(t));
+        back.retain(|t| !self.module_aborts.contains(t));
+        self.module_aborts.splice(0..0, back);
+    }
+
     /// Take one refusal for ordinary transactional parsing/settlement. A
     /// source that shapes the failure settles it like any reply. A failure
     /// it cannot take ends the request without automatically asking again:
     /// earlier source turns may already have executed effects (LLP 1041 D2).
     pub fn take_request_refusal(&mut self, allow_ordered: bool) -> Option<(u64, Outcome)> {
-        // An auth session's answer (LLP 1069.006), settled by the runner or
-        // reported by the host, rides the same path.
+        // An auth session's or share acknowledgement's answer rides the same path.
         if let Some(settled) = crate::auth::take_any_settled(self) {
+            return Some(settled);
+        }
+        if let Some(settled) = crate::share_ack::take_any_settled(self) {
             return Some(settled);
         }
         if let Some(aborted) = self.take_aborted_answer() {
@@ -238,12 +288,11 @@ impl<D: DataSource> Runner<D> {
                 ticket,
                 Outcome::Failed {
                     kind: FailureKind::Refused,
-                    message: reason.into(),
+                    message: reason,
                 },
             ));
         }
-        if let Some((ticket, reason)) = self.tool_refusal(allow_ordered) {
-            let message = reason.into();
+        if let Some((ticket, message)) = self.tool_refusal(allow_ordered) {
             return Some((
                 ticket,
                 Outcome::Failed {
@@ -254,17 +303,18 @@ impl<D: DataSource> Runner<D> {
         }
         let at = self.pending.iter().position(|p| {
             p.refusal
-                .is_some_and(|(_, ordered)| !ordered || allow_ordered)
+                .as_ref()
+                .is_some_and(|(_, ordered)| !*ordered || allow_ordered)
         });
         // The background round's refusal, in its turn among the others.
-        if let Some((ticket, reason)) = self.background_refusal(allow_ordered) {
+        if let Some(ticket) = self.background_refusal(allow_ordered) {
             if at.is_none_or(|at| ticket < self.pending[at].ticket) {
-                self.background.refusal = None;
+                let (_, reason, _) = self.background.refusal.take().unwrap();
                 return Some((
                     ticket,
                     Outcome::Failed {
                         kind: FailureKind::Refused,
-                        message: reason.into(),
+                        message: reason,
                     },
                 ));
             }
@@ -276,9 +326,24 @@ impl<D: DataSource> Runner<D> {
             pending.ticket,
             Outcome::Failed {
                 kind: FailureKind::Refused,
-                message: reason.into(),
+                message: reason,
             },
         ))
+    }
+
+    /// [`Self::release_failed`] as a commit of the request's origin,
+    /// invocation and causes, as its reply's refused commit was (LLP
+    /// 1133.002 D12, LLP 1133.035 D16 item 6): what the release refreshes
+    /// is asked as the request's, so a wake's failed reply reaches no
+    /// app-only source.
+    pub(super) fn release_failed_as_asked(
+        &mut self,
+        ticket: u64,
+        target: Target,
+        why: Failure,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let cause = self.ticket_cause(ticket);
+        self.as_cause(cause, |r| r.release_failed(ticket, target, why))
     }
 
     /// A reply the source failed to take (it threw, ran over its budget, or
@@ -295,19 +360,49 @@ impl<D: DataSource> Runner<D> {
         target: Target,
         why: Failure,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
-        let (failed_args, ask_again, write, upload, sent) = self
-            .pending
-            .iter()
-            .find(|p| p.ticket == ticket)
-            .map(|p| (Some(p.args.clone()), p.ask_again, p.write, p.upload, p.sent))
-            .unwrap_or_default();
-        self.pending.retain(|p| p.ticket != ticket);
+        let ended = (self.pending.iter().position(|p| p.ticket == ticket))
+            .map(|pos| self.pending.remove(pos));
+        self.forget_ticket(target);
         self.forgot = true;
+        let failed = match ended {
+            // While its source is held, the failure is kept, and the request's
+            // end commits without it (LLP 1103 D5a).
+            Some(p) if self.should_keep(&p) => {
+                let kept = self.keep_end(p, super::advance::kept::Kept::Failure(why));
+                // Kept outside the commit, it stands whatever the commit does.
+                self.kept_stands(kept, target, None);
+                return self.commit_again(Vec::new(), "a kept failure").map(Some);
+            }
+            // A sent upload's failure stands at the arguments its resource asks (its
+            // mark's); any other is recorded at those its source was asked at.
+            Some(p) => {
+                let args = if p.sent { &p.args } else { p.source_args() };
+                (Some(args.to_vec()), p.ask_again, p.write, p.upload, p.sent)
+            }
+            None => Default::default(),
+        };
         self.sync_pending_flags();
+        self.fail_target(ticket, target, why, failed)
+    }
+
+    fn fail_target(
+        &mut self,
+        ticket: u64,
+        target: Target,
+        why: Failure,
+        (failed_args, ask_again, write, upload, sent): (
+            Option<Vec<Value>>,
+            super::resources::AskAgain,
+            Option<u64>,
+            bool,
+            bool,
+        ),
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
         let name = self.target_name(target);
         // Why, on the line the test runner quotes for a mutation (which has
         // no `state.failed`): sb4 farm wave 6, E3.
         let reason = why.message.clone();
+        let overrun = why.is_overrun();
         let mut again = Vec::new();
         let next = match target {
             Target::Resource(i) => {
@@ -318,31 +413,80 @@ impl<D: DataSource> Runner<D> {
                 if upload {
                     self.upload_over(ticket, sent, super::UploadEnd::Failed(why.clone()));
                 }
-                self.failed_args[i] = failed_args;
-                self.failed_why[i] = Some(why);
+                self.resources[i].failed_args = failed_args;
+                self.resources[i].failed_why = Some(why);
                 self.count_failure(i);
                 // Unless a watched topic changed while it was in flight: the
                 // answer may differ now, so it is asked once more, forced
                 // (LLP 1016.002 D4).
-                if ask_again {
+                if ask_again.untraced {
+                    self.note_untraced_ask(i);
+                }
+                if ask_again.context {
+                    self.resources[i].landing_read = true;
+                } else if ask_again.refresh {
                     again.push(i);
                 }
                 "it keeps its last value"
             }
-            Target::Mutation(m) => {
-                self.failed_mut[m] = Some(why);
+            Target::Mutation(m) | Target::Sent(m, _) => {
+                // A parallel send failing after a later one concluded
+                // leaves that one's outcome (LLP 1161.000 D4).
+                if self.conclude_send(target) {
+                    self.failed_mut[m] = Some(why);
+                }
                 // Its write ends, and what it showed in is asked again.
-                self.end_write(m, write);
+                self.end_write(target, write);
                 "it is not retried"
             }
         };
-        let what =
-            format!("request {ticket} ({name}) failed and is no longer pending: {next}: {reason}");
-        self.alert(what.clone());
-        if ask_again {
-            self.log(super::lines::asked_again(ticket, &name));
+        let request = match (overrun, target.mutation()) {
+            (true, Some(_)) => format!("mutation {name}"),
+            (true, None) => format!("resource {name}"),
+            _ => format!("request {ticket} ({name})"),
+        };
+        self.source_alert(
+            format!("{request} failed and is no longer pending: {next}: {reason}"),
+            overrun,
+        );
+        if ask_again.refresh && !ask_again.context {
+            self.log(super::lines::asked_again(ticket, &name, false));
         }
-        self.commit_again(again, "a failed request").map(Some)
+        let receipt = self.commit_again(again, "a failed request");
+        self.after_kept_read(target, ticket, ask_again, receipt)
+            .map(Some)
+    }
+
+    /// The kept reply has committed, including any change to its owner's props or lifetime.
+    pub(super) fn after_kept_read(
+        &mut self,
+        target: Target,
+        ticket: u64,
+        again: super::resources::AskAgain,
+        landed: Result<CommitReceipt, RunnerError>,
+    ) -> Result<CommitReceipt, RunnerError> {
+        let Target::Resource(i) = target else {
+            return landed;
+        };
+        if !again.context || !std::mem::take(&mut self.resources[i].landing_read) {
+            return landed;
+        }
+        let landed = landed?;
+        self.log(super::lines::asked_again(
+            ticket,
+            &self.target_name(target),
+            true,
+        ));
+        if again.untraced {
+            self.note_untraced_ask(i);
+        }
+        match self.commit_asks(vec![i], "a kept read", Some((i, again.refresh)), &[]) {
+            Ok(next) => Ok(super::owned::merged(landed, next)),
+            // Even publication of the follow-up's failure can be refused. Its
+            // journal reports that refusal; the host still needs the kept reply.
+            Err(_) if !self.poisoned => Ok(landed),
+            Err(e) => Err(e),
+        }
     }
 
     /// The host must keep later ordered admissions behind these refusals.
@@ -352,23 +496,26 @@ impl<D: DataSource> Runner<D> {
             || self
                 .background
                 .refusal
-                .is_some_and(|(ticket, _, ordered)| ordered && self.is_background(ticket))
+                .as_ref()
+                .is_some_and(|(ticket, _, ordered)| *ordered && self.is_background(*ticket))
             || self
                 .pending
                 .iter()
-                .any(|p| p.refusal.is_some_and(|(_, ordered)| ordered))
+                .any(|p| p.refusal.as_ref().is_some_and(|(_, ordered)| *ordered))
     }
 
     /// More refused admissions need a future host pump.
     pub fn has_request_refusals(&self, allow_ordered: bool) -> bool {
         !self.module_aborts.is_empty()
             || self.auth.has_settled_for(|t| self.holds(t))
+            || self.share_ack.has_settled_for(|t| self.holds(t))
             || self.has_module_work_refusal(allow_ordered)
             || self.has_tool_refusal(allow_ordered)
             || self.background_refusal(allow_ordered).is_some()
             || self.pending.iter().any(|p| {
                 p.refusal
-                    .is_some_and(|(_, ordered)| !ordered || allow_ordered)
+                    .as_ref()
+                    .is_some_and(|(_, ordered)| !*ordered || allow_ordered)
             })
     }
 }
@@ -515,7 +662,7 @@ mod tests {
             r.resource("value"),
             Some(&Value::some(Value::str("standing")))
         );
-        assert_eq!(r.failed_args[0], Some(vec![]));
+        assert_eq!(r.resources[0].failed_args, Some(vec![]));
         // An unrelated pump and a stale completion cannot restart it either.
         r.advance(1.).unwrap();
         assert!(r.fulfill(ticket, response(200)).unwrap().is_none());
@@ -530,7 +677,7 @@ mod tests {
         assert_eq!(request.request.method, "GET");
         refuse(&mut r, request.ticket);
         assert_failed_without_replay(&mut r, request.ticket);
-        let failure = r.failed_why[0].as_ref().unwrap();
+        let failure = r.resources[0].failed_why.as_ref().unwrap();
         assert_eq!(failure.code, FailureCode::Refused);
         assert_eq!(failure.message, "native executor admission limit reached");
         // A user refresh remains an intentional new source invocation.
@@ -567,7 +714,7 @@ mod tests {
         refuse(&mut r, request.ticket);
         assert!(!r.is_poisoned());
         assert_failed_without_replay(&mut r, request.ticket);
-        let failure = r.failed_why[0].as_ref().unwrap();
+        let failure = r.resources[0].failed_why.as_ref().unwrap();
         assert_eq!(failure.code, FailureCode::Error);
         assert!(failure.message.contains("UnwrapNone"), "{failure:?}");
     }
@@ -582,7 +729,7 @@ mod tests {
         refuse_unordered(&mut r, request.ticket);
         assert!(!r.is_poisoned());
         assert_failed_without_replay(&mut r, request.ticket);
-        let failure = r.failed_why[0].as_ref().unwrap();
+        let failure = r.resources[0].failed_why.as_ref().unwrap();
         assert!(failure.message.contains("UnwrapNone"), "{failure:?}");
     }
 
@@ -596,7 +743,7 @@ mod tests {
         assert!(r.fulfill(request.ticket, response(200)).unwrap().is_some());
         assert!(!r.is_poisoned());
         assert_failed_without_replay(&mut r, request.ticket);
-        let failure = r.failed_why[0].as_ref().unwrap();
+        let failure = r.resources[0].failed_why.as_ref().unwrap();
         assert!(failure.message.contains("UnwrapNone"), "{failure:?}");
     }
 

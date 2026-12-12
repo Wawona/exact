@@ -1,0 +1,16 @@
+{
+  "game": {
+    "render": {
+      "crate": "terrain-fixture-render",
+      "hooks": "Passes",
+      "shaders": "shaders::SHADERS",
+      "workers": true
+    }
+  },
+  "gpu": {
+    "shaderRoots": ["render/shaders"],
+    "shaderPreludes": {
+      "terrain": ["exact-game-render:frame"]
+    }
+  }
+}

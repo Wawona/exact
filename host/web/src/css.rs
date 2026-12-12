@@ -4,15 +4,21 @@
 //! new schema rows need no mapping unless their name or unit differs.
 //! Unsupported rows are reported in [`Skipped`].
 
+mod browserless;
 mod clears;
 pub mod control_size;
 mod decorations;
 mod fonts;
+mod press;
 mod selection;
 pub mod text_style;
+pub use browserless::{browserless_form, NO_BROWSER_FORM};
 pub use decorations::{atom_faces, decoration_styles};
 pub use fonts::{font_alias, font_family_names, runtime_font_family};
+pub use press::PRESS_ROWS;
+use press::{authored_translate_axis, translate_axes, translate_lengths, write_translate_axes};
 
+use exact_kernel::style::safe_area_properties::SafeAreaProperties;
 use exact_kernel::style::ColorValue;
 use exact_kernel::{Color, Dimension, Display, Overflow, RowValue, StyleId, StyleProps};
 use exact_motion::{Easing, Property, TimingFunction, Transition, TransitionProperty, Transitions};
@@ -32,27 +38,43 @@ pub struct Skipped {
 /// one device pixel (LLP 1115.000 D10.3).
 pub const HAIRLINE: &str = "var(--exact-hairline, 1px)";
 
-/// The `cssText` for a node's set rows, plus what was skipped.
+/// The `cssText` for a node's set rows, plus what was skipped. `font_names`
+/// is each font stack's CSS family list, by stack id ([`font_family_names`]).
+/// Keep `em` and viewport units for the browser: its control fonts and viewport
+/// variants can differ from the kernel's.
 pub fn css_text(style: &StyleProps, font_names: &[String]) -> (String, Vec<Skipped>) {
-    css_text_in(style, font_names, false)
+    css_text_in(style, font_names, false, Default::default())
 }
 
 /// [`css_text`] preserving authored `rem`/`em` for [`crate::host::template`].
 /// The JS target keeps no kernel; the browser follows root and parent font changes.
 /// @ref LLP 1069.000 D3
 pub fn css_text_relative(style: &StyleProps, font_names: &[String]) -> (String, Vec<Skipped>) {
-    css_text_in(style, font_names, true)
+    css_text_in(style, font_names, true, Default::default())
 }
 
-fn css_text_in(
+pub(crate) fn css_text_in(
     style: &StyleProps,
     font_names: &[String],
     relative: bool,
+    bound_press: exact_kernel::StyleMask,
 ) -> (String, Vec<Skipped>) {
     let authored = |out: &mut String, id| {
-        use exact_kernel::style::relative::Unit;
-        let Some((unit, n)) = style.relative.get(id).filter(|_| relative) else {
+        use exact_kernel::style::relative::{LengthSpec, Unit};
+        let Some(spec) = style.relative.get_spec(id) else {
             return false;
+        };
+        let (unit, n) = match spec {
+            LengthSpec::Math(c) => {
+                c.css(out);
+                return true;
+            }
+            LengthSpec::Scaled(unit, n)
+                if relative || matches!(unit, Unit::Em | Unit::Viewport(_)) =>
+            {
+                (*unit, *n)
+            }
+            LengthSpec::Scaled(..) | LengthSpec::Translate(..) => return false,
         };
         match unit {
             Unit::Rem => {
@@ -63,12 +85,19 @@ fn css_text_in(
                 num_into(out, n);
                 out.push_str("em");
             }
+            Unit::Viewport(unit) => {
+                num_into(out, n);
+                out.push_str(unit.name());
+            }
             // @ref LLP 1115 D3 — a text style is the ramp's size at CSS's
             // `medium`, in `rem`, so it follows the browser's root size.
             // @ref LLP 1137 — a length ramp likewise.
             Unit::TextStyle(_) | Unit::Ramp(_) => {
                 let medium = exact_kernel::style::relative::MEDIUM;
-                num_into(out, n * unit.basis(medium, medium, 1.0) / medium);
+                num_into(
+                    out,
+                    n * unit.basis(medium, medium, 1.0, &exact_kernel::Env::default()) / medium,
+                );
                 out.push_str("rem");
             }
             Unit::TextStyleAtMost(_) => out.push_str(&unit.capped_css(n)),
@@ -81,48 +110,115 @@ fn css_text_in(
     let mut out = String::from(exact_kernel::style::roles::scheme_color(style));
     let mut skipped = Vec::new();
     // @ref LLP 1061: row scale and host feedback multiply independently.
-    let press = press_composes(style);
+    let press = press_composes(style) || bound_press.has(StyleId::PressScale);
+    let shift = style
+        .mask
+        .union(style.written)
+        .union(bound_press)
+        .has(StyleId::PressTranslate);
+    if shift {
+        out.push_str("--exact-translate-composes:1;");
+        if style.mask.has(StyleId::Translate) {
+            out.push_str("--exact-base-translated:1;");
+        }
+        write_translate_axes(&mut out, style);
+    }
     for id in style.mask.union(style.written).iter() {
         if !style.mask.has(id) && clears::push(&mut out, id, press) {
             continue;
         }
         let value = style.get(id);
+        // The raster tint mask shares the replaced object's authored placement;
+        // the page's rule moves its picture out of view (index.html).
+        if id == StyleId::ObjectPosition {
+            out.push_str("--exact-object-position:");
+            declared(&mut out, id, &value);
+            out.push(';');
+        } else if id == StyleId::ObjectFit {
+            out.push_str("--exact-tint-size:");
+            out.push_str(match style.object_fit {
+                exact_kernel::ObjectFit::Fill => "100% 100%",
+                exact_kernel::ObjectFit::Contain => "contain",
+                exact_kernel::ObjectFit::Cover => "cover",
+                exact_kernel::ObjectFit::None => "auto",
+                exact_kernel::ObjectFit::ScaleDown => "var(--exact-tint-fit,contain)",
+            });
+            out.push(';');
+        }
         match (id, &value) {
+            (StyleId::TranslateVelocity, RowValue::Vec2(v)) => {
+                push_text!(
+                    &mut out,
+                    "--exact-translate-velocity:{} {};",
+                    num(v.x),
+                    num(v.y)
+                );
+            }
             (StyleId::Transition, RowValue::Transitions(t)) => {
-                let (mut text, spring_skipped) = transition_css(t);
-                if press {
-                    // CSS transitions sit outside the additive animation stack.
-                    // Transition the row's typed number so a press multiplies
-                    // its current value, not the transition's final target.
-                    text = text.replace("scale ", "--exact-scale ");
-                    if let Some(tr) = t.matching(Property::Scale) {
+                let (mut text, _) = transition_css(t);
+                // Transition the authored base below the press's animation stack.
+                for (compose, property, name, bases) in [
+                    (
+                        press,
+                        Property::Scale,
+                        "scale",
+                        &["--exact-scale", "--exact-scale-y"][..],
+                    ),
+                    (
+                        shift,
+                        Property::Translate,
+                        "translate",
+                        &[
+                            "--exact-translate-x",
+                            "--exact-translate-y",
+                            "--exact-translate-z",
+                        ][..],
+                    ),
+                ] {
+                    if !compose {
+                        continue;
+                    }
+                    text = text.replace(&format!("{name} "), &format!("{} ", bases[0]));
+                    if let Some(tr) = t.matching(property) {
                         let mut tr = tr.clone();
-                        tr.property = TransitionProperty::Property(Property::Scale);
-                        let (scale, _) = transition_css(&Transitions(vec![tr]));
-                        if !scale.is_empty() {
+                        tr.property = TransitionProperty::Property(property);
+                        let (own, _) = transition_css(&Transitions(vec![tr]));
+                        if !own.is_empty() {
                             if !text.is_empty() {
                                 text.push(',');
                             }
-                            text.push_str("scale 0s,");
-                            text.push_str(&scale.replace("scale ", "--exact-scale "));
+                            push_text!(&mut text, "{} 0s,", name);
+                            for (i, base) in bases.iter().enumerate() {
+                                if i > 0 {
+                                    text.push(',');
+                                }
+                                text.push_str(
+                                    &own.replace(&format!("{name} "), &format!("{base} ")),
+                                );
+                            }
                         }
                     }
                 }
                 if !text.is_empty() {
                     push_text!(&mut out, "transition:{};", text);
                 }
-                if spring_skipped {
-                    skipped.push(Skipped {
-                        row: id,
-                        reason: "spring transitions are lowered to keyframes by the host, not to CSS `transition`",
-                    });
-                }
             }
+            (StyleId::PressTransition, RowValue::Transitions(_)) => {}
             // @ref LLP 1055 D5/D7 — the browser runs it; the rule it names
             // is in the page's stylesheet (`Batch::keyframes`).
             (StyleId::Animation, RowValue::Animations(a)) => {
                 if let Some(link) = crate::link::linked().animations.filter(|_| !a.0.is_empty()) {
-                    push_text!(&mut out, "animation:{};", (link.list)(a, press));
+                    push_text!(&mut out, "animation:{};", (link.list)(a, press || shift));
+                    if a.0.iter().any(|entry| entry.paused) {
+                        out.push_str("--exact-animation-play-state:");
+                        for (i, entry) in a.0.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(if entry.paused { "paused" } else { "running" });
+                        }
+                        out.push(';');
+                    }
                 }
             }
             // @ref LLP 1063 — not CSS properties: custom properties the page's
@@ -137,8 +233,24 @@ fn css_text_in(
                     push_text!(
                         &mut out,
                         "--exact-exit-animation:{};",
-                        (link.list)(a, press)
+                        (link.list)(a, press || shift)
                     );
+                }
+            }
+            // @ref LLP 1013.001 D1 — a route's entrance and exit: custom
+            // properties shared.js reads as the route change happens, its
+            // `none` written as itself (the author's cut). The rules they
+            // name are in the page's stylesheet, as `animation`'s.
+            (StyleId::ViewTransitionNew | StyleId::ViewTransitionOld, RowValue::Animations(a)) => {
+                if let Some(link) = crate::link::linked().animations {
+                    let name = match id {
+                        StyleId::ViewTransitionNew => "--exact-view-transition-new",
+                        _ => "--exact-view-transition-old",
+                    };
+                    match a.0.is_empty() {
+                        true => push_text!(&mut out, "{}:none;", name),
+                        false => push_text!(&mut out, "{}:{};", name, (link.list)(a, false)),
+                    }
                 }
             }
             // @ref LLP 1057.003 D2 — a drag timeline is no timeline the
@@ -154,9 +266,32 @@ fn css_text_in(
             // @ref LLP 1055.002 — a clock is no CSS timeline either: the
             // animations play on the page's, and the glue sets their start
             // (navigation.js `animationClocks`).
+            // @ref LLP 1057.003 D5 — `scroll()` and `view()` are CSS's own
+            // row: the browser runs them, off the main thread. A browser
+            // without `animation-timeline` would play them on the clock, so
+            // they are paused there (`--exact-timeline-play`, index.html) and
+            // the glue puts them out of effect. A name is paused for the drag
+            // code, which finds what it names: a drag timeline it seeks, a
+            // scroll or view timeline it hands to the browser, as CSS's own
+            // row (motion-glue.js `followTimelines`). Written here, a name that
+            // finds no CSS timeline makes the browser's animation progress-based,
+            // which a drag cannot seek in time.
             (StyleId::AnimationTimeline, RowValue::AnimationTimeline(t)) => {
                 if let Some(clock) = t.clock() {
                     push_text!(&mut out, "--exact-animation-clock:{};", clock);
+                } else if t.is_none() {
+                    // `none` detaches the timeline without overriding an
+                    // authored `animation-play-state: paused`; browsers without
+                    // `animation-timeline: none` pause it via index.html.
+                    out.push_str("--exact-animation-timeline:none;animation-timeline:none;");
+                } else if t.anonymous().is_some() {
+                    let t = t.css();
+                    push_text!(
+                        &mut out,
+                        "--exact-animation-timeline:{};animation-timeline:{};--exact-css-timeline:1;",
+                        t,
+                        t
+                    );
                 } else if t.0.is_some() {
                     push_text!(
                         &mut out,
@@ -167,7 +302,36 @@ fn css_text_in(
             }
             (StyleId::AnimationRange, RowValue::AnimationRange(r)) => {
                 if r.0.is_some() {
-                    push_text!(&mut out, "--exact-animation-range:{};", r.css());
+                    let r = r.css();
+                    push_text!(
+                        &mut out,
+                        "--exact-animation-range:{};animation-range:{};",
+                        r,
+                        r
+                    );
+                }
+            }
+            // @ref LLP 1057.003 D5 — CSS's own rows, and the names, which
+            // the drag code's lookup reads: a scroll or view timeline
+            // shadows a drag timeline of its name, as on the native hosts.
+            (StyleId::ScrollTimelineName, RowValue::TimelineName(n)) => {
+                if let Some(name) = &n.0 {
+                    push_text!(
+                        &mut out,
+                        "scroll-timeline-name:{};--exact-scroll-timeline:{};",
+                        name,
+                        name
+                    );
+                }
+            }
+            (StyleId::ViewTimelineName, RowValue::TimelineName(n)) => {
+                if let Some(name) = &n.0 {
+                    push_text!(
+                        &mut out,
+                        "view-timeline-name:{};--exact-view-timeline:{};",
+                        name,
+                        name
+                    );
                 }
             }
             // @ref LLP 1057.003 D4 — CSS's own row, for the timelines the
@@ -184,6 +348,15 @@ fn css_text_in(
                     );
                 }
             }
+            // @ref LLP 1123 D5 — runtime custom properties are the browser's own
+            (StyleId::SafeAreaProperties, RowValue::SafeAreaProperties(c)) => {
+                for (name, value) in c.iter() {
+                    SafeAreaProperties::write_name(name, &mut out);
+                    out.push(':');
+                    dimension(&mut out, value.clone());
+                    out.push(';');
+                }
+            }
             (StyleId::LayoutTransition, RowValue::Transitions(t)) => {
                 if let Some(text) = layout_transition_css(t) {
                     push_text!(&mut out, "--exact-layout-transition:{};", text);
@@ -196,7 +369,7 @@ fn css_text_in(
                 if shifted(style) {
                     out.push_str("vertical-align:");
                     if !authored(&mut out, id) {
-                        dimension(&mut out, *d);
+                        dimension(&mut out, d.clone());
                     }
                     out.push(';');
                 }
@@ -225,7 +398,7 @@ fn css_text_in(
                 property(&mut out, id);
                 out.push_str(":calc(");
                 if !authored(&mut out, id) {
-                    dimension(&mut out, *d);
+                    dimension(&mut out, d.clone());
                 }
                 push_text!(
                     &mut out,
@@ -236,55 +409,71 @@ fn css_text_in(
             // @ref LLP 1077 D8 — `rotate` is the angle and its axis, and
             // `translate` x, y and z: one declaration each.
             (StyleId::Rotate, RowValue::Number(n)) if style.rotate_axis.0 != [0.0, 0.0, 1.0] => {
-                push_text!(&mut out, "rotate:{} ", style.rotate_axis.css());
+                push_text!(
+                    &mut out,
+                    "--exact-rotate-axis:{};rotate:{} ",
+                    style.rotate_axis.css(),
+                    style.rotate_axis.css()
+                );
                 num_into(&mut out, *n as f32);
                 out.push_str("deg;");
             }
             // A percentage is of the box's own border box, which the browser
             // resolves (chess diary #4); an axis with both is a `calc()`.
+            // Retained viewport lengths stay authored so browser transitions follow resize.
             (StyleId::Translate, RowValue::Vec2(v))
                 if style.translate_z != 0.0
                     || style.translate_percent.x != 0.0
-                    || style.translate_percent.y != 0.0 =>
+                    || style.translate_percent.y != 0.0
+                    || translate_lengths(style, StyleId::Translate).is_some() =>
             {
+                let [x, y] = translate_axes(style, StyleId::Translate, *v);
                 out.push_str("translate:");
-                let pct = style.translate_percent;
-                for (px, pct) in [(v.x, pct.x), (v.y, pct.y)] {
-                    translate_axis(&mut out, px, pct);
-                    out.push(' ');
-                }
+                authored_translate_axis(&mut out, x, style.translate_percent.x);
+                out.push(' ');
+                authored_translate_axis(&mut out, y, style.translate_percent.y);
                 if style.translate_z != 0.0 {
+                    out.push(' ');
                     num_into(&mut out, style.translate_z);
-                    out.push_str("px ");
+                    out.push_str("px");
                 }
-                out.pop();
                 out.push(';');
             }
             (StyleId::Perspective, RowValue::Number(n)) if *n == 0.0 => {
                 out.push_str("perspective:none;")
             }
-            (StyleId::Scale, RowValue::Number(n)) if press => {
+            (StyleId::Scale, RowValue::Vec2(v)) if press => {
                 out.push_str("--exact-scale:");
-                num_into(&mut out, *n as f32);
+                num_into(&mut out, v.x);
+                out.push_str(";--exact-scale-y:");
+                num_into(&mut out, v.y);
                 out.push(';');
             }
+            (StyleId::PressTranslate, RowValue::Vec2(v)) => {
+                let [x, y] = translate_axes(style, StyleId::PressTranslate, *v);
+                let pct = style.press_translate_percent;
+                out.push_str("--exact-press-translate:");
+                authored_translate_axis(&mut out, x, pct.x);
+                out.push(' ');
+                authored_translate_axis(&mut out, y, pct.y);
+                out.push(';');
+                for (axis, length, pct) in [("x", x, pct.x), ("y", y, pct.y)] {
+                    push_text!(&mut out, "--exact-press-{}:", axis);
+                    authored_translate_axis(&mut out, length, pct);
+                    out.push(';');
+                }
+            }
+            (StyleId::PressTranslatePercent, _) => {}
             (StyleId::PressScale, RowValue::Number(n)) => {
                 if press {
-                    out.push_str("scale:calc(var(--exact-scale,1) * var(--exact-press-factor,1))!important;--exact-press:");
+                    out.push_str("scale:calc(var(--exact-scale,1) * var(--exact-press-factor,1)) calc(var(--exact-scale-y,1) * var(--exact-press-factor,1))!important;--exact-press:");
                     num_into(&mut out, *n as f32);
                     out.push(';');
                 }
             }
             (StyleId::FontFamily, RowValue::Number(index)) => {
                 if let Some(family) = font_names.get(*index as usize) {
-                    let value = if family.starts_with('"') || family.contains(',') {
-                        family.clone()
-                    } else if is_generic_family(family) {
-                        generic_stack(family).to_string()
-                    } else {
-                        css_string(family)
-                    };
-                    push_text!(&mut out, "font-family:{};", value);
+                    push_text!(&mut out, "font-family:{};", family);
                 } else {
                     skipped.push(Skipped {
                         row: id,
@@ -299,6 +488,12 @@ fn css_text_in(
                 out.push_str("color-scheme:inherit;")
             }
             (StyleId::UserSelect, RowValue::Enum(v)) => selection::push(&mut out, v),
+            (StyleId::BoxDecorationBreak, RowValue::Enum(v)) => push_text!(
+                &mut out,
+                "-webkit-box-decoration-break:{};box-decoration-break:{};",
+                *v,
+                *v
+            ),
             (StyleId::ControlSize, RowValue::Enum(size)) => control_size::push(&mut out, size),
             // LLP 1069.011.001 D9: browser-owned corners.
             // A capsule's ends are half-circles, so it takes no curve (index.html).
@@ -394,7 +589,9 @@ fn css_text_in(
                 // --exact-accent: what a spinner reads (LLP 1121 D9). The
                 // page's sheet takes a bound or live one from the element
                 // that writes --exact-accent itself (neutral.css).
-                if !auto {
+                if auto {
+                    out.push_str("--exact-accent-said:var(--exact-accent-design);");
+                } else {
                     out.push_str("--exact-accent-said:");
                     declared(&mut out, id, &value);
                     out.push(';');
@@ -415,10 +612,32 @@ fn css_text_in(
                     push_text!(&mut out, "--exact-fit:{};", kind);
                 }
             }
+            // @ref LLP 1077 D12 — the stand-ins navigation/symbol.js plays: bounce,
+            // pulse and scale; the web draws no other symbol effect.
+            (StyleId::SymbolEffect, RowValue::Enum(kind)) => {
+                if matches!(*kind, "bounce" | "pulse" | "scale") {
+                    push_text!(&mut out, "--exact-symbol-effect:{};", kind);
+                }
+            }
             // Written with `rotate` and `translate` (LLP 1077 D8), never alone, and a
             // boundary's tuple (LLP 1121 D7): nothing to write, none skipped (F30).
             (StyleId::RotateAxis | StyleId::TranslateZ | StyleId::TranslatePercent, _) => {}
             (StyleId::Mode, _) => {}
+            // @ref LLP 1123 §"What it replaces" — main's route clearance
+            // opt-out: the web clears no route for it to turn off.
+            (StyleId::SafeArea, _) => {}
+            // @ref LLP 1123 D17 — a form the browser has no counterpart for: nothing is
+            // written, and the build warns for one set to anything but its initial value,
+            // which every box has unsaid; a relative length but `0em` is set whatever it is
+            (id, value) if browserless_form(id).is_some() => {
+                let relative = style.relative.get_spec(id).is_some_and(|s| !s.is_zero());
+                if style.mask.has(id) && (relative || !value.same(&StyleProps::default().get(id))) {
+                    skipped.push(Skipped {
+                        row: id,
+                        reason: NO_BROWSER_FORM,
+                    });
+                }
+            }
             // Where a grouped row's separator starts (index.html), and which
             // way a leading symbol moves it, inherited as the direction is.
             (StyleId::Direction, RowValue::Enum(dir)) => {
@@ -434,6 +653,22 @@ fn css_text_in(
                     x,
                     sign
                 );
+            }
+            (StyleId::AnchorTop | StyleId::AnchorBottom, RowValue::AnchorInset(r)) => {
+                let plain = if id == StyleId::AnchorTop {
+                    StyleId::Top
+                } else {
+                    StyleId::Bottom
+                };
+                if style.mask.has(id) {
+                    property(&mut out, id);
+                    out.push(':');
+                    out.push_str(r.css());
+                    out.push(';');
+                } else if !style.mask.has(plain) {
+                    property(&mut out, id);
+                    out.push_str(":unset;");
+                }
             }
             _ if lowered(id, &value) => {
                 match unsaid_side(style, id) {
@@ -452,29 +687,38 @@ fn css_text_in(
             }),
         }
     }
+    if exact_kernel::position_try::anchor::uses_anchor(style) {
+        out.push_str("position-anchor:auto;");
+    } else if style.written.has(StyleId::AnchorTop) || style.written.has(StyleId::AnchorBottom) {
+        out.push_str("position-anchor:unset;");
+    }
+    press::write_timing(&mut out, style, bound_press);
     (out, skipped)
 }
 
-/// Whether a node's press feedback composes through `--exact-scale`
-/// (LLP 1061): its `scale` is the important product of the row's number and
-/// the feedback's factor, so an animation of `scale` reaches it only through
-/// `--exact-scale`.
+/// Whether animations need the authored bases used by press feedback.
+pub(crate) fn press_animations(style: &StyleProps) -> bool {
+    press_composes(style) || style.mask.union(style.written).has(StyleId::PressTranslate)
+}
+
+/// Whether scale is the product of its authored base and the press factor.
 pub(crate) fn press_composes(style: &StyleProps) -> bool {
     style.mask.has(StyleId::PressScale) && style.press_scale != 1.0
 }
 
-/// Whether `a` needs the pressable node's rule: its keyframes animate `scale`.
+/// Whether keyframes need authored bases beneath press feedback.
 fn press_rule(a: &exact_motion::animation::Animation, press: bool) -> bool {
     press
-        && a.keyframes
-            .0
-            .iter()
-            .any(|f| f.values.iter().any(|(p, _)| *p == Property::Scale))
+        && a.keyframes.0.iter().any(|f| {
+            f.values
+                .iter()
+                .any(|(p, _)| matches!(p, Property::Scale | Property::Translate))
+        })
 }
 
 /// The `@keyframes` rule's name an animation plays on a node: its own, or, on
-/// a pressable node whose keyframes animate `scale`, the rule that also
-/// animates `--exact-scale`. An animated custom property keeps Chrome from
+/// a pressable node whose keyframes animate scale or translate, the rule that
+/// also animates their base properties. An animated custom property keeps Chrome from
 /// compositing the whole animation, so only the nodes that read one get it.
 pub fn keyframes_name(a: &exact_motion::animation::Animation, press: bool) -> String {
     let mut name = a.name.clone();
@@ -484,25 +728,90 @@ pub fn keyframes_name(a: &exact_motion::animation::Animation, press: bool) -> St
     name
 }
 
+/// A `@keyframes` rule's prelude for `name`: the name, or a quoted string when
+/// CSS reserves it as an identifier (`none`, a CSS-wide keyword, `default`:
+/// CSS Values 4 §4.2) or it is no identifier. Either names the same keyframes,
+/// and a browser drops `@keyframes revert{…}` as invalid.
+pub fn keyframes_rule_name(name: &str) -> std::borrow::Cow<'_, str> {
+    let body = name.strip_prefix('-').unwrap_or(name);
+    let ident = body.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let reserved = [
+        "none",
+        "initial",
+        "inherit",
+        "unset",
+        "revert",
+        "revert-layer",
+        "default",
+    ]
+    .iter()
+    .any(|k| name.eq_ignore_ascii_case(k));
+    if ident && !reserved {
+        name.into()
+    } else {
+        css_string(name).into()
+    }
+}
+
 /// The body of the rule [`keyframes_name`] names. The pressable node's copies
-/// each `scale` keyframe into `--exact-scale`: its important `scale`
-/// composition wins over the animation's own.
+/// scale and translation into their base properties; the composed CSS
+/// properties win over the animation's own.
 pub fn keyframes_css(a: &exact_motion::animation::Animation, press: bool) -> String {
-    let text = a.keyframes.css();
+    let text = rotation_keyframes_css(&a.keyframes);
     if !press_rule(a, press) {
         return text;
     }
+    press_keyframes_css(&text)
+}
+
+/// Base properties for keyframes beneath host press feedback.
+pub fn press_keyframes_css(text: &str) -> String {
     let mut out = String::new();
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("scale:") {
-        let end = at + rest[at..].find(';').expect("a keyframe declaration ends");
-        out.push_str(&rest[..=end]);
-        out.push_str("--exact-");
-        out.push_str(&rest[at..=end]);
-        rest = &rest[end + 1..];
+    for part in text.split_inclusive(';') {
+        out.push_str(part);
+        let declaration = part.rsplit_once('{').map_or(part, |(_, d)| d);
+        if let Some(value) = declaration.strip_prefix("scale:") {
+            if let Some(v) = exact_motion::property::scale(value.trim_end_matches(';')) {
+                push_text!(
+                    &mut out,
+                    "--exact-scale:{};--exact-scale-y:{};",
+                    Shortest32(v.x as f32),
+                    Shortest32(v.y as f32)
+                );
+            }
+        } else if let Some(value) = declaration.strip_prefix("translate:") {
+            let Ok(translation) =
+                exact_kernel::style::space::translation(value.trim_end_matches(';'), false)
+            else {
+                continue;
+            };
+            for (name, px, pct) in [
+                ("x", translation.px.x, translation.percent.x),
+                ("y", translation.px.y, translation.percent.y),
+                ("z", translation.z, 0.0),
+            ] {
+                push_text!(&mut out, "--exact-translate-{}:", name);
+                translate_axis(&mut out, px, pct);
+                out.push(';');
+            }
+        }
     }
-    out.push_str(rest);
     out
+}
+
+/// Bare angles use the node's axis; explicit keyframe axes stay in CSS rotate.
+pub fn rotation_keyframes_css(frames: &exact_motion::Keyframes) -> String {
+    frames.css_values(|p, v| {
+        let text = exact_motion::animation::value_css(p, v);
+        if p == Property::Rotate && [v.y, v.z, v.w] == [0.0; 3] {
+            format!("var(--exact-rotate-axis,z) {text}")
+        } else {
+            text
+        }
+    })
 }
 
 /// Send each `@keyframes` rule `style`'s animations name, and its exit's,
@@ -515,7 +824,7 @@ pub(crate) fn send_keyframes(
     let Some(link) = crate::link::linked().animations else {
         return;
     };
-    let press = press_composes(style);
+    let press = press_animations(style);
     for a in style.animation.0.iter().chain(&style.rare.exit_animation.0) {
         let name = (link.name)(a, press);
         if !sent.contains(&name) {
@@ -528,35 +837,6 @@ pub(crate) fn send_keyframes(
 /// An `animation` list as CSS, naming [`keyframes_name`]'s rules.
 pub fn animations_css(a: &exact_motion::animation::Animations, press: bool) -> String {
     a.css_named(&|a| std::borrow::Cow::Owned(keyframes_name(a, press)))
-}
-
-fn is_generic_family(value: &str) -> bool {
-    matches!(
-        value,
-        "system-ui"
-            | "ui-sans-serif"
-            | "sans-serif"
-            | "ui-serif"
-            | "serif"
-            | "ui-monospace"
-            | "monospace"
-            | "ui-rounded"
-    )
-}
-
-/// A generic family as a stack every browser renders. Only Safari knows the
-/// `ui-*` families: elsewhere a bare one names no font and the text falls to
-/// the browser's default, Times (every Markdown code block in Chrome). Each
-/// carries the CSS generic it means — for sans-serif and rounded, through
-/// `system-ui`, the face Apple's `ui-*` families are.
-fn generic_stack(family: &str) -> &str {
-    match family {
-        "ui-monospace" => "ui-monospace,monospace",
-        "ui-serif" => "ui-serif,serif",
-        "ui-sans-serif" => "ui-sans-serif,system-ui,sans-serif",
-        "ui-rounded" => "ui-rounded,system-ui,sans-serif",
-        other => other,
-    }
 }
 
 pub(crate) fn css_string(value: &str) -> String {
@@ -596,7 +876,7 @@ fn apple_corner(style: &StyleProps, id: StyleId) -> bool {
 /// Whether a row's value is one CSS declaration here.
 fn lowered(id: StyleId, value: &RowValue<'_>) -> bool {
     match value {
-        RowValue::Vec2(_) => id == StyleId::Translate,
+        RowValue::Vec2(_) => matches!(id, StyleId::Translate | StyleId::Scale),
         // Apple's affordances: no CSS property (LLP 1077 §5).
         RowValue::SymbolPalette(_) => false,
         _ if matches!(
@@ -604,24 +884,26 @@ fn lowered(id: StyleId, value: &RowValue<'_>) -> bool {
             StyleId::SymbolRendering
                 | StyleId::TintAdjustment
                 | StyleId::SymbolValue
-                | StyleId::SymbolEffect
                 | StyleId::ContentTransition
                 | StyleId::ScrollEdgeEffect
                 | StyleId::HoverEffect
                 | StyleId::SmartInvert
+                | StyleId::LiftShape
+                | StyleId::LiftBackground
                 // The kernel holds the animations (LLP 1055 D13): no declaration.
                 | StyleId::AnimationTrigger
         ) =>
         {
             false
         }
-        RowValue::Color2(_)
-        | RowValue::Transitions(_)
+        RowValue::Transitions(_)
         | RowValue::Animations(_)
         | RowValue::DragTimeline(_)
         | RowValue::AnimationTimeline(_)
         | RowValue::AnimationRange(_)
-        | RowValue::TimelineScope(_) => false,
+        | RowValue::TimelineScope(_)
+        | RowValue::SafeAreaProperties(_)
+        | RowValue::TimelineName(_) => false,
         _ => true,
     }
 }
@@ -683,8 +965,16 @@ fn unsaid_side(style: &StyleProps, id: StyleId) -> Option<&'static str> {
         .then_some(logical)
 }
 
+/// The CSS property a style row is declared as.
+pub fn property_name(id: StyleId) -> String {
+    let mut name = String::new();
+    property(&mut name, id);
+    name
+}
+
 fn property(out: &mut String, id: StyleId) {
-    static NAMES: [std::sync::OnceLock<String>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    static NAMES: [std::sync::OnceLock<String>; StyleId::COUNT] =
+        [const { std::sync::OnceLock::new() }; StyleId::COUNT];
     out.push_str(NAMES[id as usize].get_or_init(|| {
         let mut name = String::new();
         spell_property(&mut name, id);
@@ -698,6 +988,10 @@ fn spell_property(out: &mut String, id: StyleId) {
         StyleId::TintColor => return out.push_str("--exact-tint"),
         // @ref LLP 1104 D3 — `::placeholder`'s colour, read by index.html.
         StyleId::PlaceholderColor => return out.push_str("--exact-placeholder-color"),
+        // @ref LLP 1035.001 D11 — `::backdrop`'s colour, read by neutral.css.
+        StyleId::BackdropColor => return out.push_str("--exact-backdrop-color"),
+        // The tint of a glass material, read by index.html's glass rule.
+        StyleId::GlassTint => return out.push_str("--exact-glass-tint"),
         // @ref LLP 1061 D7 — the pressed paint: custom properties input-glue.js
         // reads from the pressed element's own style, as `--exact-press`.
         StyleId::PressOpacity => return out.push_str("--exact-press-opacity"),
@@ -705,6 +999,22 @@ fn spell_property(out: &mut String, id: StyleId) {
         StyleId::PressOpacityTo => return out.push_str("--exact-press-opacity-to"),
         StyleId::PressBackgroundColor => return out.push_str("--exact-press-background-color"),
         StyleId::PressColor => return out.push_str("--exact-press-color"),
+        // Not CSS (Charlie, 2026-11-10): the sides of the pseudo-element
+        // index.html draws a hit slop with.
+        StyleId::HitSlopTop => return out.push_str("--exact-hit-slop-top"),
+        StyleId::HitSlopRight => return out.push_str("--exact-hit-slop-right"),
+        StyleId::HitSlopBottom => return out.push_str("--exact-hit-slop-bottom"),
+        StyleId::HitSlopLeft => return out.push_str("--exact-hit-slop-left"),
+        // @ref LLP 1057.001.000 D1 — a zoomable scroller's range, which the
+        // runtime's zoom module reads from the element's own style.
+        StyleId::MinZoom => return out.push_str("--exact-min-zoom"),
+        StyleId::MaxZoom => return out.push_str("--exact-max-zoom"),
+        // @ref LLP 1123 D17 — an owner's band, as an author sets it for
+        // what the box holds: a custom property its subtree inherits.
+        StyleId::LocalInsetTop => return out.push_str("--exact-safe-area-inset-top"),
+        StyleId::LocalInsetRight => return out.push_str("--exact-safe-area-inset-right"),
+        StyleId::LocalInsetBottom => return out.push_str("--exact-safe-area-inset-bottom"),
+        StyleId::LocalInsetLeft => return out.push_str("--exact-safe-area-inset-left"),
         StyleId::PositionType => return out.push_str("position"),
         StyleId::BackdropFilter => return out.push_str("backdrop-filter"),
         StyleId::SvgMask => return out.push_str("mask"),
@@ -713,6 +1023,8 @@ fn spell_property(out: &mut String, id: StyleId) {
         StyleId::TextStrokeColor => return out.push_str("-webkit-text-stroke-color"),
         // @ref LLP 1019 D12 — WebKit's and Chromium's name.
         StyleId::FontSmoothing => return out.push_str("-webkit-font-smoothing"),
+        StyleId::AnchorTop => return out.push_str("top"),
+        StyleId::AnchorBottom => return out.push_str("bottom"),
         id => id.name(),
     };
     for (prefix, suffix) in [
@@ -739,6 +1051,13 @@ fn dashed(out: &mut String, name: &str) {
     }
 }
 
+/// Colour `c` as CSS, as a colour row writes it.
+pub(crate) fn colour(c: exact_kernel::ColorValue) -> String {
+    let mut out = String::new();
+    declared(&mut out, StyleId::TextColor, &RowValue::ColorValue(c));
+    out
+}
+
 fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
     match value {
         // CSS's unbounded maximum is `none`; `max-width: auto` is no value (LLP 1102 §3.11).
@@ -753,11 +1072,10 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
             d @ (Dimension::Points(v) | Dimension::Percent(v) | Dimension::Viewport(_, v)),
         ) if *v < 0.0 && exact_kernel::style::calc::nonnegative_row(id) => {
             out.push_str("calc(");
-            dimension(out, *d);
+            dimension(out, d.clone());
             out.push(')');
         }
-        RowValue::Dimension(d) => dimension(out, *d),
-        RowValue::Color(c) => rgba_into(out, *c),
+        RowValue::Dimension(d) => dimension(out, d.clone()),
         // The browser resolves this one (LLP 1034 D2): handed the function
         // it does so per element against the inherited `color-scheme`, with
         // no work of ours and no repaint pass. This is the whole reason the
@@ -778,15 +1096,21 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
         RowValue::ClipPath(p) => out.push_str(&p.css()),
         RowValue::ShapeOutside(p) => out.push_str(&p.css()),
         RowValue::AspectRatio(r) => out.push_str(&r.css()),
+        RowValue::AspectFit(r) => out.push_str(&r.css()),
         RowValue::PositionTryFallbacks(r) => out.push_str(&r.css()),
+        RowValue::AnchorInset(r) => out.push_str(r.css()),
         RowValue::DragTimeline(d) => out.push_str(&d.css()),
         RowValue::AnimationTimeline(t) => out.push_str(&t.css()),
         RowValue::AnimationRange(r) => out.push_str(&r.css()),
         RowValue::TimelineScope(s) => out.push_str(&s.css()),
+        RowValue::SafeAreaProperties(c) => out.push_str(&c.css()),
+        RowValue::TimelineName(n) => out.push_str(&n.css()),
+        RowValue::ViewTimelineInset(i) => out.push_str(&i.css()),
         RowValue::Paint(p) => out.push_str(&p.css()),
         RowValue::DashArray(d) => out.push_str(&d.css()),
         RowValue::Transform(t) => out.push_str(&t.css()),
         RowValue::TransformOrigin(t) => out.push_str(&t.css()),
+        RowValue::ObjectPosition(t) => exact_kernel::style::env::browser_text(&t.css(), out),
         RowValue::PaintOrder(p) => out.push_str(&p.css()),
         RowValue::Marker(m) => out.push_str(&m.css()),
         RowValue::Filter(f) => out.push_str(&f.css()),
@@ -796,12 +1120,21 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
         // D2); the browser mixes premultiplied, as CSS says (LLP 1066).
         RowValue::BackgroundImage(g) | RowValue::MaskImage(g) => out.push_str(&g.css()),
         RowValue::TextShadow(s) => out.push_str(&s.css()),
+        RowValue::TextDecorationThickness(t) => out.push_str(&t.css()),
         RowValue::FontVariations(v) => out.push_str(&v.css()),
+        RowValue::FontFeatures(f) => out.push_str(&f.css()),
         RowValue::BoxShadow(s) => out.push_str(&s.css()),
         RowValue::CornerShape(c) => out.push_str(&c.css()),
-        RowValue::RotateAxis(_) | RowValue::SymbolPalette(_) => {}
+        RowValue::RotateAxis(_) | RowValue::SymbolPalette(_) | RowValue::LiftShape(_) => {}
         RowValue::Tracks(tracks) => out.push_str(tracks.css()),
         RowValue::Placement(placement) => out.push_str(&placement.css()),
+        RowValue::Vec2(v) if id == StyleId::Scale => {
+            num_into(out, v.x);
+            if v.x != v.y {
+                out.push(' ');
+                num_into(out, v.y);
+            }
+        }
         RowValue::Vec2(v) => {
             num_into(out, v.x);
             out.push_str("px ");
@@ -828,6 +1161,8 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
             | StyleId::Scale
             // CSS `zoom`, an iframe's alone (LLP 1020.002 D6).
             | StyleId::Zoom
+            | StyleId::MinZoom
+            | StyleId::MaxZoom
             // SVG's unitless numbers (LLP 1055 D2); `r`, `cx`, `cy` are lengths.
             | StyleId::FillOpacity
             | StyleId::StrokeOpacity
@@ -849,7 +1184,7 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
                 out.push_str("px");
             }
         },
-        RowValue::Color2(_) | RowValue::Transitions(_) | RowValue::Animations(_) => {}
+        RowValue::Transitions(_) | RowValue::Animations(_) => {}
     }
 }
 
@@ -859,6 +1194,9 @@ fn declared(out: &mut String, id: StyleId, value: &RowValue<'_>) {
 /// play its curve from rest as `linear()`, as every native host does (LLP
 /// 1062 D3).
 pub fn transition_css(t: &Transitions) -> (String, bool) {
+    if t.0.is_empty() {
+        return ("none".into(), false);
+    }
     let mut text = String::new();
     let mut spring = false;
     let mut push = |name: &str, duration: f64, easing: &Easing, delay: f64| {
@@ -876,12 +1214,19 @@ pub fn transition_css(t: &Transitions) -> (String, bool) {
     for tr in &t.0 {
         match &tr.timing {
             TimingFunction::Spring(config) => {
+                // CSS still needs the spring's property coverage, even when
+                // WAAPI plays its curve. Zero time starts no CSS transition.
+                if matches!(tr.property, TransitionProperty::All)
+                    || matches!(tr.property, TransitionProperty::Property(p) if p.springs())
+                {
+                    push(transition_property(tr), 0.0, &Easing::Ease, 0.0);
+                }
                 let names: Vec<&str> = match tr.property {
                     // Every property no spring drives as physics, the four
                     // sides as their shorthand.
                     TransitionProperty::All => Property::ALL
                         .into_iter()
-                        .chain([Property::D])
+                        .chain(Property::TRANSITION_ONLY)
                         .filter(|p| !p.springs() && *p != Property::ShadowColor)
                         .map(|p| match p {
                             Property::BorderTopColor => "border-color",
@@ -918,25 +1263,24 @@ fn transition_property(tr: &Transition) -> &'static str {
 }
 
 /// A `-exact-layout-transition` row as the presence module reads it: duration and
-/// delay in milliseconds, then a CSS easing (LLP 1063). A spring is
-/// `spring(stiffness, damping, mass)`: the module lowers each move itself,
-/// from its displacement and velocity in points, to the grid and rest
-/// threshold the engine settles on natively. `None` when no declaration
-/// covers layout.
+/// delay in milliseconds, then a CSS easing (LLP 1063 D6). A spring is `spring`
+/// and its curve from rest, over the time a move of
+/// [`exact_motion::LAYOUT_EXTENT`] points settles in (`SpringConfig::easing_over`):
+/// the module adds a spring's moves to the moves under way, which follows the
+/// engine's retarget as LLP 1063 D6 says, and restarts an easing as CSS does.
+/// `None` when no declaration covers layout.
 pub fn layout_transition_css(t: &Transitions) -> Option<String> {
     let tr = t.matching(exact_motion::Property::Layout)?;
-    let easing = match &tr.timing {
-        TimingFunction::Easing(e) => easing_css(e),
-        TimingFunction::Spring(c) => format!(
-            "spring({}, {}, {})",
-            num(c.stiffness as f32),
-            num(c.damping as f32),
-            num(c.mass as f32)
-        ),
+    let (duration, easing) = match &tr.timing {
+        TimingFunction::Easing(e) => (tr.duration, easing_css(e)),
+        TimingFunction::Spring(c) => {
+            let (duration, easing) = c.easing_over(exact_motion::LAYOUT_EXTENT);
+            (duration, format!("spring {}", easing.css()))
+        }
     };
     Some(format!(
         "{} {} {easing}",
-        num((tr.duration * 1000.0) as f32),
+        num((duration * 1000.0) as f32),
         num((tr.delay * 1000.0) as f32)
     ))
 }
@@ -988,6 +1332,7 @@ pub(crate) fn dimension(out: &mut String, d: Dimension) {
         // CSS's own `min()`, `max()` and `clamp()`: the browser resolves
         // them, the insets with the rest (LLP 1001 §2, 2026-10-07).
         Dimension::Compare(c) => exact_kernel::style::env::browser_css(c, out),
+        Dimension::Keyword(k) => out.push_str(k.css()),
     }
 }
 
@@ -1032,13 +1377,18 @@ mod flow_tests;
 mod writer_tests {
     use super::*;
 
-    /// The writers before they wrote in place: joined parts.
     fn transition_joined(t: &Transitions) -> (String, bool) {
+        if t.0.is_empty() {
+            return ("none".into(), false);
+        }
         let mut parts = Vec::new();
         let mut spring = false;
         for tr in &t.0 {
             match &tr.timing {
-                TimingFunction::Spring(_) => spring = true,
+                TimingFunction::Spring(_) => {
+                    spring = true;
+                    parts.push(format!("{} 0s ease 0s", transition_property(tr)));
+                }
                 TimingFunction::Easing(e) => parts.push(format!(
                     "{} {}s {} {}s",
                     transition_property(tr),
@@ -1053,12 +1403,15 @@ mod writer_tests {
 
     #[test]
     fn transitions_and_linear_easings_write_what_joining_wrote() {
+        exact_kernel::style::link_all();
         for text in [
+            "none",
             "opacity 1s",
             "opacity 250ms ease-in-out, all 0.5s cubic-bezier(0.4, 0, 0.2, 1) 100ms, translate -exact-spring(180, 12, 1)",
             "opacity 1s steps(4, jump-both), height 200ms linear 50ms",
             "opacity 1s linear(0, 0.2, 0.6 60%, 0.8, 1), translate 1s linear(0 0% 20%, 1 80% 100%)",
             "translate -exact-spring(180, 12, 1)",
+            "filter 400ms ease, opacity 1s",
         ] {
             let t = Transitions::parse(text).unwrap();
             assert_eq!(transition_css(&t), transition_joined(&t), "{text}");
@@ -1070,6 +1423,7 @@ mod writer_tests {
     /// host's frames, and `all` names each property the spring does not drive.
     #[test]
     fn a_paint_spring_is_its_curve_as_linear() {
+        exact_kernel::style::link_all();
         let config = exact_motion::SpringConfig {
             stiffness: 180.0,
             damping: 12.0,
@@ -1082,6 +1436,8 @@ mod writer_tests {
             transition_css(&t),
             (format!("background-color {curve}"), false)
         );
+        let t = Transitions::parse("filter -exact-spring(180, 12, 1) 0s 100ms").unwrap();
+        assert_eq!(transition_css(&t), (format!("filter {curve}"), false));
         let t = Transitions::parse("opacity 1s, all -exact-spring(180, 12, 1) 0s 100ms").unwrap();
         let (text, skipped) = transition_css(&t);
         assert!(skipped, "the compositor rows' spring is the host's");
@@ -1091,9 +1447,9 @@ mod writer_tests {
             .collect();
         assert_eq!(
             names.join(" "),
-            "opacity 1s ease 0s,stroke-dashoffset r color background-color fill stroke cx cy x y \
+            "opacity 1s ease 0s,all 0s ease 0s,stroke-dashoffset r color background-color fill stroke cx cy x y \
              rx ry border-color --exact-tint box-shadow font-weight font-stretch \
-             font-variation-settings d "
+             font-variation-settings d filter clip-path "
         );
     }
 }

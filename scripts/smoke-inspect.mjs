@@ -1,19 +1,79 @@
-// The smoke's inspection steps (`smoke.mjs` imports them as it does
+// The smoke's web builds and inspection steps (`smoke.mjs` imports them as it does
 // `smoke-duo.mjs`): 2b, `layout <node>` (LLP 1035.002 D1); 2c, `state`'s
 // host sections (D2, D3); 7a, `layout agree` (LLP 1080.001 D5) at the drive's
 // settled points; and the pooling drive on Carousel's virtualized feed.
 import { render } from './agent-inspect.mjs';
-import { pollUntil } from './agent-launch.mjs';
+import { macAppGroup, macSandboxed } from './agent-build.mjs';
+import { driveStore, pollUntil, removeDriveStore } from './agent-launch.mjs';
+import { cleanRemoteStore } from './agent-secrets.mjs';
+import { storeBase } from './agent-test.mjs';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { HOST_DEV } from './app.mjs';
+import { HOST_DEV, resolveApp } from './app.mjs';
 
 const byTestId = (t, id) => t.nodes.find((n) => n.props.testId === id);
 const box = (l, id) => l.nodes.find((n) => n.testId === id);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** The app drive's scratch store: `open`'s `options` for it, and `remove`, which deletes it after the close, given
+ * the session when one opened. Every app gets one, because a host refuses a drive's storage without it and the smoke
+ * fails on the refusal's journal line. On the web, macOS and Linux each run names its own, so two smokes of one app
+ * on a machine share nothing. An iOS device runs one drive at a time, and the driver cannot delete a phone's store:
+ * there the name is fixed and the store emptied at launch, as `runTests` names its own, so runs cannot pile up. */
+export function appDriveStore(app, host, env = process.env) {
+  const name = `smoke-${randomUUID()}`;
+  if (host === 'web') return { options: { storage: name, env: { EXACT_AGENT_EPHEMERAL_PORT: '1' } }, remove: async () => {
+    const store = driveStore(app, name, env);
+    if (!await removeDriveStore(store, name)) console.error(`kept ${store.profile}: its Chrome did not confirm its exit`);
+  } };
+  const base = storeBase(app.id, host, env, env.HOME || homedir(), host === 'macos' && macSandboxed(app), host === 'macos' ? macAppGroup(app) : null);
+  if (base) return { options: { storage: name }, remove: async () => rmSync(resolve(base, name), { recursive: true, force: true }) };
+  return { options: { storage: 'smoke', env: { EXACT_AGENT_STORAGE_FRESH: '1' } }, remove: async (s) => cleanRemoteStore({ host, appId: app.id, store: 'smoke', udid: s?.carrier?.udid }) };
+}
+
+export function webSmokeBuild(app, appOnly) {
+  const root = resolve(import.meta.dir, '..'), dir = mkdtempSync(resolve(tmpdir(), 'exact-smoke-web-'));
+  process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
+  const build = (selected, dist, flags = [], env = {}) => {
+    const result = spawnSync(process.execPath, [resolve(root, 'host/web/build.mjs'), selected.crate('web'), ...flags], {
+      cwd: root, stdio: 'inherit', env: { ...process.env, EXACT_APP_DIR: selected.dir, EXACT_WEB_DIST: dist, ...env },
+    });
+    if (result.status !== 0) process.exit(result.status ?? 1);
+  };
+  const selectedWebDist = resolve(dir, 'dist');
+  build(app, selectedWebDist);
+  if (appOnly) return { selectedWebDist, fixtureWebDist: null, fixtureOptions: null };
+  // Generic plans need neither the selected app's module nor its source declarations.
+  // Orientation Fixture has an empty data source and no replaceable module.
+  const fixtureApp = resolveApp(resolve(root, 'apps/orientation-fixture'));
+  const fixtureAppDist = resolve(dir, 'fixture-app');
+  const fixtureWebDist = resolve(dir, 'fixtures');
+  build(fixtureApp, fixtureAppDist);
+  build(fixtureApp, fixtureWebDist, ['--wasm'], { EXACT_WEB_LINK: 'all' });
+  return { selectedWebDist, fixtureWebDist, fixtureOptions: { app: fixtureApp.dir, webDist: fixtureAppDist } };
+}
+
+export function webSmokeSweep(fixtureWebDist) {
+  // The JS fixtures choose Caltrain explicitly, even when the smoke's app came from the environment.
+  return spawnSync('cargo', ['test', '-p', 'exact-web', '--test', 'it', 'navigation::', '--', '--ignored', '--nocapture'], {
+    cwd: resolve(import.meta.dir, '..'), stdio: 'inherit', env: { ...process.env, EXACT_APP_DIR: '', EXACT_ROUTER_DIST: fixtureWebDist },
+  });
+}
+
+export function isDeckURL(source, base) {
+  // Native trees keep the authored path; web trees expose src under the page's base.
+  if (base === null) return source === '/deck/index.html';
+  if (typeof source !== 'string' || !source) return false;
+  try {
+    return new URL(source, base).href === new URL('deck/index.html', base).href;
+  } catch {
+    return false;
+  }
+}
 
 export async function formControlsSmoke({ host, open, check }) {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-form-controls-')), root = resolve(import.meta.dir, '..'), plan = resolve(dir, 'controls.plan');
@@ -49,13 +109,13 @@ export async function formControlsSmoke({ host, open, check }) {
 }
 
 // An HTTP guest must not become mixed content merely because the native
-// host supplies a wrapper (#106). Loopback IP needs no ATS exception, so
+// host supplies a wrapper. Loopback IP needs no ATS exception, so
 // the existing smoke app can exercise the WebKit path without changing
 // its manifest. The named-host ATS opt-in is verified on a built bundle.
 // A bundled page (`local.html`) loads a loopback `http:` stylesheet, as
-// Chrome does from a secure page, and the host logs one that fails (#135).
+// Chrome does from a secure page, and the host logs one that fails.
 // A bundled PDF (`local.pdf`) is shown by its type, not as its bytes in an
-// HTML document (#115): on Apple in PDFKit's view (LLP 1020.002 D10).
+// HTML document: on Apple in PDFKit's view (LLP 1020.002 D10).
 export async function httpFrameSmoke({ host, open, check }) {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-http-frames-'));
   const source = resolve(dir, 'app.contract'), plan = resolve(dir, 'app.plan');
@@ -197,13 +257,14 @@ export async function poolingDrive(s, { host, check }) {
   console.log(`${host} carousel pool: parks ${before.parks}→${after.parks}, takes ${before.takes}→${after.takes}, parked ${after.parked}`);
 }
 
-/** A web page the smoke reloaded has booted again. Nothing notifies across a reload, so this polls, and its bound
- *  only stops a page that never boots (docs/testing.md). The bound was 5 s, which a loaded Mac's boot outlasts, and
- *  the caller then read an `exact` the page had not made yet ("exact is not defined"). */
-export async function rebooted(carrier) {
-  const ready = "document.readyState === 'complete' && document.getElementById('exact-root')?.dataset.bootMs != null && !!globalThis.exact?.agentSettled";
+/** Wait for the replacement document and its runtime. The time origin distinguishes it from the page reloaded. */
+export async function rebooted(carrier, before) {
+  const ready = `performance.timeOrigin !== ${JSON.stringify(before)} && document.readyState === 'complete' && document.getElementById('exact-root')?.dataset.bootMs != null && !!globalThis.exact?.ready && !!globalThis.exact?.agentSettled`;
   for (let i = 0; i < 600; i++) {
-    if (await carrier.evaluate(ready).catch(() => false)) return;
+    if (await carrier.evaluate(ready).catch(() => false)) {
+      await carrier.evaluate('globalThis.exact.ready');
+      return;
+    }
     await new Promise((done) => setTimeout(done, 50));
   }
   throw new Error('the reloaded page did not boot within 30 s');
@@ -284,4 +345,39 @@ export async function messageKeys(s, { host, check, app }) {
   if (!check(source != null, `${app}: Reply names a message`)) return;
   await s.type(button.id, { key: 'Space' });
   check((await s.state()).slots.replying === source, `${app}: Space replies to the focused message`);
+}
+
+/** A, B, A and the same plan again are distinct committed generations (LLP 1029.000.002 D10). */
+export async function replacementGenerations(s, { root, source, plan, original, check }) {
+  let before = await s.state();
+  check(before.generation === 1, `initial generation: ${before.generation}`);
+  async function passthroughReplies(state) {
+    for (const request of [{ op: 'settle' }, { op: 'actions', drain: true }]) {
+      const reply = await s.op(request);
+      check(['generation', 'epoch', 'incarnation', 'clock'].every(key => reply[key] === state[key]),
+        `${request.op} carries the session tags at generation ${state.generation}: ${JSON.stringify(reply)}`);
+      check(request.op === 'settle' ? reply.settle === null : Array.isArray(reply.ended),
+        `${request.op} keeps its reply payload: ${JSON.stringify(reply)}`);
+    }
+  }
+  await passthroughReplies(before);
+  const compiler = resolve(process.env.CARGO_TARGET_DIR ?? resolve(root, 'target'), HOST_DEV, 'contract');
+  for (const [label, generation] of [['Other reloaded', 2], ['Other', 3], ['Other', 4]]) {
+    writeFileSync(source, original.replace('text "Other"', `text "${label}"`));
+    const built = spawnSync(compiler, ['build', source, '-o', plan], { cwd: root, encoding: 'utf8' });
+    check(built.status === 0, 'replacement fixture compiles: ' + built.stderr);
+    const after = await pollUntil(() => s.state(), state => state.generation >= generation, { bound: 30_000 });
+    check(after.generation === generation, `replacement generation ${generation}: ${JSON.stringify(after.replacement)}`);
+    check(after.epoch > before.epoch, `replacement epoch continues: ${before.epoch} → ${after.epoch}`);
+    check(after.incarnation === before.incarnation, 'incarnation remains the new kernel count');
+    check(after.replacement?.dropped.length === 0, 'the unchanged root declarations all carry');
+    const tree = await s.tree();
+    check(tree.nodes.some(n => n.props.text === label), 'the replacement label is visible');
+    check((await s.layout()).generation === generation, 'host replies carry the generation');
+    check((await s.logs()).generation === generation, 'journal replies carry the generation');
+    await passthroughReplies(after);
+    before = after;
+  }
+  const report = await s.op({ op: 'perf', frames: true, report: true });
+  check(report.generation === before.generation, 'raw frame reports carry the generation');
 }

@@ -2,11 +2,11 @@
 // visibly (CSS Overflow 3, `overflow: visible`), and they paint and take
 // touches. UIKit's accessibility leaves out a view whose bounds are empty
 // together with everything under it, which kept a zero-height box's
-// floating buttons from VoiceOver and XCTest while the web exposes them
-// (#721). A view holding such a box lists its accessibility children
+// floating buttons from VoiceOver and XCTest while the web exposes them.
+// A view holding such a box lists its accessibility children
 // itself, as UIKit would were the box a point tall: its subviews in
 // UIKit's order, with that box's children in its place.
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 
 extension NodeView {
@@ -16,7 +16,7 @@ extension NodeView {
     static func emptyBoxAccessibility(of node: NodeView) -> [Any]? {
         if let list = emptyBoxAccessibility(in: node) { return list }
         let holder = node.container
-        guard holder !== node, !(holder is PlainView), !(holder is ScrollView), holder.accessibilityElements == nil else { return nil }
+        guard holder !== node, !(holder is PlainView), !(holder is ScrollView), !(holder is ScrollContent), holder.accessibilityElements == nil else { return nil }
         return emptyBoxAccessibility(in: holder)
     }
 
@@ -37,9 +37,14 @@ extension NodeView {
         }
     }
 
+    /// `views` in UIKit's reading order, as a list of accessibility children
+    /// (a navigation root's mount, and the layer of nodes lifted over its tab
+    /// container).
+    package static func accessibilityOrder(_ views: [UIView]) -> [Any] { ordered(views) }
+
     /// UIKit's order for a container's children, as XCTest's snapshot of
     /// an iOS 27 app read it: by top edge, except that tops less than 8
-    /// points apart are one line, read by leading edge (#721). A stable
+    /// points apart are one line, read by leading edge. A stable
     /// insertion, since that rule is not transitive.
     private static func readingOrder(_ views: [UIView]) -> [UIView] {
         guard views.count > 1 else { return views }
@@ -63,8 +68,19 @@ extension NodeView {
     /// holds them, and it is neither an element (whose children are never
     /// visited) nor a modal boundary.
     private var passesAccessibilityThrough: Bool {
-        bounds.isEmpty && !subviews.isEmpty && !isHidden && alpha > 0.01 && !accessibilityElementsHidden && !accessibilityViewIsModal
+        bounds.isEmpty && !heldSubviews.isEmpty && !isHidden && alpha > 0.01 && !accessibilityElementsHidden && !accessibilityViewIsModal
             && !clipsToBounds && clipBox == nil && clipPath == nil && scroll == nil && !isAccessibilityElement
+    }
+}
+
+extension NodeView {
+    /// UIKit presents a projected panel's routes elsewhere. Its empty
+    /// placeholder has no accessible content; virtual elements still count.
+    var isEmptyPanelPlaceholder: Bool {
+        props["accessibilityRole"] == "tabpanel" && presenter?.navigation.tabPanels.contains(id) == true
+            && container.heldSubviews.isEmpty && !isAccessibilityElement && accessibilityElements?.isEmpty != false
+            && (container === self || heldSubviews.allSatisfy({ $0 === container })
+                && !container.isAccessibilityElement && container.accessibilityElements?.isEmpty != false)
     }
 }
 #endif

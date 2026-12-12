@@ -68,15 +68,17 @@ impl Module {
             return None;
         }
         b.out = true;
-        Some(Request::continuation(BACKGROUND))
+        Some(Request::continuation::<crate::ModuleTurn>(BACKGROUND))
     }
 
     /// A round's work: wait on the host's I/O worker for the completion of
     /// the operation in flight, as an answer's storage continuation does.
     pub(crate) fn background_dispatch(&mut self) -> Dispatch {
-        match self.storage.as_ref() {
-            Some(session) => Dispatch::Run(Work::Now(session.continuation())),
-            None => Dispatch::Missing,
+        match (self.storage.as_ref(), self.engine.as_mut()) {
+            (Some(session), Some(engine)) => {
+                Dispatch::Run(Work::Now(session.background_continuation(engine)))
+            }
+            _ => Dispatch::Missing,
         }
     }
 
@@ -100,11 +102,13 @@ impl Module {
             let abandoned = message.starts_with(crate::storage::IMAGE_ABANDONED);
             if let Some(engine) = self.engine.as_mut().filter(|_| abandoned) {
                 self.host.between_answers = true;
+                self.host.in_background = true;
                 let failed = engine
                     .call("__exact_enter_background", ["", "", ""])
                     .and_then(|_| engine.call("__exact_background_failed", [&text, "", ""]))
                     .is_ok_and(|landed| landed == "1")
                     && engine.drain().is_ok();
+                self.host.in_background = false;
                 if failed {
                     // As a round that delivered: a let-go chain queued behind
                     // the failed operation is finished before returning.
@@ -112,7 +116,6 @@ impl Module {
                 }
                 self.host.between_answers = false;
                 if failed {
-                    self.progress += 1;
                     self.read_background();
                     return Ok(self.background_request());
                 }
@@ -124,12 +127,14 @@ impl Module {
             return Ok(None);
         };
         self.host.between_answers = true;
+        self.host.in_background = true;
         let delivered = (|| {
             engine.call("__exact_enter_background", ["", "", ""])?;
             let delivered = engine.deliver_storage_one()?;
             engine.drain()?;
             Ok::<_, String>(delivered)
         })();
+        self.host.in_background = false;
         // The delivery may have issued a let-go chain that was queued behind
         // this write. Finish it before the round returns: quit's pump arms a
         // round only while the head is background, so a chain left here is
@@ -138,8 +143,6 @@ impl Module {
             self.finish_let_go();
         }
         self.host.between_answers = false;
-        // What landed may settle an answer waiting on the background's work.
-        self.progress += 1;
         self.read_background();
         match delivered {
             Ok(true) => Ok(self.background_request()),
@@ -155,9 +158,13 @@ impl Module {
     /// are, within `bound`; what is left then is dropped and said. An
     /// operation the store already has completes on disk regardless.
     pub(crate) fn finish_background(&mut self, bound: std::time::Duration) {
+        if self.retire_oom().is_some() {
+            return;
+        }
         let deadline = std::time::Instant::now() + bound;
         self.read_background();
         self.host.between_answers = true;
+        self.host.in_background = true;
         if let Some(engine) = self.engine.as_mut() {
             let _ = engine
                 .call("__exact_enter_background", ["teardown", "", ""])
@@ -165,6 +172,9 @@ impl Module {
         }
         self.read_background();
         loop {
+            if self.retire_oom().is_some() {
+                break;
+            }
             let left = self.background.state.queued + self.background.state.in_flight;
             if left == 0 {
                 break;
@@ -190,18 +200,22 @@ impl Module {
                 break;
             }
         }
+        self.host.in_background = false;
         self.host.between_answers = false;
     }
 
-    /// The module's journal (LLP 1097 D8): the runtime's own lines as they
-    /// are, its `console` marked as the app's.
+    /// The module's journal (LLP 1097 D8): the runtime's own lines, those
+    /// through its door as they are and the rest as `console: …`, each line
+    /// the app's `console` wrote marked with its method (LLP 1027.009 D1:
+    /// [`exact_runner::Console::mark`]), and each uncancelled error event's
+    /// line for the platform's log alone (LLP 1175 D5).
     pub(crate) fn journal_lines(&mut self) -> Vec<String> {
         let mut lines = std::mem::take(&mut self.host.journal);
-        lines.extend(
-            self.take_logs()
-                .into_iter()
-                .map(|line| format!("console: {line}")),
-        );
+        lines.extend(self.take_lines().into_iter().map(|(by, line)| match by {
+            crate::Writer::App(method) => method.mark(&line),
+            crate::Writer::Uncaught => exact_runner::Console::Error.mark_unjournaled(&line),
+            crate::Writer::Runtime => format!("console: {line}"),
+        }));
         lines
     }
 }

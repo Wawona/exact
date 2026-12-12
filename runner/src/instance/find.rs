@@ -19,7 +19,7 @@ fn has_root(children: &[Child], view: ViewId) -> bool {
 
 /// The root among `children` whose view is `target`, pushing the frames
 /// of the arms and rows crossed to reach it; `scanned` counts rows compared.
-fn locate<'a>(
+pub(super) fn locate<'a>(
     children: &'a [Child],
     target: ViewId,
     frames: &mut Vec<Frame>,
@@ -58,7 +58,7 @@ impl NodeInst {
     /// Whether `view` is this node's or a descendant's (a pin in a row).
     pub(super) fn contains(&self, view: ViewId) -> bool {
         self.view == view
-            || self.collection().is_some_and(|c| c.contains(view))
+            || self.list().is_some_and(|c| c.contains(view))
             || contains(&self.children, view)
     }
 }
@@ -84,27 +84,83 @@ impl Tree {
         parent: impl Fn(ViewId) -> Option<ViewId>,
         scanned: &mut usize,
     ) -> Option<(NodesId, Vec<Frame>)> {
-        let mut chain = vec![view];
-        while let Some(up) = parent(*chain.last().expect("nonempty")) {
-            chain.push(up);
-        }
-        let mut targets = chain.into_iter().rev();
         let mut frames = Vec::new();
+        let node = self.find_instance(view, parent, &mut frames, scanned)?;
+        Some((node.node, frames))
+    }
+
+    fn find_instance(
+        &self,
+        view: ViewId,
+        parent: impl Fn(ViewId) -> Option<ViewId>,
+        frames: &mut Vec<Frame>,
+        scanned: &mut usize,
+    ) -> Option<&NodeInst> {
+        let mut chain = vec![view];
+        // A moved view's path runs through its declaration (LLP 1013.002 D1).
+        let up = |at| self.declared_parent(at).or_else(|| parent(at));
+        while let Some(next) = up(*chain.last().expect("nonempty")) {
+            chain.push(next);
+        }
+        let mut targets = chain.into_iter().rev().peekable();
         let mut here: &[Child] = &self.children;
         while let Some(target) = targets.next() {
-            let n = locate(here, target, &mut frames, scanned)?;
+            let n = locate(here, target, frames, scanned)?;
             if target == view {
-                return Some((n.node, frames));
+                return Some(n);
             }
-            match n.collection() {
-                Some(collection) => {
-                    let row = collection.row_by_wrapper(targets.next()?)?;
-                    frames.push(row.frame.clone());
-                    here = &row.roots;
+            match n.list() {
+                Some(list)
+                    if targets
+                        .peek()
+                        .is_some_and(|next| list.row_by_wrapper(*next).is_some()) =>
+                {
+                    let (frame, roots) = list.row_by_wrapper(targets.next()?)?;
+                    frames.push(frame.clone());
+                    here = roots;
                 }
-                None => here = &n.children,
+                _ => here = &n.children,
             }
         }
         None
+    }
+}
+
+impl Tree {
+    /// Only regions inside the card identify its rows. An outer region may
+    /// repeat the whole section while the card itself holds static rows.
+    pub(crate) fn keyed_children(
+        &self,
+        card: ViewId,
+        parent: impl Fn(ViewId) -> Option<ViewId>,
+    ) -> Vec<(ViewId, &str)> {
+        fn visit<'a>(
+            children: &'a [Child],
+            key: Option<&'a str>,
+            out: &mut Vec<(ViewId, &'a str)>,
+        ) {
+            for child in children {
+                match child {
+                    Child::Node(node) => {
+                        if let Some(key) = key {
+                            out.push((node.view, key));
+                        }
+                    }
+                    Child::Region(region) => match &region.active {
+                        Active::Arm { roots, .. } => visit(roots, key, out),
+                        Active::Rows { rows } => {
+                            for row in rows {
+                                visit(&row.roots, row.key.as_str(), out);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(node) = self.find_instance(card, parent, &mut Vec::new(), &mut 0) {
+            visit(&node.children, None, &mut out);
+        }
+        out
     }
 }

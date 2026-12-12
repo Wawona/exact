@@ -15,7 +15,7 @@ package protocol MarkdownCapability: AnyObject {
     /// `source` as display runs over `base` (the node's run); `color` its ink.
     /// `boldText`: Bold Text weights `base` (LLP 1115.000 D12.3), so a
     /// piece's own weight (bold) takes the same step.
-    func expand(_ source: String, base: Run, color: [Double]?, boldText: Bool, atoms: MarkdownAtoms) -> [Run]
+    func expand(_ source: String, base: Run, lineHeightRatio: Double?, color: [Double]?, boldText: Bool, atoms: MarkdownAtoms) -> [Run]
     /// A text area's `source` as its editor lays it out, over `base`, for
     /// measuring: each atom's pill a box no wider than `width`, its runs'
     /// fonts by `font`.
@@ -24,11 +24,14 @@ package protocol MarkdownCapability: AnyObject {
     func editor() -> MarkdownEditing
     /// `range` (UTF-16, the whole source when nil) of `source` without its
     /// Markdown syntax, each atom the whole source recognizes inside it its
-    /// label (Copy Plain Text), or `spoken` its accessible name (what
-    /// VoiceOver reads); `atoms` and `faces` are the node's (LLP 1045.000).
+    /// label (Copy Plain Text); or, `spoken`, what VoiceOver reads: the whole
+    /// source as the reader draws it, each atom its accessible name, `range`
+    /// unread. `atoms` and `faces` are the node's (LLP 1045.000).
     func plain(_ source: String, range: NSRange?, atoms: String, faces: String, spoken: Bool) -> String?
     /// Apply a formatting command to `node`'s editor.
     func format(_ node: NodeView, command: String, argument: String, selection: NSRange?) -> Bool
+    /// Toggle the task checkbox at `range` without stealing focus or moving selection (LLP 1045 D5/D6, #2418).
+    func toggleTask(_ node: NodeView, at range: NSRange) -> Bool
     /// Ask for a link and apply it to `node`'s selection.
     func editLink(_ node: NodeView)
     /// Tell the app what the selection's Markdown is.
@@ -37,6 +40,12 @@ package protocol MarkdownCapability: AnyObject {
     func restyle(_ node: NodeView)
     /// The `formatElement` command (LLP 1045 D6).
     func formatElement(_ presenter: Presenter, _ args: [Any])
+    /// `runs` with each atom's icon split out as its own run, inside the
+    /// atom's direction isolate (LLP 1045.000 D4); a picture still loading
+    /// tells `node` when it arrives.
+    func atomIcons(_ engine: TextEngine, _ runs: [Run], node: NodeView?) -> [Run]
+    /// The paint record of a run's atom icon.
+    func atomIcon(_ icon: AtomIconRun) -> any TextAtomIconPainting
     #if os(iOS) || os(tvOS)
     /// The edit menu's Markdown items for `textView`.
     func menu(_ node: NodeView, _ textView: UITextView, range: NSRange, suggested: [UIMenuElement]) -> UIMenu?
@@ -166,11 +175,32 @@ package final class MarkupAtom: NSObject {
     package var spokenName: String { ariaLabel.isEmpty ? label : ariaLabel }
 }
 
+/// One task item's checkbox prefix in a Markdown editor's storage, the value
+/// of its `.markupTask` run (LLP 1045 D5/D6, #2418). A new object each restyle,
+/// so adjacent task lines never merge into one attributed run.
+package final class MarkupTask: NSObject {
+    package let checked: Bool
+    package let label: String
+    package let dark: Bool
+    package let contrast: Bool
+    package let accent: PlatformColor
+    package let ink: PlatformColor
+    package init(checked: Bool, label: String, dark: Bool, contrast: Bool, accent: PlatformColor, ink: PlatformColor) {
+        (self.checked, self.label, self.dark, self.contrast, self.accent, self.ink) = (checked, label, dark, contrast, accent, ink)
+    }
+    /// What assistive technology names the checkbox: its task text, else "Task".
+    package var spokenName: String { label.isEmpty ? "Task" : label }
+}
+
 extension NSAttributedString.Key {
     /// An inline atom's source (LLP 1045.000 §4): TextKit draws its first
     /// code unit as the pill and the rest as nothing; the storage keeps it.
     /// Its value is the atom's `MarkupAtom`.
     package static let markupAtom = NSAttributedString.Key("ExactMarkupAtom")
+    /// A task item's prefix (`- [ ] `, `- [x] `; LLP 1045 D5/D6): TextKit
+    /// draws its first code unit as a platform checkbox and the rest as nothing.
+    /// Its value is the task's `MarkupTask`.
+    package static let markupTask = NSAttributedString.Key("ExactMarkupTask")
     /// Source the Markdown editor keeps out of layout: a link's `](target)`
     /// (LLP 1045 D5). TextKit draws it as nothing; the storage keeps it.
     package static let markupHidden = NSAttributedString.Key("ExactMarkupHidden")
@@ -188,7 +218,7 @@ extension NSAttributedString {
         var at = range.location
         enumerateAttributes(in: range) { attributes, run, _ in
             let atom = attributes[.markupAtom] as? MarkupAtom
-            guard attributes[.markupHidden] != nil || atom != nil else { return }
+            guard attributes[.markupHidden] != nil || attributes[.markupTask] != nil || atom != nil else { return }
             out += text.substring(with: NSRange(location: at, length: run.location - at))
             // An atom's name, once, at its first code unit.
             if let atom, atomRange(at: run.location)?.location == run.location { out += atom.spokenName }
@@ -196,11 +226,11 @@ extension NSAttributedString {
         }
         return out + text.substring(with: NSRange(location: at, length: NSMaxRange(range) - at))
     }
-    /// Whether any source in `range` is hidden or drawn as an atom.
+    /// Whether any source in `range` is hidden or drawn as an atom or task box.
     package func hidesSource(in range: NSRange) -> Bool {
         var found = false
         enumerateAttributes(in: range) { attributes, _, stop in
-            if attributes[.markupHidden] != nil || attributes[.markupAtom] != nil { found = true; stop.pointee = true }
+            if attributes[.markupHidden] != nil || attributes[.markupAtom] != nil || attributes[.markupTask] != nil { found = true; stop.pointee = true }
         }
         return found
     }
@@ -215,6 +245,20 @@ extension NSAttributedString {
         var out: [(NSRange, MarkupAtom)] = []
         enumerateAttribute(.markupAtom, in: NSRange(location: 0, length: length)) { value, run, _ in
             if let atom = value as? MarkupAtom { out.append((run, atom)) }
+        }
+        return out
+    }
+    /// The task checkbox prefix whose source holds `p` (`start <= p < end`).
+    package func taskRange(at p: Int) -> NSRange? {
+        guard p >= 0, p < length else { return nil }
+        var run = NSRange()
+        return attribute(.markupTask, at: p, longestEffectiveRange: &run, in: NSRange(location: 0, length: length)) != nil ? run : nil
+    }
+    /// Each task checkbox prefix's source range and mark, in order.
+    package var taskRuns: [(range: NSRange, task: MarkupTask)] {
+        var out: [(NSRange, MarkupTask)] = []
+        enumerateAttribute(.markupTask, in: NSRange(location: 0, length: length)) { value, run, _ in
+            if let task = value as? MarkupTask { out.append((run, task)) }
         }
         return out
     }
@@ -235,9 +279,12 @@ extension NodeView {
     @discardableResult func formatMarkup(_ command: String, argument: String = "", selection: NSRange? = nil) -> Bool {
         MarkdownLink.installed?.format(self, command: command, argument: argument, selection: selection) ?? false
     }
+    @discardableResult package func toggleMarkupTask(at range: NSRange) -> Bool {
+        MarkdownLink.installed?.toggleTask(self, at: range) ?? false
+    }
     func editMarkupLink() { MarkdownLink.installed?.editLink(self) }
     func publishMarkupSelection(force: Bool = false) { MarkdownLink.installed?.publishSelection(self, force: force) }
-    func restyleMarkup() {
+    package func restyleMarkup() {
         MarkdownLink.installed?.restyle(self)
         restyleDecorations()
     }
@@ -259,7 +306,7 @@ extension NodeView {
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 extension NodeView {
     /// The edit menu, with Markdown's items for a Markdown editor (UITextViewDelegate).
     package func textView(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {

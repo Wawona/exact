@@ -5,8 +5,6 @@
   "id": "com.exact.theme-fixture",
   "start_url": "/",
   "display": "standalone",
-  "theme_color": "#ffffff",
-  "background_color": "#ffffff",
   "app": {
     "id": "com.exact.theme-fixture",
     "name": "Theme fixture"
@@ -34,5 +32,6 @@
       "macos": "0",
       "ios": "0"
     }
-  }
+  },
+  "rust": { "data": { "crate": "theme-fixture-data", "type": "theme_fixture_data::Fixture", "source": "theme_fixture_data::Fixture" } }
 }

@@ -400,7 +400,7 @@ impl Default for Bloom {
 }
 
 /// A camera-independent, square sun projection, in light-space metres.
-#[derive(Debug, Clone, Copy, PartialEq, Data)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShadowBox {
     /// World-space centre of the box.
     pub center: crate::Vec3,
@@ -408,6 +408,84 @@ pub struct ShadowBox {
     pub half_width: f32,
     /// Half of the extent along the sun direction.
     pub half_depth: f32,
+}
+
+impl ShadowBox {
+    /// Whether the centre is finite and both extents are finite and positive.
+    pub fn valid(&self) -> bool {
+        self.center.is_finite()
+            && self.half_width.is_finite()
+            && self.half_width > 0.0
+            && self.half_depth.is_finite()
+            && self.half_depth > 0.0
+    }
+}
+
+impl crate::Data for ShadowBox {
+    const TYPE_ID: &'static str = concat!("table:", module_path!(), "::ShadowBox");
+    fn set_field(&mut self, field: &str, text: &str) -> Result<(), crate::DataError> {
+        let mut next = *self;
+        match field {
+            "center" => crate::data::edit_field(&mut next.center, text)?,
+            "half_width" => crate::data::edit_field(&mut next.half_width, text)?,
+            "half_depth" => crate::data::edit_field(&mut next.half_depth, text)?,
+            _ => return Err(crate::DataError::new(format!("unknown field {field}"))),
+        }
+        if !next.valid() {
+            return Err(crate::DataError::new(
+                "sun box must be finite with positive extents",
+            ));
+        }
+        *self = next;
+        Ok(())
+    }
+    fn write(&self, w: &mut dyn crate::Writer) {
+        w.begin_struct();
+        w.field("center");
+        crate::Data::write(&self.center, w);
+        w.field("half_width");
+        crate::Data::write(&self.half_width, w);
+        w.field("half_depth");
+        crate::Data::write(&self.half_depth, w);
+        w.end_struct();
+    }
+    fn read(&mut self, r: &mut dyn crate::Reader) -> Result<(), crate::DataError> {
+        let mut next = *self;
+        let mut seen = [false; 3];
+        r.begin_struct()?;
+        while let Some(field) = r.field()? {
+            match field.as_str() {
+                "center" => {
+                    seen[0] = true;
+                    crate::Data::read(&mut next.center, r).map_err(|e| e.at("center"))?;
+                }
+                "half_width" => {
+                    seen[1] = true;
+                    crate::Data::read(&mut next.half_width, r).map_err(|e| e.at("half_width"))?;
+                }
+                "half_depth" => {
+                    seen[2] = true;
+                    crate::Data::read(&mut next.half_depth, r).map_err(|e| e.at("half_depth"))?;
+                }
+                _ => r.skip().map_err(|e| e.at(&field))?,
+            }
+        }
+        for (index, name) in ["center", "half_width", "half_depth"]
+            .into_iter()
+            .enumerate()
+        {
+            if r.complete() && !seen[index] {
+                return Err(crate::DataError::new("missing field").at(name));
+            }
+        }
+        if !next.valid() {
+            return Err(crate::DataError::new(
+                "sun box must be finite with positive extents",
+            ));
+        }
+        *self = next;
+        Ok(())
+    }
 }
 
 impl Default for ShadowBox {
@@ -420,8 +498,10 @@ impl Default for ShadowBox {
     }
 }
 
-/// Sun shadow quality and reach. Up to three depth layers.
-#[derive(Debug, Clone, Copy, PartialEq, Resource)]
+/// Shadow quality and reach: the sun's (up to three depth layers), then the
+/// settings every shadowed `PointLight` and `SpotLight` shares (`local_*`).
+/// Render state only: nothing here reaches the simulation.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shadows {
     /// One fixed sun box instead of camera-fitted cascades (default none).
     pub fixed_box: Option<ShadowBox>,
@@ -440,6 +520,39 @@ pub struct Shadows {
     pub filter: ShadowFilter,
     /// Shadow darkness, clamped to 0–1 (default 1).
     pub strength: f32,
+    /// Width and height of each local light's depth layer, clamped to 128–4096
+    /// (default 1024). A layer costs `4 × local_resolution²` bytes (4 MiB at
+    /// 1024², 16 MiB at 2048²); the Low quality rung takes at most 1024 and
+    /// Mid 2048, and a frame holds only the layers that fit in 128 MiB (two at
+    /// 4096²), the nearest lights first.
+    pub local_resolution: u32,
+    /// Local light filtering. `ReceiverPlane` (the default) takes 3×3 PCF,
+    /// `local_softness` texels apart, behind a normal offset of one and a half
+    /// texels; a local map's perspective has no single receiver plane, so its
+    /// taps are not corrected along one. `PcfSoft` and `Bilinear` are the sun's,
+    /// with their depth bias in the light's normalized depth and their normal
+    /// bias in world metres.
+    pub local_filter: ShadowFilter,
+    /// Spacing of the default local filter's taps in shadow texels (default 1);
+    /// larger is softer. The other filters ignore it.
+    pub local_softness: f32,
+}
+crate::data::opt_in_record!(Shadows {
+    fixed_box,
+    cache_static,
+    resolution,
+    distance,
+    cascades,
+    softness,
+    filter,
+    strength,
+} opt_in {
+    local_resolution,
+    local_filter,
+    local_softness,
+});
+impl Resource for Shadows {
+    const NAME: &'static str = "Shadows";
 }
 impl Default for Shadows {
     fn default() -> Self {
@@ -452,6 +565,9 @@ impl Default for Shadows {
             softness: 1.5,
             filter: ShadowFilter::default(),
             strength: 1.,
+            local_resolution: 1024,
+            local_filter: ShadowFilter::default(),
+            local_softness: 1.,
         }
     }
 }

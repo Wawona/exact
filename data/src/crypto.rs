@@ -22,7 +22,7 @@ use exact_runner::{DataError, Store};
 /// executor's label (`typescript`, `rust`) as the nonce, zero-padded to 12
 /// bytes, and the block counter from 0. Each draw takes the next bytes, in
 /// order; none is reused. The browser realms' copy is `agentStream` in
-/// `host/web/storage-environment.js`; both are held to the same bytes.
+/// `host/web/agent-stream.js`; both are held to the same bytes.
 #[derive(Clone, Debug)]
 pub struct AgentStream {
     state: [u32; 16],
@@ -164,16 +164,17 @@ pub fn random_bytes(store: &Store, out: &mut [u8]) -> Result<(), DataError> {
             out.len()
         )));
     }
-    let agent = AGENT
-        .get_or_init(|| platform::agent_seed().map(|s| Mutex::new(AgentStream::new(s, "rust"))));
-    match agent {
+    match agent() {
         Some(stream) => stream.lock().unwrap_or_else(|e| e.into_inner()).fill(out),
         None => platform::fill(out).map_err(|error| {
             out.fill(0);
             DataError::Unavailable(format!("random_bytes: OS randomness unavailable: {error}"))
         })?,
     }
-    store.observe_entropy();
+    // An empty fill drew nothing
+    if !out.is_empty() {
+        store.observe_entropy();
+    }
     Ok(())
 }
 
@@ -185,9 +186,31 @@ pub fn random_uuid(store: &Store) -> Result<String, DataError> {
     Ok(format_uuid(bytes))
 }
 
+/// Whether [`random_bytes`] draws the agent's repeatable stream in this
+/// process, not the OS's entropy (LLP 1156.006.000 D23): the answer the first
+/// draw fixes for the process, so the two cannot disagree. For code that must
+/// not make a key from predictable bytes. The hosts keep a production bake out
+/// of agent mode; a development or release build under another trust, a
+/// terminal entry and an embedder honour `EXACT_AGENT=1`, and this is how such
+/// a build tells. A read of the device, as a draw is: bake compiles no value
+/// from it.
+pub fn seeded(store: &Store) -> bool {
+    store.observe_entropy();
+    agent().is_some()
+}
+
 /// The process's `rust` stream under the agent, from its start at the first
-/// draw; `None` outside the agent.
+/// draw or the first [`seeded`]; `None` outside the agent.
 static AGENT: OnceLock<Option<Mutex<AgentStream>>> = OnceLock::new();
+fn agent() -> &'static Option<Mutex<AgentStream>> {
+    AGENT.get_or_init(|| platform::agent_seed().map(|s| Mutex::new(AgentStream::new(s, "rust"))))
+}
+
+/// Fill `out` from the host's OS entropy source directly (used by `exact-logic`
+/// when servicing a Wasm logic module's `exact_data.random` import; LLP 1069.005 D5).
+pub fn fill_host_random(out: &mut [u8]) -> Result<(), String> {
+    platform::fill(out)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod platform {
@@ -199,9 +222,10 @@ pub(crate) mod platform {
     }
 }
 
-/// In the page's wasm, entropy and the drive's seed are the page's (the
-/// `exact_data` imports `host/web/glue.js` supplies). A Wasm logic module
-/// (LLP 1029.000) has no such import yet: one that draws is refused at load.
+/// On `wasm32`, entropy and the drive's seed come from the host's closed
+/// `exact_data.{random, agent_seed}` imports, supplied identically by
+/// `host/web/glue.js`, `host/web-js/rust-host.js`, `host/web/rust-glue.js`,
+/// `host/web-js/module.mjs`, and `logic/src/wasm.rs` (LLP 1069.005 D5).
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod platform {
     #[link(wasm_import_module = "exact_data")]
@@ -236,6 +260,32 @@ pub fn format_uuid(mut bytes: [u8; 16]) -> String {
         text.push_str(&format!("{byte:02x}"));
     }
     text
+}
+
+/// This OS process's opaque identity (`exactProcess().id`, LLP 1133.000 §2):
+/// minted once per OS process from OS entropy, or derived deterministically
+/// from `seed` under the agent driver (`AgentStream(seed, "process")`).
+pub fn process_id(seed: Option<u64>) -> String {
+    if let Some(s) = seed {
+        let mut bytes = [0u8; 16];
+        AgentStream::new(s, "process").fill(&mut bytes);
+        return format_uuid(bytes);
+    }
+    static PROCESS_ID: OnceLock<String> = OnceLock::new();
+    PROCESS_ID
+        .get_or_init(|| {
+            let mut bytes = [0u8; 16];
+            let _ = platform::fill(&mut bytes);
+            format_uuid(bytes)
+        })
+        .clone()
+}
+
+/// This OS process's opaque identity for a Rust data source, marking an
+/// external read so answers that read it are never baked.
+pub fn process_identity(store: &mut Store) -> String {
+    store.observe_external_read();
+    process_id(platform::agent_seed())
 }
 
 #[cfg(test)]
@@ -323,6 +373,8 @@ mod tests {
         ));
         assert!(too_many.iter().all(|&b| b == 7), "nothing written");
         assert_eq!(store.entropy_draws(), 3, "a refusal draws nothing");
+        random_bytes(&store, &mut []).unwrap();
+        assert_eq!(store.entropy_draws(), 3, "an empty fill draws nothing");
     }
 
     /// Two processes under the agent with seed 1 mint the `rust` stream's
@@ -333,7 +385,12 @@ mod tests {
         const NAME: &str =
             "crypto::tests::under_the_agent_two_runs_of_a_rust_source_mint_the_same_uuid";
         if std::env::var_os("EXACT_DATA_CRYPTO_CHILD").is_some() {
-            println!("uuid={}", random_uuid(&Store::new("", [])).unwrap());
+            // Asked before the first draw and after it: the one answer, and a counted read.
+            let store = Store::new("", []);
+            let before = seeded(&store);
+            let uuid = random_uuid(&store).unwrap();
+            assert_eq!((seeded(&store), store.entropy_draws()), (before, 3));
+            println!("seeded={before} uuid={uuid}");
             return;
         }
         let run = |agent: bool| {
@@ -347,6 +404,7 @@ mod tests {
                 command.env("EXACT_AGENT", "1");
             }
             let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
+            assert!(out.contains(&format!("seeded={agent} ")), "{out}");
             // The harness prints the test's name on the same line.
             out.split("uuid=")
                 .nth(1)

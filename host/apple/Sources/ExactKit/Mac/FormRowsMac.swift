@@ -18,7 +18,7 @@ private final class RowBezel: NSButton {
 }
 
 extension NodeView {
-    var inGroupedForm: Bool {
+    package var inGroupedForm: Bool {
         for view in sequence(first: self as NSView, next: \.superview) {
             if let node = view as? NodeView, node.kind == "list" { return node.props["listStyle"] != nil }
         }
@@ -33,7 +33,7 @@ extension NodeView {
     /// far past its last part as its first is in, as high as its content.
     func layoutRowBezel() {
         let existing = subviews.first { $0 is RowBezel } as? RowBezel
-        let parts = subviews.compactMap { $0 as? NodeView }.filter { !$0.isHidden && $0.frame.width > 0 }
+        let parts = NodeView.committed(subviews, reader: self).filter { !$0.isHidden && $0.frame.width > 0 }
         guard drawsRowBezel, let end = parts.map(\.frame.maxX).max() else { existing?.removeFromSuperview(); return }
         let content = contentBox(), lead = padding("left")
         let box = NSRect(x: content.minX - lead, y: content.minY, width: end + lead - (content.minX - lead), height: content.height)
@@ -52,10 +52,15 @@ extension NodeView {
         return bezel.alignmentRect(forFrame: bezel.frame)
     }
 
+    /// Where a pointer reaches a row that draws its bezel: the bezel, grown
+    /// by the row's hit slop. The bezel is the button a person sees, so the
+    /// slop is measured from it and not from the row's box.
+    var rowBezelHitRect: NSRect? { drawsRowBezel ? rowBezelRect.map(slopped) : nil }
+
     /// What the driver's `state` says of it: the view, and its box in the row.
     var rowBezelObservation: [String: Any]? {
         guard let box = rowBezelRect else { return nil }
-        return ["view": "NSButton(push)", "frame": [Agent.r2(box.minX), Agent.r2(box.minY), Agent.r2(box.width), Agent.r2(box.height)]]
+        return ["view": "NSButton(push)", "frame": [InspectionValue.r2(box.minX), InspectionValue.r2(box.minY), InspectionValue.r2(box.width), InspectionValue.r2(box.height)]]
     }
 }
 #endif

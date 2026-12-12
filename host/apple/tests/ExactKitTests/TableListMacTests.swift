@@ -6,6 +6,8 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactImages
+@testable import ExactCollections
 
 final class TableListMacTests: XCTestCase {
     private var fixture: TableFixture?
@@ -225,7 +227,7 @@ final class TableListMacTests: XCTestCase {
     func testAListTheRunnerDoesNotWindowHasItsChildrenAsTheTablesRows() throws {
         let f = try TableFixture(count: 0, source: Self.plain)
         fixture = f
-        XCTAssertFalse(f.presenter.collections.owns(f.list.id), "the runner does not window this list")
+        XCTAssertFalse(f.presenter.listHost.owns(f.list.id), "the runner does not window this list")
         XCTAssertTrue(f.table.superview === f.document, "the table is in the list's own scroller")
         // The heading and the sixty rows; the box out of the flow is no row, and stays in the document.
         try check(f, "at the top", rows: 61)
@@ -323,7 +325,7 @@ final class TableListMacTests: XCTestCase {
         f.table.selectRowIndexes([3], byExtendingSelection: false)
         XCTAssertTrue(f.feed.pressRow(3))
         f.settle()
-        XCTAssertEqual(try f.node("detail").accessibleText, "Item 3", "pressing the row followed its link")
+        XCTAssertEqual(try f.node("detail").drawnContent, "Item 3", "pressing the row followed its link")
         XCTAssertTrue(f.feed.keyTarget === link, "and the keys of the selected row are its link's")
         // No disclosure chevron on a table's row: its glyph is not drawn in the cell, and is in the painted list.
         f.presenter.press(try f.node("back").id)
@@ -378,7 +380,7 @@ extension TableListMacTests {
         hit.mouseDown(with: event(.leftMouseDown))
         hit.mouseUp(with: event(.leftMouseUp))
         f.settle()
-        XCTAssertEqual(try f.node("status").accessibleText, "removed 3", "the swipe's action was pressed")
+        XCTAssertEqual(try f.node("status").drawnContent, "removed 3", "the swipe's action was pressed")
         XCTAssertEqual(f.table.selectedRow, -1, "and its row was not selected")
         // The leading margin holds nothing of this row's: a click there is the table's, as before.
         let lead = NSPoint(x: inWindow(swipe).minX + 4, y: button.midY)
@@ -460,7 +462,7 @@ extension TableListMacTests {
         if let feed = f.presenter.tables.feeds[list.id], let item = feed.rows.first(where: { $0.node === row || $0.root == row.id }) {
             return feed.table.convert(feed.table.rect(ofRow: item.index), to: view).maxY
         }
-        if let entry = f.presenter.collections.entries[list.id] {
+        if let entry = f.presenter.listHost.entries[list.id] {
             let wrapper = try XCTUnwrap(entry.snapshot.rows.compactMap { f.presenter.views[$0.view] }
                 .first { row === $0 || row.isDescendant(of: $0) }, "the authored row is in a current mounted wrapper")
             XCTAssertNotNil(wrapper.props["listItemKey"])
@@ -541,7 +543,7 @@ extension TableListMacTests {
         // The author's three red pixels remain; the gap below them stays clear.
         let x = picture.pixelsWide / 2
         for y in Int(end.rounded()) - 3..<Int(end.rounded()) {
-            let color = try XCTUnwrap(picture.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+            let color = try XCTUnwrap(picture.sRGBColorAt(x: x, y: y))
             XCTAssertGreaterThan(color.alphaComponent, 0.95, name)
             XCTAssertGreaterThan(color.redComponent, 0.95, name)
             XCTAssertLessThan(color.greenComponent, 0.05, name)
@@ -814,7 +816,12 @@ extension TableListMacTests {
         }
     }
 
+    /// Rows that leave the window are built anew, or rebound to new items
+    /// (LLP 1078): either way a row's separator is its own item's.
     func testWindowedSeparatorUsesItsAuthoredRowsLocalAppearanceAcrossRemounting() throws {
+        for reuse in [false, true] { try windowedSeparatorAppearance(reuse: reuse) }
+    }
+    private func windowedSeparatorAppearance(reuse: Bool) throws {
         let source = """
         component WindowedRowScheme
           state seed = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
@@ -842,7 +849,8 @@ extension TableListMacTests {
                     text `Row ${r}`
 
         """
-        let f = try TableFixture(count: 0, source: source)
+        fixture?.close()
+        let f = try TableFixture(count: 0, source: source, reuse: reuse)
         fixture = f
         let first = try f.node("windowed-0")
         let firstRow = try XCTUnwrap(f.feed.rows.first { $0.root == first.id })
@@ -850,8 +858,9 @@ extension TableListMacTests {
         XCTAssertNotNil(firstRow.node.props["listItemKey"])
 
         f.scroll(to: 4_000)
-        XCTAssertNil(f.presenter.views[first.id], "the old authored row left the mounted window")
-        XCTAssertNil(f.presenter.views[firstRow.node.id], "the old wrapper left the mounted window")
+        XCTAssertFalse(f.presenter.views[first.id] === first && first.props["testId"] == "windowed-0", "the old authored row left the mounted window")
+        XCTAssertFalse(f.shows(firstRow.node, item: 0), "the old wrapper left the mounted window")
+        XCTAssertEqual(f.presenter.views[firstRow.node.id] == nil, !reuse, "destroyed, or rebound to another item")
         let portRows = f.table.rows(in: f.table.convert(f.clip.bounds, from: f.document))
         let mountedRow = try XCTUnwrap(f.feed.rows.first { NSLocationInRange($0.index, portRows) }, "a visible row is mounted after scrolling")
         let row = try XCTUnwrap(f.presenter.views[mountedRow.root])
@@ -903,7 +912,7 @@ extension TableListMacTests {
 
         f.scroll(to: 0)
         let returned = try f.node("windowed-0")
-        XCTAssertFalse(returned === first, "returning creates the current authored row again")
+        if !reuse { XCTAssertFalse(returned === first, "returning creates the current authored row again") }
         f.window.appearance = NSAppearance(named: .darkAqua)
         try press("windowed-light")
         var picture = try separatorPicture(f, name: "painted-windowed-returned-light")
@@ -946,8 +955,13 @@ extension TableListMacTests {
         try assertSeparator(f, picture, row: "edge-0", present: false, note: "reset removes the painted separator")
     }
 
+    /// Rows that leave the window are built anew, or rebound to new items (LLP 1078).
     func testWindowedSeparatorOwnershipSurvivesRemountingAndChromeChanges() throws {
-        let f = try TableFixture(count: 0, source: Self.separatorSource(windowed: true))
+        for reuse in [false, true] { try windowedSeparatorOwnership(reuse: reuse) }
+    }
+    private func windowedSeparatorOwnership(reuse: Bool) throws {
+        fixture?.close()
+        let f = try TableFixture(count: 0, source: Self.separatorSource(windowed: true), reuse: reuse)
         fixture = f
         let first = try f.node("edge-0"), own = try f.node("edge-1")
         let wrapped = try XCTUnwrap(f.feed.rows.first { $0.root == own.id })
@@ -955,9 +969,10 @@ extension TableListMacTests {
         XCTAssertNotNil(wrapped.node.props["listItemKey"])
         try checkInteriorSeparators(f, name: "windowed-start", last: false)
         f.scroll(to: 4_000)
-        XCTAssertNil(f.presenter.views[first.id], "the old first row left the mounted window")
+        XCTAssertFalse(f.presenter.views[first.id] === first && first.props["testId"] == "edge-0", "the old first row left the mounted window")
+        XCTAssertEqual(f.presenter.views[first.id] == nil, !reuse, "destroyed, or rebound to another item")
         f.scroll(to: 0)
-        XCTAssertFalse(try f.node("edge-0") === first)
+        if !reuse { XCTAssertFalse(try f.node("edge-0") === first) }
         XCTAssertTrue(try f.node("edge-1").wrote("border_style_bottom"))
         try checkInteriorSeparators(f, name: "windowed-return", last: false)
         let retained = try f.node("edge-1")

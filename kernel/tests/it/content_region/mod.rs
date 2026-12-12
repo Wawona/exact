@@ -1,9 +1,10 @@
 #![allow(clippy::field_reassign_with_default)]
 //! Kernel publication only: manual paragraph completion, no host/worker claim.
+mod alert;
 mod live_time;
 mod support;
 mod top_layer;
-use exact_kernel::*;
+use exact_kernel::{region::RegionProfile, *};
 use std::rc::Rc;
 use support::*;
 
@@ -24,6 +25,73 @@ fn first_miss_publishes_shell_and_real_pending_branch() {
         before_handles,
         "derived map must not replace arena handles"
     );
+}
+
+#[test]
+fn hidden_boxes_keep_host_room_in_the_shell_and_candidate() {
+    let mut k = fixture();
+    let rooms = [(7, 8), (9, 10)];
+    let mut hidden = StyleProps::default();
+    hidden.mask.set(StyleId::Display);
+    hidden.display = Display::None;
+    let mut child_size = StyleProps::default();
+    child_size.mask.set(StyleId::Height);
+    child_size.height = Dimension::Points(20.);
+    let mut ops = Vec::new();
+    for (room, child) in rooms {
+        for id in [room, child] {
+            ops.push(Op::CreateView {
+                id,
+                node_type: NodeType::View,
+            });
+        }
+        ops.extend([
+            Op::SetStyle {
+                id: room,
+                patch: Box::new(hidden.clone()),
+            },
+            Op::SetStyle {
+                id: child,
+                patch: Box::new(child_size.clone()),
+            },
+            Op::SetChildren {
+                id: room,
+                children: vec![child],
+            },
+        ]);
+    }
+    ops.extend([
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 6, 7],
+        },
+        Op::SetChildren {
+            id: 3,
+            children: vec![4, 9],
+        },
+    ]);
+    k.apply(0, 0, &ops).unwrap();
+    register(&mut k);
+
+    for height in [Some(42.), Some(64.), None] {
+        for (room, _) in rooms {
+            k.set_host_cover(room, height.map(HostCover::Room)).unwrap();
+        }
+        let receipt = ready(&mut k, 400., 1);
+        for (room, child) in rooms {
+            assert_eq!(
+                k.laid_out_frame(key(&k, room))
+                    .map(|(frame, _)| frame.height),
+                height,
+                "room {room}"
+            );
+            assert_eq!(k.laid_out_frame(key(&k, child)), None, "child {child}");
+        }
+        assert_eq!(
+            receipt.current_frame(key(&k, 9)).unwrap().height,
+            height.unwrap_or(0.)
+        );
+    }
 }
 
 #[test]
@@ -78,6 +146,54 @@ fn pending_resize_keeps_old_local_width_artifact_and_new_shell_origin() {
             _ => unreachable!(),
         }
     );
+}
+
+#[test]
+fn fixed_image_decode_restarts_pending_region_text() {
+    let mut k = fixture();
+    let mut image = StyleProps::default();
+    image.mask = mask(&[
+        StyleId::Width,
+        StyleId::Height,
+        StyleId::MinWidth,
+        StyleId::MinHeight,
+    ]);
+    image.width = Dimension::Points(40.);
+    image.height = Dimension::Points(40.);
+    image.min_width = Dimension::Points(0.);
+    image.min_height = Dimension::Points(0.);
+    k.apply(
+        0,
+        0,
+        &[
+            Op::CreateView {
+                id: 7,
+                node_type: NodeType::Image,
+            },
+            Op::SetStyle {
+                id: 7,
+                patch: Box::new(image),
+            },
+            Op::SetChildren {
+                id: 3,
+                children: vec![4, 7],
+            },
+        ],
+    )
+    .unwrap();
+    register(&mut k);
+    ready(&mut k, 400., 1);
+    assert!(!pass(&mut k, 300., 1).current);
+    let stale = k.region_text_request().unwrap().clone();
+
+    assert!(k.set_intrinsic_size(7, Some((120., 60.))).unwrap());
+    assert!(!k
+        .resolve_region_text(&stale, TextMetrics::default(), Rc::new(()))
+        .unwrap());
+    assert!(!pass(&mut k, 300., 1).current);
+    assert_ne!(k.region_text_request().unwrap().ticket(), stale.ticket());
+    let replacement = ready(&mut k, 300., 1);
+    assert!(replacement.current_frame(key(&k, 4)).is_some());
 }
 
 #[test]
@@ -303,6 +419,7 @@ fn immutable_request_round_trips_thread_and_all_offers_share_four_mib_source() {
                     _ => 800.,
                 },
                 height: 1200.,
+                pending: false,
                 first_baseline: Some(12.),
             });
             (request, metrics)
@@ -853,6 +970,7 @@ impl TextMeasurer for CatalogMetrics {
         TextMetrics {
             width: 32.,
             height: self.height.get(),
+            pending: false,
             first_baseline: Some(self.height.get() * 0.8),
         }
     }
@@ -1125,83 +1243,12 @@ fn review_grid_baseline_dependency_requires_refusal_or_ordinary_shell_parity() {
 }
 
 // @ref LLP 1043.000 §3 D4 — the selected region carries flow-only changes.
-#[test]
-fn region_receipt_carries_resolved_exclusions_with_selected_frames() {
-    let mut k = fixture();
-    let mut paragraph = StyleProps::default();
-    paragraph.width = Dimension::Points(400.);
-    paragraph.height = Dimension::Points(180.);
-    paragraph.mask = mask(&[StyleId::Width, StyleId::Height]);
-    let mut ball = StyleProps::default();
-    ball.width = Dimension::Points(120.);
-    ball.height = Dimension::Points(120.);
-    ball.top = Dimension::Points(0.);
-    ball.left = Dimension::Points(60.);
-    ball.position_type = PositionType::Absolute;
-    ball.wrap_flow = WrapFlow::Both;
-    ball.rare.shape_outside = ShapeOutside::parse("circle()").unwrap();
-    ball.mask = mask(&[
-        StyleId::Width,
-        StyleId::Height,
-        StyleId::Top,
-        StyleId::Left,
-        StyleId::PositionType,
-        StyleId::WrapFlow,
-        StyleId::ShapeOutside,
-    ]);
-    k.apply(
-        0,
-        0,
-        &[
-            Op::SetStyle {
-                id: 4,
-                patch: Box::new(paragraph),
-            },
-            Op::CreateView {
-                id: 7,
-                node_type: NodeType::View,
-            },
-            Op::SetStyle {
-                id: 7,
-                patch: Box::new(ball),
-            },
-            Op::SetChildren {
-                id: 3,
-                children: vec![4, 7],
-            },
-        ],
-    )
-    .unwrap();
-    register(&mut k);
-    let r = ready(&mut k, 400., 1);
-    assert_eq!(
-        k.node(4).unwrap().flow_shapes(),
-        &[FlowShape::Circle {
-            cx: 120.,
-            cy: 60.,
-            r: 60.
-        }]
-    );
-    assert_eq!(r.shell.flow_changed, vec![key(&k, 4)]);
-    let mut moved = StyleProps::default();
-    moved.left = Dimension::Points(80.);
-    moved.mask = mask(&[StyleId::Left]);
-    k.apply(
-        0,
-        0,
-        &[Op::SetStyle {
-            id: 7,
-            patch: Box::new(moved),
-        }],
-    )
-    .unwrap();
-    let r = ready(&mut k, 400., 1);
-    assert_eq!(r.shell.flow_changed, vec![key(&k, 4)]);
-    assert!(!r.shell.changed.contains(&key(&k, 4)));
-}
+mod exclusions;
+
 mod flex;
 mod native_fields;
 mod projection;
 
 // Split-profile acceptance tests; baseline uses a separate existing-API fragment.
 mod split_facts;
+mod table;

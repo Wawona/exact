@@ -5,10 +5,10 @@
 //! page takes over the runtime's form of the root).
 
 use crate::page::{body_js, Js};
-use crate::{render_with, Ids, Projection, Rendered, Settled};
+use crate::{render_with_faults_at, Ids, Projection, Rendered, Settled};
 use exact_plan::Plan;
 use exact_runner::DataSource;
-use exact_web::document::Site;
+use exact_web::document::{NodeTables, Site};
 use std::time::Duration;
 
 /// `location` rendered both ways: the JSON fields `<app>-render --compare`
@@ -23,9 +23,11 @@ pub(crate) fn location<D: DataSource + 'static, F: Fn() -> D>(
     site: &Site,
     deadline: Duration,
     shell: Option<&str>,
+    delivery: &exact_runner::delivery::Delivery,
+    tables: Option<&NodeTables>,
 ) -> String {
     let render = |projection| {
-        render_with(
+        render_with_faults_at(
             plan,
             data,
             viewport,
@@ -34,6 +36,10 @@ pub(crate) fn location<D: DataSource + 'static, F: Fn() -> D>(
             deadline,
             Ids::Any,
             projection,
+            crate::render_time(),
+            delivery,
+            None,
+            tables,
         )
     };
     let kernel = match render(Projection::Kernel) {
@@ -50,7 +56,7 @@ pub(crate) fn location<D: DataSource + 'static, F: Fn() -> D>(
     let js = shell.and_then(|shell| crate::page::is_js(shell).then_some(shell));
     if let Some(shell) = js {
         match streamed(
-            plan, data, viewport, location, site, deadline, shell, &kernel,
+            plan, data, viewport, location, site, deadline, shell, &kernel, delivery, tables,
         ) {
             Ok(None) => {}
             Ok(Some(differs)) => return format!(",\"same\":false,\"differs\":{}", json(&differs)),
@@ -115,6 +121,8 @@ fn streamed<D: DataSource + 'static, F: Fn() -> D>(
     deadline: Duration,
     shell: &str,
     kernel: &Rendered,
+    delivery: &exact_runner::delivery::Delivery,
+    tables: Option<&NodeTables>,
 ) -> Result<Option<String>, String> {
     let js = Js::of(shell)?;
     let preload = crate::page::preloads_early(plan, location);
@@ -123,36 +131,52 @@ fn streamed<D: DataSource + 'static, F: Fn() -> D>(
     };
     let mut sent = Vec::new();
     let mut send = |bytes: &[u8]| sent.extend_from_slice(bytes);
-    let Some((_, body)) = crate::direct::render_js(
-        plan,
+    let Some(page) = crate::direct::render_js(
+        &exact_runner::Program::from(plan),
         data,
         viewport,
         location,
         site,
         deadline,
+        delivery,
         shell,
         &js,
         late,
         usize::MAX,
+        None,
+        tables,
         &mut send,
     )?
     else {
         return Ok(None);
     };
-    if sent != body.as_bytes() {
+    // The boot document is never cached or adopted (LLP 1048.005 D5, D6).
+    let after_boot = page.boot.as_ref().map(|boot| {
+        crate::page::body_after_boot_js(
+            shell,
+            &js,
+            &page.rendered,
+            late(page.rendered.activate),
+            false,
+            Some(boot),
+            None,
+        )
+    });
+    let start = page.boot.as_ref().map_or(0, |boot| boot.sent);
+    if sent.get(start..) != Some(after_boot.as_deref().unwrap_or(&page.body).as_bytes()) {
         return Ok(Some("the streamed runs are not the page".into()));
     }
-    let expected = body_js(shell, &js, kernel, late(kernel.activate), false);
+    let expected = body_js(shell, &js, kernel, late(kernel.activate), false, None);
     let (a, b) = (
         without_clock(&without_digest(&expected)),
-        without_clock(&without_digest(&body)),
+        without_clock(&without_digest(&page.body)),
     );
     Ok(first_difference(&a, &b)
         .map(|at| format!("streamed page at byte {at}: {}", around(&a, &b, at))))
 }
 
 /// `text` with the checkpoint's clock (`"time":<ms>`) blanked.
-fn without_clock(text: &str) -> String {
+pub(crate) fn without_clock(text: &str) -> String {
     const TIME: &str = "\"time\":";
     match text.find(TIME) {
         Some(at) => {
@@ -182,7 +206,7 @@ fn without_ids(root: &str) -> String {
 }
 
 /// `page` with its checkpoint's digest blanked.
-fn without_digest(page: &str) -> String {
+pub(crate) fn without_digest(page: &str) -> String {
     const DIGEST: &str = "data-digest=\"";
     match page.find(DIGEST) {
         Some(at) => {

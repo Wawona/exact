@@ -1,7 +1,7 @@
 //! `font-weight` and `font-stretch` transitions (LLP 1019 §13 D10): the
 //! runner plays them, writing each frame's value as a commit, with CSS's
 //! before-change value and reversal.
-use exact_kernel::Kernel;
+use exact_kernel::{ControlFont, ControlTextStyles, Env, FontStyle, Kernel, StyleId};
 use exact_plan::Value;
 use exact_runner::{agent, DataError, DataSource, Runner};
 
@@ -35,10 +35,9 @@ component Main
     .unwrap()
 }
 
-/// The title's weight and stretch, as the kernel holds them.
-fn axes(r: &Runner<NoData>) -> (u16, f32) {
+fn title(r: &Runner<NoData>) -> u32 {
     let found = agent::handle(r, r#"{"op":"tree","target":"title","shallow":true}"#);
-    let id: u32 = found
+    found
         .split("{\"id\":")
         .nth(1)
         .unwrap()
@@ -46,8 +45,12 @@ fn axes(r: &Runner<NoData>) -> (u16, f32) {
         .next()
         .unwrap()
         .parse()
-        .unwrap();
-    let node = r.kernel().node(id).unwrap();
+        .unwrap()
+}
+
+/// The title's weight and stretch, as the kernel holds them.
+fn axes(r: &Runner<NoData>) -> (u16, f32) {
+    let node = r.kernel().node(title(r)).unwrap();
     let style = r.kernel().arena().style(node.key.index);
     (style.font_weight, style.font_stretch)
 }
@@ -107,5 +110,121 @@ fn without_a_transition_a_weight_lands_at_once() {
     let mut r = boot("opacity 400ms");
     r.act("toggle", vec![]).unwrap();
     assert_eq!(axes(&r), (700, 125.0));
+    assert!(!r.wants_frames());
+}
+
+#[test]
+fn a_transition_row_that_stops_covering_a_font_row_cancels_its_transition() {
+    let source = r#"
+component Main
+  state bold = false
+  state animate = true
+  action toggle
+    bold = !bold
+  action stop
+    animate = false
+  view
+    column
+      text "Library" testId="title" font-weight=(bold ? 700 : 300) font-stretch=(bold ? "125%" : "75%") font-variation-settings=(bold ? "'GRAD' 100" : "'GRAD' 0") transition=(animate ? "all 400ms linear" : "font-stretch 400ms linear")
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let grad = |r: &Runner<NoData>| {
+        let node = r.kernel().node(title(r)).unwrap();
+        let style = r.kernel().arena().style(node.key.index);
+        style.font_variation_settings.css()
+    };
+    r.act("toggle", vec![]).unwrap();
+    r.advance(100.0).unwrap();
+    assert_eq!(axes(&r), (400, 87.5));
+    assert_eq!(grad(&r), r#""GRAD" 25"#);
+    // CSS Transitions 1 §3: a running transition that no
+    // `transition-property` matches any more is cancelled, and the row
+    // takes its after-change value.
+    r.act("stop", vec![]).unwrap();
+    assert_eq!(axes(&r), (700, 87.5));
+    assert_eq!(grad(&r), r#""GRAD" 100"#);
+    r.advance(400.0).unwrap();
+    assert_eq!(axes(&r), (700, 125.0));
+    assert_eq!(grad(&r), r#""GRAD" 100"#);
+    assert!(!r.wants_frames());
+}
+
+/// A native control's start stops a font row the control only inherits
+/// (LLP 1104 D4), and a written `inherit` takes the ancestor's through. The
+/// runner's writes keep that declaration while the row moves, so it turns
+/// back with its parent's and rests on its parent's value.
+#[test]
+fn a_written_inherit_outlasts_its_rows_transition() {
+    let source = r#"
+component Main
+  state bold = false
+  action toggle
+    bold = !bold
+  view
+    column font-weight=(bold ? 700 : 300) font-stretch=(bold ? "125%" : "75%")
+      input testId="plain" value="Library"
+      input testId="inherits" value="Library" font-weight="inherit" font-stretch="inherit" transition="font-weight 400ms linear, font-stretch 400ms linear"
+"#;
+    let plan = contract::compile(source).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let font = || ControlFont {
+        family: "Platform".into(),
+        family_id: 7,
+        size: 17.0,
+        weight: 500,
+        style: FontStyle::Normal,
+    };
+    let fonts = ControlTextStyles {
+        field: font(),
+        textarea: font(),
+        button: font(),
+    };
+    let env = Env {
+        control_text_styles: Some(fonts),
+        ..Env::default()
+    };
+    r.kernel_mut().set_env(env).unwrap();
+    let shown = |r: &Runner<NoData>, id: &str| {
+        let key = r.kernel().find_by_test_id(id)[0];
+        let node = r.kernel().node_by_key(key).unwrap();
+        (
+            node.computed_row(StyleId::FontWeight, |s| s.font_weight),
+            node.computed_row(StyleId::FontStretch, |s| s.font_stretch),
+        )
+    };
+    assert_eq!(shown(&r, "plain"), (500, 100.0), "the control's start");
+    assert_eq!(shown(&r, "inherits"), (300, 75.0));
+    r.act("toggle", vec![]).unwrap();
+    r.advance(100.0).unwrap();
+    assert_eq!(shown(&r, "inherits"), (400, 87.5));
+    // The parent turns back a quarter of the way, and the row with it.
+    r.act("toggle", vec![]).unwrap();
+    r.advance(150.0).unwrap();
+    assert_eq!(shown(&r, "inherits"), (350, 81.25));
+    r.advance(200.0).unwrap();
+    assert_eq!(shown(&r, "inherits"), (300, 75.0));
+    r.act("toggle", vec![]).unwrap();
+    r.advance(700.0).unwrap();
+    assert_eq!(shown(&r, "inherits"), (700, 125.0));
+    let key = r.kernel().find_by_test_id("inherits")[0];
+    let style = r.kernel().node_by_key(key).unwrap().style;
+    for row in [StyleId::FontWeight, StyleId::FontStretch] {
+        assert!(style.written.has(row) && !style.mask.has(row), "{row:?}");
+    }
     assert!(!r.wants_frames());
 }

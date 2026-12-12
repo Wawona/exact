@@ -1,24 +1,21 @@
-# Recipe: sign in with OAuth (Google, Microsoft, Auth0, Okta…)
+# Recipe: OAuth sign-in and sign-out
 
-`@exact/oauth` signs a person in and keeps them signed in: PKCE in the system
-browser, refresh, requests with the token, sign-out. Write no token request,
-refresh or expiry check of your own. Install it in the app's directory with
-`EXACT_APP_DIR=$PWD bun <exact2>/scripts/exact.mjs add oauth`. Each provider's
-settings, and tests against a fake provider: `bun exact.mjs docs sign-in providers`.
+`@exact/oauth` handles PKCE, tokens, refresh and sign-out. Install:
+`EXACT_APP_DIR=$PWD bun <exact2>/scripts/exact.mjs add oauth`. Setup and local
+issuer tests: `bun exact.mjs docs sign-in providers`.
+
+Web tokens are origin-readable. [Cookie sessions](web-sessions.md) need a server.
 
 ```ts
 import { oauth } from '@exact/oauth';
-// Literal lines. `net.fetch` and `auth.session` take an origin, no path:
-// the issuer's, its token endpoint's when it differs, each API's; the
-// sign-in page's. Then your registered callback and the session's key.
+// Origins only, no paths.
 export const grants = ['net.fetch https://login.example.com', 'net.fetch https://api.example.com',
   'auth.session https://login.example.com', 'auth.callback com.example.app:/oauth',
   'secret.keep example.session'].join('\n');
-// The issuer as the provider names it, path and trailing slash included.
-// Discovery finds the endpoints; leave `callback` unset.
+// Keep issuer path and trailing slash.
 const provider = oauth({ issuer: 'https://login.example.com/oauth2/default', clientId: 'abc123',
   scopes: ['openid', 'profile', 'offline_access'], key: 'example.session',
-  apis: ['https://api.example.com'] }); // only these origins get the token
+  apis: ['https://api.example.com'] }); // Token goes only here.
 const sources: Sources = {
   session: (_a, store) => provider.session(store),
   signIn: (_a, store) => provider.signIn(store),
@@ -30,7 +27,7 @@ const sources: Sources = {
 ```
 
 ```text
-use OAuthSession, OAuthResult from "@exact/oauth"   // at the top of the file
+use OAuthSession, OAuthResult from "@exact/oauth"
 
 shape Me
   name: string
@@ -49,14 +46,23 @@ component Account
     refresh me
 ```
 
-- Show the person's data only while `session.signedIn`. `problem` says why the
-  last sign-in failed or the provider ended the session: show it when not `""`.
-- `fetch` and `json` throw `OAuthError`. Let it throw: the resource fails and
-  keeps what it showed. A failed read is not a sign-in problem; do not show it
-  as one.
-- `refresh me` reads again; sending a mutation instead asks the API twice.
-- Keep `session` a resource the sign-in screen reads: it readies the next
-  sign-in, so the press opens the browser at once.
-- Pass no time and read no token yourself. When the provider ends the session,
-  `session.error` says why and the screen leaves the signed-in state; a
-  network failure, 429 or 5xx keeps it.
+- Under COOP, popup closure is unknowable; cancel with `signedIn = none` to
+  release sign-in for retry.
+- Show data only when `session.signedIn`, and `problem` when non-empty.
+  `auth_session` (502) keeps the host's reason (not retryable).
+- Let `fetch`/`json` throw `OAuthError` (keeps its value; `failure(x).code`),
+  not a sign-in problem.
+- `refresh me` rereads; a mutation instead asks the API twice.
+- Keep `session` a resource read on the sign-in screen (readies the next press).
+- Provider logout: `{ endSession: true }` from a press; register its callback
+  (`bun exact.mjs docs oauth endSession`).
+- Provider-ended sessions sign out and set `session.error`; network errors,
+  429 and 5xx keep the session.
+
+With `openid`, `signIn(store, { nonce })` sends and checks an app nonce.
+[Grant and host `/.exact/auth/callback`](../contract-for-agents.md#web-sign-in-callback) before deploy.
+
+For HTTPS, grant `auth.callback https://app.example/auth/return`. Apple needs
+`webcredentials` (signed application identifier for devices/macOS;
+`SIMULATORX.<bundle id>` for iOS simulators); Android uses Auth Tab or a
+verified App Link. See [HTTPS callbacks](../contract-for-agents.md#https-callbacks).

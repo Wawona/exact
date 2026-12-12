@@ -6,8 +6,10 @@
 //! called `preventDefault()`, a field edits, a dialog's Escape closes it,
 //! `aria-keyshortcuts` presses its node (without moving the focus), Tab and
 //! the arrows move the focus — or, with nothing focused, the arrows, Space,
-//! Home and End scroll, as a page's keys do — and Ctrl-C leaves — so an app that wants Ctrl-C (an agent interrupting
-//! a reply) claims it with `preventDefault()`.
+//! Home and End scroll, as a page's keys do. Ctrl-C leaves and Ctrl-Z
+//! suspends unless the app claims them with `preventDefault()`. Ctrl-\ leaves
+//! before any of this: no handler or shortcut can take it, so an app that
+//! claims every key still has one that ends it.
 
 use crate::host::{After, Host, Key};
 use exact_kernel::{PropId, ViewId};
@@ -17,14 +19,43 @@ use unicode_segmentation::UnicodeSegmentation;
 
 impl<D: DataSource> Host<D> {
     fn edit(&mut self, id: ViewId, change: impl FnOnce(&mut Vec<String>, &mut usize)) {
-        let mut clusters: Vec<String> =
-            self.value(id).graphemes(true).map(str::to_string).collect();
+        let previous = self.value(id);
+        let mut clusters: Vec<String> = previous.graphemes(true).map(str::to_string).collect();
         let mut caret = self.caret.min(clusters.len());
         change(&mut clusters, &mut caret);
         let next = clusters.concat();
         self.caret = caret;
         // `input=` hears every keystroke; `change=` hears the commit (Enter, blur).
-        self.dispatch(id, Event::Input(ControlValue::Text(next)));
+        let receipt = self
+            .runner
+            .dispatch(id, Event::Input(ControlValue::Text(next)).acted(self.act));
+        self.after_commit();
+        let accepted = self
+            .kernel()
+            .node(id)
+            .map(|n| exact_kernel::control::bound_field_value(n.props))
+            .unwrap_or_default();
+        if self.focus == Some(id)
+            && (accepted != previous || receipt.is_ok_and(|r| r.reconcile_field.is_some()))
+            && !accepted.bytes().eq(clusters.iter().flat_map(|s| s.bytes()))
+        {
+            let next = clusters.concat();
+            let carried = exact_runner::FieldSelection::at_end(
+                &next[..clusters[..caret].iter().map(String::len).sum()],
+            )
+            .through_rewrite(&next, &accepted)
+            .end as usize;
+            let mut units = 0;
+            self.caret = accepted
+                .graphemes(true)
+                .take_while(|g| {
+                    let before = units;
+                    units += g.encode_utf16().count();
+                    units <= carried
+                        || carried.saturating_sub(before) > units.saturating_sub(carried)
+                })
+                .count();
+        }
     }
 
     fn insert(&mut self, id: ViewId, text: &str) {
@@ -122,7 +153,11 @@ impl<D: DataSource> Host<D> {
                 // line the caret stays (LLP 1101.001 P15): the arrows never
                 // leave the field.
                 let up = *dir == "ArrowUp";
-                let width = self.cells_of(f).map_or(1, |r| r.w.max(1) as usize);
+                let width = self.kernel().node(f).map_or(1, |n| {
+                    crate::paint::content_cells(self.kernel(), &n, 0.0, 0.0)
+                        .w
+                        .max(1) as usize
+                });
                 let value = self.value(f);
                 let lines = visual_lines(&value, width);
                 let caret = self.caret.min(lines.last().map_or(0, |l| l.1));
@@ -166,6 +201,9 @@ impl<D: DataSource> Host<D> {
 
     /// A key, routed as the module comment says.
     pub fn key(&mut self, key: Key) -> After {
+        if key == Key::Ctrl('\\') {
+            return After::Quit;
+        }
         self.advance_for_input();
         let chord = key.chord();
         // A focused control the screen has not shown yet (a dialog this
@@ -189,7 +227,10 @@ impl<D: DataSource> Host<D> {
         if std::mem::take(&mut self.prevented) {
             return After::Continue;
         }
-        if let Some(f) = focus.filter(|f| self.is_field(*f)) {
+        // The handler may have moved the focus, or covered the field.
+        let field =
+            |h: &Self, f: ViewId| h.focus == Some(f) && h.input_eligible(f) && h.is_field(f);
+        if let Some(f) = focus.filter(|f| field(self, *f)) {
             if self.field_key(f, &key) {
                 return After::Continue;
             }
@@ -217,9 +258,9 @@ impl<D: DataSource> Host<D> {
             return After::Continue;
         }
         match key {
-            // Ctrl-\ always leaves; Ctrl-C and Ctrl-D leave when nothing took them.
-            Key::Ctrl('\\') => return After::Quit,
+            // Ctrl-C and Ctrl-D leave when nothing took them.
             Key::Ctrl('c') | Key::Ctrl('d') => return After::Quit,
+            Key::Ctrl('z') => return After::Suspend,
             // With nothing focused the keys scroll, as a page's do on the
             // web; with a control focused the arrows move among controls
             // (a terminal list's convention, LLP 1101 D6).
@@ -261,24 +302,27 @@ fn same_chord(declared: &str, chord: &str) -> bool {
         mods.sort();
         (mods, key.to_ascii_lowercase())
     }
-    split(declared) == split(chord)
+    let primary = if cfg!(target_vendor = "apple") {
+        "Meta"
+    } else {
+        "Control"
+    };
+    exact_plan::shortcut::resolve(declared, primary).is_some_and(|d| split(&d) == split(chord))
 }
 
 /// A textarea's visual lines as (first cluster, end cluster) pairs, broken
 /// at newlines and at `width` columns, as the painter lays them out.
 fn visual_lines(value: &str, width: usize) -> Vec<(usize, usize)> {
-    use unicode_width::UnicodeWidthStr;
     let mut lines = vec![(0, 0)];
     let mut col = 0;
-    for (i, g) in value.graphemes(true).enumerate() {
-        if g == "\n" || g == "\r\n" {
+    for (i, (g, w)) in crate::paint::clusters(value).into_iter().enumerate() {
+        if g == "\n" {
             lines.last_mut().expect("a line").1 = i;
             lines.push((i + 1, i + 1));
             col = 0;
             continue;
         }
-        let w = g.width().max(1);
-        if col + w > width && col > 0 {
+        if crate::paint::wraps_before(col, w, width) {
             lines.last_mut().expect("a line").1 = i;
             lines.push((i, i));
             col = 0;
@@ -296,5 +340,37 @@ mod tests {
         assert_eq!(super::visual_lines("ab\ncd", 10), vec![(0, 2), (3, 5)]);
         assert_eq!(super::visual_lines("abcdef", 4), vec![(0, 4), (4, 6)]);
         assert_eq!(super::visual_lines("", 4), vec![(0, 0)]);
+    }
+
+    /// ArrowUp and ArrowDown move through the lines the screen shows: a
+    /// textarea's border and padding are not its lines' columns.
+    #[test]
+    fn arrows_move_through_the_lines_painted() {
+        use crate::host::{Host, Key, Mode};
+        for (value, frame, end, up) in [
+            (
+                "abcdefghijklmnopqrstuvwxy",
+                "border=\"thin solid\" padding=\"0 1ch\"",
+                (7, 3),
+                (7, 2),
+            ),
+            (
+                "abcdefghijkl",
+                "border=\"thin solid\" padding=\"0 1ch\"",
+                (4, 2),
+                (4, 1),
+            ),
+            ("abcdefghijkl", "", (2, 1), (2, 0)),
+        ] {
+            let plan = contract::compile_terminal(&format!(
+                "component App\n  state draft = \"{value}\"\n  action write(v: string)\n    draft = v\n  view\n    column\n      textarea value=draft input=write appearance=\"none\" autofocus=true width=\"10ch\" rows=4 {frame}\n"
+            ))
+            .unwrap();
+            let mut host = Host::boot(plan, (), Mode::Fullscreen, 20, 8).unwrap();
+            host.arm = false;
+            assert_eq!(host.frame().grid.cursor, Some(end), "{value} {frame}");
+            host.key(Key::Named("ArrowUp"));
+            assert_eq!(host.frame().grid.cursor, Some(up), "{value} {frame}");
+        }
     }
 }

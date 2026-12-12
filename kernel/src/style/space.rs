@@ -1,9 +1,67 @@
 //! CSS's 3D transform properties (LLP 1077 D8): `rotate`'s axis forms,
-//! `translate`'s z, and `perspective`. `rotate` stays the angle row the
-//! engine animates; its axis is a row of its own, which the `rotate`
-//! attribute sets beside it, each row taking its part of one value.
+//! `translate`'s z, and `perspective`. The `rotate` attribute sets angle
+//! and axis rows together; the motion seam joins them into one rotation.
 
-use super::{parse_pixel_length, Vec2};
+use super::{
+    parse_pixel_length, Dimension, StyleId, StyleProps, StyleValue, StyleValueError, Vec2,
+};
+
+impl StyleValue<'_> {
+    pub(crate) fn vec2(&self, style: StyleId) -> Result<Vec2, StyleValueError> {
+        if style == StyleId::Scale {
+            let value = match self {
+                StyleValue::Number(n) => Some(exact_motion::Value::new(*n, *n)),
+                StyleValue::Percent(n) => Some(exact_motion::Value::new(*n / 100.0, *n / 100.0)),
+                StyleValue::Vec2(x, y) => Some(exact_motion::Value::new(*x as f64, *y as f64)),
+                StyleValue::Text(t) => exact_motion::property::scale(t),
+                _ => None,
+            };
+            return value
+                .filter(|v| v.is_finite() && (v.x as f32).is_finite() && (v.y as f32).is_finite())
+                .map(|v| Vec2 {
+                    x: v.x as f32,
+                    y: v.y as f32,
+                })
+                .ok_or(StyleValueError::WrongKind {
+                    style,
+                    expected: "one or two scale factors (numbers or percentages), x then y",
+                });
+        }
+        match self {
+            StyleValue::Vec2(x, y) if x.is_finite() && y.is_finite() => Ok(Vec2 { x: *x, y: *y }),
+            StyleValue::Text(t) if style == StyleId::TranslateVelocity => velocity(t),
+            _ => Err(StyleValueError::WrongKind {
+                style,
+                expected: "vec2",
+            }),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type Parsers = (
+    fn(&str) -> Option<([f32; 3], f32)>,
+    fn(&str) -> Option<RotateAxis>,
+);
+#[cfg(target_arch = "wasm32")]
+static LINKED: std::sync::OnceLock<Parsers> = std::sync::OnceLock::new();
+
+/// Link the rotation grammars on wasm (LLP 1047 D2). Native hosts parse directly.
+pub fn link() {
+    #[cfg(target_arch = "wasm32")]
+    let _ = LINKED.set((rotate_grammar, RotateAxis::grammar));
+}
+
+pub(super) fn velocity(text: &str) -> Result<Vec2, StyleValueError> {
+    let mut numbers = text.split_whitespace().map(str::parse::<f32>);
+    match (numbers.next(), numbers.next(), numbers.next()) {
+        (Some(Ok(x)), Some(Ok(y)), None) if x.is_finite() && y.is_finite() => Ok(Vec2 { x, y }),
+        _ => Err(StyleValueError::WrongKind {
+            style: StyleId::TranslateVelocity,
+            expected: "two finite numbers, x and y velocity in CSS px/s",
+        }),
+    }
+}
 
 /// The axis a `rotate` turns about, as authored (not normalised): `z` for
 /// a bare angle, CSS's initial.
@@ -16,62 +74,37 @@ impl Default for RotateAxis {
     }
 }
 
-/// An angle in degrees: `deg`, `rad`, `grad`, `turn`, or a bare number.
-fn angle(word: &str) -> Option<f32> {
-    let lower = word.to_ascii_lowercase();
-    let (number, per_degree) = [
-        ("deg", 1.0),
-        ("grad", 0.9),
-        ("rad", 180.0 / std::f32::consts::PI),
-        ("turn", 360.0),
-    ]
-    .into_iter()
-    .find_map(|(unit, k)| lower.strip_suffix(unit).map(|n| (n.to_string(), k)))
-    .unwrap_or((lower.clone(), 1.0));
-    let n = exact_num::parse_f32(&number).ok()? * per_degree;
-    n.is_finite().then_some(n)
+/// A rotation's axis and angle in degrees, using the motion grammar.
+pub fn rotate(text: &str) -> Option<([f32; 3], f32)> {
+    #[cfg(target_arch = "wasm32")]
+    return LINKED.get().and_then(|p| (p.0)(text));
+    #[cfg(not(target_arch = "wasm32"))]
+    rotate_grammar(text)
 }
 
-/// `rotate`'s value: `none`, `<angle>`, `x|y|z <angle>`, or
-/// `<number>{3} <angle>`, as its axis and its angle in degrees.
-pub fn rotate(text: &str) -> Option<([f32; 3], f32)> {
-    let words: Vec<&str> = text.split_ascii_whitespace().collect();
-    match words[..] {
-        [none] if none.eq_ignore_ascii_case("none") => Some(([0.0, 0.0, 1.0], 0.0)),
-        [a] => Some(([0.0, 0.0, 1.0], angle(a)?)),
-        [axis, a] | [a, axis] if angle(a).is_some() && axis.len() == 1 => {
-            let axis = match axis.to_ascii_lowercase().as_str() {
-                "x" => [1.0, 0.0, 0.0],
-                "y" => [0.0, 1.0, 0.0],
-                "z" => [0.0, 0.0, 1.0],
-                _ => return None,
-            };
-            Some((axis, angle(a)?))
-        }
-        [x, y, z, a] => {
-            let v = [x, y, z].map(|n| exact_num::parse_f32(n).ok().filter(|n| n.is_finite()));
-            let [Some(x), Some(y), Some(z)] = v else {
-                return None;
-            };
-            (x != 0.0 || y != 0.0 || z != 0.0).then_some(([x, y, z], angle(a)?))
-        }
-        _ => None,
-    }
+fn rotate_grammar(text: &str) -> Option<([f32; 3], f32)> {
+    let v = exact_motion::rotation::parse(text)?;
+    let axis = exact_motion::rotation::axis(v).map(|v| v as f32);
+    let angle = v.x as f32;
+    (angle.is_finite() && axis != [0.0; 3] && axis.iter().all(|v| v.is_finite()))
+        .then_some((axis, angle))
 }
 
 impl RotateAxis {
     /// The row's parse: the axis of a `rotate` value, or the axis alone
-    /// (its wire form, `css()`). An axis along z is z: a `-z` one turns the
-    /// angle the other way instead (`f32_row`), so the 2D path draws it.
+    /// (its wire form, `css()`). Keep its sign for angle-only keyframes.
     pub fn parse(css: &str) -> Option<Self> {
-        let axis = rotate(css)
+        #[cfg(target_arch = "wasm32")]
+        return LINKED.get().and_then(|p| (p.1)(css));
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::grammar(css)
+    }
+
+    fn grammar(css: &str) -> Option<Self> {
+        let axis = rotate_grammar(css)
             .map(|(axis, _)| axis)
             .or_else(|| axis_only(css))?;
-        Some(Self(if axis[0] == 0.0 && axis[1] == 0.0 {
-            [0.0, 0.0, 1.0]
-        } else {
-            axis
-        }))
+        Some(Self(axis))
     }
 
     /// Canonical CSS: `x`, `y`, `z`, or three numbers.
@@ -116,41 +149,242 @@ fn axis_only(text: &str) -> Option<[f32; 3]> {
     }
 }
 
-/// `translate`'s x and y: each a length in px (unitless zero allowed) or a
-/// percentage of the node's own border box, as `(lengths, percentages)` —
-/// an axis is one or the other, the other part zero. `none` is deliberately
-/// not zero: CSS gives the two different containing-block and stacking
-/// semantics. A third length is z, its own row (LLP 1077 D8); `calc()` is
-/// refused.
-pub fn translate(text: &str) -> Option<(Vec2, Vec2)> {
-    // CSS whitespace is TAB, LF, FF, CR and SPACE; ASCII VT is not included.
-    let mut parts = text
-        .split(['\t', '\n', '\u{c}', '\r', ' '])
-        .filter(|s| !s.is_empty());
-    let axis = |token: &str| match token.strip_suffix('%') {
-        Some(n) => parse_pixel_length(&format!("{n}px")).map(|p| (0.0, p)),
-        None => parse_pixel_length(token).map(|l| (l, 0.0)),
-    };
-    let (x, px) = axis(parts.next()?)?;
-    let (y, py) = parts.next().map_or(Some((0.0, 0.0)), axis)?;
-    if parts
-        .next()
-        .is_some_and(|z| parse_pixel_length(z).is_none())
-        || parts.next().is_some()
-    {
-        return None;
+/// Split up to 3 whitespace-separated tokens on the stack when there are no
+/// parenthesized functions (`calc(...)`). Returns `None` if empty or > 3.
+fn split_three(text: &str) -> Option<([&str; 3], usize)> {
+    let mut parts = [""; 3];
+    let mut n = 0;
+    for tok in text.split_ascii_whitespace() {
+        if n == 3 {
+            return None;
+        }
+        parts[n] = tok;
+        n += 1;
     }
-    Some((Vec2 { x, y }, Vec2 { x: px, y: py }))
+    (n > 0).then_some((parts, n))
 }
 
-/// `translate`'s z: its third length, 0 when it has two or fewer.
-pub fn translate_z(text: &str) -> Option<f32> {
-    let words: Vec<&str> = text.split_ascii_whitespace().collect();
-    match words[..] {
-        [_] | [_, _] => Some(0.0),
-        [_, _, z] => parse_pixel_length(z),
-        _ => None,
+const TRANSLATE_EXPECTED: &str = "one or two lengths, each px (unitless zero allowed), a percentage of the box, or a calc() of px and a percentage such as calc(50% - 12px), then an optional z length in px";
+const PRESS_TRANSLATE_EXPECTED: &str = "one or two lengths (x and optional y), each px (unitless zero allowed) or a percentage of the box";
+const TRANSLATE_Z_EXPECTED: &str = "a z length in px, or a calc() of px, after x and y";
+const PRESS_2D_EXPECTED: &str =
+    "x and optional y only: a press is a 2D offset; use transitions for 3D motion";
+
+/// The length, percentage and depth projections of an authored `translate` or
+/// `:active translate` value (CSS Transforms 2 §5.1; LLP 1077 D8; LLP 1061 D7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Translation {
+    /// x and y pixel offsets.
+    pub px: Vec2,
+    /// x and y percentages of the border box.
+    pub percent: Vec2,
+    /// Depth offset in pixels; always 0 for `:active` press offsets.
+    pub z: f32,
+}
+
+/// Parse a `translate` declaration (one to three values: x, y, z) or an
+/// `:active translate` declaration (`press = true`, one or two values: x, y)
+/// into its projections. `none` is deliberately refused here: CSS gives `none`
+/// and `0` different containing-block and stacking semantics.
+pub fn translation(text: &str, press: bool) -> Result<Translation, &'static str> {
+    if press && text.split_ascii_whitespace().take(3).count() > 2 {
+        return Err(PRESS_2D_EXPECTED);
     }
+    let expected = if press {
+        PRESS_TRANSLATE_EXPECTED
+    } else {
+        TRANSLATE_EXPECTED
+    };
+    let simple;
+    let math;
+    let parts = if text.contains('(') {
+        math = super::sides::values(text);
+        &math[..]
+    } else {
+        simple = split_three(text).ok_or(expected)?;
+        &simple.0[..simple.1]
+    };
+    let (x_text, y_text, z_text) = match parts {
+        [x] => (*x, None, None),
+        [x, y] => (*x, Some(*y), None),
+        [x, y, z] if !press => (*x, Some(*y), Some(*z)),
+        [_, _, _, ..] if press => return Err(PRESS_2D_EXPECTED),
+        _ => return Err(expected),
+    };
+    let (x, px) = translate_axis(x_text).ok_or(expected)?;
+    let (y, py) = match y_text {
+        Some(t) => translate_axis(t).ok_or(expected)?,
+        None => (0.0, 0.0),
+    };
+    let z = match z_text {
+        Some(t) => translate_length(t).ok_or(TRANSLATE_Z_EXPECTED)?,
+        None => 0.0,
+    };
+    debug_assert!(!press || z == 0.0, "press translate is strictly 2D");
+    Ok(Translation {
+        px: Vec2 { x, y },
+        percent: Vec2 { x: px, y: py },
+        z,
+    })
+}
+
+/// Single entry point for the five translate rows in `StyleProps::set_dynamic`,
+/// running before `relative::prepare` so lone relative tokens cannot split
+/// admission across the row family.
+pub(crate) fn set_translation(
+    style: &mut StyleProps,
+    id: StyleId,
+    value: &StyleValue,
+) -> Result<bool, StyleValueError> {
+    let press = matches!(id, StyleId::PressTranslate | StyleId::PressTranslatePercent);
+    let length = matches!(id, StyleId::Translate | StyleId::PressTranslate);
+    let percent = matches!(
+        id,
+        StyleId::TranslatePercent | StyleId::PressTranslatePercent
+    );
+    if !(length || percent || id == StyleId::TranslateZ) {
+        return Ok(false);
+    }
+    if id == StyleId::TranslateZ {
+        style.translate_z = match value {
+            StyleValue::Text(t) => {
+                translation(t, false)
+                    .map_err(|expected| StyleValueError::WrongKind {
+                        style: id,
+                        expected,
+                    })?
+                    .z
+            }
+            // `translate: -50%` has no z.
+            StyleValue::Percent(p) if p.is_finite() => 0.0,
+            _ => value.f32(id)?,
+        };
+    } else {
+        let v = match value {
+            StyleValue::Text(t) => {
+                let parsed =
+                    translation(t, press).map_err(|expected| StyleValueError::WrongKind {
+                        style: id,
+                        expected,
+                    })?;
+                if length {
+                    parsed.px
+                } else {
+                    parsed.percent
+                }
+            }
+            // `translate: -50%`: one percentage, the x's, which the
+            // compiler and the runner pass as a percentage.
+            StyleValue::Percent(p) if p.is_finite() => Vec2 {
+                x: if percent { *p as f32 } else { 0.0 },
+                y: 0.0,
+            },
+            _ => value.vec2(id)?,
+        };
+        match id {
+            StyleId::Translate => style.translate = v,
+            StyleId::TranslatePercent => style.translate_percent = v,
+            StyleId::PressTranslate => style.press_translate = v,
+            StyleId::PressTranslatePercent => style.press_translate_percent = v,
+            _ => unreachable!("guarded by the translate row check above"),
+        }
+    }
+    style.relative.put(id, None);
+    style.mask.set(id);
+    Ok(true)
+}
+
+/// Fast exact ASCII parser for `[-]digits[.digits]px` (up to 9 integer and 3
+/// fractional digits, matching `parse_css_number(s) as f32` bit-for-bit).
+fn parse_px_fast(token: &str) -> Option<f32> {
+    let b = token.as_bytes();
+    let len = b.len();
+    if len < 3 || b[len - 2] != b'p' || b[len - 1] != b'x' {
+        return None;
+    }
+    let b = &b[..len - 2];
+    let mut i = 0;
+    let neg = if b[0] == b'-' {
+        i = 1;
+        true
+    } else {
+        false
+    };
+    if i >= b.len() {
+        return None;
+    }
+    let mut int: u64 = 0;
+    let mut int_digits = 0u32;
+    while i < b.len() {
+        let d = b[i].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        int = int * 10 + u64::from(d);
+        int_digits += 1;
+        if int_digits > 9 {
+            return None;
+        }
+        i += 1;
+    }
+    if int_digits == 0 {
+        return None;
+    }
+    let mut scale = 1.0f64;
+    if i < b.len() {
+        if b[i] != b'.' {
+            return None;
+        }
+        i += 1;
+        let mut frac_digits = 0u32;
+        while i < b.len() {
+            let d = b[i].wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            int = int * 10 + u64::from(d);
+            frac_digits += 1;
+            if frac_digits > 3 {
+                return None;
+            }
+            scale *= 10.0;
+            i += 1;
+        }
+        if frac_digits == 0 {
+            return None;
+        }
+    }
+    let v = (int as f64) / scale;
+    Some((if neg { -v } else { v }) as f32)
+}
+
+/// One axis of `translate` as its px and its percentage.
+fn translate_axis(token: &str) -> Option<(f32, f32)> {
+    if let Some(l) = parse_px_fast(token) {
+        return Some((l, 0.0));
+    }
+    if let Some(n) = token.strip_suffix('%') {
+        let p = super::parse_css_number(n).filter(|v| v.abs() <= f32::MAX as f64)?;
+        return Some((0.0, p as f32));
+    }
+    match parse_pixel_length(token) {
+        Some(l) => Some((l, 0.0)),
+        None => match Dimension::parse_calc(token)? {
+            Dimension::Points(l) => Some((l, 0.0)),
+            Dimension::Percent(p) => Some((0.0, p)),
+            Dimension::Calc(p, l) => Some((l, p)),
+            _ => None,
+        },
+    }
+}
+
+/// `translate`'s z: a length in px, or a math function of px alone (CSS
+/// takes no percentage there).
+fn translate_length(token: &str) -> Option<f32> {
+    parse_pixel_length(token).or_else(|| match Dimension::parse_calc(token)? {
+        Dimension::Points(l) => Some(l),
+        _ => None,
+    })
 }
 
 /// `perspective`: `none` (0) or a nonnegative length in px.
@@ -167,8 +401,8 @@ pub fn perspective(text: &str) -> Option<f32> {
 pub fn font_stretch(text: &str) -> Option<f32> {
     let t = text.trim();
     if let Some(n) = t.strip_suffix('%') {
-        return exact_num::parse_f32(n.trim_end())
-            .ok()
+        return super::parse_css_number(n)
+            .and_then(|_| exact_num::parse_f32(n).ok())
             .filter(|n| n.is_finite() && *n >= 0.0);
     }
     const KEYWORDS: [(&str, f32); 9] = [
@@ -202,24 +436,10 @@ pub(crate) fn f32_row(
     use crate::StyleId;
     let wrong = |expected| Err(StyleValueError::WrongKind { style, expected });
     Some(match (style, value) {
-        // A -z axis is z with the angle turned the other way (`RotateAxis`).
-        (StyleId::Rotate, StyleValue::Text(t)) => rotate(t)
-            .map(|(a, deg)| {
-                if a[0] == 0.0 && a[1] == 0.0 && a[2] < 0.0 {
-                    -deg
-                } else {
-                    deg
-                }
-            })
-            .map_or_else(
-                || wrong("an angle, and optionally an axis: `x`, `y`, `z` or three numbers"),
-                Ok,
-            ),
-        (StyleId::TranslateZ, StyleValue::Text(t)) => {
-            translate_z(t).map_or_else(|| wrong("up to three lengths in px"), Ok)
-        }
-        // `translate: -50%` has no z.
-        (StyleId::TranslateZ, StyleValue::Percent(p)) if p.is_finite() => Ok(0.0),
+        (StyleId::Rotate, StyleValue::Text(t)) => rotate(t).map(|(_, deg)| deg).map_or_else(
+            || wrong("an angle, and optionally an axis: `x`, `y`, `z` or three numbers"),
+            Ok,
+        ),
         (StyleId::Perspective, StyleValue::Text(t)) => {
             perspective(t).map_or_else(|| wrong("`none` or a nonnegative length"), Ok)
         }
@@ -254,6 +474,19 @@ pub(crate) fn f32_row(
         (StyleId::FontStretch, _) => {
             wrong("a nonnegative percentage or a keyword such as `condensed`")
         }
+        // @ref LLP 1057.001.000 D1 — a zoom, as CSS `zoom` takes one: a
+        // number or a percentage of 1, above 0.
+        (StyleId::MinZoom | StyleId::MaxZoom, StyleValue::Number(n))
+            if (*n as f32).is_finite() && *n > 0.0 =>
+        {
+            Ok(*n as f32)
+        }
+        (StyleId::MinZoom | StyleId::MaxZoom, StyleValue::Percent(p))
+            if ((*p / 100.0) as f32).is_finite() && *p > 0.0 =>
+        {
+            Ok((*p / 100.0) as f32)
+        }
+        (StyleId::MinZoom | StyleId::MaxZoom, _) => wrong("a number or a percentage above 0"),
         _ => return None,
     })
 }
@@ -261,6 +494,37 @@ pub(crate) fn f32_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_stretch_percentage_is_one_css_token() {
+        // A `<percentage>` is one token: no space before `%`, and a number's
+        // `.` needs a digit after it (CSS Syntax 3 §4.3.3, §4.3.12).
+        assert_eq!(font_stretch("62.5%"), Some(62.5));
+        assert_eq!(font_stretch(".5e2%"), Some(50.0));
+        assert_eq!(font_stretch("condensed"), Some(75.0));
+        for bad in ["50 %", "50.%", "50\t%", "-1%", "infinity%"] {
+            assert_eq!(font_stretch(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn axes_that_collapse_in_kernel_storage_are_refused() {
+        for axis in ["1e-50 0 0", "0 -1e-50 0", "0 0 -1e-50"] {
+            assert_eq!(rotate(&format!("{axis} 90deg")), None);
+            assert_eq!(RotateAxis::parse(&format!("{axis} 90deg")), None);
+            assert_eq!(RotateAxis::parse(axis), None);
+        }
+        for text in ["1e-20 0 0 90deg", "0 0 -1e-20 90deg", "1e-50 1 0 90deg"] {
+            let (axis, angle) = rotate(text).unwrap();
+            assert_ne!(axis, [0.; 3]);
+            let axis = RotateAxis(axis);
+            assert_eq!(RotateAxis::parse(&axis.css()), Some(axis));
+            assert_eq!(
+                rotate(&format!("{} {angle}deg", axis.css())),
+                Some((axis.0, angle))
+            );
+        }
+    }
 
     #[test]
     fn rotate_takes_css_forms_and_splits_into_axis_and_angle() {
@@ -274,14 +538,14 @@ mod tests {
         assert_eq!(rotate("0 0 0 10deg"), None);
         assert_eq!(RotateAxis::parse("y 30deg").unwrap().css(), "y");
         assert!(RotateAxis::parse("y 30deg").unwrap().is_3d());
-        // The wire form round-trips, and a -z axis is z (its angle turns).
-        for text in ["y 30deg", "1 1 0 10deg", "x 1turn"] {
+        // The wire form round-trips, including the authored sign.
+        for text in ["y 30deg", "1 1 0 10deg", "x 1turn", "0 0 -1 30deg"] {
             let a = RotateAxis::parse(text).unwrap();
             assert_eq!(RotateAxis::parse(&a.css()), Some(a), "{text}");
         }
         assert_eq!(
             RotateAxis::parse("0 0 -1 30deg").unwrap().0,
-            [0.0, 0.0, 1.0]
+            [0.0, 0.0, -1.0]
         );
         let mut s = crate::StyleProps::default();
         s.set_dynamic(
@@ -289,11 +553,271 @@ mod tests {
             &crate::StyleValue::Text("0 0 -1 30deg".into()),
         )
         .unwrap();
-        assert_eq!(s.rotate, -30.0);
-        assert_eq!(translate_z("10px 20px 30px"), Some(30.0));
-        assert_eq!(translate_z("10px"), Some(0.0));
+        assert_eq!(s.rotate, 30.0);
+        assert_eq!(
+            translation("10px 20px 30px", false).ok().map(|t| t.z),
+            Some(30.0)
+        );
+        assert_eq!(translation("10px", false).ok().map(|t| t.z), Some(0.0));
         assert_eq!(perspective("none"), Some(0.0));
         assert_eq!(perspective("800px"), Some(800.0));
         assert_eq!(perspective("-1px"), None);
+    }
+
+    #[test]
+    fn translate_takes_math_functions_of_px_and_a_percentage() {
+        let v = |x, y| Vec2 { x, y };
+        let t = |text| translation(text, false).ok().map(|t| (t.px, t.percent));
+        assert_eq!(
+            t("calc(50% - 12px) calc(-100% + 4px)"),
+            Some((v(-12.0, 4.0), v(50.0, -100.0)))
+        );
+        assert_eq!(t("calc(10px * 2) 50%"), Some((v(20.0, 0.0), v(0.0, 50.0))));
+        assert_eq!(
+            t("calc((50% + 1in) / 2)"),
+            Some((v(48.0, 0.0), v(25.0, 0.0)))
+        );
+        assert_eq!(t("max(4px, 2px)"), Some((v(4.0, 0.0), v(0.0, 0.0))));
+        assert_eq!(
+            t("calc(50%) 0 calc(2px + 3px)"),
+            Some((v(0.0, 0.0), v(50.0, 0.0)))
+        );
+        assert_eq!(
+            translation("calc(50%) 0 calc(2px + 3px)", false)
+                .ok()
+                .map(|t| t.z),
+            Some(5.0)
+        );
+        // What two rows of px and a percentage cannot hold, and z's percentage.
+        for refused in [
+            "calc(1rem + 50%)",
+            "calc(10vw)",
+            "max(10px, 50%)",
+            "env(safe-area-inset-top)",
+            "calc(50% * 50%)",
+            "0 0 calc(10% + 1px)",
+            "0 0 0 0",
+        ] {
+            assert_eq!(t(refused), None, "{refused}");
+        }
+        let mut s = crate::StyleProps::default();
+        s.set_dynamic(
+            crate::StyleId::TranslatePercent,
+            &crate::StyleValue::Text("calc(50% - 12px) 0".into()),
+        )
+        .unwrap();
+        assert_eq!(s.translate_percent, v(50.0, 0.0));
+    }
+
+    #[test]
+    fn the_fast_px_parse_matches_the_full_one() {
+        let mut tokens = vec![
+            "0px",
+            "-0px",
+            "12.5px",
+            "-345.678px",
+            "999999999px",
+            "1000000000px",
+            "1.2345px",
+            "1e2px",
+            ".5px",
+            "+5px",
+            "10PX",
+            "1.px",
+            "-px",
+            "px",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        // Thousandths, which the fast parse takes, each compared below.
+        let generated = (0..20_000)
+            .map(|i| format!("{}px", (i * 7_919 - 50_000_000) as f64 / 1000.))
+            .collect::<Vec<_>>();
+        for t in &generated {
+            assert!(parse_px_fast(t).is_some(), "{t}");
+        }
+        tokens.extend(generated);
+        for t in &tokens {
+            if let Some(fast) = parse_px_fast(t) {
+                assert_eq!(
+                    Some(fast.to_bits()),
+                    parse_pixel_length(t).map(f32::to_bits),
+                    "{t}"
+                );
+            }
+        }
+        let v = |x, y| Vec2 { x, y };
+        assert_eq!(
+            translation("+5px 25%", false)
+                .ok()
+                .map(|t| (t.px, t.percent)),
+            Some((v(5.0, 0.0), v(0.0, 25.0)))
+        );
+        assert_eq!(
+            translation("10px 20px -4.5px", false).ok().map(|t| t.z),
+            Some(-4.5)
+        );
+        assert!(translation("10px 20px 30px 40px", false).is_err());
+        assert!(translation("10px\u{a0}20px", false).is_err());
+    }
+
+    #[test]
+    fn translate_rows_share_one_reader() {
+        let non_press = [
+            StyleId::Translate,
+            StyleId::TranslatePercent,
+            StyleId::TranslateZ,
+        ];
+        let press = [StyleId::PressTranslate, StyleId::PressTranslatePercent];
+        let all = [
+            StyleId::Translate,
+            StyleId::TranslatePercent,
+            StyleId::TranslateZ,
+            StyleId::PressTranslate,
+            StyleId::PressTranslatePercent,
+        ];
+
+        // Lone relative tokens must not be intercepted by `relative::prepare`
+        // before the translate reader runs; every row reports its own StyleId
+        // and translate's diagnostic.
+        for text in [
+            "50vw",
+            "50vh",
+            "50vw 0",
+            "0 50vh",
+            "calc(50vh)",
+            "1rem",
+            "1rem 0",
+            "1ch",
+            "1lh",
+            "-exact-hairline",
+            "bogus",
+            "10px bogus",
+            "none",
+            "",
+        ] {
+            for id in all {
+                let mut s = crate::StyleProps::default();
+                let err = s
+                    .set_dynamic(id, &StyleValue::Text(text.into()))
+                    .expect_err(&format!("{id:?} should refuse {text:?}"));
+                match err {
+                    StyleValueError::WrongKind { style, expected } => {
+                        assert_eq!(style, id, "{id:?} on {text:?}");
+                        assert!(
+                            !expected.contains("no length") && !expected.contains("relative units"),
+                            "{id:?} on {text:?} hit relative::prepare: {expected}"
+                        );
+                        if press.contains(&id) {
+                            assert_eq!(expected, PRESS_TRANSLATE_EXPECTED, "{id:?} on {text:?}");
+                            assert!(
+                                expected.contains("x and optional y")
+                                    && !expected.contains("optional z")
+                                    && !expected.contains("z length"),
+                                "{id:?} on {text:?} must describe 2D press lengths: {expected}"
+                            );
+                        } else {
+                            assert_eq!(expected, TRANSLATE_EXPECTED, "{id:?} on {text:?}");
+                        }
+                    }
+                    other => panic!("unexpected error for {id:?} on {text:?}: {other:?}"),
+                }
+            }
+        }
+
+        // All three non-press rows must reject invalid x/y/z inputs together
+        // (previously `TranslateZ` skipped validating x and y).
+        for text in [
+            "10px bogus 20px",
+            "0 0 10%",
+            "0 0 calc(10% + 1px)",
+            "10px 20px 30px 40px",
+        ] {
+            let mut expecteds = Vec::new();
+            for id in non_press {
+                let mut s = crate::StyleProps::default();
+                let err = s
+                    .set_dynamic(id, &StyleValue::Text(text.into()))
+                    .expect_err(&format!("{id:?} should refuse {text:?}"));
+                match err {
+                    StyleValueError::WrongKind { style, expected } => {
+                        assert_eq!(style, id, "{id:?} on {text:?}");
+                        expecteds.push(expected);
+                    }
+                    other => panic!("unexpected error for {id:?} on {text:?}: {other:?}"),
+                }
+            }
+            assert_eq!(expecteds[0], expecteds[1], "mismatch on {text:?}");
+            assert_eq!(expecteds[1], expecteds[2], "mismatch on {text:?}");
+        }
+
+        // Press rows are strictly 2D and keep main's press refusal.
+        for text in ["0 0 0", "4px 4px 8px", "calc(10px + 5%) 0 8px"] {
+            for id in press {
+                let mut s = crate::StyleProps::default();
+                let err = s
+                    .set_dynamic(id, &StyleValue::Text(text.into()))
+                    .expect_err(&format!("{id:?} should refuse {text:?}"));
+                match err {
+                    StyleValueError::WrongKind { style, expected } => {
+                        assert_eq!(style, id, "{id:?} on {text:?}");
+                        assert!(expected.contains("a press is a 2D offset"), "{expected}");
+                    }
+                    other => panic!("unexpected error for {id:?} on {text:?}: {other:?}"),
+                }
+            }
+        }
+        for text in ["4px 4px", "min(50%)", "max(1px, 2px)", "-50%"] {
+            for id in press {
+                let mut s = crate::StyleProps::default();
+                assert!(
+                    s.set_dynamic(id, &StyleValue::Text(text.into())).is_ok(),
+                    "{id:?} should accept {text:?}"
+                );
+            }
+        }
+
+        // Non-text forms project to each row identically.
+        let mut s = crate::StyleProps::default();
+        for id in all {
+            s.set_dynamic(id, &StyleValue::Percent(-50.0)).unwrap();
+        }
+        assert_eq!(s.translate, Vec2 { x: 0.0, y: 0.0 });
+        assert_eq!(s.translate_percent, Vec2 { x: -50.0, y: 0.0 });
+        assert_eq!(s.translate_z, 0.0);
+        assert_eq!(s.press_translate, Vec2 { x: 0.0, y: 0.0 });
+        assert_eq!(s.press_translate_percent, Vec2 { x: -50.0, y: 0.0 });
+    }
+
+    #[test]
+    fn percent_and_z_rows_stay_sole_holders() {
+        let mut s = crate::StyleProps::default();
+        for id in [
+            StyleId::Translate,
+            StyleId::TranslatePercent,
+            StyleId::TranslateZ,
+        ] {
+            s.set_dynamic(id, &StyleValue::Text("calc(50% - 12px) 4px 8px".into()))
+                .unwrap();
+        }
+        assert_eq!(s.translate, Vec2 { x: -12.0, y: 4.0 });
+        assert_eq!(s.translate_percent, Vec2 { x: 50.0, y: 0.0 });
+        assert_eq!(s.translate_z, 8.0);
+
+        s.set_dynamic(StyleId::TranslatePercent, &StyleValue::Vec2(65.0, 0.0))
+            .unwrap();
+        s.set_dynamic(StyleId::TranslateZ, &StyleValue::Number(20.0))
+            .unwrap();
+        assert_eq!(s.translate, Vec2 { x: -12.0, y: 4.0 });
+        assert_eq!(s.translate_percent, Vec2 { x: 65.0, y: 0.0 });
+        assert_eq!(s.translate_z, 20.0);
+        for id in [
+            StyleId::Translate,
+            StyleId::TranslatePercent,
+            StyleId::TranslateZ,
+        ] {
+            assert!(s.relative.get_spec(id).is_none());
+        }
     }
 }

@@ -11,7 +11,33 @@ import AppKit
 import UIKit
 #endif
 
-enum DisplayPreferences {
+#if os(macOS)
+extension ExactEnv {
+    /// The manifest's fixed `userInterfaceStyle` (`ExactUserInterfaceStyle`,
+    /// host/apple/plist.mjs `interfaceStyle`), or `nil` to follow the Mac.
+    /// AppKit has no layer beneath the application's appearance, so the app
+    /// sets it before its first window and `setScheme("system")` returns to it.
+    nonisolated(unsafe) public static let fixedAppearance: NSAppearance? = switch appMetadata["ExactUserInterfaceStyle"] as? String {
+    case "dark": NSAppearance(named: .darkAqua)
+    case "light": NSAppearance(named: .aqua)
+    default: nil
+    }
+}
+#endif
+
+package enum DisplayPreferences {
+    /// The agent starts without a detection, independent of the machine's setting.
+    nonisolated(unsafe) static var agentScreenReader: String? = ExactEnv.agentMode ? "unknown" : nil {
+        didSet { changed() }
+    }
+    static var screenReader: String {
+        if let agentScreenReader { return agentScreenReader }
+        #if os(macOS)
+        return NSWorkspace.shared.isVoiceOverEnabled ? "on" : "off"
+        #else
+        return UIAccessibility.isVoiceOverRunning ? "on" : "off"
+        #endif
+    }
     /// What an agent's `prefer` set, in place of the platform's settings.
     /// Under the agent it starts at `no-preference` for both, never the
     /// machine's (LLP 1069.007 D2: facts are fixed at launch).
@@ -52,7 +78,7 @@ enum DisplayPreferences {
     /// session tells its runner again.
     static func changed() { center.post(name: agentChanged, object: nil) }
 
-    static var reducedMotion: Bool {
+    package static var reducedMotion: Bool {
         if let agent { return agent.reducedMotion }
         #if os(macOS)
         return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -60,7 +86,7 @@ enum DisplayPreferences {
         return UIAccessibility.isReduceMotionEnabled
         #endif
     }
-    static var reducedTransparency: Bool {
+    static package var reducedTransparency: Bool {
         if let agent { return agent.reducedTransparency }
         #if os(macOS)
         return NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
@@ -70,7 +96,7 @@ enum DisplayPreferences {
     }
     /// `prefers-contrast`: Increase Contrast (macOS) or Increase Contrast /
     /// Darker System Colors (iOS) is `more`; neither platform has `less`.
-    static var contrast: String {
+    static package var contrast: String {
         if let agentContrast { return agentContrast }
         #if os(macOS)
         return NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? "more" : "no-preference"
@@ -93,7 +119,7 @@ enum DisplayPreferences {
     /// iPadOS answers.
     static var input: Preferences {
         if let agentInput { return agentInput }
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return touchScreenInput(mouse: mouse.flatMap { ($0 as AnyObject).perform(NSSelectorFromString("current"))?.takeUnretainedValue() })
         #else
         return .platformInput
@@ -130,9 +156,14 @@ enum DisplayPreferences {
     /// and while it sets one it is the system's as last read: a change the
     /// person makes in System Settings then is seen once the app follows
     /// the system again.
+    /// An app whose manifest fixes `userInterfaceStyle` sees it as the
+    /// system's, as UIKit's `UIUserInterfaceStyle` makes it on iOS.
     #if os(macOS)
-    static var systemDark: Bool {
+    static package var systemDark: Bool {
+        if let fixed = ExactEnv.fixedAppearance { return fixed.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+        #if EXACT_AGENT
         if let agent = Agent.systemAppearance { return agent.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
+        #endif
         guard let app = NSApp else { return false }
         let dark = app.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         guard app.appearance == nil else { return followedDark ?? dark }
@@ -152,7 +183,46 @@ enum DisplayPreferences {
         let high = view.map { DisplayRange.headroom($0) > 1 } ?? highDynamicRange
         return Preferences(reducedMotion: reducedMotion, reducedTransparency: reducedTransparency,
             contrast: contrast, dark: systemDark, input: input, gamut: displayGamut, highDynamicRange: high,
-            displayMode: Preferences.DisplayMode(rawValue: displayMode(view)) ?? .standalone, boldText: boldText).rawValue
+            displayMode: Preferences.DisplayMode(rawValue: displayMode(view)) ?? .standalone, boldText: boldText,
+            screenReader: screenReader).rawValue | orientationBits(view)
+    }
+
+    /// Bits 20–24 carry the screen reading (runner/src/viewport.rs).
+    private static func orientationBits(_ view: PlatformView?) -> UInt32 {
+        #if os(macOS)
+        guard let screen = view?.window?.screen ?? NSScreen.main else { return 0 }
+        let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        let degrees = id.map(CGDisplayRotation) ?? 0
+        let turns = UInt32(truncatingIfNeeded: Int((degrees / 90).rounded())) & 3
+        return desktopOrientationBits(screen.frame.size, turns)
+        #elseif os(iOS)
+        guard let scene = view?.window?.windowScene else { return fixedOrientation(UIScreen.main.bounds) }
+        let kind: UInt32
+        switch OrientationLock.bit(scene.effectiveGeometry.interfaceOrientation) {
+        case 1: kind = 0
+        case 4: kind = 1
+        case 2: kind = 2
+        case 8: kind = 3
+        default: return fixedOrientation(scene.screen.bounds)
+        }
+        // Safari measures from landscape-primary on iPad, portrait-primary on iPhone.
+        let turns = UIDevice.current.userInterfaceIdiom == .pad ? kind ^ 1 : kind
+        return (16 | turns << 2 | kind) << 20
+        #else
+        return fixedOrientation((view?.window?.screen ?? UIScreen.main).bounds)
+        #endif
+    }
+
+    #if os(macOS)
+    static func desktopOrientationBits(_ size: CGSize, _ turns: UInt32) -> UInt32 {
+        let naturalPortrait = turns.isMultiple(of: 2) ? size.height >= size.width : size.width >= size.height
+        let kind = (turns + (naturalPortrait ? 0 : 1)) % 4
+        return (16 | turns << 2 | kind) << 20
+    }
+    #endif
+
+    private static func fixedOrientation(_ bounds: CGRect) -> UInt32 {
+        (bounds.height >= bounds.width ? 16 : 17) << 20
     }
 
     // Same order as runner/src/viewport.rs's DisplayMode (media bits 11–13).
@@ -168,24 +238,28 @@ enum DisplayPreferences {
 
     /// Calls `changed` on the main queue when any setting changes; the
     /// caller holds the tokens and removes them.
-    static func observe(_ changed: @escaping () -> Void) -> [NSObjectProtocol] {
+    package static func observe(_ changed: @escaping () -> Void) -> [NSObjectProtocol] {
         #if os(macOS)
-        let names = [NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, agentChanged]
+        let names = [NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, NSWorkspace.didWakeNotification, agentChanged]
         var tokens: [NSObjectProtocol] = names.map { center.addObserver(forName: $0, object: nil, queue: .main) { _ in changed() } }
         // The system appearance, as the application's effective appearance
         // (`systemDark`), which AppKit changes on the main thread.
         if let app = NSApp { tokens.append(app.observe(\.effectiveAppearance) { _, _ in changed() }) }
+        tokens.append(NSWorkspace.shared.observe(\.isVoiceOverEnabled) { _, _ in
+            DispatchQueue.main.async { changed() }
+        })
+        tokens.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in changed() })
         return tokens
         #else
         // A system appearance change reaches an app as a trait change (the
         // view reports it, ExactViewIOS) or, when made elsewhere, on return.
-        let names = [UIAccessibility.reduceMotionStatusDidChangeNotification, UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+        let names = [UIAccessibility.voiceOverStatusDidChangeNotification, UIAccessibility.reduceMotionStatusDidChangeNotification, UIAccessibility.reduceTransparencyStatusDidChangeNotification,
                      UIAccessibility.darkerSystemColorsStatusDidChangeNotification, UIAccessibility.boldTextStatusDidChangeNotification,
                      UIApplication.didBecomeActiveNotification, agentChanged] + pointingDevices
         return names.map { center.addObserver(forName: $0, object: nil, queue: .main) { _ in changed() } }
         #endif
     }
-    #if os(iOS)
+    #if os(iOS) || os(visionOS)
     /// Whether a trackpad or mouse can point in this app: on an iPad, or on
     /// a Mac (an iPad app there, or Catalyst in either idiom). An iPhone's
     /// (AssistiveTouch) only sends touches, as WebKit answers there, and
@@ -213,10 +287,13 @@ enum DisplayPreferences {
     #elseif !os(macOS)
     private static let pointingDevices: [Notification.Name] = []
     #endif
-    static func forget(_ tokens: [NSObjectProtocol]) {
+    package static func forget(_ tokens: [NSObjectProtocol]) {
         #if os(macOS)
         tokens.forEach { token in
-            if let observation = token as? NSKeyValueObservation { observation.invalidate() } else { center.removeObserver(token) }
+            if let observation = token as? NSKeyValueObservation { observation.invalidate() } else {
+                center.removeObserver(token)
+                NotificationCenter.default.removeObserver(token)
+            }
         }
         #else
         tokens.forEach(center.removeObserver)
@@ -227,12 +304,16 @@ enum DisplayPreferences {
 extension TextEngine {
     /// Whether Bold Text weights a run in stack `family` (LLP 1115.000
     /// D12.3), as the kernel weights its runs: the setting on, and the
-    /// stack the system's, a generic one or a list whose first member is a
+    /// stack the system's, a generic one, a list whose first member is a
     /// generic family (the catalog's first face, as a compiled or runtime
-    /// list registered it). A Markdown piece's own weight takes the step its
-    /// run's took.
+    /// list registered it), or the platform control font's. A Markdown
+    /// piece's own weight takes the step its run's took, and under the
+    /// control font's id every run took it: the kernel steps a hosted
+    /// readout's weight and one an author wrote, and UIKit reads its body
+    /// font at Bold Text's weight.
     package func boldTextSteps(_ family: Int) -> Bool {
         guard DisplayPreferences.boldText else { return false }
+        if family == platformControlID.map(Int.init) { return true }
         guard let faces = catalog[family] else { return family < 8 }
         return faces.first?.generic != nil
     }

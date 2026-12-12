@@ -2,11 +2,12 @@
   "$schema": "../../scripts/app.schema.json",
   "name": "UI Gallery",
   "short_name": "UI Gallery",
+  "version": "0.1.1",
+  "buildNumber": 37,
   "id": "com.exact.uigallery",
-  "start_url": "/",
+  "start_url": "/demo/typography",
+  "scope": "/",
   "display": "standalone",
-  "theme_color": "#ffffff",
-  "background_color": "#ffffff",
   "icons": [
     {
       "src": "assets/icon.png",
@@ -29,7 +30,7 @@
     "macos": {
       "minimumOS": "14.0",
       "window": {
-        "width": 420,
+        "width": 960,
         "height": 900,
         "minWidth": 320,
         "minHeight": 420
@@ -44,11 +45,12 @@
       "ios": "0"
     }
   },
-  "hatches": [
-    "sticky-limit",
-    "hdr-probe",
-    "hdr-reference"
-  ],
+  "hatches": {
+    "sidebar-list": ["ios"],
+    "sticky-limit": ["ios", "tvos", "macos", "web", "linux", "windows", "android"],
+    "hdr-probe": ["ios", "tvos", "macos", "web", "linux", "windows", "android"],
+    "hdr-reference": ["ios", "tvos", "macos", "web", "linux", "windows", "android"]
+  },
   "data": [
     "kind",
     "limit"

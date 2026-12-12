@@ -16,6 +16,7 @@ internal class Slots(private val again: Player, private val alive: (Int) -> Bool
     val nodes = HashMap<Int, RenderNode>()
     /** Called when [nodes] changes (the worker's copy of it is then made again). */
     var changed: () -> Unit = {}
+    private val structure = Structure()
     private val drawings = HashMap<Int, IntArray>()
     /** The slots each picture is drawn in: freeing it empties them. */
     private val drawnIn = HashMap<Int, HashSet<Int>>()
@@ -61,7 +62,7 @@ internal class Slots(private val again: Player, private val alive: (Int) -> Bool
     fun set(id: Int, b: IntBuffer, from: Int, to: Int, player: Player) {
         nodes[id]?.let { node ->
             val c = node.beginRecording()
-            player.replay(c, b, from, to)
+            player.replay(c, b, from, to, into = node)
             node.endRecording()
         }
         drawings.remove(id)?.let { old -> pictures(IntBuffer.wrap(old), 0, old.size) { unlist(it, id) } }
@@ -69,7 +70,7 @@ internal class Slots(private val again: Player, private val alive: (Int) -> Bool
         pictures(b, from, to) { if (!alive(it)) live = false }
         if (!live) return
         pictures(b, from, to) { drawnIn.getOrPut(it) { HashSet(2) }.add(id) }
-        drawings[id] = IntArray(to - from) { b.get(from + it) }
+        drawings[id] = b.copyRange(from, to - from)
     }
 
     /** Picture [pic] is freed: the slots drawing it draw nothing, in the same nodes (a kept row draws those). */
@@ -100,7 +101,7 @@ internal class Slots(private val again: Player, private val alive: (Int) -> Bool
         val node = nodes[id] ?: return
         val drawing = drawings[id] ?: return
         val c = node.beginRecording()
-        again.replay(c, IntBuffer.wrap(drawing), 0, drawing.size)
+        again.replay(c, IntBuffer.wrap(drawing), 0, drawing.size, into = node)
         node.endRecording()
     }
 
@@ -110,11 +111,7 @@ internal class Slots(private val again: Player, private val alive: (Int) -> Bool
         while (k < to) {
             val op = b.get(k)
             if (op == 8 || op == 14) each(b.get(k + 1))
-            k = when (op) {
-                1 -> k + 7; 4 -> k + 13; 6 -> k + 1; 8 -> k + 6; 11 -> k + 4; 14 -> k + 18
-                26 -> k + 3 + (b.get(k + 2) + 3) / 4
-                else -> to
-            }
+            k = structure.end(b, k)
         }
     }
 

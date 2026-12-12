@@ -7,19 +7,25 @@ import UIKit
 import AppKit
 #endif
 import CExact
+import ExactAudioHost
 import ExactKit
 
 public enum ExactSurfaces {
-    public static func install() { SurfacesLink.installed = SurfacesHost() }
+    public static func install() {
+        SurfacesLink.installed = SurfacesHost()
+        // A canvas's audio claims the audio session.
+        #if os(iOS) || os(tvOS)
+        AudioSession.claim()
+        #endif
+    }
 }
 
 final class SurfacesHost: SurfacesCapability {
     func canvases() -> Canvases { CanvasesHost() }
     func canvas2D() -> Canvas2DCanvases { Canvas2DHost() }
     func makeMetalView() -> MetalView { MetalCanvasView(frame: .zero) }
-    var canvasTextMeasure: ExactCanvasTextFn { CanvasText.measureRun }
     var pointerLockPreferred: Bool {
-        #if os(iOS) || os(tvOS)
+        #if os(iOS) || os(visionOS) || os(tvOS)
         CanvasInputHost.lockOwner != nil
         #else
         false

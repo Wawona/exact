@@ -78,6 +78,8 @@ impl Retired {
 
     /// Wait for the thread to end, then drop the surface here.
     pub(crate) fn join(self) {
+        #[cfg(test)]
+        lifetime_tests::joining(self.thread.thread().id());
         let _ = self.thread.join();
         let surface = self.surface;
         crate::swapchains(|| drop(surface));
@@ -144,6 +146,7 @@ impl Acquire {
     pub(crate) const ENABLED: bool = cfg!(any(
         target_os = "ios",
         target_os = "tvos",
+        target_os = "visionos",
         target_os = "macos",
         target_os = "android"
     ));
@@ -156,7 +159,12 @@ impl Acquire {
     /// canvas twice in a frame; it keeps asking at the tick until it does
     /// the same. Android also wakes only a render that missed its texture,
     /// through the reader's existing executor descriptor.
-    pub(crate) const AWAITED: bool = cfg!(any(target_os = "ios", target_os = "tvos", test));
+    pub(crate) const AWAITED: bool = cfg!(any(
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos",
+        test
+    ));
 
     /// Ask for `target`'s next texture, unless one is already in flight.
     pub(crate) fn request(&mut self, target: &Arc<wgpu::Surface<'static>>) {
@@ -280,6 +288,18 @@ impl Acquire {
         let _ = thread.join();
         Some(answer)
     }
+
+    /// Queue `current` as the next answer from the acquire worker.
+    pub(crate) fn inject(&mut self, current: Current) {
+        let (ask, _asked) = mpsc::channel::<Present>();
+        let (answer_tx, answer_rx) = mpsc::channel::<Current>();
+        answer_tx.send(current).unwrap();
+        let thread = std::thread::spawn(|| {});
+        self.worker = Some((ask, answer_rx, thread));
+        self.in_flight = true;
+        self.sent.store(1, Ordering::SeqCst);
+        self.taken = 0;
+    }
 }
 
 /// The presenter's callback for a starved canvas's texture (`gpu_on_acquire`),
@@ -350,6 +370,10 @@ fn interactive() {
 
 #[cfg(not(target_vendor = "apple"))]
 fn interactive() {}
+
+#[cfg(test)]
+#[path = "acquire_lifetime_tests.rs"]
+mod lifetime_tests;
 
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod tests {

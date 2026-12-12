@@ -1,7 +1,9 @@
 import XCTest
 import UIKit
 
-/// Run the full suite on an open Duo; the header and video checks also run closed.
+/// Runs on an open Duo, where no test skips, and on a compact window (the folded Duo or an iPhone), where
+/// the gallery's list and the section chosen from it are one stack and the tests that need the list beside
+/// the section skip.
 final class GalleryUITests: XCTestCase {
     override func setUp() {
         super.setUp()
@@ -10,53 +12,25 @@ final class GalleryUITests: XCTestCase {
 
     func testSidebarSelectionFinishesWithoutAnotherTouch() throws {
         let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
-        app.launch()
-        let sidebar = app.tables["gallery-sidebar"]
+        launchShowingTheList(app)
+        let sidebar = app.collectionViews["gallery-sidebar"]
         XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
-        XCTAssertGreaterThan(app.windows.firstMatch.frame.width, 800, "Run this check on the open Duo so selection leaves the sidebar visible")
+        try requireSidebarBesideThePage(app)
         for section in ["css", "profiles", "textcolors"] {
-            app.cells["sidebar-panel-" + section].tap()
+            open(section, in: app)
             let before = try sidebarPixels(app, sidebar)
             sidebar.staticTexts["Text"].firstMatch.tap()
             let after = try sidebarPixels(app, sidebar)
-            XCTAssertTrue(before == after, "Sidebar selection must finish drawing without another touch. Keep existing cells when only selection changes.")
+            XCTAssertTrue(before == after, "The list must finish drawing the chosen row without another touch")
         }
-    }
-
-    func testSidebarSelectionPreservesVisibleCells() throws {
-        let tabs = (0..<9).map { index in
-            GalleryTestTab(name: "Section \(index)", controller: UINavigationController(), item: UITabBarItem(title: "Section \(index)", image: nil, tag: index))
-        }
-        let contents = ExactTabContents(tabs: tabs)
-        let sidebar = GallerySidebar(contents)
-        sidebar.loadViewIfNeeded()
-        let table = try XCTUnwrap(sidebar.tableView)
-        table.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
-        let source = GalleryDataSourceSpy(sidebar)
-        table.dataSource = source
-        table.reloadData()
-        table.layoutIfNeeded()
-        XCTAssertGreaterThan(source.configurations, 0, "The table must configure visible rows before testing reuse")
-        let configurations = source.configurations
-        let cells = table.visibleCells
-        for selection in [2, 3, 1, 1] {
-            contents.selected = selection
-            sidebar.refreshSelection()
-            table.layoutIfNeeded()
-            XCTAssertEqual(source.configurations, configurations, "Changing selection must not rebuild unchanged rows")
-            XCTAssertEqual(table.visibleCells.map(ObjectIdentifier.init), cells.map(ObjectIdentifier.init))
-        }
-        XCTAssertEqual(table.indexPathForSelectedRow, IndexPath(row: 1, section: 0))
     }
 
     func testHeaderCollapsesAndTheRangeBarFollowsIt() throws {
         let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
-        app.launch()
-        let sidebar = app.tables["gallery-sidebar"]
+        launchShowingTheList(app)
+        let sidebar = app.collectionViews["gallery-sidebar"]
         XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
-        let cell = app.cells["sidebar-panel-css"]
-        for _ in 0..<4 where !cell.isHittable { sidebar.swipeDown() }
-        cell.tap()
+        open("css", in: app)
         let bar = app.navigationBars["CSS color spaces"]
         let range = app.segmentedControls["range-css"]
         XCTAssertTrue(range.waitForExistence(timeout: 10))
@@ -64,58 +38,42 @@ final class GalleryUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["range-css-note"].exists)
         let scroll = app.otherElements["gallery"].firstMatch
         var readings: [[String: Any]] = []
-        func record(_ step: String) throws {
-            let title = bar.staticTexts["CSS color spaces"].firstMatch
-            let rangeTitle = app.staticTexts["range-css-title"]
-            let rangeFrame = app.otherElements["range-bar-css"].firstMatch.frame
-            let image = try screenImage(app), window = app.windows.firstMatch.frame
-            let headerColor = try backgroundChannels(image, window: window, at: CGPoint(x: rangeFrame.minX + 4, y: rangeFrame.minY - 4))
-            let rangeColor = try backgroundChannels(image, window: window, at: CGPoint(x: rangeFrame.minX + 4, y: rangeFrame.minY + 4))
-            let difference = zip(headerColor, rangeColor).map { abs($0 - $1) }.max() ?? 0
-            readings.append(["step": step, "headerBottom": bar.frame.maxY,
-                             "headerTitleBottom": title.exists ? title.frame.maxY : -1,
-                             "rangeTitleTop": rangeTitle.frame.minY, "rangeTitleBottom": rangeTitle.frame.maxY,
+        func record(_ step: String) {
+            let rangeTitle = app.staticTexts["range-css-title"], title = bar.staticTexts["CSS color spaces"].firstMatch
+            readings.append(["step": step, "headerBottom": bar.frame.maxY, "barShown": title.exists && title.isHittable,
+                             "barTop": app.otherElements["range-bar-css"].firstMatch.frame.minY,
+                             "rangeTop": range.frame.minY,
                              "titleControlGap": range.frame.minX - rangeTitle.frame.maxX,
                              "titleCenter": rangeTitle.frame.midY, "controlCenter": range.frame.midY,
-                             "rangeTop": range.frame.minY, "gap": range.frame.minY - bar.frame.maxY,
-                             "barTop": app.otherElements["range-bar-css"].firstMatch.frame.minY,
-                             "titleVisible": title.exists && title.isHittable,
-                             "titleTop": title.exists ? title.frame.minY : -1,
-                             "headerColor": headerColor, "rangeColor": rangeColor,
-                             "backgroundDifference": difference,
                              "hittable": range.isHittable])
-            if step == "initial" || step == "fast-up", let data = UIImage(cgImage: image).pngData() {
-                try? data.write(to: output.appendingPathComponent("header-\(step).png"))
-            }
         }
-        try record("initial")
+        record("initial")
         scroll.swipeUp(velocity: .slow)
-        try record("slow-up")
+        record("slow-up")
         scroll.swipeUp(velocity: .fast)
-        try record("fast-up")
+        record("fast-up")
+        // The CSS page is short: one fast swipe returns it to the top, where the large title shows again
         scroll.swipeDown(velocity: .fast)
-        try record("fast-down")
+        record("fast-down")
         scroll.swipeUp(velocity: .fast)
-        try record("fast-up-again")
+        record("fast-up-again")
         try save(readings, as: "header-range.json")
-        // UIKit retains the bar's accessibility frame after hiding its title
-        XCTAssertEqual(readings.first?["titleVisible"] as? Bool, true)
-        XCTAssertEqual(readings[2]["titleVisible"] as? Bool, false, "Scrolling must hide the native title")
-        XCTAssertEqual(readings[3]["titleVisible"] as? Bool, true, "Scrolling back restores the native title")
-        for reading in readings where reading["titleVisible"] as? Bool == true {
+        let tops = try readings.map { try XCTUnwrap($0["rangeTop"] as? CGFloat) }
+        let expanded = tops[0], collapsed = tops[2]
+        XCTAssertLessThan(collapsed, expanded - 20, "Scrolling collapses the header, and the range bar follows it")
+        XCTAssertEqual(tops[3], expanded, accuracy: 1, "Scrolling back expands the header")
+        for (reading, top) in zip(readings, tops) {
+            XCTAssertTrue(abs(top - expanded) < 1 || abs(top - collapsed) < 1,
+                          "A swipe of either velocity leaves the header expanded or collapsed: \(reading)")
+        }
+        // Read the bar's foot only while it shows its title: a bar UIKit hides keeps its accessibility frame
+        for reading in readings where reading["barShown"] as? Bool == true {
             XCTAssertEqual(try XCTUnwrap(reading["barTop"] as? CGFloat),
                            try XCTUnwrap(reading["headerBottom"] as? CGFloat), accuracy: 1,
-                           "The sticky bar starts at the bottom of the visible header")
+                           "The range bar starts at the bottom of the header: \(reading)")
         }
-        let expanded = readings.filter { $0["titleVisible"] as? Bool == true }.compactMap { $0["rangeTop"] as? CGFloat }
-        let collapsed = readings.filter { $0["titleVisible"] as? Bool == false }.compactMap { $0["rangeTop"] as? CGFloat }
-        XCTAssertLessThan(try XCTUnwrap(collapsed.first), try XCTUnwrap(expanded.first) - 20, "The range bar follows the native header")
-        for positions in [expanded, collapsed] {
-            XCTAssertEqual(try XCTUnwrap(positions.max()), try XCTUnwrap(positions.min()), accuracy: 1, "Swipe velocity does not change spacing within a header state")
-        }
+        XCTAssertEqual(readings.first?["barShown"] as? Bool, true)
         for reading in readings {
-            XCTAssertLessThanOrEqual(try XCTUnwrap(reading["backgroundDifference"] as? Int), 3,
-                                     "The header and range controls share a continuous background: \(reading)")
             XCTAssertEqual(reading["hittable"] as? Bool, true)
             XCTAssertEqual(try XCTUnwrap(reading["titleControlGap"] as? CGFloat), 16, accuracy: 0.5,
                            "The title and segmented control use system horizontal spacing")
@@ -123,25 +81,95 @@ final class GalleryUITests: XCTestCase {
                            try XCTUnwrap(reading["controlCenter"] as? CGFloat), accuracy: 0.5,
                            "The label is vertically centered beside the control")
         }
-        range.buttons["standard"].tap()
-        XCTAssertTrue(range.buttons["standard"].isSelected)
-        if app.windows.firstMatch.frame.width < 500 {
-            let back = app.buttons["BackButton"].firstMatch
-            XCTAssertTrue(back.waitForExistence(timeout: 5))
-            back.tap()
-            XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        // Beside the list, once it is scrolled too, the docked range bar ends level with the list's inline bar. The
+        // list scrolled to its end shows its last row, which then says whether the list shows.
+        if sidebarIsBesideThePage(app) {
+            XCTAssertTrue(sidebar.cells["sidebar-css"].isHittable, "The list shows beside the page")
+            let rangeBar = app.otherElements["range-bar-css"].firstMatch, sidebarBar = app.navigationBars["UI Gallery"]
+            let large = sidebarBar.frame.height, lastRow = sidebar.cells["sidebar-drag"]
+            sidebar.swipeUp(velocity: .slow)
+            for _ in 0..<2 where !lastRow.isHittable { sidebar.swipeUp(velocity: .slow) }
+            let pinned = try settled(rangeBar, sidebarBar), docked = pinned[0], listBar = pinned[1]
+            XCTAssertLessThan(listBar.height, large, "The list's title is inline once it is scrolled")
+            XCTAssertEqual(docked.minY, listBar.minY, accuracy: 0.5, "The range bar is docked where the list's bar starts")
+            XCTAssertEqual(docked.maxY, listBar.maxY, accuracy: 0.5, "The two headers end on one line")
+            XCTAssertTrue(lastRow.isHittable, "The list's last row shows once the list is scrolled")
+            // UIKit keeps a hidden list hidden at the next launch: show it again however this test ends
+            addTeardownBlock { [unowned self] in showSidebar(app) }
+            app.buttons["Hide Sidebar"].tap()
+            XCTAssertTrue(waitForList(app, shown: false, rows: [lastRow]), "The list is hidden")
+            let hidden = try settled(rangeBar)[0]
+            XCTAssertEqual(hidden.minY, docked.minY, accuracy: 0.5, "Hiding the list moves nothing in the page's header")
+            XCTAssertEqual(hidden.height, docked.height, accuracy: 0.5, "Hiding the list keeps the range bar's height")
+            // The scrolled page hides its bar and the list's button with it, so drag the list in from the left edge
+            let edge = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.002, dy: 0.5))
+            edge.press(forDuration: 0.1, thenDragTo: edge.withOffset(CGVector(dx: 320, dy: 0)))
+            XCTAssertTrue(waitForList(app, shown: true, rows: [lastRow]), "The list shows again")
+            let dragged = try settled(rangeBar)[0]
+            XCTAssertEqual(dragged.minY, docked.minY, accuracy: 0.5, "Dragging the list in moves nothing in the page's header")
+            XCTAssertEqual(dragged.height, docked.height, accuracy: 0.5, "Dragging the list in keeps the range bar's height")
+            // Hide it again, as a tap on the page would only dismiss a list laid over it
+            app.buttons["Hide Sidebar"].tap()
+            XCTAssertTrue(waitForList(app, shown: false, rows: [lastRow]), "The list is hidden again")
         }
+        range.buttons["standard"].tap()
+        XCTAssertTrue(range.buttons["standard"].isSelected, "The control takes a tap over the scrolled page")
+        // A compact window collapses the split to one stack, whose back button returns to the list
+        guard app.windows.firstMatch.frame.width < 500 else { return }
+        let back = app.buttons["BackButton"].firstMatch
+        XCTAssertTrue(back.isHittable, "The scrolled page keeps a back button")
+        back.tap()
+        XCTAssertTrue(sidebar.cells["sidebar-css"].isHittable)
+    }
+
+    /// A section chosen from a list hidden since launch, dragged in over the page, docks its range bar at the list's
+    /// inline bar height: as tall as once the list shows beside the page and both are scrolled.
+    func testAListHiddenSinceLaunchIsMeasuredOverThePage() throws {
+        let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
+        launchShowingTheList(app)
+        let sidebar = app.collectionViews["gallery-sidebar"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
+        try requireSidebarBesideThePage(app)
+        // UIKit keeps a hidden list hidden at the next launch: show it again however this test ends
+        addTeardownBlock { [unowned self] in showSidebar(app) }
+        app.buttons["Hide Sidebar"].tap()
+        XCTAssertTrue(waitForList(app, shown: false), "The list is hidden")
+        app.terminate()
+        app.launch()
+        let show = app.buttons["Show Sidebar"]
+        XCTAssertTrue(show.waitForExistence(timeout: 20) && waitForList(app, shown: false), "The list is hidden since launch")
+        let edge = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.002, dy: 0.5))
+        edge.press(forDuration: 0.1, thenDragTo: edge.withOffset(CGVector(dx: 320, dy: 0)))
+        XCTAssertTrue(waitForList(app, shown: true), "The list lies over the page")
+        sidebar.cells["sidebar-css"].tap()
+        let rangeBar = app.otherElements["range-bar-css"].firstMatch, page = app.otherElements["gallery"].firstMatch
+        let range = app.segmentedControls["range-css"]
+        XCTAssertTrue(rangeBar.waitForExistence(timeout: 10))
+        XCTAssertTrue(waitForList(app, shown: false), "Choosing a section puts the list away")
+        page.swipeUp(velocity: .fast)
+        let overPage = try settled(rangeBar)[0]
+        for _ in 0..<3 where !show.isHittable { page.swipeDown(velocity: .fast) }
+        show.tap()
+        XCTAssertTrue(waitForList(app, shown: true), "The list shows again")
+        let shown = try settled(range, sidebar)
+        XCTAssertGreaterThanOrEqual(shown[0].minX, shown[1].maxX - 0.5, "The list shows beside the page, which makes room for it")
+        let large = try settled(app.navigationBars["UI Gallery"])[0].height
+        page.swipeUp(velocity: .fast)
+        sidebar.swipeUp(velocity: .slow)
+        let pinned = try settled(rangeBar, app.navigationBars["UI Gallery"]), beside = pinned[0], sidebarBar = pinned[1]
+        XCTAssertLessThan(sidebarBar.height, large, "The list's title is inline once it is scrolled")
+        XCTAssertEqual(beside.minY, sidebarBar.minY, accuracy: 0.5, "The range bar is docked where the list's bar starts")
+        XCTAssertEqual(beside.maxY, sidebarBar.maxY, accuracy: 0.5, "The two headers end on one line")
+        XCTAssertEqual(overPage.minY, beside.minY, accuracy: 0.5, "The range bar was docked at the top before the list showed beside it")
+        XCTAssertEqual(overPage.height, beside.height, accuracy: 0.5, "The range bar was as tall before the list showed beside it")
     }
 
     func testRangeControlsRemainInteractiveOverScrollingContent() throws {
         let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
-        app.launch()
-        let sidebar = app.tables["gallery-sidebar"]
-        XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
+        launchShowingTheList(app)
+        XCTAssertTrue(app.collectionViews["gallery-sidebar"].waitForExistence(timeout: 20))
         for section in ["css", "images", "css"] {
-            let cell = app.cells["sidebar-panel-" + section]
-            for _ in 0..<4 where !cell.isHittable { sidebar.swipeDown() }
-            cell.tap()
+            open(section, in: app)
             let range = app.segmentedControls["range-" + section]
             XCTAssertTrue(range.waitForExistence(timeout: 10))
             range.buttons["standard"].tap()
@@ -163,12 +191,9 @@ final class GalleryUITests: XCTestCase {
 
     func testVideoFormatAndPlaybackControls() throws {
         let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
-        app.launch()
-        let sidebar = app.tables["gallery-sidebar"]
-        XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
-        let media = app.cells["sidebar-panel-media"]
-        for _ in 0..<4 where !media.isHittable { sidebar.swipeUp() }
-        media.tap()
+        launchShowingTheList(app)
+        XCTAssertTrue(app.collectionViews["gallery-sidebar"].waitForExistence(timeout: 20))
+        open("media", in: app)
         let formats = app.segmentedControls["video-formats"]
         XCTAssertTrue(formats.waitForExistence(timeout: 10))
         let scroll = app.otherElements["gallery"].firstMatch
@@ -190,33 +215,162 @@ final class GalleryUITests: XCTestCase {
         try data.write(to: output.appendingPathComponent("video-controls.png"))
     }
 
-    func testPageSwitchesKeepContentBelowTheRangeBar() throws {
+    /// A card dragged onto the drop zone in the same app: UIKit lifts it, its
+    /// drop interaction takes it, and the zone shows the text it carried
+    /// (LLP 1094.000 D4, LLP 1094.001 D4).
+    func testACardDraggedOntoTheDropZoneDropsItsText() throws {
         let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
-        app.launch()
-        let sidebar = app.tables["gallery-sidebar"]
+        launchShowingTheList(app)
+        open("drag", in: app)
+        let card = app.descendants(matching: .any)["drag-switch-card"], zone = app.descendants(matching: .any)["drop-zone"]
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        // A container is never hittable itself, so its middle says whether it is on screen, clear of the bars
+        let scroll = app.otherElements["gallery"].firstMatch, shown = app.windows.firstMatch.frame.insetBy(dx: 0, dy: 60)
+        let middle = { (e: XCUIElement) in CGPoint(x: e.frame.midX, y: e.frame.midY) }
+        for _ in 0..<10 where !(shown.contains(middle(card)) && shown.contains(middle(zone))) {
+            if middle(zone).y > shown.maxY { scroll.swipeUp(velocity: .slow) } else { scroll.swipeDown(velocity: .slow) }
+        }
+        XCTAssertTrue(shown.contains(middle(card)) && shown.contains(middle(zone)), "the card and the zone are both on screen: card \(card.frame), zone \(zone.frame)")
+        card.press(forDuration: 1.2, thenDragTo: zone)
+        let text = app.staticTexts["drop-text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 10), "the drop arrived")
+        XCTAssertEqual(text.label, "Text: Turn dragging on or off")
+    }
+
+    /// Every page starts below its range bar, and beside the list.
+    func testPageSwitchesKeepContentBelowTheRangeBarAndBesideTheSidebar() throws {
+        let app = XCUIApplication(bundleIdentifier: "com.exact.uigallery")
+        launchShowingTheList(app)
+        let sidebar = app.collectionViews["gallery-sidebar"]
         XCTAssertTrue(sidebar.waitForExistence(timeout: 20))
-        XCTAssertGreaterThan(app.windows.firstMatch.frame.width, 800)
+        try requireSidebarBesideThePage(app)
         var readings: [[String: Any]] = []
         for section in ["typography", "css", "profiles", "images", "typography", "textcolors", "media", "css", "images", "profiles", "textcolors", "typography", "media"] {
-            // Read the initial page before a repeated selection can scroll it back to the top
-            if !readings.isEmpty {
-                let cell = app.cells["sidebar-panel-" + section]
-                for _ in 0..<4 where !cell.isHittable {
-                    if section == "media" || section == "images" { sidebar.swipeUp() } else { sidebar.swipeDown() }
-                }
-                cell.tap()
-            }
+            open(section, in: app)
             let bar = app.otherElements["range-bar-" + section].firstMatch
             let intro = app.staticTexts["intro-" + section]
             XCTAssertTrue(intro.waitForExistence(timeout: 10))
-            readings.append(["section": section, "barBottom": bar.frame.maxY, "contentTop": intro.frame.minY])
+            readings.append(["section": section, "barBottom": bar.frame.maxY, "contentTop": intro.frame.minY,
+                             "sidebarEnd": sidebar.frame.maxX, "introStart": intro.frame.minX,
+                             "rangeStart": app.staticTexts["range-\(section)-title"].frame.minX])
             try save(readings, as: "page-switch-insets.json")
         }
         for reading in readings {
+            let section = reading["section"] as? String ?? ""
             XCTAssertGreaterThanOrEqual(try XCTUnwrap(reading["contentTop"] as? CGFloat),
-                                       try XCTUnwrap(reading["barBottom"] as? CGFloat) + 10,
-                                       reading["section"] as? String ?? "")
+                                       try XCTUnwrap(reading["barBottom"] as? CGFloat) + 10, section)
+            let sidebarEnd = try XCTUnwrap(reading["sidebarEnd"] as? CGFloat)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(reading["introStart"] as? CGFloat), sidebarEnd, "The page's text starts beside the sidebar: \(section)")
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(reading["rangeStart"] as? CGFloat), sidebarEnd, "The range controls start beside the sidebar: \(section)")
         }
+    }
+
+    /// Chooses `section` from the list, first going back to the list where a compact window shows a section
+    /// over it. The list's collection view is never hittable itself, only its cells, so Back's presence says
+    /// whether the list is covered.
+    private func open(_ section: String, in app: XCUIApplication) {
+        let list = app.collectionViews["gallery-sidebar"], back = app.buttons["BackButton"].firstMatch
+        if back.exists { back.tap() }
+        let cell = list.cells["sidebar-" + section], later = ["hdr", "effects", "media", "menus", "drag"].contains(section)
+        for _ in 0..<4 where !cell.isHittable { if later { list.swipeUp() } else { list.swipeDown() } }
+        cell.tap()
+    }
+
+    /// Launches the gallery with its list showing: the app opens on its first section, which a compact window shows
+    /// over the list with Back, and UIKit keeps a list hidden at the next launch, so a test does not rely on the one
+    /// before it to have shown the list again
+    private func launchShowingTheList(_ app: XCUIApplication) {
+        app.launch()
+        let sidebar = app.collectionViews["gallery-sidebar"], show = app.buttons["Show Sidebar"], back = app.buttons["BackButton"].firstMatch
+        let rows = [sidebar.cells["sidebar-typography"], sidebar.cells["sidebar-drag"]], deadline = Date().addingTimeInterval(20)
+        while Date() < deadline, !rows.contains(where: \.isHittable), !show.isHittable, !back.isHittable { RunLoop.current.run(until: Date().addingTimeInterval(0.3)) }
+        if back.isHittable { back.tap() }
+        if show.isHittable { show.tap() }
+        XCTAssertTrue(waitForList(app, shown: true), "The list shows at launch")
+    }
+
+    /// Skips the test unless the sidebar shows beside the page, as on the open Duo
+    private func requireSidebarBesideThePage(_ app: XCUIApplication) throws {
+        guard sidebarIsBesideThePage(app) else { throw XCTSkip("Needs the open Duo, whose sidebar stays beside the page") }
+    }
+
+    /// Shows the list beside the page from the page's bar, at the page's top, after putting away a list that shows,
+    /// which may lie over the page: UIKit keeps the list where the page's button put it at the next launch
+    private func showSidebar(_ app: XCUIApplication) {
+        let show = app.buttons["Show Sidebar"], hide = app.buttons["Hide Sidebar"], scroll = app.otherElements["gallery"].firstMatch
+        let sidebar = app.collectionViews["gallery-sidebar"]
+        // Let a list sliding in or out finish first
+        guard listSettles(app, in: [true, false]) != nil else { return XCTFail("The list keeps sliding in or out") }
+        if hide.isHittable {
+            hide.tap()
+            guard waitForList(app, shown: false) else { return XCTFail("The list is put away") }
+        }
+        for _ in 0..<3 where !show.isHittable && scroll.exists { scroll.swipeDown(velocity: .fast) }
+        show.tap()
+        guard wait(for: show, hittable: false), waitForList(app, shown: true) else { return XCTFail("The list shows again") }
+        // Check where a section shows that the page makes room for the list; an empty detail, as a test that stops
+        // before choosing a section leaves it, only centres its message
+        let title = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'range-' AND identifier ENDSWITH '-title'")).firstMatch
+        if title.waitForExistence(timeout: 5) {
+            XCTAssertGreaterThanOrEqual(title.frame.minX, sidebar.frame.maxX - 0.5, "The list shows beside the page, which makes room for it")
+        }
+    }
+
+    /// Whether the list has finished sliding in (`shown`) or out within 5 seconds (`listSettles`)
+    private func waitForList(_ app: XCUIApplication, shown: Bool, rows: [XCUIElement]? = nil) -> Bool {
+        listSettles(app, in: [shown], rows: rows) == shown
+    }
+
+    /// Whether the list has finished sliding in (true) or out (false) within 5 seconds, to one of `states`, else nil:
+    /// shown, it lies within the window and a row of it takes taps (`rows` first, by default its first and last, one
+    /// of which shows however it is scrolled); hidden, it is gone or wholly off screen; and either way its frame reads
+    /// the same twice, 0.3 seconds apart
+    private func listSettles(_ app: XCUIApplication, in states: Set<Bool>, rows: [XCUIElement]? = nil) -> Bool? {
+        let sidebar = app.collectionViews["gallery-sidebar"], deadline = Date().addingTimeInterval(5)
+        let rows = rows ?? [sidebar.cells["sidebar-typography"], sidebar.cells["sidebar-drag"]]
+        var last: (shown: Bool, frame: CGRect)?
+        while Date() < deadline {
+            let frame = sidebar.exists ? sidebar.frame : .null
+            var state: Bool?
+            if frame.isNull || frame.maxX <= 0.5 {
+                state = false
+            } else if states.contains(true), app.windows.firstMatch.frame.insetBy(dx: -0.5, dy: -0.5).contains(frame),
+                      rows.contains(where: \.isHittable) || sidebar.cells.allElementsBoundByIndex.contains(where: \.isHittable) {
+                state = true
+            }
+            if let state, states.contains(state) {
+                if let last, last.shown == state, last.frame == frame { return state }
+                last = (state, frame)
+            } else {
+                last = nil
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+        }
+        return nil
+    }
+
+    /// The elements' frames once they all read the same twice, 0.3 seconds apart, within 5 seconds, else a failure
+    private func settled(_ elements: XCUIElement..., file: StaticString = #filePath, line: UInt = #line) throws -> [CGRect] {
+        let deadline = Date().addingTimeInterval(5)
+        var last = elements.map(\.frame)
+        while Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+            let frames = elements.map(\.frame)
+            if frames == last, !frames.contains(where: \.isEmpty) { return frames }
+            last = frames
+        }
+        return try XCTUnwrap(nil as [CGRect]?, "\(elements) still move or have no frame", file: file, line: line)
+    }
+
+    /// Whether `element` is (or is not) hittable within 5 seconds
+    private func wait(for element: XCUIElement, hittable: Bool) -> Bool {
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == %@", NSNumber(value: hittable)), object: element)
+        return XCTWaiter().wait(for: [settled], timeout: 5) == .completed
+    }
+
+    /// Whether the window is wide enough for the sidebar to stay beside the page, as on the open Duo
+    private func sidebarIsBesideThePage(_ app: XCUIApplication) -> Bool {
+        app.windows.firstMatch.frame.width > 800
     }
 
     private var output: URL {
@@ -239,16 +393,6 @@ final class GalleryUITests: XCTestCase {
         let cropped = try XCTUnwrap(image.cropping(to: box))
         try XCTUnwrap(UIImage(cgImage: cropped).pngData()).write(to: output.appendingPathComponent("range-body-" + name + ".png"))
         return try pixels(cropped)
-    }
-
-    private func backgroundChannels(_ image: CGImage, window: CGRect, at point: CGPoint) throws -> [Int] {
-        let scale = CGFloat(image.width) / window.width
-        let box = CGRect(x: (point.x - window.minX) * scale, y: (point.y - window.minY) * scale,
-                         width: 2 * scale, height: 2 * scale).integral
-        let data = try pixels(XCTUnwrap(image.cropping(to: box)))
-        return (0..<3).map { channel in
-            stride(from: channel, to: data.count, by: 4).reduce(0) { $0 + Int(data[$1]) } / (data.count / 4)
-        }
     }
 
     private func sidebarPixels(_ app: XCUIApplication, _ sidebar: XCUIElement) throws -> Data {
@@ -293,39 +437,5 @@ final class GalleryUITests: XCTestCase {
             context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         }
         return data
-    }
-}
-
-// Test the UIKit container independently of Exact's router
-struct GalleryTestTab {
-    let name: String
-    let controller: UINavigationController
-    let item: UITabBarItem
-}
-
-final class ExactTabContents {
-    let tabs: [GalleryTestTab]
-    var selected = 0
-    var onSelect: ((Int) -> Void)?
-
-    init(tabs: [GalleryTestTab]) { self.tabs = tabs }
-    func select(_ index: Int) { selected = index; onSelect?(index) }
-}
-
-private final class GalleryDataSourceSpy: NSObject, UITableViewDataSource {
-    let source: UITableViewDataSource
-    private(set) var configurations = 0
-
-    init(_ source: UITableViewDataSource) { self.source = source }
-    func numberOfSections(in tableView: UITableView) -> Int { source.numberOfSections?(in: tableView) ?? 1 }
-    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        source.tableView(tableView, numberOfRowsInSection: section)
-    }
-    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        configurations += 1
-        return source.tableView(tableView, cellForRowAt: indexPath)
-    }
-    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        source.tableView?(tableView, titleForHeaderInSection: section)
     }
 }

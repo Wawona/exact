@@ -1,3 +1,5 @@
+use crate::scratch::Scratch;
+use crate::source::boxed;
 use exact_kernel::Kernel;
 use exact_runner::{DataError, DataSource, Runner, Value};
 struct NoData;
@@ -10,16 +12,71 @@ impl DataSource for NoData {
     }
 }
 const SOURCE: &str = include_str!("../../../corpus/surface.contract");
+
+#[test]
+fn a_mounted_child_reads_surface_records_and_canvas_metrics() {
+    let source = r#"shape Hud
+  beacons: number
+shape Metrics
+  frames: option<number>
+component App
+  state shown = false
+  action show
+    shown = true
+  view
+    column
+      if shown
+        Readout()
+component Readout
+  resource hud = exactSurface("world") as shape Hud
+  resource metrics = exactCanvasPerformance("world") as shape Metrics
+  view
+    canvas surface=world
+      text `Beacons ${hud.beacons}`
+      match metrics.frames
+        case some(n)
+          text `Frames ${n}`
+        case none
+          text "Waiting"
+"#;
+    let plan = contract::bake(contract::compile(source).unwrap(), boxed(NoData)).unwrap();
+    let mut runner = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    runner.act("show", vec![]).unwrap();
+    runner
+        .set_surface_record("world", Some(r#"{"beacons":3}"#))
+        .unwrap();
+    runner
+        .set_canvas_performance("world", Some(r#"{"frames":12}"#))
+        .unwrap();
+    let tree = exact_runner::agent::tree(&runner);
+    assert!(tree.contains("Beacons 3"), "{tree}");
+    assert!(tree.contains("Frames 12"), "{tree}");
+}
+
 #[test]
 fn bake_defaults_are_the_first_frame_and_never_kept_or_typescript() {
-    let p = contract::bake(contract::compile(SOURCE).unwrap(), NoData).unwrap();
+    let p = contract::bake(contract::compile(SOURCE).unwrap(), boxed(NoData)).unwrap();
     assert_eq!(
         Value::from_bytes(p.bytes(p.resources[0].initial)).unwrap(),
         Value::record(vec![Value::Number(0.)])
     );
     assert!(p.resources[0].reader);
     assert!(!contract::typescript(&p).unwrap().contains("exactSurface"));
-    let mut r = Runner::boot(p, NoData, Kernel::with_monospace(), Default::default(), "/").unwrap();
+    let mut r = Runner::boot(
+        p,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
     r.set_surface_record("world", Some(r#"{"beacons":1}"#))
         .unwrap();
     assert_eq!(
@@ -65,7 +122,7 @@ fn lint_refuses_arity_nonliteral_nonrecord_and_unknown_surface_by_name() {
     let number = nonrecord.fields[0].ty;
     nonrecord.resources[0].ty = number;
     assert!(matches!(
-        contract::bake(nonrecord, NoData),
+        contract::bake(nonrecord, boxed(NoData)),
         Err(contract::BakeError::Lint {
             id: "bake-surface-record",
             ..
@@ -73,7 +130,7 @@ fn lint_refuses_arity_nonliteral_nonrecord_and_unknown_surface_by_name() {
     ));
     for source in cases {
         let p = contract::compile(&source).unwrap();
-        let error = contract::bake(p, NoData).unwrap_err();
+        let error = contract::bake(p, boxed(NoData)).unwrap_err();
         assert!(
             matches!(
                 error,
@@ -101,7 +158,7 @@ fn viewport_and_delivery_readers_choose_subsets_without_source_unification() {
         let p = contract::compile(&text).unwrap();
         // Named once in the plan's source table (LLP 1030 D7), never unified.
         assert_eq!(p.sources.len(), 1);
-        contract::bake(p, NoData).unwrap();
+        contract::bake(p, boxed(NoData)).unwrap();
     }
 }
 
@@ -111,7 +168,7 @@ fn control_action_is_a_canvas_child_property() {
     let plan = contract::compile(source).unwrap();
     let r = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -149,7 +206,7 @@ fn named_surface_arguments_survive_plan_roundtrip_and_live_updates() {
     assert_eq!(compiled.encode(), plan.encode());
     let mut runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -194,7 +251,7 @@ fn named_surface_arguments_survive_plan_roundtrip_and_live_updates() {
     let plan = contract::compile(child).unwrap();
     let mut inlined = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -222,13 +279,46 @@ fn named_surface_arguments_survive_plan_roundtrip_and_live_updates() {
 }
 
 #[test]
+fn view_binders_preserve_surface_names() {
+    let source =
+        include_str!("../../../../semantics/corpus/components/view-surface-names.contract");
+    for prefix in ["", "component App\n  view\n    Scene()\n"] {
+        let plan = contract::compile(&format!("{prefix}{source}")).unwrap();
+        for surface in &plan.surfaces {
+            assert_eq!(plan.str(surface.name), "world");
+        }
+        let mut r = Runner::boot(
+            plan,
+            boxed(NoData),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let updates = r.take_surface_updates();
+        let args: Vec<_> = updates.iter().map(|u| u.arguments_json()).collect();
+        assert_eq!(
+            args,
+            [
+                "{}",
+                r#"{"seed":9}"#,
+                "{}",
+                r#"{"seed":1}"#,
+                "{}",
+                r#"{"seed":2}"#
+            ]
+        );
+    }
+}
+
+#[test]
 fn d6_empty_v5_surface_call_is_named_and_v4_refuses() {
     let plan = contract::compile("component App\n  view\n    canvas surface=world()\n").unwrap();
     assert_eq!(plan.surfaces[0].mode, exact_plan::SurfaceArgsMode::Named);
     let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
     let mut runner = Runner::boot(
         plan.clone(),
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -255,7 +345,9 @@ fn r13_colon_call_refuses_with_equals_hint() {
 /// game's Rust is newer, and never stops `contract rust`.
 #[test]
 fn a_stale_surface_declaration_warns_and_hides_nothing() {
-    let dir = std::env::temp_dir().join(format!("contract-stale-surfaces-{}", std::process::id()));
+    let dir = Scratch::adopt(
+        std::env::temp_dir().join(format!("contract-stale-surfaces-{}", std::process::id())),
+    );
     std::fs::create_dir_all(dir.join(".shells")).unwrap();
     std::fs::create_dir_all(dir.join("logic/src")).unwrap();
     let declaration = dir.join(".shells/surfaces.json");
@@ -304,9 +396,25 @@ fn a_stale_surface_declaration_warns_and_hides_nothing() {
         "under --json the stale declaration's findings are the array's warnings"
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    // Printed as the editor's problem matcher reads a warning (editors/vscode,
+    // `$exact-contract`): `file:line:col warning [id] message`.
     let out = run(&["build", path.to_str().unwrap()]);
-    assert!(String::from_utf8_lossy(&out.stderr)
-        .contains("warning: .shells/surfaces.json is older than"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stale = format!(
+        "{}:1:1 warning [surface-declaration-stale] .shells/surfaces.json is older than this file",
+        lib.canonicalize().unwrap().display()
+    );
+    assert!(stderr.lines().any(|l| l.starts_with(&stale)), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.contains(" warning [analyze-surface-arguments] ")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.lines().any(|l| l.starts_with("warning:")),
+        "{stderr}"
+    );
     // Without the type error the build passes, and `contract rust` writes its shapes either way.
     std::fs::write(
         &path,
@@ -330,7 +438,7 @@ fn a_stale_surface_declaration_warns_and_hides_nothing() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("warning:"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(" warning [analyze-surface-arguments] "));
     let out = run(&["build", path.to_str().unwrap(), "--json"]);
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("analyze-surface-arguments"),
@@ -341,7 +449,9 @@ fn a_stale_surface_declaration_warns_and_hides_nothing() {
 
 #[test]
 fn file_compilation_checks_surface_arguments_at_the_source() {
-    let dir = std::env::temp_dir().join(format!("contract-surfaces-{}", std::process::id()));
+    let dir = Scratch::adopt(
+        std::env::temp_dir().join(format!("contract-surfaces-{}", std::process::id())),
+    );
     std::fs::create_dir_all(dir.join(".shells")).unwrap();
     let declaration = dir.join(".shells/surfaces.json");
     std::fs::write(
@@ -449,7 +559,7 @@ component App
     canvas surface=world()
       text hud.state
 "#;
-    let plan = contract::bake(contract::compile(source).unwrap(), NoData).unwrap();
+    let plan = contract::bake(contract::compile(source).unwrap(), boxed(NoData)).unwrap();
     let default = Value::record(vec![
         Value::str("a|b"),
         Value::record(vec![
@@ -460,7 +570,7 @@ component App
     ]);
     let mut runner = Runner::boot(
         plan,
-        NoData,
+        boxed(NoData),
         Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -489,7 +599,9 @@ component App
 /// key no action binds, or a game without the declaration, says nothing.
 #[test]
 fn a_shortcut_on_a_key_the_game_binds_warns() {
-    let dir = std::env::temp_dir().join(format!("contract-shortcut-keys-{}", std::process::id()));
+    let dir = Scratch::adopt(
+        std::env::temp_dir().join(format!("contract-shortcut-keys-{}", std::process::id())),
+    );
     std::fs::create_dir_all(dir.join(".shells")).unwrap();
     let path = dir.join("app.contract");
     std::fs::write(
@@ -551,6 +663,13 @@ fn a_shortcut_on_a_key_the_game_binds_warns() {
     );
     assert_eq!(found[1].related.len(), 1, "the use that passed \"1\"");
     assert_eq!(found[1].related[0].span.line, 4);
+    let source = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, source.replace("Shift+J", "Mod+Shift+J")).unwrap();
+    let portable = contract::shortcut_findings(&path).unwrap();
+    assert_eq!(portable.len(), found.len());
+    assert!(portable[0]
+        .message
+        .contains("Meta+Shift on Apple platforms or Control+Shift elsewhere"));
     // Rust newer than the keys: they may predate an `Actions` edit.
     std::fs::create_dir_all(dir.join("logic/src")).unwrap();
     std::fs::write(dir.join("logic/src/lib.rs"), "").unwrap();
@@ -615,19 +734,204 @@ fn a_chord_names_its_modifiers_and_the_physical_keys_that_type_it() {
     assert_eq!(codes("Meta++"), (vec!["Meta"], vec!["NumpadAdd".into()]));
     assert_eq!(names("Control+Shift+Plus"), ["Equal", "NumpadAdd"]);
     assert_eq!(names("Shift+!"), ["Digit1"]);
+    assert_eq!(names("Shift+1"), ["Digit1"]);
+    assert_eq!(names("Control+Shift+1"), ["Digit1"]);
     assert_eq!(names("-"), ["Minus", "NumpadSubtract"]);
     assert_eq!(names("Shift+_"), ["Minus"]);
     assert_eq!(names("Shift+-"), ["NumpadSubtract"]);
     // Chords no key types with exactly their modifiers on a US layout.
-    for chord in [
-        "!",
-        "_",
-        "Shift+1",
-        "Control+Shift+1",
-        "F36",
-        "Volume",
-        "Hyper+K",
-    ] {
+    for chord in ["!", "_", "F36", "Volume", "Hyper+K"] {
         assert!(names(chord).is_empty(), "{chord}: {:?}", names(chord));
     }
+}
+
+#[test]
+fn canvas_performance_is_optional_ephemeral_and_names_its_canvas() {
+    let source = r#"shape Metrics
+  frames: option<number>
+  gpuMs: option<number>
+component App
+  resource metrics = exactCanvasPerformance("world") as shape Metrics
+  view
+    column
+      canvas surface=world
+      text "Metrics"
+"#;
+    let p = contract::bake(contract::compile(source).unwrap(), boxed(NoData)).unwrap();
+    assert!(!contract::typescript(&p)
+        .unwrap()
+        .contains("exactCanvasPerformance"));
+    let mut r = Runner::boot(
+        p,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let empty = Value::record(vec![Value::NONE, Value::NONE]);
+    assert_eq!(r.resource("metrics"), Some(&empty));
+    assert!(r.wants_canvas_performance("world"));
+    assert!(!r.wants_canvas_performance("unread"));
+    assert!(r
+        .set_canvas_performance("unread", Some("invalid"))
+        .unwrap()
+        .is_none());
+    r.set_canvas_performance("world", Some(r#"{"frames":60}"#))
+        .unwrap();
+    let sampled = Value::record(vec![Value::some(Value::Number(60.)), Value::NONE]);
+    assert_eq!(r.resource("metrics"), Some(&sampled));
+    assert!(r
+        .set_canvas_performance("world", Some(r#"{"frames":"bad"}"#))
+        .is_err());
+    assert_eq!(r.resource("metrics"), Some(&sampled));
+    assert!(r
+        .set_canvas_performance("world", Some(&" ".repeat(16385)))
+        .is_err());
+    assert!(r.take_store_writes().is_empty());
+    assert!(r.carry().store.is_empty());
+    r.set_canvas_performance("world", None).unwrap();
+    assert_eq!(r.resource("metrics"), Some(&empty));
+    for bad in [
+        source.replace("frames: option<number>", "frames: number"),
+        source.replace("frames", "unknown"),
+        source.replace("Performance(\"world\")", "Performance(\"missing\")"),
+    ] {
+        let p = contract::compile(&bad).unwrap();
+        assert!(contract::bake(p, boxed(NoData)).is_err());
+    }
+}
+
+#[test]
+fn canvas_performance_follows_live_readers_and_their_when_conditions() {
+    let source = r#"shape Metrics
+  frames: option<number>
+component App
+  state perfHud = false
+  state secondHud = false
+  action toggle
+    perfHud = not perfHud
+  action second
+    secondHud = not secondHud
+  resource metrics = exactCanvasPerformance("world") when perfHud as shape Metrics
+  resource other = exactCanvasPerformance("world") when secondHud as shape Metrics
+  view
+    canvas surface=world
+"#;
+    let p = contract::bake(contract::compile(source).unwrap(), boxed(NoData)).unwrap();
+    let mut r = Runner::boot(
+        p,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert!(
+        !r.wants_canvas_performance("world"),
+        "idle readers collect nothing"
+    );
+    r.act("toggle", vec![]).unwrap();
+    assert!(r.wants_canvas_performance("world"));
+    r.act("second", vec![]).unwrap();
+    r.act("toggle", vec![]).unwrap();
+    assert!(
+        r.wants_canvas_performance("world"),
+        "the other reader is still active"
+    );
+    r.act("second", vec![]).unwrap();
+    assert!(!r.wants_canvas_performance("world"));
+}
+
+#[test]
+fn colour_arguments_follow_the_canvas_place() {
+    let dir = Scratch::new(format!("contract-surface-colour-{}", std::process::id()));
+    std::fs::write(dir.join("app.forma"), "forma board\n\naxes\n  ink = plain | bright\n\ntheme\n  surface.board = light-dark(#ececef, #141416)\n    when ink=bright: #00ff00\n  board.dot = color(display-p3 1 0 0 / 50%)\n  gap: length = 4px\n").unwrap();
+    let source = r#"component App
+  state bright = false
+  action change
+    bright = not bright
+  view
+    column
+      column -exact-mode=(bright ? "ink=bright" : "ink=plain")
+        canvas surface=board(color("surface.board"), color("board.dot")) testId="first"
+      column color-scheme="light"
+        canvas surface=board(color("surface.board"), color("board.dot")) testId="second"
+      canvas surface=plain("surface.board")
+"#;
+    let path = dir.join("app.contract");
+    std::fs::write(&path, source).unwrap();
+    let plan = contract::compile_path(&path).unwrap();
+    let plan = exact_plan::Plan::decode(&plan.encode()).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let initial = r.take_surface_updates();
+    assert_eq!(initial.len(), 3);
+    let args = |u: &exact_runner::SurfaceUpdate| {
+        serde_json::from_str::<serde_json::Value>(&u.arguments_json()).unwrap()
+    };
+    let light = args(&initial[0]);
+    assert_eq!(light, args(&initial[1]));
+    assert_eq!(args(&initial[2]), serde_json::json!(["surface.board"]));
+    assert!((light[0]["color"][0].as_f64().unwrap() - 0.8388).abs() < 0.001);
+    let p3 = light[1]["color"].as_array().unwrap();
+    assert!(p3[0].as_f64().unwrap() > 1.2 && p3[1].as_f64().unwrap() < 0.);
+    assert_eq!(p3[3], 0.5);
+    let mut prefs = r.viewport().preferences;
+    prefs.dark = true;
+    r.set_preferences(prefs).unwrap();
+    let dark = r.take_surface_updates();
+    assert_eq!(dark.len(), 1);
+    assert_eq!(dark[0].view, initial[0].view);
+    assert!((args(&dark[0])[0]["color"][0].as_f64().unwrap() - 0.007).abs() < 0.0001);
+    assert_eq!(args(&dark[0])[1], light[1]);
+    r.act("change", vec![]).unwrap();
+    let pinned = r.take_surface_updates();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(
+        args(&pinned[0])[0]["color"],
+        serde_json::json!([0, 1, 0, 1])
+    );
+    r.set_token("board.dot", "#000", &[]).unwrap();
+    let live = r.take_surface_updates();
+    assert_eq!(live.len(), 2);
+    for u in &live {
+        assert_eq!(args(u)[1]["color"], serde_json::json!([0, 0, 0, 1]));
+    }
+    r.set_token("board.dot", "#000000", &[]).unwrap();
+    assert!(r.take_surface_updates().is_empty());
+    for (expr, expected) in [
+        ("color(\"absent\")", "absent"),
+        ("color(\"gap\")", "length"),
+        ("color(bright)", "literal"),
+        ("color(\"#f00\")", "token"),
+    ] {
+        std::fs::write(&path, source.replace("color(\"surface.board\")", expr)).unwrap();
+        let error = contract::compile_path(&path).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+    std::fs::write(
+        &path,
+        source.replace(
+            "  action change",
+            "  derive misplaced = color(\"surface.board\")\n  action change",
+        ),
+    )
+    .unwrap();
+    assert!(contract::compile_path(&path)
+        .unwrap_err()
+        .to_string()
+        .contains("surface argument"));
+    let collision = format!("fn color(name: string): string = name\n{source}");
+    std::fs::write(&path, collision).unwrap();
+    assert!(contract::compile_path(&path)
+        .unwrap_err()
+        .to_string()
+        .contains("rename the declared function"));
 }

@@ -9,7 +9,7 @@ import AppKit
 /// default, Tab moves between text fields and lists; on, it reaches every
 /// control. AppKit's own controls read it (`NSButton.canBecomeKeyView`), and
 /// so do Exact's.
-enum KeyboardNavigation {
+package enum KeyboardNavigation {
     /// What stands in for the person's setting: an agent's `prefer
     /// keyboard-navigation` or a test's. Under the agent it is off from
     /// launch, the system's default and never the machine's (LLP 1069.007
@@ -19,27 +19,28 @@ enum KeyboardNavigation {
     /// The setting now. Read at each use, so a change in System Settings is
     /// the next Tab's (`Presenter.flushKeyViewLoop` rebuilds the loop when
     /// the setting it was built for is not this one).
-    static var on: Bool { agent ?? NSApp.isFullKeyboardAccessEnabled }
+    package static var on: Bool { agent ?? NSApp.isFullKeyboardAccessEnabled }
 }
 
 extension NodeView {
-    /// A box the author made a taker of keys: no button, with `focus`,
-    /// `blur` or `key` handlers, or a canvas that takes input. AppKit keeps a
-    /// custom view that accepts first responder in the Tab loop whatever
-    /// Keyboard Navigation says (measured on macOS 27.0), and focuses it on a
-    /// click (`takesClickFocus`).
+    /// A box the author made a taker of keys: no button or select, with
+    /// `focus`, `blur` or `key` handlers, or a canvas that takes input.
+    /// AppKit keeps a custom view that accepts first responder in the Tab
+    /// loop whatever Keyboard Navigation says (measured on macOS 27.0), and
+    /// focuses it on a click (`takesClickFocus`).
     var takesKeysOfItsOwn: Bool {
-        !isButton && !isRadio && (canvases?.wantsInput(id) == true || !handlers.isDisjoint(with: Self.focusEvents))
+        !isButton && !isSelect && !isRadio && (canvases?.wantsInput(id) == true || hearsFocusEvents)
     }
     /// Whether Tab stops here. The author's `tabindex` wins: zero or more is
-    /// a stop, a negative one never. Without one, a stop by kind follows the
-    /// Keyboard Navigation setting as AppKit's controls do: off, only what
-    /// takes keys of its own; on, every control, a button, a pressable, a
-    /// radio group's one stop and a reorder grip included. (A text field's
-    /// stop is its own view's, and AppKit's.)
-    var tabStop: Bool {
-        if let index = explicitTabIndex { return index >= 0 }
-        return tabbable && (KeyboardNavigation.on || takesKeysOfItsOwn)
+    /// a stop (in a painted group, if its group's one stop), a negative one
+    /// never. Without one, a stop by kind follows the Keyboard Navigation
+    /// setting as AppKit's controls do: off, only what takes keys of its own;
+    /// on, every control, a button, a pressable, a radio group's or tablist's
+    /// one stop and a reorder grip included. (A text field's stop is its own
+    /// view's, and AppKit's.)
+    package var tabStop: Bool {
+        if let index = explicitTabIndex { return index >= 0 && roleTabStop != false }
+        return (KeyboardNavigation.on || takesKeysOfItsOwn) && tabbable
     }
 }
 
@@ -53,10 +54,25 @@ extension Presenter {
         return v.textArea ?? v.field ?? v.nativeValueControl ?? v
     }
 
+    /// Plain text insertion doesn't read the key-view loop. If AppKit
+    /// interprets a text key as a command, the editor prepares it there.
+    /// Return the editor when preparation is deferred to it.
+    func prepareKeyViewLoop(for event: NSEvent, in window: NSWindow?) -> NSTextView? {
+        guard event.type == .keyDown else { return nil }
+        let editor = window?.firstResponder as? NSTextView
+        let owner = (editor as? TextArea)?.owner ?? (editor as? FieldEditor)?.owner
+        if owner?.presenter === self, editor?.hasMarkedText() == false,
+           event.modifierFlags.isDisjoint(with: [.command, .control, .option, .shift, .function]),
+           let characters = event.characters, !characters.isEmpty,
+           characters.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control && $0.properties.generalCategory != .privateUse }) {
+            return editor
+        }
+        flushKeyViewLoop()
+        return nil
+    }
+
     /// Rebuild the key-view loop if a batch left it stale, or the Keyboard
-    /// Navigation setting changed since it was built: called for each key
-    /// event before AppKit reads `nextKeyView` (the view's monitor, and the
-    /// agent's `type`, which sends to the window directly).
+    /// Navigation setting changed since it was built.
     func flushKeyViewLoop() {
         guard keyViewLoopStale || keyViewLoopMode != KeyboardNavigation.on else { return }
         keyViewLoopStale = false
@@ -71,12 +87,33 @@ extension Presenter {
     /// (SheetsMac.swift, PopoversMac.swift): the open dialog's loop starts
     /// at its sheet's content, and each such popover is a loop of its own,
     /// as an `NSPopover`'s is.
-    func syncKeyViewLoop() {
+    package func syncKeyViewLoop() {
         keyViewLoopMode = KeyboardNavigation.on
         keyViewBefore.removeAllObjects()
-        if let dialog = dialogs.active { keyViewLoop([dialog], from: dialogs.entries.last?.sheet?.content ?? viewport) }
-        else { keyViewLoop(root.subviews.compactMap { $0 as? NodeView }, from: viewport) }
-        for popover in menus.windowed { if let node = popover.node { keyViewLoop([node], from: popover.content) } }
+        for scope in keyViewScopes { keyViewLoop(scope.tops, from: scope.start) }
+    }
+    /// Each loop: the nodes under it, and the view it is entered from. Under a
+    /// full-screen route's cover the page's loop is the cover's routes.
+    private var keyViewScopes: [(tops: [NodeView], start: NSView)] {
+        let page: (tops: [NodeView], start: NSView) = dialogs.active.map { ([$0], dialogs.entries.last?.sheet?.content ?? viewport) }
+            ?? (NodeView.committed((navigation.stackSplit.blockingCoverPane ?? root).subviews), viewport)
+        return [page] + menus.windowed.compactMap { popover in popover.node.map { ([$0], popover.content) } }
+    }
+    /// The nodes under `tops` in the order Tab follows, none under an inert
+    /// or hidden one: a table's rows are in its cells, not among the list's
+    /// own subviews; a route in the detail's pane of a split is in that
+    /// pane's view, and stands where it was written (LLP 1115.002 D4); a
+    /// popover painted in the page follows its invoker.
+    private func inTabOrder(_ tops: [NodeView], _ visit: (NodeView) -> Void) {
+        var seen = Set<ObjectIdentifier>()
+        func walk(_ v: NodeView) {
+            guard !v.inert, !v.isHidden, seen.insert(ObjectIdentifier(v)).inserted else { return }
+            visit(v)
+            let own = v.childNodes
+            for child in tables.feeds[v.id]?.mounted ?? navigation.stackSplit.authored(own, in: v.container) { walk(child) }
+            for popover in menus.following(v) { walk(popover) }
+        }
+        for top in tops { walk(top) }
     }
     /// One loop: the stops under `tops`, entered from `start`.
     private func keyViewLoop(_ tops: [NodeView], from start: NSView) {
@@ -89,21 +126,16 @@ extension Presenter {
         // a focused view that is no key view the same way. So does a
         // control that lost the focus by becoming disabled (`tabStart`).
         var starts: [(NSView, Int)] = []
-        func walk(_ v: NodeView) {
-            if v.inert || v.isHidden { return }
-            if Self.tabbable(v) { listed.append((keyView(of: v), v.tabOrder)) }
+        inTabOrder(tops) { v in
+            // A painted group's members are all in the loop: which one is its stop moves with the focus
+            // (LLP 1166.000 D1), and AppKit asks `canBecomeKeyView` at each Tab.
+            if Self.tabbable(v) || v.paintedGroup != nil { listed.append((keyView(of: v), v.tabOrder)) }
             else if keyView(of: v).acceptsFirstResponder || keyView(of: v) === tabStart { starts.append((keyView(of: v), listed.count)) }
             for run in v.syncInlineKeyViews() {
-                if run.canBecomeKeyView { listed.append((run, run.tabOrder)) }
+                if run.canBecomeKeyView || inlineRoleTabStop(run.id) != nil { listed.append((run, run.tabOrder)) }
                 else if run.acceptsFirstResponder { starts.append((run, listed.count)) }
             }
-            // A table's rows are in its cells, not among the list's own subviews; a route in the detail's
-            // pane of a split is in that pane's view, and stands where it was written (LLP 1115.002 D4).
-            let own = v.container.subviews.compactMap { $0 as? NodeView }
-            for child in tables.feeds[v.id]?.mounted ?? navigation.split.authored(own, in: v.container) { walk(child) }
-            for popover in menus.following(v) { walk(popover) }
         }
-        for top in tops { walk(top) }
         let tabbable = listed.enumerated().sorted { a, b in
             let ia = a.element.order, ib = b.element.order
             let pa = ia > 0 ? ia : Int.max, pb = ib > 0 ? ib : Int.max
@@ -137,11 +169,39 @@ extension Presenter {
     /// from one that is none, the stop before it in the tree.
     func tab(from view: NSView, back: Bool, in window: NSWindow) {
         flushKeyViewLoop()
+        if let next = outsideTheOrder(view, back: back) {
+            window.makeFirstResponder(next)
+            return
+        }
         if back, view.previousValidKeyView == nil, let before = keyViewBefore.object(forKey: view) {
             // Selected as AppKit selects a key view (a field's text with it), when it is one now.
             if let prior = before.previousKeyView, prior.nextValidKeyView === before { window.selectKeyView(following: prior) }
             else if before.canBecomeKeyView { window.makeFirstResponder(before) }
+            // No stop now (a painted group's member while another has the focus, LLP 1166.000 D1): the stop before it.
+            else { window.selectKeyView(preceding: before) }
         } else if back { window.selectPreviousKeyView(view) } else { window.selectNextKeyView(view) }
+    }
+
+    /// From a focused member of a painted group that can never be a stop (a
+    /// negative `tabindex`), which the loop keeps among the sorted stops: the
+    /// next or previous stop by its place in tree order, as HTML's sequential
+    /// navigation goes on from a focus outside its order (LLP 1166.000 D1),
+    /// and past either end the loop's first or last. Within the member's own
+    /// loop: the page's, the open dialog's, or a popover AppKit shows. Nil
+    /// for any other view, whose Tab is the loop's.
+    private func outsideTheOrder(_ view: NSView, back: Bool) -> NSView? {
+        guard let member = keyTarget(view), keyView(of: member) === view, (member.explicitTabIndex ?? 0) < 0, member.paintedGroup != nil,
+              let scope = keyViewScopes.first(where: { $0.start.window === view.window }) else { return nil }
+        var views: [NSView] = [], at: Int?
+        inTabOrder(scope.tops) { v in
+            if v === member { at = views.count } else if Self.tabbable(v) || v.paintedGroup != nil { views.append(keyView(of: v)) }
+            views += v.syncInlineKeyViews() as [NSView]
+        }
+        guard let at else { return nil }
+        let next = back ? views[..<at].last(where: \.canBecomeKeyView) : views[at...].first(where: \.canBecomeKeyView)
+        if let next { return next }
+        guard back else { return scope.start.nextValidKeyView }
+        return keyViewBefore.object(forKey: scope.start).flatMap { $0.canBecomeKeyView ? $0 : $0.previousValidKeyView }
     }
 
     /// Tab, or Shift-Tab, while the window itself is the first responder:
@@ -177,9 +237,22 @@ extension Presenter {
     /// Whether nothing of this session's in `window` holds the focus: the
     /// window is its own first responder, or a view that stands for the
     /// whole page is.
-    func windowHoldsFocus(_ window: NSWindow) -> Bool {
+    package func windowHoldsFocus(_ window: NSWindow) -> Bool {
         let current = window.firstResponder
         return current == nil || current === window || current === window.contentView || current === viewport || current === session?.view
+    }
+
+    /// Whether a close request in the page's window (Escape for a popover or
+    /// a full-screen route) is this session's: the focus is in its page or
+    /// one of its panes, or in no view (the window itself, after `blur()`)
+    /// while this session hears the window's keys. The web's close request
+    /// reaches an auto popover with BODY focused, and of several sessions
+    /// in the window one takes it.
+    package func ownsPagePresentationKeys(in window: NSWindow) -> Bool {
+        if let owner = dialogs.focusOwner(window) {
+            return owner === viewport || owner.isDescendant(of: viewport) || navigation.stackSplit.holdsFocus(owner)
+        }
+        return session?.view?.ownsShortcutFocus() != false
     }
 
     /// The view a new window's caret goes to (LLP 1115.000 D7.5): the first
@@ -224,9 +297,10 @@ extension Presenter {
             if v.explicitTabIndex == nil, tables.pressesRow(v) { return false }
         }
         if let index = v.explicitTabIndex, index < 0 { return false }
-        if v.field != nil || v.textArea != nil || v.isDateOrSelect { return true }
+        if v.roleTabStop == false { return false } // a painted group is one stop (LLP 1166.000 D1)
+        if v.field != nil || v.textArea != nil || v.isDate { return true }
         if v.kind == "native", v.presenter?.session?.natives.focusTarget(v) != nil { return true }
-        if v.isButton || v.kind == "toggle" || v.pressable { return v.explicitTabIndex != nil || KeyboardNavigation.on || v.takesKeysOfItsOwn }
+        if v.isButton || v.isSelect || v.kind == "toggle" || v.pressable { return v.explicitTabIndex != nil || KeyboardNavigation.on || v.takesKeysOfItsOwn }
         return v.canBecomeKeyView
     }
 }
@@ -252,8 +326,10 @@ final class InlineKeyView: NSView {
               !run.run(dark: owner.drawsDark).hidden else { return false }
         return !owner.formDisabled && owner.presenter?.inlineInert(id) == false
     }
+    /// As `NodeView.tabStop`: a member of a painted group is a stop only as
+    /// its group's one stop (LLP 1166.000 D1).
     override var canBecomeKeyView: Bool {
-        guard acceptsFirstResponder, let run else { return false }
+        guard acceptsFirstResponder, let run, owner?.presenter?.inlineRoleTabStop(id) != false else { return false }
         if let index = run.props["tabIndex"].flatMap(Int.init) { return index >= 0 }
         return KeyboardNavigation.on
     }
@@ -285,7 +361,17 @@ final class InlineKeyView: NSView {
         let key = NodeView.keyName(event)
         if key == "Tab", let window { owner?.presenter?.tab(from: self, back: event.modifierFlags.contains(.shift), in: window) }
         else if key == "Enter" || key == " " && run?.props["href"] == nil { _ = owner?.activateInline(id) }
+        // A member of a painted group takes its keys (RoleKeys.swift); its `key` handlers heard them first.
+        else if owner?.presenter?.controls.roleKey(inline: id, key, held: KeyCodes.held(event.modifierFlags)) == true {}
         else { super.keyDown(with: event) }
+    }
+}
+
+extension Presenter {
+    /// Inline run `id`'s responder, made when its paragraph has not made it yet.
+    func inlineKeyView(_ id: UInt32) -> InlineKeyView? {
+        guard inlineText(id) != nil, let owner = textHost(id) else { return nil }
+        return owner.inlineKeyViews[id] ?? owner.syncInlineKeyViews().first { $0.id == id }
     }
 }
 

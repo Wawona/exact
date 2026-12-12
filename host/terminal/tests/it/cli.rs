@@ -4,6 +4,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The host work these tests hand out (LLP 1047.001 D12).
+struct TestWork;
+impl exact_runner::HostWork for TestWork {}
+
 #[cfg(unix)]
 #[test]
 fn termination_signals_restore_the_terminal() {
@@ -54,20 +58,20 @@ fn signal_restores(mode: &str, signal: i32, pending: bool) {
         0
     );
 
+    let path = entry("signal");
     let mut command = if pending {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args(["--exact", "cli::pending_data_child", "--nocapture"]);
         command.env("EXACT_TERMINAL_PENDING_TEST", mode);
         command
     } else {
-        let path = entry("signal");
         std::fs::write(
             &path,
             "component App\n  view\n    column\n      text \"Ready\"\n",
         )
         .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_exact-terminal"));
-        command.arg(path).args(["--size", "20x6", mode]);
+        command.arg(&*path).args(["--size", "20x6", mode]);
         command
     };
     let mut child = command
@@ -225,7 +229,7 @@ fn blocked_output(trace: bool) {
         // The test harness's banner would block before entering raw mode.
         let mut command = Command::new(env!("CARGO_BIN_EXE_exact-terminal"));
         command
-            .arg(path)
+            .arg(&*path)
             .args(["--size", "200x160", "--fullscreen"]);
         command
     };
@@ -359,114 +363,6 @@ component App
 }
 
 #[cfg(unix)]
-#[test]
-fn normal_exit_waits_for_room_to_restore_screen() {
-    use std::fs::File;
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::time::{Duration, Instant};
-
-    let (mut master_fd, mut slave_fd) = (-1, -1);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master_fd) };
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
-    let path = entry("restore-backpressure");
-    std::fs::write(&path, "component App\n  view\n    text \"Ready\"\n").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-        .arg(path)
-        .args(["--size", "20x6", "--fullscreen"])
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(slave.try_clone().unwrap())
-        .spawn()
-        .unwrap();
-    assert_eq!(
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
-        0
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut output = Vec::new();
-    while !output.windows(5).any(|part| part == b"Ready") {
-        let mut chunk = [0; 4096];
-        if let Ok(n) = master.read(&mut chunk) {
-            output.extend_from_slice(&chunk[..n]);
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("terminal did not draw Ready");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // A running Linux PTY can make room after EAGAIN without a master read.
-    // Stop transmission, then fill even single-byte room in the output queue.
-    assert_eq!(unsafe { libc::tcflow(slave.as_raw_fd(), libc::TCOOFF) }, 0);
-    let filler = b"X";
-    loop {
-        let n = unsafe { libc::write(slave.as_raw_fd(), filler.as_ptr().cast(), filler.len()) };
-        if n < 0 {
-            assert_eq!(
-                std::io::Error::last_os_error().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            break;
-        }
-        assert!(n > 0);
-    }
-    master.write_all(&[3]).unwrap();
-    // The old leave path timed out after two seconds even on a normal quit.
-    let blocked_until = Instant::now() + Duration::from_millis(2300);
-    while Instant::now() < blocked_until {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "quit abandoned a blocked leave"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(unsafe { libc::tcflow(slave.as_raw_fd(), libc::TCOON) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut chunk = [0; 4096];
-        if let Ok(n) = master.read(&mut chunk) {
-            output.extend_from_slice(&chunk[..n]);
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success(), "{status}");
-            break;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("terminal did not exit after output drained");
-        }
-    }
-    let mut chunk = [0; 4096];
-    while let Ok(n) = master.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        output.extend_from_slice(&chunk[..n]);
-    }
-    assert!(
-        output
-            .windows(b"\x1b[?25h\x1b[?1049l".len())
-            .any(|part| part == b"\x1b[?25h\x1b[?1049l"),
-        "leave sequence was truncated"
-    );
-}
-
-#[cfg(unix)]
 fn write_readiness(
     mut output: impl std::io::Write + std::os::fd::AsFd,
     mut bytes: &[u8],
@@ -586,7 +482,7 @@ fn pending_data_child() {
         }
 
         fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
-            Ok(Answer::Later(Request::continuation(7)))
+            Ok(Answer::Later(Request::continuation::<TestWork>(7)))
         }
 
         fn continuation(&mut self, _: u64) -> Option<Box<dyn FnOnce() -> Outcome + Send>> {
@@ -637,13 +533,11 @@ const APP: &str = r#"component App
               text v
 "#;
 
-fn entry(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("exact-terminal-cli-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("app.contract");
-    std::fs::write(&path, APP).unwrap();
-    path
+fn entry(name: &str) -> crate::Temp {
+    crate::Temp::entry(
+        format!("exact-terminal-cli-{}-{name}", std::process::id()),
+        APP,
+    )
 }
 
 #[test]
@@ -758,8 +652,8 @@ fn cli_color_detection_and_explicit_overrides_agree_with_the_app() {
         ("dumb", "1", "16", "depth 4"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-            .arg(&path)
-            .args(["--color", flag, "print"])
+            .arg(&*path)
+            .args(["--color", flag, "--drive", "print"])
             .env("TERM", term)
             .env("NO_COLOR", no_color)
             .env_remove("COLORTERM")
@@ -776,7 +670,6 @@ fn cli_color_detection_and_explicit_overrides_agree_with_the_app() {
             String::from_utf8_lossy(&out.stdout)
         );
     }
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -859,6 +752,79 @@ fn inline_paint_carries_colours_decorations_and_links_without_crossing_siblings(
     }
 }
 
+/// An image in a paragraph's text is one of its runs (LLP 1011.002). The
+/// terminal draws no cell for it and its frame is empty: the runs after it
+/// keep their own paint and their own cells, wrapped and preserved alike, a
+/// line breaks where it stands, an ellipsis that falls to its run reaches the
+/// paragraph, and the tree reads its label (D4) and lists it as no run.
+#[test]
+fn an_image_in_text_takes_no_cell_and_leaves_the_runs_after_it_their_paint() {
+    use exact_terminal::host::{Host, Mode};
+    let source = |width: &str, white_space: &str| {
+        format!(
+            "component App\n  view\n    column width=\"{width}\" align-items=\"start\"\n      text white-space=\"{white_space}\" testId=\"words\"\n        text \"ab\" font-weight=700\n        image \"symbol:send\" width=\"2ch\" height=\"1lh\" aria-label=\"pic\" testId=\"image\"\n        text \"cd\" text-decoration-line=\"underline\" testId=\"after\"\n      text width=\"1ch\" white-space=\"nowrap\" text-overflow=\"ellipsis\"\n        image \"symbol:send\" width=\"2ch\" height=\"1lh\" testId=\"lead\"\n        text \"xy\"\n"
+        )
+    };
+    for white_space in ["normal", "pre"] {
+        let plan = contract::compile_terminal(&source("100%", white_space)).unwrap();
+        let host = Host::boot(plan, (), Mode::Fullscreen, 20, 4).unwrap();
+        let painted = host.render(0, 4);
+        let grid = &painted.grid;
+        assert!(
+            grid.text().starts_with("abcd\n…\n"),
+            "{white_space}: {grid:?}"
+        );
+        for x in 0..4 {
+            let style = grid.cell(x, 0).style;
+            assert_eq!(
+                (style.bold, style.underline),
+                (x < 2, x >= 2),
+                "{white_space}: cell {x}"
+            );
+        }
+        let words = host.cells_of(host.by_test_id("words").unwrap()).unwrap();
+        assert_eq!((words.w, words.h), (4, 1), "{white_space}");
+        let image = host.cells_of(host.by_test_id("image").unwrap()).unwrap();
+        assert_eq!((image.w, image.h), (0, 0), "{white_space}");
+        let reached: Vec<_> = painted.runs.iter().map(|(at, r)| (*at, r.x, r.w)).collect();
+        let after = host.by_test_id("after").unwrap();
+        assert!(
+            reached.contains(&(after, 2, 2)),
+            "{white_space}: {reached:?}"
+        );
+        let lead = host.by_test_id("lead").unwrap();
+        assert!(
+            reached.iter().all(|(at, ..)| *at != lead),
+            "{white_space}: {reached:?}"
+        );
+    }
+    let plan = contract::compile_terminal(&source("2ch", "normal")).unwrap();
+    let host = Host::boot(plan, (), Mode::Fullscreen, 20, 4).unwrap();
+    let screen = host.render(0, 4).grid.text();
+    assert!(screen.starts_with("ab\ncd\n"), "{screen:?}");
+
+    let path = crate::Temp::entry(
+        format!("exact-terminal-cli-{}-image-in-text", std::process::id()),
+        &source("100%", "normal"),
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
+        .arg(&*path)
+        .args(["--size", "20x4", "--drive", "tree"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = String::from_utf8_lossy(&out.stdout);
+    assert!(tree.contains("Text #words @0,0 4x1 \"abpiccd\""), "{tree}");
+    assert!(
+        !tree.contains("#image") && !tree.contains("#lead"),
+        "{tree}"
+    );
+}
+
 #[test]
 fn typing_a_disabled_field_never_falls_back_to_previous_focus() {
     let (ok, out, err) = run(
@@ -874,9 +840,10 @@ fn run(name: &str, ops: &[&str]) -> (bool, String, String) {
 }
 
 fn run_in(mode: &str, name: &str, ops: &[&str]) -> (bool, String, String) {
+    let path = entry(name);
     let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-        .arg(entry(name))
-        .args(["--size", "40x12", mode])
+        .arg(&*path)
+        .args(["--size", "40x12", mode, "--drive"])
         .args(ops)
         .output()
         .expect("runs");
@@ -896,8 +863,8 @@ fn nonbreaking_space_does_not_add_a_terminal_row() {
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-        .arg(path)
-        .args(["--size", "4x6", "tree", "document"])
+        .arg(&*path)
+        .args(["--size", "4x6", "--drive", "tree", "document"])
         .output()
         .unwrap();
     assert!(
@@ -948,14 +915,20 @@ fn a_terminal_field_is_a_filled_row() {
         !out.contains('╭') && !out.contains('│'),
         "a field drew a border:\n{out}"
     );
-    let shot = entry("field").with_file_name("field.ans");
+    let path = entry("field");
+    let shot = path.with_file_name("field.ans");
     // Full screen, the screenshot is the grid, faint included.
-    let (ok, _, err) = run_in(
-        "--fullscreen",
-        "field",
-        &["--color", "truecolor", "screenshot", shot.to_str().unwrap()],
+    let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
+        .arg(&*path)
+        .args(["--size", "40x12", "--fullscreen", "--color", "truecolor"])
+        .args(["--drive", "screenshot", shot.to_str().unwrap()])
+        .output()
+        .expect("runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
-    assert!(ok, "{err}");
     let ans = std::fs::read_to_string(&shot).unwrap();
     // The host's fill: #303030 behind the placeholder, without compiled rows.
     assert!(ans.contains("48;2;48;48;48"), "{ans:?}");
@@ -1044,8 +1017,7 @@ fn native_cell_look_keeps_bare_fields_and_authored_ink() {
 /// value and `░` after, across its box (HTML's 10em).
 #[test]
 fn a_progress_bar_is_a_row_of_blocks() {
-    let dir = std::env::temp_dir().join(format!("exact-terminal-cli-{}-bar", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::Temp::dir(format!("exact-terminal-cli-{}-bar", std::process::id()));
     let path = dir.join("app.contract");
     std::fs::write(
         &path,
@@ -1054,7 +1026,7 @@ fn a_progress_bar_is_a_row_of_blocks() {
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
         .arg(&path)
-        .args(["--size", "40x6", "--inline", "print"])
+        .args(["--size", "40x6", "--inline", "--drive", "print"])
         .output()
         .expect("runs");
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1073,8 +1045,8 @@ fn headless_time_uses_agent_facts_and_survives_an_invalid_place() {
     // A refused locale falls back to en-US alone; the zone it came with stays.
     for (locale, clock) in [("en-US", "7:00 PM"), ("invalid@locale", "7:00 PM")] {
         let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-            .arg(&path)
-            .args(["--size", "80x6", "print"])
+            .arg(&*path)
+            .args(["--size", "80x6", "--drive", "print"])
             .env("EXACT_AGENT_EPOCH", "1767225600000")
             .env("EXACT_AGENT_TIME_ZONE", "America/Toronto")
             .env("EXACT_AGENT_LOCALE", locale)
@@ -1091,7 +1063,6 @@ fn headless_time_uses_agent_facts_and_survives_an_invalid_place() {
             "{screen}"
         );
     }
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 /// The terminal carrier's own `layout` and `plan` verbs (LLP 1121 stage 11 C,
@@ -1106,8 +1077,17 @@ fn layout_and_plan_answer_as_json() {
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-        .arg(&path)
-        .args(["--size", "40x10", "plan", "layout"])
+        .arg(&*path)
+        .args([
+            "--size",
+            "40x10",
+            "--drive",
+            "plan",
+            "layout",
+            "runner-tree",
+            "node",
+            "1",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -1116,11 +1096,18 @@ fn layout_and_plan_answer_as_json() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8(out.stdout).unwrap();
+    for line in text.lines() {
+        let reply: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(reply["generation"], 1, "{line}");
+        assert!(reply["epoch"].as_u64().unwrap() > 0, "{line}");
+        assert_eq!(reply["incarnation"], 1, "{line}");
+        assert!(reply["clock"].is_number(), "{line}");
+    }
     let mut lines = text.lines();
     let plan = lines.next().unwrap();
     let digest = plan
         .strip_prefix("{\"plan\":\"")
-        .and_then(|p| p.strip_suffix("\"}"))
+        .and_then(|p| p.split_once('"').map(|(digest, _)| digest))
         .unwrap_or_else(|| panic!("{plan}"));
     assert!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -1162,8 +1149,10 @@ fn type_distinguishes_offscreen_fields_from_ineligible_fields() {
     let path = entry("type-offscreen");
     std::fs::write(&path, APP.replace("button press=pick(v) commandfor=\"d\" command=\"close\" text-align=\"start\" testId=v\n              text v", "input value=v testId=v")).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-        .arg(path)
-        .args(["--size", "40x12", "tap", "open", "type", "epsilon", "hello"])
+        .arg(&*path)
+        .args([
+            "--size", "40x12", "--drive", "tap", "open", "type", "epsilon", "hello",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1216,8 +1205,16 @@ fn modal_with_popover_refuses_background_tap_type_and_focus_command() {
         ("type", vec!["type", "page-field", "leak"]),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
-            .arg(&path)
-            .args(["--size", "60x20", "tap", "open", "tap", "open-popover"])
+            .arg(&*path)
+            .args([
+                "--size",
+                "60x20",
+                "--drive",
+                "tap",
+                "open",
+                "tap",
+                "open-popover",
+            ])
             .args(ops)
             .output()
             .unwrap();

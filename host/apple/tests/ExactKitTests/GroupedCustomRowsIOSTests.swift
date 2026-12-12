@@ -2,12 +2,126 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 @testable import ExactGroupedLists
 
 /// A custom grouped row, its views carried into a list cell, drawn as a
 /// standard cell beside it is (Harmony, 2026-10-21). UIKit, so a simulator
 /// runs it.
 final class GroupedCustomRowsIOSTests: GroupedListFixture {
+    func testCustomRadioRowsKeepControlAndWholeRowActivation() throws {
+        let path = try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_GROUPED_REVEAL_PLAN"])
+        ExactGroupedLists.install()
+        let session = ExactApp.shared.makeSession(label: "authored-radio-rows")
+        defer { session.destroy(); window?.isHidden = true }
+        let view = ExactView(session: session), root = UIViewController()
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            throw missing("scene", "native accessibility activation needs UIKit in a hosted app")
+        }
+        window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        view.frame = root.view.bounds
+        root.view.addSubview(view)
+        XCTAssertNil(session.boot(plan: try Data(contentsOf: URL(fileURLWithPath: path)), size: view.bounds.size).error)
+        view.layoutIfNeeded()
+        let p = session.presenter
+        func node(_ name: String) throws -> NodeView {
+            try XCTUnwrap(p.views.values.first { $0.props["testId"] == name })
+        }
+        let row = try node("radio-height")
+        let l = try XCTUnwrap(host(p).lists.values.first { $0.rows[row.id] != nil })
+        var heard: [UInt32] = []
+        let control = p.onControlValue
+        p.onControlValue = { id, value, input, change in
+            if input { heard.append(id) }
+            control?(id, value, input, change)
+        }
+        let agent = Agent(session: session)
+        for (rowName, controlName, label) in [("radio-height", "height-choice", "Height choice"),
+                                               ("radio-ground", "ground-choice", "Explicit ground"),
+                                               ("radio-nested", "nested-choice", "Nested choice")] {
+            let row = try node(rowName), radio = try node(controlName)
+            XCTAssertNil(agent.reveal(["id": Int(radio.id)])["error"])
+            l.collection.layoutIfNeeded()
+            let cell = try XCTUnwrap(l.cell(row.id) as? UICollectionViewListCell)
+            XCTAssertTrue(l.rows[row.id]?.custom == true)
+            XCTAssertTrue(row.superview === cell.contentView, "authored content is carried")
+            XCTAssertTrue(cell.accessories.isEmpty, "a custom row keeps its own radio")
+            XCTAssertFalse(radio.isHidden)
+            XCTAssertFalse(radio.hiddenByHost)
+            XCTAssertTrue(radio.isDescendant(of: cell.contentView))
+            let native = try XCTUnwrap(p.controls.controls[radio.id])
+            XCTAssertTrue(native.isAccessibilityElement)
+            XCTAssertEqual(native.accessibilityLabel, label)
+            XCTAssertFalse(native.accessibilityTraits.contains(.selected))
+            let middle = radio.convert(CGPoint(x: radio.bounds.midX, y: radio.bounds.midY), to: window)
+            let hit = try XCTUnwrap(window.hitTest(middle, with: nil))
+            XCTAssertTrue(hit === radio || hit.isDescendant(of: radio), "the visible control receives the touch")
+            let count = heard.count
+            XCTAssertNil(agent.tap(["id": Int(radio.id)])["error"])
+            XCTAssertEqual(Array(heard.dropFirst(count)), [radio.id], "one input per control tap")
+            XCTAssertEqual(heard.last, radio.id, "the control's tap reaches its input handler")
+            waitFor("the radio is checked") { radio.props["checked"] == "true" }
+            XCTAssertFalse(radio.isHidden)
+            XCTAssertTrue(cell.accessories.isEmpty, "checking adds no native cell accessory")
+            if let control = p.controls.controls[radio.id] {
+                XCTAssertTrue(control.accessibilityTraits.contains(.selected))
+            }
+        }
+        func assertChoice(_ value: String, _ radio: NodeView) throws {
+            waitFor("the bound radio is checked") { radio.props["checked"] == "true" }
+            let state = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.agent(#"{"op":"state"}"#).utf8)) as? [String: Any])
+            XCTAssertEqual((state["slots"] as? [String: Any])?["choice"] as? String, value)
+            let control = try XCTUnwrap(p.controls.controls[radio.id])
+            XCTAssertTrue(control.accessibilityTraits.contains(.selected))
+            XCTAssertFalse(radio.isHidden)
+        }
+        for (targetName, rowName, value) in [("radio-height", "radio-height", "height"),
+                                          ("radio-ground", "radio-ground", "ground"),
+                                          ("radio-label", "radio-height", "height"),
+                                          ("radio-ground-label", "radio-ground", "ground")] {
+            let row = try node(rowName), radio = try node("\(value)-choice")
+            XCTAssertNil(agent.reveal(["id": Int(row.id)])["error"])
+            l.collection.layoutIfNeeded()
+            let cell = try XCTUnwrap(l.cell(row.id) as? UICollectionViewListCell)
+            let count = heard.count
+            XCTAssertNil(agent.tap(["id": Int(try node(targetName).id)])["error"])
+            XCTAssertEqual(Array(heard.dropFirst(count)), [radio.id], "one input per row or label tap")
+            try assertChoice(value, radio)
+            XCTAssertEqual(heard.last, radio.id)
+            XCTAssertTrue(cell.accessories.isEmpty, "the carried control shows the selection")
+        }
+        XCTAssertEqual(heard.count, 7)
+        XCTAssertEqual(try node("height-choice").props["checked"], "false")
+        XCTAssertEqual(try node("nested-choice").props["checked"], "false")
+        for value in ["height", "ground", "nested", "height"] {
+            let radio = try node("\(value)-choice")
+            XCTAssertNil(agent.reveal(["id": Int(radio.id)])["error"])
+            let native = try XCTUnwrap(p.controls.controls[radio.id])
+            let count = heard.count
+            XCTAssertFalse(native.accessibilityTraits.contains(.selected))
+            let activated = native.accessibilityActivate()
+            XCTAssertTrue(activated)
+            guard activated else { continue }
+            waitFor("one input from accessibility activation") { heard.count > count }
+            XCTAssertEqual(Array(heard.dropFirst(count)), [radio.id])
+            try assertChoice(value, radio)
+            XCTAssertTrue(native.accessibilityActivate(), "a checked choice accepts activation")
+            XCTAssertEqual(heard.count, count + 1, "a checked choice sends no second input")
+            XCTAssertEqual(native.accessibilityLabel, value == "ground" ? "Explicit ground" : "\(value.capitalized) choice")
+        }
+        let height = try node("height-choice"), label = try node("radio-label")
+        let native = try XCTUnwrap(p.controls.controls[height.id])
+        p.apply(wireBatch([["op": "props", "id": label.id, "set": ["text": "Updated height"]]]))
+        XCTAssertEqual(native.accessibilityLabel, "Updated height", "the row's name follows its text")
+        p.apply(wireBatch([["op": "props", "id": height.id, "set": ["accessibilityLabel": "Explicit height"]]]))
+        XCTAssertEqual(native.accessibilityLabel, "Explicit height")
+        p.apply(wireBatch([["op": "props", "id": height.id, "clear": ["accessibilityLabel"]]]))
+        XCTAssertEqual(native.accessibilityLabel, "Updated height", "clearing an explicit label restores the row name")
+    }
+
     /// A custom row first, a standard row of the same symbol after it.
     func customFirst() -> GroupedListModel {
         GroupedListModel(style: "inset-grouped", sections: [
@@ -19,39 +133,86 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         ])
     }
 
+    func testCarriedLabelsSpeakAsOneCell() throws {
+        var title: String? = "First and last"
+        var value = "$20"
+        let p = presenter {
+            GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 2, header: nil, footer: nil, rows: [
+                    Row(view: 21, custom: true, title: title, secondary: value),
+                    Row(view: 10, custom: title == nil, title: title, secondary: value),
+                ]),
+            ])
+        }
+        p.apply(wireBatch([
+            ["op": "props", "id": 21, "set": ["groupedPlainLabel": "true"]],
+            ["op": "create", "id": 30, "kind": "view"],
+            ["op": "create", "id": 31, "kind": "text", "props": ["text": "First   and    last"]],
+            ["op": "create", "id": 32, "kind": "text", "props": ["text": "$20"]],
+            ["op": "create", "id": 33, "kind": "image", "props": ["accessibilityLabel": "Favourite"]],
+            ["op": "children", "id": 30, "ids": [33, 31, 32]],
+            ["op": "children", "id": 21, "ids": [30]],
+        ]))
+        let carried = try cell(p, 21), standard = try cell(p, 10)
+        XCTAssertTrue(p.views[21]?.superview === carried.contentView)
+        XCTAssertTrue(standard.contentConfiguration is UIListContentConfiguration)
+        XCTAssertTrue(carried.isAccessibilityElement)
+        XCTAssertEqual(standard.accessibilityLabel, "First and last, $20")
+        XCTAssertEqual(carried.accessibilityLabel, standard.accessibilityLabel)
+        value = "$21"
+        p.apply(wireBatch([["op": "props", "id": 32, "set": ["text": "$21"]]]))
+        XCTAssertEqual(carried.accessibilityLabel, "First and last, $21")
+        title = nil
+        p.apply(wireBatch([["op": "props", "id": 31, "set": ["text": ""]]]))
+        XCTAssertFalse(carried.isAccessibilityElement)
+        XCTAssertNil(carried.accessibilityLabel)
+        XCTAssertTrue(try XCTUnwrap(p.views[33]).isAccessibilityElement)
+        p.apply(wireBatch([["op": "props", "id": 33, "set": ["accessibilityElementsHidden": "true"]]]))
+        XCTAssertTrue(try XCTUnwrap(p.views[33]).accessibilityElementsHidden)
+    }
+
     func testACustomRowsSymbolIsAListCellsImageAndItsLineStartsUnderItsContent() throws {
         let p = presenter { self.customFirst() }
-        // The kernel's boxes for a row of a leading symbol (the sheet's 24 by
-        // 20, 16 in), its content inset 56 past it, spanning its card.
+        // The fixture's 17-point symbol and offsets are the default text size's
+        window.traitOverrides.preferredContentSizeCategory = .large
+        window.layoutIfNeeded() // traits reach the views at layout
+        let l = try list(p)
+        l.collection.layoutIfNeeded()
+        // Read the card's width and UIKit's cell margins, which the device decides
+        let card = try cell(p, 10).bounds.width, margins = try XCTUnwrap(l.margins()), left = margins.cellLeft, right = margins.cellRight
+        // The kernel's boxes for a row of a leading symbol (the sheet's 24 by 20, at the left margin), its content 40
+        // points from the symbol's leading edge to the right margin, and its chevron at the right margin.
         p.apply(wireBatch([
             ["op": "create", "id": 30, "kind": "image", "props": ["imageSource": "symbol:person", "symbolName": "person.circle"], "style": ["font_size": 17.0, "object_fit": "contain"]],
             ["op": "create", "id": 31, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward"], "style": ["font_size": 17.0]],
             ["op": "children", "id": 21, "ids": [30, 31]],
-            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 61.0],
-            ["op": "frame", "id": 30, "x": 16.0, "y": 20.5, "w": 24.0, "h": 20.0],
-            ["op": "frame", "id": 31, "x": 344.0, "y": 23.0, "w": 10.0, "h": 14.0],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": Double(card), "h": 61.0],
+            ["op": "frame", "id": 30, "x": Double(left), "y": 20.5, "w": 24.0, "h": 20.0],
+            ["op": "frame", "id": 31, "x": Double(card - right - 10), "y": 23.0, "w": 10.0, "h": 14.0],
         ]))
         let row = try XCTUnwrap(p.views[21]), leaf = try XCTUnwrap(p.views[30])
-        row.kernelContentBox = CGRect(x: 56, y: 0, width: 298, height: 61)
+        row.kernelContentBox = CGRect(x: left + 40, y: 0, width: card - right - (left + 40), height: 61)
         // The next batch carries the row again, which notes its line and lays
         // the list out again for it.
         p.apply(wireBatch([["op": "props", "id": 21, "set": ["testId": "custom"]]]))
-        let l = try list(p)
         l.collection.layoutIfNeeded()
         let custom = try cell(p, 21), standard = try cell(p, 10)
         XCTAssertTrue(row.superview === custom.contentView)
         XCTAssertTrue(leaf.listSymbol, "the first child, a symbol")
         XCTAssertFalse(try XCTUnwrap(p.views[31]).listSymbol, "an accessory's chevron is no leading symbol")
-        // UIKit draws a cell's image at the large scale of the body's size
-        // (its `preferredSymbolConfiguration`), at its own size, centred.
+        // UIKit draws a cell's image at the large scale of the body's size at
+        // the default text size (its `preferredSymbolConfiguration`), at its
+        // own size, centred.
         func images(_ v: UIView) -> [UIImageView] { (v as? UIImageView).map { [$0] } ?? v.subviews.flatMap(images) }
         let theirs = try XCTUnwrap(images(standard.contentView).first { $0.frame.width > 20 })
         let ours = try XCTUnwrap(leaf.symbolView)
         let drawn = try XCTUnwrap(ours.image).size
         XCTAssertEqual(drawn.width, theirs.bounds.width, accuracy: 0.5, "the symbol as wide as the standard row's")
         XCTAssertEqual(drawn.height, theirs.bounds.height, accuracy: 0.5, "and as tall")
-        XCTAssertEqual(ours.contentMode, .center)
-        XCTAssertFalse(ours.clipsToBounds, "its own size, past the sheet's box")
+        XCTAssertEqual(ours.bounds.width, drawn.width, accuracy: 0.5, "its view its own size, so drawn unscaled")
+        XCTAssertEqual(ours.bounds.height, drawn.height, accuracy: 0.5)
+        XCTAssertFalse(leaf.bounds.contains(ours.frame), "the symbol overhangs the sheet's box")
+        XCTAssertTrue(ours.superview === leaf && !leaf.clipsToBounds && leaf.layer.mask == nil, "and nothing trims it to that box")
         XCTAssertEqual(ours.convert(ours.bounds, to: custom).midX, theirs.convert(theirs.bounds, to: standard).midX, accuracy: 0.5,
                        "centred where the standard row's is")
         // The line under the custom row starts under its content, where the
@@ -64,16 +225,58 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         }
         let mine = try XCTUnwrap(under(custom), "a line under the custom row")
         let theirLine = try XCTUnwrap(under(standard), "a line under the standard row")
-        XCTAssertEqual(mine.minX, 56, accuracy: 0.5, "under its content")
+        XCTAssertEqual(mine.minX, left + 40, accuracy: 0.5, "under its content")
         XCTAssertEqual(mine.minX, theirLine.minX, accuracy: 0.5, "as the standard row's")
         // Its content moves in a batch that keeps its height: the line follows.
-        row.kernelContentBox = CGRect(x: 16, y: 0, width: 338, height: 61)
+        row.kernelContentBox = CGRect(x: left, y: 0, width: card - right - left, height: 61)
         p.apply(wireBatch([["op": "props", "id": 21, "set": ["testId": "moved"]]]))
         l.collection.layoutIfNeeded()
         let moved = lines(l.collection).map { $0.convert($0.bounds, to: l.collection) }
         let frame = custom.convert(custom.bounds, to: l.collection)
         let line = try XCTUnwrap(moved.first { abs($0.maxY - frame.maxY) < 1.5 })
-        XCTAssertEqual(line.minX - frame.minX, 16, accuracy: 0.5, "the line where the content now starts")
+        XCTAssertEqual(line.minX - frame.minX, left, accuracy: 0.5, "the line where the content now starts")
+    }
+
+    /// A carried row's leading symbol laid out again in the same box leaves its image view's geometry as it was:
+    /// a fling lays out again each row it carries into a cell or takes home (`symbolGeometryChanges`).
+    func testACarriedRowsSymbolLaidOutAgainLeavesItsViewWhereItIs() throws {
+        let p = presenter { self.customFirst() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 30, "kind": "image", "props": ["imageSource": "symbol:person", "symbolName": "person.circle"], "style": ["font_size": 17.0, "object_fit": "contain"]],
+            ["op": "children", "id": 21, "ids": [30]],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 61.0],
+            ["op": "frame", "id": 30, "x": 16.0, "y": 20.5, "w": 24.0, "h": 20.0],
+        ]))
+        let row = try XCTUnwrap(p.views[21]), leaf = try XCTUnwrap(p.views[30])
+        p.apply(wireBatch([["op": "props", "id": 21, "set": ["testId": "custom"]]]))
+        try list(p).collection.layoutIfNeeded()
+        XCTAssertTrue(row.superview === (try cell(p, 21)).contentView, "the row is carried into its cell")
+        XCTAssertTrue(leaf.listSymbol, "its first child is its leading symbol")
+        let view = try XCTUnwrap(leaf.symbolView)
+        // At its own size, centred in its box, as UIKit draws a standard cell's image
+        func assertPlaced(_ step: String) {
+            let box = leaf.contentBox()
+            XCTAssertNotNil(view.image, step)
+            XCTAssertFalse(view.frame.isEmpty, "\(step): the symbol is placed")
+            XCTAssertEqual(view.frame.size, view.image?.size ?? .zero, "\(step): at the symbol's own size")
+            XCTAssertNotEqual(view.frame.size, box.size, "\(step): not at its box's")
+            XCTAssertEqual(view.frame.midX, box.midX, accuracy: 0.001, "\(step): centred in its box")
+            XCTAssertEqual(view.frame.midY, box.midY, accuracy: 0.001, step)
+        }
+        assertPlaced("carried")
+        let resized = symbolGeometryChanges(of: view) {
+            p.apply(wireBatch([["op": "frame", "id": 30, "x": 16.0, "y": 19.5, "w": 26.0, "h": 22.0]]))
+            leaf.layoutIfNeeded()
+        }
+        assertPlaced("in a new box")
+        XCTAssertTrue(resized.contains { $0.hasPrefix("position") }, "a new box moves the symbol's view: \(resized)")
+        XCTAssertTrue(leaf.listSymbol)
+        let moves = symbolGeometryChanges(of: view) {
+            leaf.setNeedsLayout()
+            leaf.layoutIfNeeded()
+        }
+        assertPlaced("laid out again")
+        XCTAssertEqual(moves, [], "laid out again in the same box, the symbol's view stays where it is")
     }
 
     /// A leading symbol stands at the row's inset, its content's edge, and the
@@ -285,7 +488,7 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
             ["op": "frame", "id": 30, "x": 16.0, "y": 0.0, "w": 354.0, "h": 52.0],
         ]))
         background.view.addSubview(try XCTUnwrap(p.views[1]))
-        p.modals.present(try XCTUnwrap(p.views[90]), navigation: UIViewController(), from: background, preceding: nil, owner: owner)
+        p.modalHost.present(try XCTUnwrap(p.views[90]), navigation: UIViewController(), from: background, preceding: nil, owner: owner)
         XCTAssertTrue(try XCTUnwrap(p.views[1]).inert, "the sheet makes the list inert")
 
         rows.insert(Row(view: 21, custom: true), at: 0)
@@ -301,7 +504,7 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
             ["op": "frame", "id": 23, "x": 370.0, "y": 0.0, "w": 60.0, "h": 52.0],
             ["op": "frame", "id": 30, "x": 16.0, "y": 52.0, "w": 354.0, "h": 52.0],
         ]))
-        p.modals.closeTop(animated: false)
+        p.modalHost.closeTop(animated: false)
         XCTAssertFalse(try XCTUnwrap(p.views[21]).inert, "the sheet closed")
         // A batch that changes nothing in the row keeps it as it is.
         p.apply(wireBatch([["op": "props", "id": 4, "set": ["testId": "rows"], "clear": [String]()]]))

@@ -3,6 +3,48 @@
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
+// LLP 1126.002 D4: only the live watch plan's dependencies decide admission.
+// The mixed bake's receipt names Rust ownership without executing either module.
+pub(crate) fn check_watch_sources(
+    app: &Path,
+    out: &Path,
+    target: &str,
+    entries: &std::collections::BTreeMap<String, contract::snapshot::Entry>,
+) -> Result<(), String> {
+    if !target.contains("apple-watchos") || !app.join("app.ts").is_file() {
+        return Ok(());
+    }
+    let Some((watch, plan)) = entries.values().find_map(|entry| {
+        if let contract::snapshot::Declaration::Watch(watch) = &entry.declaration {
+            Some((watch, &entry.plan))
+        } else {
+            None
+        }
+    }) else {
+        return Ok(());
+    };
+    let path = out.join("app.module.json");
+    let metadata: Value = match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let rust = metadata["rustSources"].as_array();
+    let refused: Vec<_> = plan
+        .application_source_rows()
+        .map(|row| plan.str(row.name))
+        .filter(|name| !rust.is_some_and(|sources| sources.iter().any(|s| s == name)))
+        .map(|name| format!("watch-typescript: watch entry `{}` reaches TypeScript source `{name}` in app.ts; use a Rust source until LLP 1126.001 §5 Q3's watch Hermes gate passes", watch.source))
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(refused.join("\n"))
+    }
+}
+
 pub(crate) fn emit(
     out: &Path,
     typescript: bool,
@@ -42,7 +84,13 @@ pub(crate) fn emit(
             json!({"name":name, "sha256":exact_update::sha256_hex(&bytes), "bytes":bytes.len()}),
         );
     }
-    if typescript && !entries.is_empty() {
+    // Every Apple TypeScript binary carries its module pair in its embedded
+    // roster (LLP 1156.008.000 D2.3) so `apply_release` and `Check::Current`
+    // match published seq-N heads without special-casing non-widget apps.
+    if typescript
+        && (!entries.is_empty()
+            || (out.join("app.hbc").is_file() && out.join("app.module.json").is_file()))
+    {
         std::fs::create_dir_all(out.join("typescript")).map_err(|e| e.to_string())?;
         for file in ["app.hbc", "app.module.json"] {
             let bytes = std::fs::read(out.join(file)).map_err(|e| e.to_string())?;
@@ -171,11 +219,14 @@ mod tests {
                 channel: "development".into(),
                 origin: None,
                 activate: "next-launch".into(),
+                check_interval: None,
                 target: target.into(),
                 embedded: Value::Null,
                 reach: Value::Null,
                 painter: None,
+                window_controls_overlay: false,
                 game: false,
+                host_work: false,
             };
             crate::receipt::emit(
                 &mut compat,
@@ -185,6 +236,7 @@ mod tests {
                 &manifest,
                 &out,
                 &entries,
+                None,
             )
             .unwrap();
             let assets = compat.embedded["assets"].as_array().unwrap();
@@ -207,6 +259,7 @@ mod tests {
                 &manifest,
                 &out,
                 &entries,
+                None,
             )
             .unwrap();
             assert_eq!(compat.embedded["trust"], "production", "{platform}");
@@ -240,11 +293,14 @@ mod tests {
                 channel: "development".into(),
                 origin: None,
                 activate: "next-launch".into(),
+                check_interval: None,
                 target: String::new(),
                 embedded: Value::Null,
                 reach: Value::Null,
                 painter: None,
+                window_controls_overlay: false,
                 game: false,
+                host_work: false,
             };
             crate::receipt::emit(
                 &mut compat,
@@ -254,6 +310,7 @@ mod tests {
                 &manifest,
                 &out,
                 &entries,
+                None,
             )
             .unwrap();
             let bytes = std::fs::read(out.join("app.plan")).unwrap();
@@ -303,6 +360,108 @@ mod tests {
         assert_eq!(plans["watch"]["sha256"], exact_update::sha256_hex(&bytes));
         assert!(assets.iter().any(|c| c["name"] == "plans/watch.plan"));
         assert!(!out.join("plans/widgets.json").exists());
+    }
+
+    #[test]
+    fn watch_bake_refuses_only_sources_owned_by_typescript() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("exact-watch-sources-{}", std::process::id())),
+        );
+        let out = dir.0.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let package = dir.0.join("node_modules/@exact/geolocation");
+        std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/geolocation");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source, package).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(source, package).unwrap();
+        std::fs::write(dir.0.join("app.ts"), "").unwrap();
+        std::fs::write(dir.0.join("app.contract"), "shape Label\n  text: string\ncomponent App\n  resource phone = phoneOnly() as shape Label\n  view\n    text phone.text\n").unwrap();
+        std::fs::write(dir.0.join("app.json"), r#"{"app":{"id":"test.watch","name":"Watch"},"watch":{"source":"watch.contract","component":"Watch"}}"#).unwrap();
+        let manifest = Manifest::read(&dir.0).unwrap();
+        let main = contract::compile_path(&dir.0.join("app.contract")).unwrap();
+        std::fs::write(out.join("app.plan"), main.encode()).unwrap();
+        std::fs::write(out.join("app.hbc"), b"bytecode").unwrap();
+        std::fs::write(
+            out.join("app.module.json"),
+            r#"{"rustSources":["rustValue"]}"#,
+        )
+        .unwrap();
+        let emit = |target: &str| {
+            let entries = contract::snapshot::compile_entries(&dir.0, &manifest).unwrap();
+            let mut compat = crate::Compat {
+                id: "a".repeat(32),
+                inputs: json!({"trust":"development"}),
+                channel: "development".into(),
+                origin: None,
+                activate: "next-launch".into(),
+                check_interval: None,
+                target: target.into(),
+                embedded: Value::Null,
+                reach: Value::Null,
+                painter: None,
+                window_controls_overlay: false,
+                game: false,
+                host_work: false,
+            };
+            crate::receipt::emit(
+                &mut compat,
+                "development",
+                &dir.0,
+                ("ios", target),
+                &manifest,
+                &out,
+                &entries,
+                None,
+            )
+        };
+        std::fs::write(
+            dir.0.join("face.contract"),
+            "component Face\n  props\n    label: string\n  view\n    text label\n",
+        )
+        .unwrap();
+        let cases = [
+            ("shape Label\n  text: string\ncomponent Watch\n  resource value = rustValue() as shape Label\n  view\n    text value.text\n", None),
+            ("shape Clock\n  epochAtZero: number\ncomponent Watch\n  resource clock = exactTime() as shape Clock\n  view\n    text clock.epochAtZero.toString()\n", None),
+            ("component Watch\n  view\n    text \"Static\"\n", None),
+            ("use geolocationStatus, GeolocationStatus from \"@exact/geolocation\"\ncomponent Watch\n  resource status = geolocationStatus() as shape GeolocationStatus\n  view\n    text status.state\n", None),
+            ("shape Label\n  text: string\ncomponent Watch\n  resource value = typescriptValue() as shape Label\n  view\n    text value.text\n", Some("typescriptValue")),
+            ("shape Label\n  text: string\ncomponent Watch\n  mutation result as shape Label\n  action refresh\n    send result = typescriptValue()\n  view\n    button press=refresh\n      text \"Refresh\"\n", Some("typescriptValue")),
+            ("use Face from \"./face.contract\"\nshape Label\n  text: string\ncomponent Watch\n  resource value = typescriptValue() as shape Label\n  view\n    Face(label=value.text)\n", Some("typescriptValue")),
+        ];
+        for (source, refused) in cases {
+            std::fs::write(dir.0.join("watch.contract"), source).unwrap();
+            emit("aarch64-apple-ios-sim").unwrap();
+            for target in [
+                "aarch64-apple-watchos-sim",
+                "aarch64-apple-watchos",
+                "arm64_32-apple-watchos",
+            ] {
+                let result = emit(target);
+                if let Some(name) = refused {
+                    let refusal = result.unwrap_err();
+                    for word in ["watch.contract", name, "app.ts", "Q3"] {
+                        assert!(refusal.contains(word), "{refusal}");
+                    }
+                    assert!(!refusal.contains("phoneOnly"), "{refusal}");
+                } else {
+                    result.unwrap();
+                    assert!(out.join("plans/watch.plan").is_file());
+                }
+            }
+        }
+        std::fs::write(dir.0.join("watch.contract"), cases[0].0).unwrap();
+        for metadata in [Some("{}"), None] {
+            let path = out.join("app.module.json");
+            if let Some(metadata) = metadata {
+                std::fs::write(&path, metadata).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let refusal = emit("aarch64-apple-watchos-sim").unwrap_err();
+            assert!(refusal.contains("rustValue"), "{refusal}");
+        }
     }
 
     #[test]
@@ -359,6 +518,85 @@ mod tests {
         copy(&out, &destination, &empty).unwrap();
         for tree in ["activities", "plans"] {
             assert!(!out.join(tree).exists() && !destination.join(tree).exists());
+        }
+    }
+
+    #[test]
+    fn non_widget_apple_typescript_app_embeds_module_pair_and_matches_current() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("exact-ts-no-widgets-{}", std::process::id())),
+        );
+        let out = dir.0.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(
+            dir.0.join("app.contract"),
+            "component App\n  view\n    text \"app\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("app.json"),
+            r#"{"app":{"id":"test.ts.app","name":"TestTS"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("app.ts"), "").unwrap();
+        std::fs::write(out.join("app.hbc"), b"hermes bytecode").unwrap();
+        std::fs::write(out.join("app.module.json"), br#"{"grants":""}"#).unwrap();
+
+        let entries = contract::snapshot::entries(&dir.0).unwrap();
+        assert!(entries.is_empty());
+        let manifest = Manifest::read(&dir.0).unwrap();
+        let plan = contract::compile_path(&dir.0.join("app.contract")).unwrap();
+        let plan_bytes = plan.encode();
+        std::fs::write(out.join("app.plan"), &plan_bytes).unwrap();
+
+        for (platform, target) in [
+            ("ios", "aarch64-apple-ios"),
+            ("android", "aarch64-linux-android"),
+            ("linux", "x86_64-unknown-linux-gnu"),
+        ] {
+            let mut compat = crate::Compat {
+                id: "b".repeat(64),
+                inputs: json!({"trust":"development","store":{"L":"A"}}),
+                channel: "prod".into(),
+                origin: None,
+                activate: "next-launch".into(),
+                check_interval: None,
+                target: target.into(),
+                embedded: Value::Null,
+                reach: Value::Null,
+                painter: None,
+                window_controls_overlay: false,
+                game: false,
+                host_work: false,
+            };
+            crate::receipt::emit(
+                &mut compat,
+                "development",
+                &dir.0,
+                (platform, target),
+                &manifest,
+                &out,
+                &entries,
+                None,
+            )
+            .unwrap();
+            let assets = compat.embedded["assets"].as_array().unwrap();
+            let names: Vec<_> = assets.iter().filter_map(|c| c["name"].as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["typescript/app.hbc", "typescript/app.module.json"],
+                "{platform}"
+            );
+            let copied = dir.0.join(format!("copy-{platform}"));
+            copy(&out, &copied, assets).unwrap();
+            assert_eq!(
+                std::fs::read(copied.join("typescript/app.hbc")).unwrap(),
+                b"hermes bytecode"
+            );
+            assert_eq!(
+                std::fs::read(copied.join("typescript/app.module.json")).unwrap(),
+                br#"{"grants":""}"#
+            );
         }
     }
 }

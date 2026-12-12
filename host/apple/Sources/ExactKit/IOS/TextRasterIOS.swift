@@ -1,7 +1,8 @@
 // UIKit paragraph layers consume pixels from the same workers and paint routine
 // as AppKit. Native views, inline links and accessibility keep their identities.
+// Run `bun bench/scroll-pump/run.mjs` when changing text prefetch during scrolling.
 // @ref LLP 1044.000 §6 S5
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 import CoreText
 
@@ -20,7 +21,7 @@ final class TextRasterizer {
             case queued, running, abandoned, finished(TextRasterImage?), consumed
         }
         private var state = State.queued
-        init(_ node: NodeView, key: TextRasterKey, namespace: Int) {
+        package init(_ node: NodeView, key: TextRasterKey, namespace: Int) {
             self.node = node; self.key = key; self.namespace = namespace; incarnation = node.incarnation
             diagnosticNode = node.id
             group.enter()
@@ -118,8 +119,12 @@ final class TextRasterizer {
     private static let keptEntryLimit = 64 * 1024
     private func keptImage(_ key: TextRasterKey, namespace: Int) -> TextRasterImage? {
         if namespace != keptNamespace { kept.removeAll(); keptBytes = 0; keptNamespace = namespace; return nil }
-        guard var hit = kept[key.anyRoom], hit.key.serves(key, ink: hit.image.ink, shadows: hit.image.shadows) else { return nil }
-        keptClock += 1; hit.used = keptClock; kept[key.anyRoom] = hit
+        let any = key.anyRoom
+        guard let idx = kept.index(forKey: any) else { return nil }
+        let hit = kept.values[idx]
+        guard hit.key.serves(key, ink: hit.image.ink, shadows: hit.image.shadows) else { return nil }
+        keptClock += 1
+        kept.values[idx].used = keptClock
         return hit.image
     }
     private func sharedImage(_ image: TextRasterImage?, for key: TextRasterKey, namespace: Int) -> TextRasterImage? {
@@ -174,16 +179,28 @@ final class TextRasterizer {
     /// painted in bands of the view's rows.
     /// `urgent`: the band is painted on the main thread now, so it is no
     /// taller than it must be; a worker's band leads the scroll instead.
-    private func key(_ node: NodeView, urgent: () -> Bool) -> TextRasterKey {
-        let scale = max(1, node.window?.screen.scale ?? node.traitCollection.displayScale)
+    private func key(_ node: NodeView, scale displayScale: CGFloat? = nil, urgent: () -> Bool) -> TextRasterKey? {
+        let scale = displayScale ?? max(1, node.window?.screen.scale ?? node.traitCollection.displayScale)
         let box = node.paragraphBox(), room = node.textRasterRoom(box)
-        var key = TextRasterKey(spec: node.paragraphSpec(), size: box.size, box: CGRect(origin: .zero, size: box.size), scale: scale, room: room)
+        let spec = node.paragraphSpec()
+        let specHash: Int
+        if let cached = node.specs?.cachedHash {
+            specHash = cached
+        } else {
+            var sh = Hasher(); sh.combine(spec); specHash = sh.finalize()
+            node.textMore.cachedHash = specHash
+        }
+        var key = TextRasterKey(spec: spec, size: box.size, box: CGRect(origin: .zero, size: box.size), scale: scale, room: room, specHash: specHash)
         // Whole ordinary paragraphs, viewport bands for tall ones. Never allocate
         // to an unbreakable line's advance; the shared painter clips its ink.
         if room.height > 4096 || room.width * room.height * scale * scale * 4 > Self.maximumBytes {
             // `band` and `keeps` measure from the view's top left.
             let inView = { (r: CGRect) in r.offsetBy(dx: -room.minX, dy: -room.minY) }
-            let port = (node.presenter?.textPreparationRect(node) ?? node.bounds).offsetBy(dx: -box.minX, dy: -box.minY)
+            let prepared = node.presenter?.textPreparationRect(node) ?? node.bounds
+            // An offscreen tall paragraph past reach has no band to paint yet;
+            // submitting a zero-height clip would fail and latch `textRasterFailed`.
+            guard !prepared.isEmpty else { return nil }
+            let port = prepared.offsetBy(dx: -box.minX, dy: -box.minY)
             let down = node.textMore.bandTravel.follow(port)
             // Kept until the port nears its edge ahead; then a worker paints the next.
             if let old = node.textRasterKey, var clip = old.clip, clip.minY <= port.minY, clip.maxY >= port.maxY,
@@ -236,30 +253,43 @@ final class TextRasterizer {
     /// and a batch's display pass asks again of every paragraph it gave new
     /// words.
     @discardableResult
-    func ensure(_ node: NodeView, urgent isUrgent: @autoclosure () -> Bool, now: Bool = false, priority: Operation.QueuePriority = .normal) -> Bool {
+    func ensure(_ node: NodeView, urgent isUrgent: @autoclosure () -> Bool, now: Bool = false, priority: Operation.QueuePriority = .normal, scale displayScale: CGFloat? = nil) -> Bool {
         guard node.canRasterText else { return true }
+        let resolvedScale = displayScale ?? max(1, node.window?.screen.scale ?? node.traitCollection.displayScale)
+        if let existing = node.textRasterKey, existing.clip == nil,
+           existing.scale == resolvedScale,
+           let specKey = node.cachedTextSpecKey, specKey.theme == ThemeRoles.generation, specKey.system == SystemColor.generation {
+            let box = node.paragraphBox()
+            if existing.size == box.size, existing.room == node.textRasterRoom(box),
+               (node.textRasterReady || (!now && !isUrgent())) {
+                return true
+            }
+        }
         // Asked once, and only when needed: it walks the clipping ancestors.
         lazy var urgent = isUrgent()
-        let key = key(node, urgent: { urgent })
+        guard let key = key(node, scale: resolvedScale, urgent: { urgent }) else { return true }
         // Pixels that hold what `key`'s would are its own (`TextRasterKey.serves`).
         if node.textRasterKey != key, node.textRasterServes(key) { node.adoptTextRaster(key) }
         if node.textRasterKey == key && node.textRasterReady { return true }
-        let visible = node.presenter?.textUrgentRect(node) ?? .zero
-        // A whole paragraph's pixels of other words are none of this text's:
-        // an urgent paint replaces them now, rather than a worker a frame
-        // later. A tall paragraph's bands, a long text and a shadowed one
-        // (each line a blurred layer) keep the worker path.
-        let otherWords = key.clip == nil && node.textRasterSpec != key.spec
-            && key.spec.shadow == nil && !key.spec.runs.contains { $0.shadow != nil }
-            && key.spec.runs.reduce(0) { $0 + $1.text.utf16.count } <= Self.urgentWords
-        let missingPixels = node.textRaster == nil || !node.textRasterFrame.contains(visible) || now || otherWords
-        if node.textRasterKey == key && (node.textRasterReady || !urgent || !missingPixels) { return true }
-        let firstPixels = urgent && missingPixels
+        let missingPixels = !urgent ? false : (node.textRaster == nil || now || {
+            let otherWords = key.clip == nil && node.textRasterSpec != key.spec
+                && key.spec.shadow == nil && !key.spec.runs.contains { $0.shadow != nil }
+                && key.spec.runs.reduce(0) { $0 + $1.text.utf16.count } <= Self.urgentWords
+            if otherWords { return true }
+            let visible = node.presenter?.textUrgentRect(node) ?? .zero
+            return !node.textRasterFrame.contains(visible)
+        }())
+        if node.textRasterKey == key && (node.textRasterReady || !missingPixels) { return true }
+        let firstPixels = missingPixels
         let pending = working.last { $0.node === node }
         guard let engine = node.text else { return true }
         if key.clip == nil, let image = keptImage(key, namespace: engine.namespace) {
             if let pending { _ = pending.abandon() }
             node.textRasterKey = key; node.textRasterReady = false; node.textRasterFailed = false
+            if firstPixels, urgentBatch != nil, let drawing = image.drawing, MainActor.assumeIsolated({ drawing.liveCoverage == nil }) {
+                urgentBatch?.append(UrgentPaint(node: node, key: key, job: nil, cachedImage: image, reusedLines: nil, namespace: engine.namespace))
+                return true
+            }
             node.showTextRaster(image, for: key)
             return true
         }
@@ -270,37 +300,30 @@ final class TextRasterizer {
             if take(pending), node.textRasterReady { return true }
         }
         guard firstPixels || hasRoom else { return false }
-        let measured = engine.measuredBreaks(key.spec, width: key.box.width)
-        let paragraph = measured == nil ? node.paragraphLayout() : nil
-        guard let geometry = measured ?? paragraph.map(LineGeometry.init) else { return true }
-        let source = paragraph?.shape?.attributed ?? engine.attributed(key.spec)
-        let job = TextRasterJob(source: source.copy() as! NSAttributedString, ranges: geometry.ranges, baselines: geometry.baselines,
-            flush: key.spec.align == 1 ? 0.5 : key.spec.align == 2 ? 1 : 0, whiteSpace: key.spec.whiteSpace, justifies: key.spec.align == 3, insets: paragraph?.insets ?? LineInsets(key.spec, source: source),
-            box: key.box, size: key.size, scale: key.scale, clip: key.clip, room: key.room,
-            ellipsis: key.spec.ellipsis, crop: true, clamped: geometry.clamped, shadow: key.spec.hdrShadow.map(TextRunShadow.init),
-            antialiased: key.spec.antialiased,
-            measuredGlyphs: engine.measuredGlyphs(key.spec, width: key.box.width),
-            measuredColor: TextEngine.color(key.spec.color).cgColor)
+        guard let built = jobWithLines(node, key: key, engine: engine) else { return true }
+        let job = built.job
         // A job for the paragraph's previous text or box paints nothing now.
         if let pending { _ = pending.abandon() }
         node.textRasterKey = key; node.textRasterReady = false; node.textRasterFailed = false
         if firstPixels, urgentBatch != nil {
-            urgentBatch?.append(UrgentPaint(node: node, key: key, job: job, namespace: engine.namespace))
+            urgentBatch?.append(UrgentPaint(node: node, key: key, job: job, cachedImage: nil, reusedLines: built.lines, namespace: engine.namespace))
         } else if firstPixels {
-            let post = Presenter.signposts.beginInterval("text-raster-urgent"), phase = HostPhases.shared.begin(.text)
+            let signpostsOn = Presenter.signpostLog.signpostsEnabled
+            let post = signpostsOn ? Presenter.signposts.beginInterval("text-raster-urgent") : nil
+            let phase = HostPhases.shared.begin(.text)
             defer { HostPhases.shared.end(phase) }
-            let image = job.renderDiagnosed(node: node.id)
+            let image = job.renderDiagnosed(node: node.id, lines: built.lines)
             node.showTextRaster(image, for: key)
             if key.clip == nil { keep(image, for: key, namespace: engine.namespace) }
-            Presenter.signposts.endInterval("text-raster-urgent", post)
+            if let post { Presenter.signposts.endInterval("text-raster-urgent", post) }
         } else {
             let work = Work(node, key: key, namespace: engine.namespace)
             working.append(work)
             work.group.notify(queue: .main) { [weak self] in self?.publish(work) }
             let operation = BlockOperation {
                 work.perform {
-                    let post = Presenter.signposts.beginInterval("text-raster-worker")
-                    defer { Presenter.signposts.endInterval("text-raster-worker", post) }
+                    let post = Presenter.signpostLog.signpostsEnabled ? Presenter.signposts.beginInterval("text-raster-worker") : nil
+                    defer { if let post { Presenter.signposts.endInterval("text-raster-worker", post) } }
                     return job.renderPrepared(node: work.diagnosticNode)
                 }
             }
@@ -312,18 +335,86 @@ final class TextRasterizer {
         }
         return true
     }
+    private static let emptyAttributed = NSAttributedString()
+
+    /// The job that paints `key`'s pixels of `node`'s paragraph. For a band,
+    /// it lays out only the band's lines: laying out all of a long paragraph's
+    /// lines would make each band cost as much as the whole paragraph.
+    func job(_ node: NodeView, key: TextRasterKey, engine: TextEngine) -> TextRasterJob? {
+        jobWithLines(node, key: key, engine: engine)?.job
+    }
+
+    private func jobWithLines(_ node: NodeView, key: TextRasterKey, engine: TextEngine) -> (job: TextRasterJob, lines: [CTLine]?)? {
+        let layout = engine.measuredLayout(key.spec, width: key.box.width)
+        let paragraph = layout.lines == nil ? node.paragraphLayout() : nil
+        guard let geometry = layout.lines ?? paragraph.map(LineGeometry.init) else { return nil }
+        let glyphs = layout.glyphs
+        let justifies = key.spec.align == 3
+        let shadow = key.spec.hdrShadow.map(TextRunShadow.init)
+        let measuredColor = TextEngine.color(key.spec.color).cgColor
+        // Skip building and copying NSAttributedString and LineInsets when render() takes the MeasuredGlyphs fast path
+        let fastGlyphs = glyphs.map { TextRasterJob.canUseMeasuredGlyphs($0, color: measuredColor) } == true
+            && !key.spec.ellipsis && geometry.clamped == nil && !justifies && shadow == nil
+        let copiedSource: NSAttributedString
+        let insets: LineInsets
+        if fastGlyphs {
+            copiedSource = Self.emptyAttributed
+            insets = LineInsets()
+        } else {
+            let source = paragraph?.shape?.attributed ?? engine.attributed(key.spec)
+            copiedSource = source.copy() as! NSAttributedString
+            insets = paragraph?.insets ?? LineInsets(key.spec, source: source)
+        }
+        // The measured glyphs' fast path pairs each of its lines with a baseline, so it takes them all
+        let lines = fastGlyphs ? (geometry.ranges, geometry.baselines) : Self.lines(geometry, in: key)
+        let reused: [CTLine]? = !fastGlyphs && key.clip == nil && geometry.clamped == nil && !justifies
+            ? paragraph?.lines : nil
+        let built = TextRasterJob(source: copiedSource, ranges: lines.0, baselines: lines.1,
+            flush: key.spec.align == 1 ? 0.5 : key.spec.align == 2 ? 1 : 0, whiteSpace: key.spec.whiteSpace, justifies: justifies, insets: insets,
+            box: key.box, size: key.size, scale: key.scale, clip: key.clip, room: key.room,
+            ellipsis: key.spec.ellipsis, crop: true, clamped: geometry.clamped, shadow: shadow,
+            antialiased: key.spec.antialiased,
+            measuredGlyphs: fastGlyphs ? glyphs : nil,
+            measuredColor: measuredColor)
+        return (built, reused)
+    }
+
+    /// A band's lines: those whose baselines lie within reach of its rows.
+    /// The reach adds the ink a job keeps past its box (`maxInkOverflow`), the
+    /// largest step between baselines (a line with an inline image), four
+    /// times the largest font size (a glyph whose ink reaches past its line)
+    /// and how far the shadows in its pixels are cast up and down
+    /// (`Spec.shadowRows`), however far that is.
+    static func lines(_ geometry: LineGeometry, in key: TextRasterKey) -> ([CFRange], [CGFloat]) {
+        let baselines = geometry.baselines
+        guard let clip = key.clip, geometry.clamped == nil, baselines.count == geometry.ranges.count, baselines.count > 1 else {
+            return (geometry.ranges, baselines)
+        }
+        var gap: CGFloat = 0
+        for i in 1..<baselines.count { gap = max(gap, baselines[i] - baselines[i - 1]) }
+        let size = key.spec.runs.map(\.size).max() ?? 0
+        // A line above the band reaches it with a shadow cast down, one below with a shadow cast up.
+        let reach = TextRasterJob.maxInkOverflow + gap + 4 * size, shadows = key.spec.shadowRows
+        let low = clip.minY - reach - shadows.down, high = clip.maxY + reach + shadows.up
+        guard let first = baselines.firstIndex(where: { $0 >= low }) else { return ([], []) }
+        let end = baselines[first...].firstIndex(where: { $0 > high }) ?? baselines.count
+        return (Array(geometry.ranges[first..<end]), Array(baselines[first..<end]))
+    }
+
     private struct UrgentPaint {
         let node: NodeView
         let key: TextRasterKey
-        let job: TextRasterJob
+        let job: TextRasterJob?
+        let cachedImage: TextRasterImage?
+        let reusedLines: [CTLine]?
         let namespace: Int
         var diagnosticNode: UInt32 { node.id }
     }
     /// The paragraphs `ensureUrgent` prepares together, while it runs.
     private var urgentBatch: [UrgentPaint]?
 
-    /// Start urgent preparation serially to limit contention on shared glyph caches.
-    private static let urgentAlone: CFTimeInterval = 0.002
+    /// Start urgent preparation serially to avoid dispatch overhead on single-label batches.
+    private static let urgentAlone: CFTimeInterval = 0.0003
 
     /// `ensure(urgent: true)` for each of `nodes`. Prepare results in turn
     /// for `urgentAlone`, then the rest at once, the main thread among the
@@ -336,24 +427,76 @@ final class TextRasterizer {
         let batch = urgentBatch ?? []
         urgentBatch = nil
         guard !batch.isEmpty else { return }
-        let post = Presenter.signposts.beginInterval("text-raster-urgent"), phase = HostPhases.shared.begin(.text)
-        defer { Presenter.signposts.endInterval("text-raster-urgent", post); HostPhases.shared.end(phase) }
+        let post = Presenter.signpostLog.signpostsEnabled ? Presenter.signposts.beginInterval("text-raster-urgent") : nil
+        let phase = HostPhases.shared.begin(.text)
+        defer {
+            if let post { Presenter.signposts.endInterval("text-raster-urgent", post) }
+            HostPhases.shared.end(phase)
+        }
+        // Deduplicate identical keys within the batch so repeated labels render once.
+        var leader: [TextRasterKey: Int] = [:]
+        var unique: [Int] = []
+        var sourceOf = [Int](repeating: -1, count: batch.count)
+        for i in batch.indices {
+            if batch[i].key.clip == nil {
+                if let first = leader[batch[i].key], batch[first].namespace == batch[i].namespace {
+                    sourceOf[i] = first
+                    continue
+                }
+                leader[batch[i].key] = i
+            }
+            unique.append(i)
+        }
+        func renderCachedCoverage(_ image: TextRasterImage, node: UInt32) -> TextRasterImage {
+            guard let drawing = image.drawing else { return image }
+            let paint = TextRenderMetrics.shared.begin()
+            let coverage = drawing.coverage()
+            TextRenderMetrics.shared.end(paint, kind: .coveragePaint, node: node,
+                width: drawing.pixelWidth, height: drawing.pixelHeight, bytes: coverage?.bytes ?? 0)
+            return coverage.map { image.replacingInk(with: .coverage($0)) } ?? image
+        }
         var images = [TextRasterImage?](repeating: nil, count: batch.count)
         images.withUnsafeMutableBufferPointer { slots in
             let start = CACurrentMediaTime()
             var next = 0
-            while next < batch.count && CACurrentMediaTime() - start < Self.urgentAlone {
-                slots[next] = batch[next].job.renderDiagnosed(node: batch[next].diagnosticNode)
+            while next < unique.count && (next == 0 || CACurrentMediaTime() - start < Self.urgentAlone) {
+                let idx = unique[next]
+                if let job = batch[idx].job {
+                    slots[idx] = job.renderDiagnosed(node: batch[idx].diagnosticNode, lines: batch[idx].reusedLines)
+                } else if let cached = batch[idx].cachedImage {
+                    slots[idx] = renderCachedCoverage(cached, node: batch[idx].diagnosticNode)
+                }
                 next += 1
             }
             let first = next
-            guard first < batch.count else { return }
-            let identifiers = batch.map(\.diagnosticNode)
-            DispatchQueue.concurrentPerform(iterations: batch.count - first) {
-                slots[first + $0] = batch[first + $0].job.renderDiagnosed(node: identifiers[first + $0])
+            guard first < unique.count else { return }
+            let remaining = Array(unique[first...])
+            let identifiers = remaining.map { batch[$0].diagnosticNode }
+            DispatchQueue.concurrentPerform(iterations: remaining.count) {
+                let idx = remaining[$0]
+                if let job = batch[idx].job {
+                    slots[idx] = job.renderPrepared(node: identifiers[$0])
+                } else if let cached = batch[idx].cachedImage {
+                    slots[idx] = renderCachedCoverage(cached, node: identifiers[$0])
+                }
             }
         }
-        for (paint, image) in zip(batch, images) { publishUrgent(paint, image: image) }
+        let publishAll = {
+            for i in batch.indices {
+                let paint = batch[i]
+                if sourceOf[i] >= 0, let image = self.keptImage(paint.key, namespace: paint.namespace) {
+                    paint.node.showTextRaster(image, for: paint.key)
+                    continue
+                }
+                let rendered = images[i] ?? (sourceOf[i] >= 0 ? images[sourceOf[i]] : nil)
+                if paint.job == nil {
+                    paint.node.showTextRaster(rendered, for: paint.key)
+                } else {
+                    self.publishUrgent(paint, image: rendered)
+                }
+            }
+        }
+        if !Presenter.animationMayBeOpen { Presenter.withoutAnimation(publishAll) } else { publishAll() }
     }
 
     private func publishUrgent(_ paint: UrgentPaint, image rendered: TextRasterImage?) {
@@ -370,11 +513,11 @@ final class TextRasterizer {
         guard !work.wasAbandoned else { return false }
         if work.group.wait(timeout: .now()) != .success {
             if work.abandon() { return false }
-            let post = Presenter.signposts.beginInterval("text-raster-wait")
+            let post = Presenter.signpostLog.signpostsEnabled ? Presenter.signposts.beginInterval("text-raster-wait") : nil
             let diagnostic = TextRenderMetrics.shared.begin()
             let done = work.group.wait(timeout: .now() + .milliseconds(8)) == .success
             TextRenderMetrics.shared.end(diagnostic, kind: .workerWait, node: work.diagnosticNode, detail: done ? 1 : 0)
-            Presenter.signposts.endInterval("text-raster-wait", post)
+            if let post { Presenter.signposts.endInterval("text-raster-wait", post) }
             guard done else { return false }
         }
         publish(work)
@@ -424,28 +567,106 @@ final class TextRasterizer {
 }
 
 extension NodeView {
-    var canRasterText: Bool {
+    /// Moving an ancestor under a canvas changes how every paragraph beneath it paints.
+    static func textRasterAncestryChanged(_ root: UIView) {
+        guard canvasOverlays.count > 0 else { return }
+        visitParagraphs(in: [root]) { node in node.presenter?.noteOwedText(node) }
+    }
+    var canRasterText: Bool { !Capture.capturing && usesTextRaster }
+    /// A capture draws directly for its duration; it does not change what the next frame owes.
+    var usesTextRaster: Bool { rastersText && !usesNumerals }
+    /// What a paragraph's raster needs of its structure, whether or not its
+    /// numerals roll instead.
+    private var rastersText: Bool {
         if textRasterFailed && textRasterKey != nil { return false }
         // `text-overflow: ellipsis` truncates in the raster job, as `draw(_:)`
         // does (LLP 1053 G5): a label stretched across a row rasters its text,
         // not a backing store of the row's width. A `line-clamp`'s last line
         // is made again from the range it broke at (`LineGeometry.clamped`).
-        guard isParagraph && flowShapes.isEmpty && columnRecord == nil && !Capture.capturing && window != nil && backgroundClip != "text"
+        guard isParagraph && flowShapes.isEmpty && columnRecord == nil && window != nil && backgroundClip != "text"
             && bounds.width > 0 && bounds.height > 0 else { return false }
-        return canvasAbove == nil && !paintsVisibleInlineRun && !rollsNumerals
+        return canvasAbove == nil && !paintsVisibleInlineRun
     }
+    /// A rolling paragraph is drawn again when it changes: its new text
+    /// may move it between the capability and the raster (`Presenter.touched`).
+    var hasContentTransition: Bool { (style["content_transition"]?.string ?? "none") != "none" }
     /// LLP 1077 D15: the paragraph's numerals roll per glyph, drawn by the
-    /// Numerals capability rather than as a raster (`NumeralLink`). Not in a
-    /// capture, which draws the paragraph as a picture.
-    var rollsNumerals: Bool {
-        NumeralLink.installed != nil && !Capture.capturing
-            && (style["content_transition"]?.string ?? "none") != "none"
+    /// Numerals capability (SwiftUI's `Text`) rather than as a raster
+    /// (`NumeralLink`), when that draws what Exact's painter would:
+    /// - its structure is one a raster could hold (`rastersText`);
+    /// - its layout is one whole line of text, uncut by `text-overflow` or
+    ///   `line-clamp`, with no image in it (LLP 1011.002) and no white space
+    ///   it keeps (`white-space: pre`, `pre-wrap`, or at its end), which
+    ///   `Text` places otherwise, and what is painted, the glyphs and the
+    ///   runs' backgrounds on the painted baseline, lies within the box;
+    /// - its paint is what `Text` draws from an attributed string (font,
+    ///   colour, kerning, underline, line-through) and the backgrounds
+    ///   `showNumerals` paints: no shadow, stroke or inline opacity group, nothing hidden.
+    /// Any other paragraph is drawn as any other; where it rasters, the
+    /// raster rolls whole.
+    var rollsNumerals: Bool { !Capture.capturing && usesNumerals }
+    private var usesNumerals: Bool {
+        guard NumeralLink.installed != nil, hasContentTransition, rastersText, !cssVisibilityHidden else { return false }
+        let spec = paragraphSpec()
+        guard spec.shadow == nil, !spec.runs.contains(where: { $0.box != nil || $0.hidden || $0.stroke != nil || $0.shadow != nil || !$0.opacity.isEmpty }),
+              let p = paragraphLayout(), p.lines.count <= 1 else { return false }
+        guard let first = p.lines.first else { return true }
+        let box = paragraphBox()
+        let line = spec.ellipsis ? p.ellipsized(0, spec: spec, width: box.width) : first
+        guard line === first, p.clampedRange == nil, !spec.preserves, CTLineGetTrailingWhitespaceWidth(first) == 0 else { return false }
+        // The line's ink, where `TextEngine.draw` puts it: the raster keeps
+        // ink past the box, this view's own drawing does not.
+        let scale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        let x = box.minX + p.origin(0, align: spec.align, width: box.width)
+        let baseline = TextEngine.paintedLine(p.baselines[0], top: box.minY, scale: scale, lineScale: p.lineScale)
+        let glyphs = CTLineGetBoundsWithOptions(first, .useGlyphPathBounds)
+        var ink = glyphs.isEmpty ? CGRect.null : CGRect(x: x + glyphs.minX, y: baseline - glyphs.maxY, width: glyphs.width, height: glyphs.height)
+        for fill in TextLinePaint.backgrounds(first, at: CGPoint(x: x, y: baseline)) { ink = ink.union(fill.rect) }
+        return ink.isNull || bounds.contains(ink)
+    }
+    /// The paragraph as the Numerals capability draws it: its line at the
+    /// line's place and baseline, on the display's pixel grid as the raster
+    /// is. Its box is where `textPlace` puts the raster's, and its view
+    /// starts on the device pixel at or before the line's start: SwiftUI
+    /// rounds its text to device pixels only within its own view, so a view
+    /// that starts between two leaves the glyphs there. The line starts the
+    /// rest of the way into the view (`lead`), which puts each glyph on the
+    /// fraction of a pixel the raster paints it on, from the line's first to
+    /// its last. The capability leads a line from its text's start. In a
+    /// right-to-left paragraph that is the line's left only where every run
+    /// reads left to right, in the order written; any other line there is
+    /// not led, and only its left is on the raster's pixel. SwiftUI's `Text`
+    /// reads no inline box's background, so those are painted here, under
+    /// it, for the text as it now reads; they do not roll.
+    func showNumerals(_ ctx: CGContext) {
+        guard let engine = text, let capability = NumeralLink.installed else { return }
+        dropTextRaster()
+        let spec = paragraphSpec(), mode = style["content_transition"]?.string ?? "numeric"
+        let shown = engine.attributed(spec)
+        guard let p = paragraphLayout(), let line = p.lines.first else {
+            return capability.show(self, attributed: shown, box: contentBox(), baseline: nil, lead: nil, align: spec.align, mode: mode)
+        }
+        // The display's scale, not `ctx`'s: a picture of this layer at another scale draws it too.
+        let scale = max(1, window?.screen.scale ?? traitCollection.displayScale)
+        let box = CGRect(origin: textPlace(scale: scale), size: paragraphBox().size)
+        TextEngine.draw(p, spec: spec, in: box, context: ctx, pass: .backgrounds)
+        let baseline = TextEngine.paintedLine(p.baselines[0], top: box.minY, scale: scale, lineScale: p.lineScale)
+        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let origin = p.origin(0, align: spec.align, width: box.width), start = (origin * scale).rounded(.down) / scale
+        let rightToLeft = shown.length > 0 && (shown.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.baseWritingDirection == .rightToLeft
+        let runs = CTLineGetGlyphRuns(line) as! [CTRun]
+        let led = !rightToLeft || !runs.contains { CTRunGetStatus($0).contains(.rightToLeft) }
+            && zip(runs, runs.dropFirst()).allSatisfy { CTRunGetStringRange($0).location < CTRunGetStringRange($1).location }
+        let lead = led ? max(0, origin - start) : nil
+        let lineBox = CGRect(x: box.minX + start, y: box.minY, width: max(1, width), height: max(1, p.height, baseline - box.minY))
+        capability.show(self, attributed: shown, box: lineBox, baseline: baseline - box.minY, lead: lead, align: spec.align, mode: mode)
     }
     /// The whole paragraph's pixels are up for its current text and box: a
     /// refresh has nothing to do for it until a change clears its key
     /// (`invalidateText`, `textRasterGeometryChanged`, `dropTextRaster`).
     var textRasterSettled: Bool { textRasterReady && textRasterWhole }
     func textRasterGeometryChanged() {
+        guard isParagraph || textRaster != nil || textRasterLayer != nil || textRasterKey != nil else { return }
         // Laid out to nothing (a text that became a collapsed space, as
         // stopwatch's status line did on Reset, LLP 1116.005 D4), it paints
         // nothing. Neither the pump nor UIKit's `draw(_:)`, which lets go of
@@ -518,17 +739,26 @@ extension NodeView {
             drawing.liveCoverage = coverage
         } else if case .coverage(let held) = result.content { coverage = held }
         else { coverage = nil }
-        let shown = textRasterSpec
         textRaster = result.drawing.map(TextInk.drawn) ?? result.content
         textRasterScale = key.scale; textRasterSpec = key.spec
+        textMore.inkFrame = result.frame
         textMore.rasterCovered = result.covered; textMore.rasterBand = key.clip != nil; textMore.rasterInk = (result.ink, result.shadows)
         textMore.rasterRoom = key.room ?? key.box
+        textMore.paintedSize = key.box.size
         textRasterReady = true; textRasterFailed = false
+        if drewFallbackText {
+            drewFallbackText = false
+            setNeedsDisplay()
+        }
         if (coverage != nil) != (textRasterLayer?.delegate is CoverageImageView), let old = textRasterLayer {
             old.dropTextCast()
             if let view = old.delegate as? CoverageImageView { view.removeFromSuperview() } else { old.removeFromSuperlayer() }
             textRasterLayer = nil
+            if coverage != nil, textBoxLayer != nil, (style["content_transition"]?.string ?? "none") == "none" {
+                removeTextBox()
+            }
         }
+        let createdInk = textRasterLayer == nil
         let ink: CALayer
         let imageView: CoverageImageView?
         if coverage != nil {
@@ -538,24 +768,37 @@ extension NodeView {
             imageView = nil; ink = textRasterLayer ?? InkLayer()
         }
         hostText(ink)
-        // The box follows UIKit's resize; the cropped ink rectangle changes atomically with its image
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        ink.frame = result.frame
-        ink.contentsScale = key.scale
-        CATransaction.commit()
-        textBoxLayer?.show(from: shown, to: key.spec)
+        // `placeTextRaster` places bare ink and updates the clip for a boxed
+        // raster. A boxed raster's local frame changes with its ink and cast.
+        let needsFrame = textBoxLayer != nil && ink.frame != result.frame
+        if needsFrame || ink.contentsScale != key.scale {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if needsFrame { ink.frame = result.frame }
+            ink.contentsScale = key.scale
+            CATransaction.commit()
+        }
         let roll = NumeralRoll.roll(ink, node: self)
-        UIView.performWithoutAnimation {
+        let publishInk = {
             if let coverage, let imageView {
                 imageView.show(coverage, scale: key.scale)
             } else if case .pixels(let pixels) = result.content { ink.contents = pixels }
         }
-        TextShadowLayer.apply(key.spec.hdrShadow == nil ? key.spec.shadow : nil, to: ink)
-        ink.applyTextRange(headroom: result.headroom, limit: style["dynamic_range_limit"]?.string)
-        ink.applyTextCast(result.cast, headroom: result.castHeadroom, limit: style["dynamic_range_limit"]?.string, rolling: roll)
+        if Presenter.animationMayBeOpen { UIView.performWithoutAnimation(publishInk) } else { publishInk() }
+        let hadShadow = ink.shadowOpacity != 0
+        let layerShadow = key.spec.hdrShadow == nil ? key.spec.shadow : nil
+        if hadShadow || layerShadow != nil { TextShadowLayer.apply(layerShadow, to: ink) }
+        let hadCast = ink.textCast != nil
+        let limit = style["dynamic_range_limit"]?.string
+        if createdInk || result.headroom > 0 || specs?.hasStoredTextHeadroom == true || hadShadow || ink.shadowOpacity != 0 || hadCast || limit != nil {
+            ink.applyTextRange(headroom: result.headroom, limit: limit, skipZeroKVC: specs?.hasStoredTextHeadroom != true)
+            if result.headroom > 0 || specs?.hasStoredTextHeadroom == true { textMore.hasStoredTextHeadroom = result.headroom > 0 }
+        }
+        if result.cast != nil || hadCast {
+            ink.applyTextCast(result.cast, headroom: result.castHeadroom, limit: limit, rolling: roll)
+        }
         textRasterLayer = ink
-        presenter?.boxFilters.changed(self)
+        presenter?.boxFilters?.changed(self)
         switch result.content {
         case .pixels(let pixels):
             TextRenderMetrics.shared.end(diagnostic, kind: .publishPixels, node: id, width: pixels.width, height: pixels.height,
@@ -579,35 +822,74 @@ extension NodeView {
         else { textRasterLayer?.removeFromSuperlayer() }
         textRasterLayer = nil
         removeTextBox()
+        specs?.hasNumeralRoll = false; specs?.hasStoredTextHeadroom = false
         textRaster = nil; textRasterKey = nil; textRasterReady = false; textRasterFailed = false; textRasterSpec = nil
     }
 
     /// Only row recycling keeps the empty UIKit hierarchy; eviction and off-window release still drop it.
     func parkTextRaster() {
-        guard let ink = textRasterLayer, let view = ink.delegate as? CoverageImageView else { return dropTextRaster() }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        guard let ink = textRasterLayer else { return dropTextRaster() }
+        let view = ink.delegate as? CoverageImageView
+        let recycledBox = view == nil && ink is InkLayer && textBoxLayer != nil && specs?.rasterView != nil
+        guard view != nil || recycledBox else { return dropTextRaster() }
+        let boxNeedsMount = specs?.rasterView != nil
+            && specs?.rasterView?.superview !== self
+            && specs?.rasterView?.superview !== vibrancyView?.contentView
+        let hadShadow = ink.shadowOpacity != 0 || ink.shadowPath != nil
+        let hadCast = ink.textCast != nil
+        let needsTransaction = ink.animationKeys() != nil || hadShadow
+            || boxNeedsMount || (recycledBox && ink.contents != nil)
+        if needsTransaction {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+        }
         textBoxLayer?.reset()
-        ink.removeAllAnimations()
-        NumeralRoll.forget(ink)
+        if ink.animationKeys() != nil { ink.removeAllAnimations() }
+        NumeralRoll.forget(ink, node: self)
         ink.dropTextCast()
-        TextShadowLayer.apply(nil, to: ink)
-        ink.applyTextRange(headroom: 0, limit: nil)
-        view.clear()
+        if hadShadow { TextShadowLayer.apply(nil, to: ink) }
+        if specs?.hasStoredTextHeadroom == true || hadShadow || hadCast {
+            ink.applyTextRange(headroom: 0, limit: nil, skipZeroKVC: specs?.hasStoredTextHeadroom != true)
+            specs?.hasStoredTextHeadroom = false
+        }
+        if let view {
+            if let presenter, presenter.applying {
+                view.needsDeferredClear = true
+                presenter.pool.notePendingClear(view)
+            } else {
+                view.clear()
+            }
+        } else {
+            ink.contents = nil
+        }
         textRaster = nil; textRasterKey = nil; textRasterReady = false; textRasterFailed = false; textRasterSpec = nil
         textMore.rasterCovered = .null; textMore.rasterRoom = .null; textMore.rasterBand = false
-        textMore.rasterInk = (.null, .null); textMore.rasterFrame = .zero; textMore.rasterScale = 1
-        mountTextBox()
-        CATransaction.commit()
-        presenter?.boxFilters.changed(self)
+        textMore.rasterInk = (.null, .null); textMore.paintedSize = .zero; textMore.rasterFrame = .zero; textMore.rasterScale = 1
+        if boxNeedsMount { mountTextBox() }
+        if needsTransaction { CATransaction.commit() }
+        if boxFilter != nil || presenter?.boxFilters != nil { presenter?.boxFilters?.changed(self) }
     }
 
-    /// The paragraph's ink in the lines layer inside its text's box
-    /// (`makeTextBox`, `placeTextRaster`), the box made now if it has none.
-    /// The box is inside a vibrancy view when the ink draws in a system colour
-    /// over a blur (`VibrancyIOS.swift`).
+    /// Single-colour pixels can sit directly in this view with one layer for
+    /// the render server to prepare (LLP 1171 D7). Multi-colour pixels, a
+    /// numeral roll, UIKit resize and vibrancy need a text box. Its inner
+    /// layer clips the ink and cast together during a resize.
     func hostText(_ ink: CALayer) {
+        // A box made here, a vibrancy view's too, takes its place at once.
         let made = textBoxLayer == nil
+        if made, let view = ink.delegate as? CoverageImageView, (style["content_transition"]?.string ?? "none") == "none" {
+            textRasterLayer = ink
+            if view.superview !== self {
+                insertSubview(view, at: 0)
+                insertBoxSublayer(view.layer)
+                // A vibrancy view takes the pixels in a box (`promoteTextToBox`), placed below
+                syncVibrancy()
+            }
+            if textBoxLayer == nil {
+                placeTextRaster()
+                return
+            }
+        }
         if made { CATransaction.begin(); CATransaction.setDisableActions(true) }
         defer { if made { CATransaction.commit() } }
         let box = textBoxLayer ?? makeTextBox()
@@ -620,10 +902,8 @@ extension NodeView {
     }
 
     /// The box, placed and sized as the paragraph's content box, moving and
-    /// resizing in UIKit's animation (`BoxPartLayer`), with its lines at its
-    /// origin, which never move in it. A separate lines layer keeps fade
-    /// snapshots in box-local coordinates while the box moves and resizes;
-    /// a transition on the box can retain its pre-resize geometry.
+    /// resizing in UIKit's animation (`BoxPartLayer`). The lines layer clips
+    /// the ink and cast together during a resize.
     private func makeTextBox() -> TextBoxLayer {
         let view = TextBoxView(), box = view.box
         textMore.rasterView = view
@@ -637,6 +917,36 @@ extension NodeView {
             if view.superview !== self { insertSubview(view, at: 0) }
             insertBoxSublayer(view.layer)
         }
+    }
+
+    /// Pixels in this view into a text box made now (`makeTextBox`), at the
+    /// place and size they were last placed for. UIKit can animate the box's
+    /// position and size, and a vibrancy view can hold it.
+    func promoteTextToBox() {
+        guard textBoxLayer == nil, let specs, let ink = textRasterLayer, let view = ink.delegate as? CoverageImageView, view.superview === self else { return }
+        UIView.performWithoutAnimation {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let box = makeTextBox(), cast = ink.textCast
+            box.position = specs.placedAt
+            box.bounds = CGRect(origin: .zero, size: specs.placedSize)
+            box.placeLines(around: specs.rasterReach, paintedFor: specs.paintedSize)
+            specs.rasterView?.lines.addSubview(view)
+            ink.frame = specs.inkFrame
+            if let cast {
+                ink.superlayer?.insertSublayer(cast, below: ink)
+                cast.frame = ink.frame
+            }
+            mountTextBox()
+            CATransaction.commit()
+        }
+    }
+
+    /// The view the paragraph's pixels show in, among this view's subviews or
+    /// a vibrancy view's: its text box, else its single-colour pixels.
+    var textView: UIView? {
+        if let box = specs?.rasterView { return box }
+        return textRasterLayer?.delegate as? CoverageImageView
     }
 
     func removeTextBox() {
@@ -655,16 +965,41 @@ extension NodeView {
     }
 
     /// The paragraph's pixels at its box (`textPlace`), as a label is at
-    /// its frame: the text's box layer, the ink inside it where its pixels
-    /// lie in the box. Moved inside an animation UIKit has open, the box
-    /// moves with it (`BoxPartLayer`); what it holds changes only with the
-    /// pixels (`showTextRaster`).
+    /// its frame: the text's box layer with the ink inside it where its
+    /// pixels lie in the box, or, with no box, the ink there itself. Moved
+    /// inside an animation UIKit has open, the box moves with it
+    /// (`BoxPartLayer`); what it holds changes only with the pixels
+    /// (`showTextRaster`).
     func placeTextRaster() {
-        guard let box = textBoxLayer, let specs else { return }
+        guard let specs, textBoxLayer != nil || textRasterLayer != nil else { return }
         let at = textPlace(scale: textRasterScale), size = paragraphBox().size
-        if box.position != at { box.position = at }
-        if box.bounds.size != size { box.bounds = CGRect(origin: .zero, size: size) }
-        if let lines = specs.rasterView?.lines, lines.bounds.size != size { lines.frame = CGRect(origin: .zero, size: size) }
+        if textBoxLayer == nil, let ink = textRasterLayer {
+            // Pixels with no box take their place at once. Ones placed before,
+            // in a view the last frame showed, that move or resize in an
+            // animation UIKit has open take a box first, which moves with it
+            // as a shown view does (`moveOrPlace`).
+            let frame = specs.inkFrame.offsetBy(dx: at.x, dy: at.y)
+            if ink.frame != .zero, at != specs.placedAt || size != specs.placedSize,
+               UIView.areAnimationsEnabled, Presenter.animationMayBeOpen, presenter?.showed(self) == true {
+                promoteTextToBox()
+            } else if ink.frame != frame {
+                if Presenter.animationMayBeOpen {
+                    Presenter.withoutAnimation {
+                        ink.frame = frame
+                        ink.textCast?.frame = frame
+                    }
+                } else {
+                    ink.frame = frame
+                    ink.textCast?.frame = frame
+                }
+            }
+            if textBoxLayer == nil { specs.placedAt = at; specs.placedSize = size }
+        }
+        if let box = textBoxLayer {
+            if box.position != at { box.position = at }
+            if box.bounds.size != size { box.bounds = CGRect(origin: .zero, size: size) }
+            box.placeLines(around: specs.rasterReach, paintedFor: specs.paintedSize)
+        }
         // What the pixels answer for in this view: the room they were painted
         // for (the view's bounds then, `TextRasterKey.room`) and the ink past
         // it; a band, only its rows. Bounds that grew since are not theirs
@@ -678,6 +1013,7 @@ extension NodeView {
 /// A paragraph's worker-rendered pixels (`showTextRaster`): its changes show
 /// at once, as under `setDisableActions`, in whatever transaction is open.
 class InkLayer: CALayer {
+    var hasTextCast = false
     override func action(forKey event: String) -> (any CAAction)? { nil }
 }
 
@@ -689,29 +1025,34 @@ final class TextClips {
     private struct Entry {
         /// Local-to-viewport translation; nil under a transform (convert).
         var shift: CGPoint?
-        /// Clips at or above this view per reach, in viewport space; `.null` if hidden.
-        var clips: [CGRect]
+        /// Clips at or above this view per reach (0, soon, reach), in viewport space; `.null` if hidden.
+        var c0: CGRect
+        var c1: CGRect
+        var c2: CGRect
     }
     private var memo: [ObjectIdentifier: Entry] = [:]
     unowned let viewport: UIView
     /// No reach, the travel the next frames will show, and the lead's.
-    let reaches: [CGFloat]
-    var soon: CGFloat { reaches[1] }
-    init(_ viewport: UIView, soon: CGFloat, reach: CGFloat) {
-        self.viewport = viewport; reaches = [0, soon, reach]
+    let soon: CGFloat
+    let reach: CGFloat
+    package init(_ viewport: UIView, soon: CGFloat, reach: CGFloat) {
+        self.viewport = viewport; self.soon = soon; self.reach = reach
+        memo.reserveCapacity(64)
     }
 
     private func entry(_ view: UIView?) -> Entry {
-        guard let view else { return Entry(shift: nil, clips: reaches.map { _ in .infinite }) }
+        guard let view else { return Entry(shift: nil, c0: .infinite, c1: .infinite, c2: .infinite) }
         if let known = memo[ObjectIdentifier(view)] { return known }
         var result = entry(view.superview)
         // The document's mount stands in the viewport's place (`DocumentMountIOS.swift`).
         result.shift = view === viewport || view is DocumentMount ? .zero : shift(view, above: result.shift)
         if view.isHidden || view.alpha == 0 {
-            result.clips = reaches.map { _ in .null }
-        } else if !result.clips[0].isNull && (view.clipsToBounds || view is UIWindow) {
+            result.c0 = .null; result.c1 = .null; result.c2 = .null
+        } else if !(result.c0.isNull && result.c1.isNull && result.c2.isNull) && view.clipsTextRaster {
             let box = rect(view.bounds, of: view, shift: result.shift)
-            result.clips = zip(result.clips, reaches).map { $0.intersection(box.insetBy(dx: -$1, dy: -$1)) }
+            result.c0 = result.c0.intersection(box)
+            result.c1 = result.c1.intersection(box.insetBy(dx: -soon, dy: -soon))
+            result.c2 = result.c2.intersection(box.insetBy(dx: -reach, dy: -reach))
         }
         memo[ObjectIdentifier(view)] = result
         return result
@@ -720,12 +1061,37 @@ final class TextClips {
         shift.map { r.offsetBy(dx: $0.x, dy: $0.y) } ?? view.convert(r, to: viewport)
     }
     private func shift(_ view: UIView, above: CGPoint?) -> CGPoint? {
-        guard let s = above, view.transform.isIdentity, CATransform3DIsIdentity(view.layer.transform) else { return nil }
-        return CGPoint(x: s.x + view.frame.minX - view.bounds.minX, y: s.y + view.frame.minY - view.bounds.minY)
+        guard let s = above, CATransform3DIsIdentity(view.layer.transform) else { return nil }
+        let f = view.frame, b = view.bounds
+        return CGPoint(x: s.x + f.minX - b.minX, y: s.y + f.minY - b.minY)
     }
     /// `node`'s bounds in viewport space.
-    func frame(_ node: NodeView) -> CGRect {
+    package func frame(_ node: NodeView) -> CGRect {
         rect(node.bounds, of: node, shift: shift(node, above: entry(node.superview).shift))
+    }
+    /// Single-pass lookup of viewport frame, visible band (`reach == 0`), and `reach` band when untransformed.
+    func classify(_ node: NodeView, reach: CGFloat) -> (frame: CGRect, visible: CGRect, inReach: CGRect)? {
+        let index: Int
+        if reach == 0 { index = 0 }
+        else if reach == soon { index = 1 }
+        else if reach == self.reach { index = 2 }
+        else { return nil }
+        guard node.window != nil else { return (.zero, .zero, .zero) }
+        let above = entry(node.superview)
+        guard let own = shift(node, above: above.shift) else { return nil }
+        let bounds = node.bounds
+        let frame = bounds.offsetBy(dx: own.x, dy: own.y)
+        if node.isHidden || node.alpha == 0 { return (frame, .zero, .zero) }
+        func clipRect(_ clip: CGRect) -> CGRect {
+            guard !clip.isNull else { return .zero }
+            if clip.isInfinite { return bounds }
+            let band = frame.intersection(clip)
+            guard !band.isNull else { return .zero }
+            return band.offsetBy(dx: -own.x, dy: -own.y).intersection(bounds)
+        }
+        let visible = clipRect(above.c0)
+        let inReach = index == 0 ? visible : clipRect(index == 1 ? above.c1 : above.c2)
+        return (frame, visible, inReach)
     }
     /// What `Presenter.textBand` finds by walking, for this reach or none;
     /// nil for any other reach, and outside the viewport or under a
@@ -733,13 +1099,17 @@ final class TextClips {
     /// viewport's space (a rotated parent's covers a corner its own bounds
     /// do not) and only the walk is exact.
     func band(_ node: NodeView, reach: CGFloat) -> CGRect? {
-        guard let index = reaches.firstIndex(of: reach) else { return nil }
+        let index: Int
+        if reach == 0 { index = 0 }
+        else if reach == soon { index = 1 }
+        else if reach == self.reach { index = 2 }
+        else { return nil }
         if node.isHidden || node.alpha == 0 { return .zero }
         let above = entry(node.superview)
-        let clip = above.clips[index]
+        guard let own = shift(node, above: above.shift) else { return nil }
+        let clip = index == 0 ? above.c0 : (index == 1 ? above.c1 : above.c2)
         guard !clip.isNull else { return .zero }
         if clip.isInfinite { return node.bounds }
-        guard let own = shift(node, above: above.shift) else { return nil }
         let band = rect(node.bounds, of: node, shift: own).intersection(clip)
         guard !band.isNull else { return .zero }
         return band.offsetBy(dx: -own.x, dy: -own.y).intersection(node.bounds)
@@ -747,6 +1117,15 @@ final class TextClips {
 }
 
 extension Presenter {
+    func noteOwedText(_ node: NodeView) {
+        // Invalidation precedes the op's new style. Numerals eligibility reads
+        // text caches, so wait until the batch has installed the new values.
+        if applying && changedText.contains(node.id) { return }
+        if node.isParagraph && textViews[node.id] === node && !node.textRasterSettled && node.usesTextRaster {
+            owedText.insert(node.id)
+        } else { owedText.remove(node.id) }
+    }
+
     /// Every clipping ancestor participates; an inner scroller can itself sit
     /// outside an outer viewport. All geometry stays in the paragraph's space.
     private func textBand(_ node: NodeView, reach: CGFloat) -> CGRect {
@@ -756,7 +1135,7 @@ extension Presenter {
         var ancestor: UIView? = node
         while let view = ancestor {
             if view.isHidden || view.alpha == 0 { return .zero }
-            if view !== node && (view.clipsToBounds || view is UIWindow) {
+            if view !== node && view.clipsTextRaster {
                 result = result.intersection(node.convert(view.bounds, from: view).insetBy(dx: -reach, dy: -reach))
             }
             ancestor = view.superview
@@ -768,51 +1147,96 @@ extension Presenter {
     /// during a refresh what the next frames' travel will show.
     func textUrgentRect(_ node: NodeView) -> CGRect { textBand(node, reach: textClips?.soon ?? 0) }
     func textIsVisible(_ node: NodeView) -> Bool { !textScrollportRect(node).isEmpty }
+    /// A canvas that shows without pixels gets its first ones before the frame commits, as a paragraph does.
+    func landShownCanvases() { canvas2d.landFirstPixels { views[$0].map(textIsVisible) == true } }
     func textPreparationRect(_ node: NodeView) -> CGRect {
         let visible = textScrollportRect(node)
-        return visible.isEmpty ? textBand(node, reach: viewport.bounds.height) : visible
+        guard visible.isEmpty else { return visible }
+        let reach = max(viewport.bounds.height, textClips?.reach ?? 0)
+        let prepared = textBand(node, reach: reach)
+        let limit = viewport.bounds.height
+        guard !prepared.isEmpty, limit > 0, prepared.height > limit else { return prepared }
+        // Fast travel discovers paragraphs more than a viewport ahead; clamp to one
+        // viewport at the edge the reader reaches first so the band stays bounded.
+        let frame = textClips?.frame(node) ?? node.convert(node.bounds, to: viewport)
+        let y = frame.maxY <= viewport.bounds.minY ? prepared.maxY - limit : prepared.minY
+        return CGRect(x: prepared.minX, y: y, width: prepared.width, height: limit)
     }
 
     /// Before the frame commits (the scroll callback, a rescue): a paragraph
     /// that shows without pixels for what shows gets them now, from its
     /// worker if that has finished or is running, else painted here — the
-    /// reader never sees it blank (LLP 1050.000 D1). A settled paragraph
-    /// costs one flag; the rest, their frame against the port. True while
-    /// some paragraph lacks pixels: the pump's refresh has work then.
+    /// reader never sees it blank (LLP 1050.000 D1). When every attached
+    /// paragraph that uses a raster has it whole, no geometry is read. True while
+    /// a paragraph within reach lacks pixels: the pump's refresh has work then.
     @discardableResult
-    func paintVisibleText() -> Bool {
+    package func paintVisibleText() -> Bool {
         guard !applying else { return true }
+        landShownCanvases()
+        // UIKit may paint a transition after changing the window but before
+        // delivering the descendants’ didMoveToWindow callbacks.
+        for id in movingText {
+            if let node = textViews[id] { noteOwedText(node) }
+        }
+        #if DEBUG
+        let expected = Set(textViews.values.filter { !$0.textRasterSettled && $0.usesTextRaster }.map(\.id))
+        assert(owedText == expected, "text owed: missing \(expected.subtracting(owedText).sorted()), extra \(owedText.subtracting(expected).sorted())")
+        #endif
+        guard !owedText.isEmpty else { return false }
+        #if DEBUG
+        textSurfaceBuilds += 1
+        #endif
         let port = viewport.bounds
         let culls = viewport.clipsToBounds
-        let presentations = surfaces(includingRetiring: true).filter { $0.kind != .document }
-        func presented(_ node: UIView) -> Bool { presentations.contains { node.isDescendant(of: $0.view) } }
+        let presentedViews = presentations(includingRetiring: true)
+        func presented(_ node: UIView) -> Bool { !presentedViews.isEmpty && presentedViews.contains { node.isDescendant(of: $0) } }
         var clips: TextClips?
         defer { textClips = nil }
         var owed = false
         // A paragraph that never rasters (it truncates as it paints, say)
         // is out before its geometry, which is most of a scan's cost.
-        func unsettled(_ node: NodeView) -> Bool { !node.textRasterSettled && !node.bounds.isEmpty && node.canRasterText }
-        textIndex.visit(textViews, reach: 0, viewport: viewport) { node in
+        func unsettled(_ node: NodeView) -> Bool { !node.bounds.isEmpty && node.canRasterText }
+        var missing: [NodeView] = []
+        textIndex.visitOwed(owedText, in: textViews, reach: 0, viewport: viewport) { node in
             guard unsettled(node) else { return true }
-            owed = true
-            let c = clips ?? TextClips(viewport, soon: 0, reach: 0)
+            let c = clips ?? TextClips(viewport, soon: 0, reach: port.height)
             clips = c; textClips = c
-            if culls && !presented(node) && !c.frame(node).intersects(port) { return true }
-            let visible = textScrollportRect(node)
-            guard !visible.isEmpty, node.textRaster == nil || !node.textRasterFrame.contains(visible) else { return true }
-            textRasters.ensure(node, urgent: true)
+            let visible: CGRect
+            if let info = c.classify(node, reach: 0) {
+                if culls && !presented(node) && !info.frame.intersects(port) { return true }
+                visible = info.visible
+            } else {
+                if culls && !presented(node) && !c.frame(node).intersects(port) { return true }
+                visible = textScrollportRect(node)
+            }
+            guard !visible.isEmpty else { return true }
+            owed = true
+            guard node.textRaster == nil || !node.textRasterFrame.contains(visible) else { return true }
+            missing.append(node)
             return true
         }
+        if !missing.isEmpty {
+            missing.sort { $0.id < $1.id }
+            textRasters.ensureUrgent(missing)
+        }
         // The refresh has work while a paragraph within its least lead
-        // (a viewport) lacks pixels; one farther waits until it is nearer.
-        if !owed { textIndex.visit(textViews, reach: port.height, viewport: viewport) { node in owed = unsettled(node); return !owed } }
+        // (a viewport) lacks pixels. A nested scroller's own port can be
+        // near its paragraphs while an outer scroller clips them all away.
+        if !owed {
+            textIndex.visitOwed(owedText, in: textViews, reach: port.height, viewport: viewport) { node in
+                guard unsettled(node) else { return true }
+                if clips == nil { clips = TextClips(viewport, soon: 0, reach: port.height); textClips = clips }
+                owed = !textBand(node, reach: port.height).isEmpty
+                return !owed
+            }
+        }
         return owed
     }
 
     /// Paint motion's colour reaches the screen with its value (LLP 1062
     /// D6): a paragraph whose presented colour a batch changed is painted
     /// as the batch ends, where it shows, not on a worker a frame later.
-    /// The paragraphs a batch gave new words (`changedText`) show them in
+    /// The paragraphs a batch invalidated (`changedText`) show their current text in
     /// the batch's frame, where they show (LLP 1116.005 D4), as UIKit draws a
     /// label's new text in the commit that sets it, never the old words a
     /// frame longer while a worker paints.
@@ -824,10 +1248,13 @@ extension Presenter {
         // (a log's hundred rows, each given its neighbour's words).
         textClips = TextClips(viewport, soon: 0, reach: 0)
         defer { textClips = nil }
-        textRasters.ensureUrgent(ids.compactMap { id in
-            guard let node = views[id], node.canRasterText, !node.bounds.isEmpty, textIsVisible(node) else { return nil }
-            return node
-        })
+        let run = {
+            self.textRasters.ensureUrgent(ids.compactMap { id in
+                guard let node = self.views[id], node.canRasterText, !node.bounds.isEmpty, self.textIsVisible(node) else { return nil }
+                return node
+            })
+        }
+        if !Presenter.animationMayBeOpen { Presenter.withoutAnimation(run) } else { run() }
     }
 
     func paintPresentedText() {
@@ -851,6 +1278,7 @@ extension Presenter {
     @discardableResult
     func refreshVisibleText(deadline: TimeInterval? = nil, velocity: CGFloat = 0, interval: TimeInterval = 1.0 / 60) -> Bool {
         guard !applying else { return true }
+        guard !owedText.isEmpty else { return false }
         let port = viewport.bounds
         let soon = min(port.height, abs(velocity) * CGFloat(interval) * 2)
         // A quarter second of travel, at least a viewport.
@@ -866,29 +1294,43 @@ extension Presenter {
         // from it has no band, so its distance alone rules it out.
         let culls = viewport.clipsToBounds
         let presentations = surfaces(includingRetiring: true).filter { $0.kind != .document }
-        func presented(_ node: UIView) -> Bool { presentations.contains { node.isDescendant(of: $0.view) } }
+        let hasPresentations = !presentations.isEmpty
+        func presented(_ node: UIView) -> Bool { hasPresentations && presentations.contains { node.isDescendant(of: $0.view) } }
         if textRasters.inFlight > 0 { textRasters.abandonStale { !presented($0) && passed(clips.frame($0)) } }
-        var ranked: [(distance: CGFloat, node: NodeView)] = []
-        textIndex.visit(textViews, reach: reach, viewport: viewport) { node in
-            guard !node.textRasterSettled && !node.bounds.isEmpty && node.canRasterText else { return true }
+        var ranked: [(distance: CGFloat, node: NodeView, visible: CGRect?)] = []
+        ranked.reserveCapacity(owedText.count)
+        textIndex.visitOwed(owedText, in: textViews, reach: reach, viewport: viewport) { node in
+            guard !node.bounds.isEmpty, node.canRasterText else { return true }
+            let isPresented = presented(node)
+            if let info = clips.classify(node, reach: reach) {
+                let distance = isPresented ? 0 : max(0, port.minY - info.frame.maxY, info.frame.minY - port.maxY)
+                guard !(culls && distance > reach), (isPresented || !passed(info.frame)), !info.inReach.isEmpty else { return true }
+                ranked.append((distance, node, info.visible))
+                return true
+            }
             let r = clips.frame(node)
-            let distance = presented(node) ? 0 : max(0, port.minY - r.maxY, r.minY - port.maxY)
-            guard !(culls && distance > reach), (presented(node) || !passed(r)), !textBand(node, reach: reach).isEmpty else { return true }
-            ranked.append((distance, node))
+            let distance = isPresented ? 0 : max(0, port.minY - r.maxY, r.minY - port.maxY)
+            guard !(culls && distance > reach), (isPresented || !passed(r)), !textBand(node, reach: reach).isEmpty else { return true }
+            ranked.append((distance, node, nil))
             return true
         }
         ranked.sort { $0.distance == $1.distance ? $0.node.id < $1.node.id : $0.distance < $1.distance }
+        let displayScale = max(1, viewport.window?.screen.scale ?? viewport.traitCollection.displayScale)
         var deferred = false
-        for (distance, node) in ranked {
-            let visible = textScrollportRect(node)
+        for (distance, node, cachedVisible) in ranked {
+            let visible = cachedVisible ?? textScrollportRect(node)
             if !visible.isEmpty && (node.textRaster == nil || !node.textRasterFrame.contains(visible)) {
-                textRasters.ensure(node, urgent: true)
+                textRasters.ensure(node, urgent: true, scale: displayScale)
                 continue
             }
             guard !node.textRasterSettled else { continue }
-            if !textRasters.hasRoom || deadline.map({ CACurrentMediaTime() >= $0 }) == true { deferred = true; continue }
+            if !textRasters.hasRoom || deadline.map({ CACurrentMediaTime() >= $0 }) == true {
+                deferred = true
+                if distance > 0 { break }
+                continue
+            }
             let priority: Operation.QueuePriority = distance == 0 ? .veryHigh : distance <= soon ? .high : .normal
-            if !textRasters.ensure(node, urgent: false, priority: priority) { deferred = true }
+            if !textRasters.ensure(node, urgent: false, priority: priority, scale: displayScale) { deferred = true }
         }
         return deferred
     }

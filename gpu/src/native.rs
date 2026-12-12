@@ -1,7 +1,8 @@
 //! The native ABI: what the presenter `dlopen`s (LLP 1009 D2).
 //!
 //! One thread-local module; calls on the main thread. Strings are UTF-8
-//! bytes with lengths. The `unsafe` this module owns: the platform target
+//! bytes with lengths; filesystem paths use native encodings. The `unsafe`
+//! this module owns: the platform target
 //! handoff (a `CAMetalLayer` pointer the presenter registered, valid until
 //! it calls `destroy`) and the byte ranges a host hands over — each checked
 //! for a null pointer before it becomes a slice, every count checked for
@@ -17,7 +18,7 @@ thread_local! {
     static ERROR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-fn with<T>(f: impl FnOnce(&mut Module) -> T) -> Option<T> {
+pub(crate) fn with<T>(f: impl FnOnce(&mut Module) -> T) -> Option<T> {
     MODULE.with(|m| m.borrow_mut().as_mut().map(f))
 }
 
@@ -92,7 +93,11 @@ pub fn retier() {
 
 /// Create the device and the module. Returns 0 on success, 1 on failure
 /// (see [`error`]).
-pub fn load(registry: &'static Registry, artifact: &'static str) -> u32 {
+pub fn load(
+    registry: &'static Registry,
+    artifact: &'static str,
+    requirements: &'static [crate::grants::Requirements],
+) -> u32 {
     crate::report_panics();
     let prepared = {
         let mut slot = PREPARED.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,9 +110,9 @@ pub fn load(registry: &'static Registry, artifact: &'static str) -> u32 {
             _ => None,
         }
     };
-    match prepared.unwrap_or_else(create_gpu) {
+    match prepared.unwrap_or_else(|| create_gpu(requirements)) {
         Ok(gpu) => {
-            let mut module = Module::new(registry);
+            let mut module = Module::new(registry).with_requirements(requirements);
             module.cache_artifact = Some(artifact);
             module.set_gpu(gpu);
             MODULE.with(|m| *m.borrow_mut() = Some(module));
@@ -120,13 +125,20 @@ pub fn load(registry: &'static Registry, artifact: &'static str) -> u32 {
     }
 }
 
-fn create_gpu() -> Result<crate::Gpu, crate::DeviceFailure> {
+fn create_gpu(
+    requirements: &[crate::grants::Requirements],
+) -> Result<crate::Gpu, crate::DeviceFailure> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         flags: crate::device::instance_flags(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
-    crate::block_on(crate::device::load_gpu_as(instance, None, true))
+    crate::block_on(crate::device::load_gpu_as(
+        instance,
+        None,
+        true,
+        requirements,
+    ))
 }
 
 enum Prepared {
@@ -145,7 +157,7 @@ static PREPARED: (std::sync::Mutex<Prepared>, std::sync::Condvar) = (
 /// (which waits for it): a host starting up makes it while it boots, and
 /// the canvas's first frame does not (LLP 1076). The device and queue are
 /// `Send`; the module itself stays on the thread that loads it.
-pub fn prepare() {
+pub fn prepare(requirements: &'static [crate::grants::Requirements]) {
     {
         let mut slot = PREPARED.0.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(*slot, Prepared::None) {
@@ -155,8 +167,8 @@ pub fn prepare() {
     }
     let made = std::thread::Builder::new()
         .name("exact-gpu-prepare".into())
-        .spawn(|| {
-            let gpu = create_gpu();
+        .spawn(move || {
+            let gpu = create_gpu(requirements);
             *PREPARED.0.lock().unwrap_or_else(|e| e.into_inner()) = Prepared::Ready(gpu);
             PREPARED.1.notify_all();
         });
@@ -175,7 +187,12 @@ pub fn prepared() -> u32 {
 
 /// The active Metal device identity, for filtering host removal notifications.
 pub fn device_registry_id() -> u64 {
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos"
+    ))]
     return with(|m| {
         use objc2_metal::MTLDevice;
         let gpu = m.gpu.as_ref()?;
@@ -184,7 +201,12 @@ pub fn device_registry_id() -> u64 {
     })
     .flatten()
     .unwrap_or(0);
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "visionos"
+    )))]
     0
 }
 
@@ -210,9 +232,13 @@ pub fn recover() -> String {
 }
 
 /// Load surface ownership only; no adapter is requested.
-pub fn load_headless(registry: &'static Registry, artifact: &'static str) {
+pub fn load_headless(
+    registry: &'static Registry,
+    artifact: &'static str,
+    requirements: &'static [crate::grants::Requirements],
+) {
     crate::report_panics();
-    let mut module = Module::new(registry);
+    let mut module = Module::new(registry).with_requirements(requirements);
     module.cache_artifact = Some(artifact);
     module.set_seekable(true);
     MODULE.with(|m| *m.borrow_mut() = Some(module));
@@ -223,11 +249,70 @@ pub fn create_headless(name: &str) -> u32 {
     with(|m| m.create_headless(name)).flatten().unwrap_or(0)
 }
 
-/// Drop the device and every canvas; [`load`] may run again. A thread that
-/// loaded a module must not leave it for thread-local teardown: wgpu's own
-/// thread-locals may already be gone by then, and dropping a device without
-/// them aborts the process (found by the first test to load one off the main thread).
+/// Select input polling for a canvas mounted by the painted host.
+pub fn poll_input_before_draw(id: u32) {
+    with(|m| {
+        if let Some(i) = m.instances.get_mut(&id) {
+            i.poll_input = true;
+            i.surface.poll_input_before_draw();
+        }
+    });
+}
+
+/// Give one canvas its native session's directories before binding it.
+pub fn storage(
+    id: u32,
+    data: &std::path::Path,
+    cache: &std::path::Path,
+    temporary: &std::path::Path,
+) -> bool {
+    with(|m| m.storage(id, data, cache, temporary)).unwrap_or(false)
+}
+
+/// Decode Unix path bytes or Windows UTF-16LE code units without Unicode replacement.
+/// Lengths at the ABI are bytes on both platforms.
+pub fn storage_path(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        if bytes.contains(&0) {
+            refuse("gpu_storage: path contains NUL");
+            return None;
+        }
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    };
+    #[cfg(windows)]
+    let path = {
+        use std::os::windows::ffi::OsStringExt;
+        if !bytes.len().is_multiple_of(2) {
+            refuse("gpu_storage: odd UTF-16 byte length");
+            return None;
+        }
+        let wide: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        if wide.contains(&0) {
+            refuse("gpu_storage: path contains NUL");
+            return None;
+        }
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide))
+    };
+    if !path.is_absolute() {
+        refuse("gpu_storage: storage needs three absolute directory paths");
+        return None;
+    }
+    Some(path)
+}
+
+/// Join acquisition workers and drop the device and every canvas; [`load`] may
+/// run again. The host must keep the library loaded until this returns.
+///
+/// A thread that loaded a module must not leave it for thread-local teardown:
+/// wgpu's own thread-locals may already be gone by then, and dropping a device
+/// without them aborts the process.
 pub fn unload() {
+    crate::wake::unload();
     let module = MODULE.with(|m| m.borrow_mut().take());
     drop(module);
 }
@@ -237,7 +322,12 @@ pub fn unload() {
 ///
 /// # Safety
 /// `layer` must be a live `CAMetalLayer` that outlives the canvas.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos"
+))]
 pub unsafe fn create(name: &str, layer: *mut c_void, width: u32, height: u32) -> u32 {
     let created = with(|m| {
         let gpu = m.gpu()?;
@@ -268,7 +358,12 @@ pub unsafe fn create(name: &str, layer: *mut c_void, width: u32, height: u32) ->
 ///
 /// # Safety
 /// None: `layer` is never read.
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos"
+)))]
 pub unsafe fn create(name: &str, _layer: *mut c_void, _width: u32, _height: u32) -> u32 {
     refuse(&format!(
         "gpu_create `{name}`: this platform has no presentable target yet"
@@ -347,6 +442,13 @@ pub fn buffer(id: u32, out: &mut [u32; 3]) -> *mut c_void {
         }
         None => std::ptr::null_mut(),
     }
+}
+
+/// Whether canvas `id` has a complete frame [`buffer`] has not published
+/// yet: a presenter keeps calling it until it has.
+#[cfg(target_os = "android")]
+pub fn unpublished(id: u32) -> bool {
+    with(|m| m.unpublished(id)).unwrap_or(false)
 }
 
 /// Drop canvas `id`'s window target; its state stays.
@@ -467,6 +569,11 @@ pub fn placement(id: u32, index: u32) -> Option<crate::Placement> {
     with(|m| m.placement(id, index as usize)).flatten()
 }
 
+/// Visual opacity for a host-composited placed child (LLP 1133.039 D8).
+pub fn placement_opacity(id: u32, index: u32) -> f32 {
+    with(|m| m.placement_opacity(id, index as usize)).unwrap_or(1.0)
+}
+
 /// The canvas's children as pixels (LLP 1014 D3) (`width`×`height` premultiplied
 /// RGBA). 0 on success.
 pub fn texture(id: u32, width: u32, height: u32, bytes: &[u8]) -> u32 {
@@ -484,13 +591,28 @@ pub fn sync() -> u32 {
     }
 }
 
+/// Snapshot `id`'s retained Metal children texture into `previous` and wait
+/// for GPU reads to finish before the host overwrites it (LLP 1008 §9). 0 on success.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+pub fn prepare_texture_metal(id: u32) -> u32 {
+    match with(|m| m.prepare_texture_metal(id)) {
+        Some(true) => 0,
+        _ => 1,
+    }
+}
+
 /// The canvas's children as a Metal texture the host rendered, imported as
 /// it is (LLP 1008 §9). 0 on success.
 ///
 /// # Safety
 /// `raw` is a live `MTLTexture` of `width`×`height`, `rgba8Unorm`, kept
 /// alive by the host while the canvas lives.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos",
+    target_os = "visionos"
+))]
 pub unsafe fn texture_from_metal(id: u32, width: u32, height: u32, raw: *mut c_void) -> u32 {
     // SAFETY: the caller's contract, passed on.
     match with(|m| unsafe { m.texture_from_metal(id, width, height, raw) }) {
@@ -504,26 +626,13 @@ pub unsafe fn texture_from_metal(id: u32, width: u32, height: u32, raw: *mut c_v
 /// 1014, nested canvases). 0 on success, 2 on success when the surface wants
 /// another frame, 1 on failure, 3 when the device is unavailable.
 pub fn readback(id: u32, width: f32, height: f32, scale: f32, now_ms: f64, out: &mut [u8]) -> u32 {
-    let frame = Frame {
-        width,
-        height,
-        scale,
-        now_ms,
-        children_generation: 0,
-        seekable: false,
-        period_ms: 0.0,
-        shader_generation: 0,
-        headroom: 1.0,
-    };
-    match with(|m| m.readback_into(id, &frame, out)).flatten() {
-        Some(true) => 2,
-        Some(false) => 0,
-        None if with(|m| m.instances.contains_key(&id) && m.gpu().is_none()).unwrap_or(false) => 3,
-        None => 1,
-    }
+    capture(id, width, height, scale, now_ms, Some(out))
 }
 
-/// Current instance policy: bit 0 promises alpha one; bit 1 requests SDR.
+pub use crate::readback::{capture, enable_frame_samples, sampled_frame};
+
+/// Current instance policy: bit 0 promises alpha one; bit 1 requests SDR;
+/// bit 2 discards the retained picture.
 /// Available before attachment, including for headless canvases.
 pub fn presentation_flags(id: u32) -> u32 {
     with(|m| m.presentation_flags(id)).unwrap_or(0)
@@ -532,6 +641,11 @@ pub fn presentation_flags(id: u32) -> u32 {
 /// Whether a canvas wants raw input.
 pub fn wants_input(id: u32) -> bool {
     with(|m| m.wants_input(id)).unwrap_or(false)
+}
+
+/// Whether a canvas reads gamepads.
+pub fn wants_pads(id: u32) -> bool {
+    with(|m| m.wants_pads(id)).unwrap_or(false)
 }
 
 /// Present between CPU UI layers without reading the game back.
@@ -617,10 +731,28 @@ pub fn published(id: u32) -> Option<String> {
     with(|m| m.take_published(id)).flatten()
 }
 
+/// Enable or disable bounded HUD performance reporting.
+pub fn set_performance_reporting(id: u32, enabled: bool) -> bool {
+    with(|m| m.set_performance_reporting(id, enabled)).unwrap_or(false)
+}
+
+/// Take one metrics snapshot, at most once per second on the host clock.
+pub fn performance(id: u32, now_ms: f64) -> Option<String> {
+    with(|m| m.take_performance(id, now_ms)).flatten()
+}
+
 /// Drain posted messages as a JSON array.
 pub fn messages(id: u32) -> Option<String> {
     let messages = with(|m| m.take_messages(id)).unwrap_or_default();
     (!messages.is_empty()).then(|| json::strings(&messages))
+}
+
+/// The canvas's size in points, before a bind. Returns 0 on success.
+pub fn size(id: u32, width: f32, height: f32) -> u32 {
+    match with(|m| m.size(id, width, height)) {
+        Some(true) => 0,
+        _ => 1,
+    }
 }
 
 /// Ask the surface; an empty string means no answer.
@@ -638,14 +770,51 @@ pub fn seekable(on: bool) {
     with(|m| m.set_seekable(on));
 }
 
+/// Set the host's motion preference for every canvas.
+pub fn reduced_motion(on: bool) {
+    with(|m| m.set_reduced_motion(on));
+}
+
 /// The display's frame period in milliseconds (0 = unknown), for every frame after.
 pub fn period(period_ms: f64) {
     with(|m| m.set_period(period_ms));
 }
 
+/// The host's display callback for the frames after: its raw timestamp, when
+/// it began to run and the display's fastest period, in milliseconds on the
+/// frame clock, and the thermal state's code ([`crate::ThermalState`]).
+pub fn host_frame(raw_ms: f64, callback_ms: f64, fastest_period_ms: f64, thermal: u32) {
+    let host = crate::HostTiming {
+        raw_ms,
+        callback_ms,
+        fastest_period_ms,
+    };
+    with(|m| m.set_host_timing(host, crate::ThermalState::from_code(thermal)));
+}
+
+/// Whether a canvas's next frame is due at `now_ms` under its cap ([`crate::Module::due`]).
+pub fn due(id: u32, now_ms: f64) -> bool {
+    with(|m| m.due(id, now_ms)).unwrap_or(true)
+}
+
+/// A canvas's frame-rate cap, 0 for none.
+pub fn max_fps(id: u32) -> u32 {
+    with(|m| m.max_fps(id)).unwrap_or(0)
+}
+
 /// Whether a canvas has inputs it has not rendered.
 pub fn dirty(id: u32) -> bool {
     with(|m| m.dirty(id)).unwrap_or(false)
+}
+
+/// Whether a painted display has work for its next callback.
+pub fn frame_pending(id: u32) -> bool {
+    with(|m| m.frame_pending(id)).unwrap_or(false)
+}
+
+/// Poll a retained picture at the display boundary, before acquiring a target.
+pub fn frame_dirty(id: u32, now_ms: f64) -> bool {
+    with(|m| m.frame_dirty(id, now_ms)).unwrap_or(true)
 }
 
 /// Whether a canvas's last render drew into the frame the next flush submits.
@@ -676,11 +845,17 @@ pub fn seen(id: u32) -> bool {
     with(|m| m.seen(id)).unwrap_or(false)
 }
 
-/// Register the presenter's callback for a canvas's first frame: on Metal it
-/// runs on the thread that scheduled the frame, and the presenter asks
-/// [`seen`] on its own thread. `None` removes it.
+/// Register the presenter's callback for a canvas's first frame, or the
+/// first of its current picture: on Metal it runs on the thread that
+/// scheduled the frame, and the presenter asks [`seen`] and [`published`]
+/// (whose `presented` changed) on its own thread. `None` removes it.
 pub fn on_presented(callback: Option<extern "C" fn()>) {
     crate::frame::on_presented(callback);
+}
+
+/// Register the presenter's callback for [`crate::SurfaceWaker::wake`]; `None` removes and drains it.
+pub fn on_wake(callback: Option<extern "C" fn()>) {
+    crate::wake::on_wake(callback);
 }
 
 /// Drop a canvas's surface.
@@ -701,7 +876,8 @@ pub fn error() -> String {
 /// The exports for one app's registry, C ABI (see LLP 1009 D2).
 #[macro_export]
 macro_rules! module {
-    ($registry:expr) => {
+    ($registry:expr) => { $crate::module!($registry, &[]); };
+    ($registry:expr, $requirements:expr) => {
         thread_local! {
             static EXACT_GPU_OUT: ::std::cell::RefCell<Vec<u8>> = const { ::std::cell::RefCell::new(Vec::new()) };
         }
@@ -709,13 +885,13 @@ macro_rules! module {
         /// Create the device. 0 on success.
         #[no_mangle]
         pub extern "C" fn gpu_load() -> u32 {
-            $crate::native::load(&$registry, concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION")))
+            $crate::native::load(&$registry, concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION")), $requirements)
         }
 
         /// Start creating the device on a thread of its own; `gpu_load` takes it.
         #[no_mangle]
         pub extern "C" fn gpu_prepare() {
-            $crate::native::prepare()
+            $crate::native::prepare($requirements)
         }
 
         /// 1 when `gpu_load` would not wait for a prepared device, 0 while it is made.
@@ -739,13 +915,31 @@ macro_rules! module {
             len
         }
 
-        /// Release all instances and module TLS before unloading the library.
+        /// Join acquisition workers and release instances and TLS before unloading the library.
         #[no_mangle]
         pub extern "C" fn gpu_unload() { $crate::native::unload(); }
 
         /// Load ownership without a GPU.
         #[no_mangle]
-        pub extern "C" fn gpu_load_headless() { $crate::native::load_headless(&$registry, concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION"))); }
+        pub extern "C" fn gpu_load_headless() { $crate::native::load_headless(&$registry, concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION")), $requirements); }
+
+        /// Give a canvas its session's data, cache and temporary directories.
+        /// # Safety
+        /// Each pointer is readable for its byte length during this call.
+        /// Paths are Unix bytes or Windows UTF-16LE, without a trailing NUL.
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_storage(id: u32,
+            data: *const u8, data_len: usize, cache: *const u8, cache_len: usize,
+            temporary: *const u8, temporary_len: usize) -> bool {
+            let paths = [(data, data_len), (cache, cache_len), (temporary, temporary_len)];
+            let mut decoded = [const { ::std::path::PathBuf::new() }; 3];
+            for (out, (ptr, len)) in decoded.iter_mut().zip(paths) {
+                let Some(bytes) = (unsafe { $crate::native::bytes("gpu_storage", ptr, len) }) else { return false };
+                let Some(path) = $crate::native::storage_path(bytes) else { return false };
+                *out = path;
+            }
+            $crate::native::storage(id, &decoded[0], &decoded[1], &decoded[2])
+        }
 
         /// Create ownership without a presentation target. Zero means refusal.
         /// # Safety
@@ -755,6 +949,16 @@ macro_rules! module {
             let Some(name) = (unsafe { $crate::native::bytes("gpu_create_headless", name, len) }) else { return 0 };
             let Ok(name) = ::std::str::from_utf8(name) else { $crate::native::refuse("gpu_create_headless: invalid UTF-8"); return 0 };
             $crate::native::create_headless(name)
+        }
+
+        /// Create a painted canvas whose host polls input before drawing.
+        /// # Safety
+        /// `name` is readable for `len` bytes.
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_create_painted(name: *const u8, len: usize) -> u32 {
+            let id = unsafe { gpu_create_headless(name, len) };
+            $crate::native::poll_input_before_draw(id);
+            id
         }
 
         /// Create a canvas's surface on a CAMetalLayer. The canvas id, or 0.
@@ -795,6 +999,27 @@ macro_rules! module {
         #[cfg(target_os = "android")]
         #[no_mangle]
         pub unsafe extern "C" fn gpu_buffer(id: u32, out: *mut u32) -> *mut ::std::ffi::c_void { $crate::native::buffer(id, &mut *out.cast::<[u32; 3]>()) }
+
+        /// Whether the canvas has a complete frame `gpu_buffer` has not published yet.
+        #[cfg(target_os = "android")]
+        #[no_mangle]
+        pub extern "C" fn gpu_unpublished(id: u32) -> u32 { u32::from($crate::native::unpublished(id)) }
+
+        /// The module's shader roster as JSON in the output buffer. Needs no device.
+        #[no_mangle]
+        pub extern "C" fn gpu_shader_names() -> u32 {
+            let names = $registry.shaders.iter().map(|(name, _)| (*name).to_string()).collect::<Vec<_>>();
+            let text = $crate::json::strings(&names);
+            EXACT_GPU_OUT.with(|b| { *b.borrow_mut() = text.into_bytes(); b.borrow().len() as u32 })
+        }
+
+        /// The module's surface roster as JSON in the output buffer. Needs no device.
+        #[no_mangle]
+        pub extern "C" fn gpu_surfaces() -> u32 {
+            let names = $registry.surfaces.iter().map(|(name, _, _)| (*name).to_string()).collect::<Vec<_>>();
+            let text = $crate::json::strings(&names);
+            EXACT_GPU_OUT.with(|b| { *b.borrow_mut() = text.into_bytes(); b.borrow().len() as u32 })
+        }
 
         /// Clear the previous complete shader namespace after app acceptance.
         #[no_mangle]
@@ -843,6 +1068,12 @@ macro_rules! module {
             $crate::native::bind_at(id, text, Some(at_ms))
         }
 
+        /// The canvas's size in points, before a bind: 0 on success.
+        #[no_mangle]
+        pub extern "C" fn gpu_size(id: u32, width: f32, height: f32) -> u32 {
+            $crate::native::size(id, width, height)
+        }
+
         /// Record one frame (shown at `gpu_flush`): 1 = wants another, 0 = done, 2 = failed.
         #[no_mangle]
         pub extern "C" fn gpu_render(id: u32, width: f32, height: f32, scale: f32, now_ms: f64) -> u32 {
@@ -860,6 +1091,12 @@ macro_rules! module {
         #[no_mangle]
         pub extern "C" fn gpu_children_mode(id: u32) -> u32 {
             $crate::native::children_mode(id)
+        }
+
+        /// Visual opacity multiplier for a placed child; defaults to 1.
+        #[no_mangle]
+        pub extern "C" fn gpu_placement_opacity(id: u32, index: u32) -> f32 {
+            $crate::native::placement_opacity(id, index)
         }
 
         /// The `index`th direct child of a canvas: its frame in points and
@@ -896,7 +1133,7 @@ macro_rules! module {
             match $crate::native::placement(id, index) {
                 Some(p) if p.hidden => 2,
                 Some(p) => {
-                    for (i, v) in p.homography.iter().chain(std::iter::once(&p.depth)).enumerate() {
+                    for (i, v) in p.homography.iter().chain(::std::iter::once(&p.depth)).enumerate() {
                         // SAFETY: the caller's contract — `len` ≥ 10 floats at `out`, checked above.
                         unsafe { out.add(i).write_unaligned(*v) }
                     }
@@ -930,13 +1167,21 @@ macro_rules! module {
             $crate::native::sync()
         }
 
+        /// Snapshot `id`'s retained Metal children texture into `previous` and
+        /// wait for GPU reads to complete before overwriting it (LLP 1008 §9).
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        #[no_mangle]
+        pub extern "C" fn gpu_prepare_texture_metal(id: u32) -> u32 {
+            $crate::native::prepare_texture_metal(id)
+        }
+
         /// The canvas's children as a Metal texture the host rendered (LLP
         /// 1008 §9): imported as it is. 0 on success.
         ///
         /// # Safety
         /// `raw` is a live `MTLTexture` of that size, `rgba8Unorm`, alive
         /// while the canvas is.
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "visionos"))]
         #[no_mangle]
         pub unsafe extern "C" fn gpu_texture_metal(id: u32, width: u32, height: u32, raw: *mut ::std::ffi::c_void) -> u32 {
             unsafe { $crate::native::texture_from_metal(id, width, height, raw) }
@@ -979,7 +1224,10 @@ macro_rules! module {
         /// Whether a canvas wants raw input.
         #[no_mangle]
         pub extern "C" fn gpu_wants_input(id: u32) -> u32 { u32::from($crate::native::wants_input(id)) }
-        /// Instance policy: bit 0 promises alpha one, bit 1 requests SDR.
+        /// Whether a canvas reads gamepads: 1 or 0.
+        #[no_mangle]
+        pub extern "C" fn gpu_wants_pads(id: u32) -> u32 { u32::from($crate::native::wants_pads(id)) }
+        /// Instance policy: bit 0 promises alpha one, bit 1 requests SDR, bit 2 says the canvas is empty, so the host shows its styles and children instead of any retained picture.
         #[no_mangle]
         pub extern "C" fn gpu_presentation_flags(id: u32) -> u32 { $crate::native::presentation_flags(id) }
 
@@ -1064,6 +1312,21 @@ macro_rules! module {
             }
         }
 
+        /// Enable or disable bounded HUD performance reporting.
+        #[no_mangle]
+        pub extern "C" fn gpu_performance_reporting(id: u32, enabled: bool) -> bool {
+            $crate::native::set_performance_reporting(id, enabled)
+        }
+
+        /// Metrics in the output buffer; u32::MAX means unchanged or disabled.
+        #[no_mangle]
+        pub extern "C" fn gpu_performance(id: u32, now_ms: f64) -> u32 {
+            match $crate::native::performance(id, now_ms) {
+                Some(text) => EXACT_GPU_OUT.with(|b| { *b.borrow_mut() = text.into_bytes(); b.borrow().len() as u32 }),
+                None => u32::MAX,
+            }
+        }
+
         /// Drain messages into the output buffer; u32::MAX means no messages.
         #[no_mangle]
         pub extern "C" fn gpu_messages(id: u32) -> u32 {
@@ -1091,10 +1354,22 @@ macro_rules! module {
         /// Set the host clock ownership.
         #[no_mangle]
         pub extern "C" fn gpu_seekable(on: bool) { $crate::native::seekable(on); }
+        /// Set the host's motion preference for every canvas.
+        #[no_mangle]
+        pub extern "C" fn gpu_reduced_motion(on: bool) { $crate::native::reduced_motion(on); }
 
         /// The display's frame period in milliseconds, 0 while unknown.
         #[no_mangle]
         pub extern "C" fn gpu_period(period_ms: f64) { $crate::native::period(period_ms); }
+        /// The host's display callback, on the frame clock, and the thermal state's code (0 unknown … 4 critical).
+        #[no_mangle]
+        pub extern "C" fn gpu_host_frame(raw_ms: f64, callback_ms: f64, fastest_period_ms: f64, thermal: u32) { $crate::native::host_frame(raw_ms, callback_ms, fastest_period_ms, thermal); }
+        /// 1 when a canvas's next frame is due at `now_ms` under its frame-rate cap.
+        #[no_mangle]
+        pub extern "C" fn gpu_due(id: u32, now_ms: f64) -> u32 { u32::from($crate::native::due(id, now_ms)) }
+        /// A canvas's frame-rate cap, 0 for none.
+        #[no_mangle]
+        pub extern "C" fn gpu_max_fps(id: u32) -> u32 { $crate::native::max_fps(id) }
 
         /// The host's GPU tier before `gpu_load` (`GpuTier::code`: 0 high, 1 mid,
         /// 2 low); 3 asks. Returns the tier the module's surfaces use.
@@ -1108,9 +1383,42 @@ macro_rules! module {
         #[no_mangle]
         pub extern "C" fn gpu_retier() { $crate::native::retier(); }
 
+        /// Retain presented pixels for an Apple agent drive. Called before creating its canvases.
+        #[no_mangle]
+        pub extern "C" fn gpu_enable_frame_samples() { $crate::native::enable_frame_samples(); }
+
+        /// Present to the agent's offscreen target while the window has no drawable.
+        #[no_mangle]
+        pub extern "C" fn gpu_render_offscreen(id: u32, w: f32, h: f32, scale: f32, at: f64) -> u32 {
+            $crate::native::capture(id, w, h, scale, at, None)
+        }
+
+        /// Copy the settled frame into gpu_out_ptr. Zero means no readable frame.
+        /// # Safety
+        /// `size` receives width, height and flags (bit 0: RGBA16F, 1: P3, 2: opaque).
+        #[no_mangle]
+        pub unsafe extern "C" fn gpu_sample_frame(id: u32, size: *mut [u32; 3]) -> usize {
+            let Some(size) = (unsafe { size.as_mut() }) else { return 0 };
+            let Some((dimensions, pixels)) = $crate::native::sampled_frame(id) else { return 0 };
+            *size = dimensions;
+            EXACT_GPU_OUT.with(|b| { *b.borrow_mut() = pixels; b.borrow().len() })
+        }
+
         /// Output address, valid until the next carry, published, agent, messages or error call.
         #[no_mangle]
         pub extern "C" fn gpu_out_ptr() -> *const u8 { EXACT_GPU_OUT.with(|b| b.borrow().as_ptr()) }
+
+        /// Whether the display should request a callback for this canvas.
+        #[no_mangle]
+        pub extern "C" fn gpu_frame_pending(id: u32) -> u32 {
+            u32::from($crate::native::frame_pending(id))
+        }
+
+        /// Whether a retained canvas needs a frame after processing this callback's input.
+        #[no_mangle]
+        pub extern "C" fn gpu_frame_dirty(id: u32, now_ms: f64) -> u32 {
+            u32::from($crate::native::frame_dirty(id, now_ms))
+        }
 
         /// Whether a canvas has unrendered inputs.
         #[no_mangle]
@@ -1155,11 +1463,18 @@ macro_rules! module {
             u32::from($crate::native::seen(id))
         }
 
-        /// The presenter's callback for a canvas's first frame, called on
-        /// the thread that scheduled it; null removes it.
+        /// The presenter's callback for a canvas's first frame, or the first
+        /// of its current picture, called on the thread that scheduled it;
+        /// null removes it.
         #[no_mangle]
         pub extern "C" fn gpu_on_presented(callback: Option<extern "C" fn()>) {
             $crate::native::on_presented(callback)
+        }
+
+        /// The presenter's callback for `SurfaceWaker::wake` (LLP 1009 D12); null removes and drains it.
+        #[no_mangle]
+        pub extern "C" fn gpu_on_wake(callback: Option<extern "C" fn()>) {
+            $crate::native::on_wake(callback)
         }
 
         /// Drop a canvas's surface.

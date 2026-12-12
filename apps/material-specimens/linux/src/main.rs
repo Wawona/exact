@@ -15,10 +15,10 @@
 //! reference's fonts (the oracle sets them).
 
 use exact_kernel::PropId;
-use exact_linux::paint::Backend;
-use exact_linux::presenter::top::SurfacePainter;
-use exact_linux::presenter::{Device, PainterChoice, Palette, Presenter, Window, MATERIAL_ROLES};
-use exact_linux::raster::Raster;
+use exact_painted::paint::Backend;
+use exact_painted::presenter::top::SurfacePainter;
+use exact_painted::presenter::{Device, PainterChoice, Palette, Presenter, Window, MATERIAL_ROLES};
+use exact_painted::raster::Raster;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,7 @@ impl SurfacePainter for Keep {
 }
 
 fn main() {
+    contract::output::blocking_output();
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [manifest, specimens, reference, out] = &args[..] else {
         eprintln!(
@@ -98,7 +99,7 @@ fn main() {
         std::process::exit(2);
     };
     // The look the reader shows: Material's column of the schema's metrics.
-    exact_linux::app::show_material_look();
+    exact_painted::app::show_material_look();
     let manifest = read_json(manifest);
     let schemes = read_json(&reference.join("schemes.json"));
     let density = manifest["density"].as_f64().expect("density") as f32;
@@ -177,6 +178,8 @@ fn draw(
     let device = Device {
         night: scheme == "dark",
         font_scale: 1.0,
+        orientation: None,
+        screen_reader: exact_painted::presenter::ScreenReader::Unknown,
         locale: "en-US".into(),
         rtl: false,
         hour24: false,
@@ -187,6 +190,7 @@ fn draw(
         tv: false,
         touch_slop: 8.0,
         dates: String::new(),
+        format_locale: String::new(),
     };
     if let Some(e) = p.set_device(&device) {
         return Err(format!("device: {e}"));
@@ -281,6 +285,26 @@ fn draw(
         ];
         for (text, words) in words {
             let (Some(text), Some(words)) = (text, words) else {
+                continue;
+            };
+            let (x, y, w, h) = text.rect;
+            let line = json!({"top": y, "bottom": y + h, "baseline": text.baseline});
+            texts.push(json!({"text": words, "box": rect(x, y, w, h), "lines": [line]}));
+        }
+    }
+    // A segmented group's labels are painted in its radios, one each.
+    if let Some(group) = specimen {
+        let radios = p
+            .host()
+            .kernel()
+            .node(group)
+            .map(|n| n.children())
+            .unwrap_or_default();
+        for radio in radios {
+            let Some(text) = p.field_texts(radio).and_then(|t| t.label) else {
+                continue;
+            };
+            let Some(words) = said(&p, radio) else {
                 continue;
             };
             let (x, y, w, h) = text.rect;

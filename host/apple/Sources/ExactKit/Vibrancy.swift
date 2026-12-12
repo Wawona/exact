@@ -8,7 +8,7 @@
 // draws a descendant vibrantly when the view allows it. iOS: a blur
 // material's vibrancy effect needs the drawing inside a vibrancy effect view
 // within the blur's content view (`IOS/VibrancyIOS.swift`).
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 #else
 import AppKit
@@ -27,6 +27,9 @@ extension NodeView {
     /// The nearest material around this node, when it is a blur (not glass,
     /// which tints its content itself, nor a CSS backdrop).
     var enclosingBlur: NodeView? {
+        #if os(iOS) || os(tvOS)
+        if let p = presenter, p.materialNodes.isEmpty { return nil }
+        #endif
         var view = superview
         while let v = view {
             if let n = v as? NodeView, n.materialView != nil {

@@ -8,14 +8,80 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
-/// Grid and multi-column fields stored apart from the common style fields.
+/// An owner compares by identity, as its opaque calculation handle does.
+#[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
+#[derive(Clone)]
+pub struct CalcOwner(Arc<dyn Send + Sync>);
+#[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
+impl PartialEq for CalcOwner {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+#[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
+impl core::fmt::Debug for CalcOwner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "CalcOwner({:p})", Arc::as_ptr(&self.0))
+    }
+}
+
+/// Fields stored apart from ordinary block and flex styles.
 #[derive(Clone, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct RareStyle<S: CheapCloneStr = DefaultCheapStr> {
+    /// EXACT PATCH 75 (LLP 1123 D3): native clearance inside this container's
+    /// padding box, excluded from its absolutely positioned descendants' containing block.
+    pub absolute_clearance: Rect<f32>,
+    /// Insets referencing the same edge's safe area: top 1, right 2, bottom 4, left 8.
+    pub inset_credit: u8,
+    /// EXACT PATCH 80 (LLP 1123 D4): how far past the box its parent places this box lays its
+    /// subtree out, on each edge.
+    pub outset: Rect<f32>,
+    /// EXACT PATCH 80: the padding the subtree of a box with an `outset` is laid out with; the
+    /// box's own `padding`, which its parent sees, is this less what the outset fills.
+    pub outset_padding: Rect<LengthPercentage>,
+    /// EXACT PATCH 80: the box gives its parent no baseline, so that a parent aligning by
+    /// baselines places it the same with or without an `outset`.
+    pub no_baseline: bool,
+    /// EXACT PATCH 80: how far the host moves the box and its subtree from where its layout
+    /// places them, so that an absolutely positioned descendant its containing block holds
+    /// outside the box is placed as though it did not move.
+    pub shift: Point<f32>,
+    /// EXACT PATCH 81 (LLP 1123 D12): the edge this box is a bar of its parent on, top 0, right
+    /// 1, bottom 2, left 3, or `None`. A bar is laid out `position: absolute`, out of its
+    /// parent's flow, and its parent places it.
+    pub bar: Option<u8>,
+    /// EXACT PATCH 81: whether some child of this box is a bar, which it measures before its
+    /// algorithm lays out the others and places after.
+    pub bars: bool,
+    /// EXACT PATCH 81: how far in from this box's border its bars' slots begin on each edge: its
+    /// unsafe area there, what it observes with what its own reservations add to its padding.
+    pub bar_inset: Rect<f32>,
+    /// EXACT PATCH 81: whether this box's bars lie on its scrollport, the host presenting it as a
+    /// scroll view: they are its inset, not its content's, so they take none of its padding and
+    /// their overflow none of its scrollable extent.
+    pub bar_scrollport: bool,
+    /// EXACT PATCH 81: where this box's region bars' slots lie on each edge, top right bottom left
+    /// (LLP 1123 D12, "Region"): how far in from its border box's edge the slot begins, less than
+    /// 0 where it lies past that edge, and how far in from the two edges beside it the slot runs,
+    /// left and right for the top or bottom, top and bottom for a side. `None` lays a region bar
+    /// out as any other.
+    pub bar_regions: [Option<[f32; 3]>; 4],
+    /// EXACT PATCH 81: whether this bar lies on its parent's region on its edge (`bar_regions`).
+    pub bar_region: bool,
+    /// EXACT PATCH 83 (LLP 1083.001): whether this node establishes a CSS containing block for
+    /// `position: fixed` descendants (transform, filter, backdrop-filter, perspective).
+    pub fixed_cb: bool,
+    /// EXACT PATCH 83 (LLP 1083.001): on a content-fitting host block root, whether each axis
+    /// sizes its `position: fixed` containing block to the laid-out border box (capped by the offer).
+    pub fixed_viewport_fit: [bool; 2],
     /// Keeps the custom identifier type when grid layout is disabled.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub dummy: core::marker::PhantomData<S>,
+    /// EXACT PATCH 71: owners of opaque calculation handles in this style, including its
+    /// grid tracks.
+    #[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub calc_owners: crate::sys::Vec<CalcOwner>,
     // Grid container properties
     /// Defines the track sizing functions (heights) of the grid rows
     #[cfg(feature = "grid")]
@@ -40,6 +106,12 @@ pub struct RareStyle<S: CheapCloneStr = DefaultCheapStr> {
     /// The named lines between the rows
     #[cfg(feature = "grid")]
     pub grid_template_row_names: GridTrackVec<GridTrackVec<S>>,
+    /// EXACT PATCH 70: the highest line, in OriginZero coordinates, that the grid places an item
+    /// at, and the largest span of an item: 10,000 (Taffy's limit for an overlarge grid) unless
+    /// raised, and at most `i16::MAX`. Above 22,767 it lowers the lowest line, so that the grid
+    /// has at most `i16::MAX` tracks; at `i16::MAX` it places nothing before its explicit grid.
+    #[cfg(feature = "grid")]
+    pub grid_line_limit: u16,
 
     // Grid child properties
     /// Defines which row in the grid the item should start and end at
@@ -51,12 +123,38 @@ pub struct RareStyle<S: CheapCloneStr = DefaultCheapStr> {
     /// EXACT PATCH 27: a multi-column container's columns
     #[cfg(feature = "block_layout")]
     pub multicol: Option<Multicol>,
+    /// EXACT PATCH 97: the least the box's content box is on each axis, whatever its
+    /// `box_sizing`, beside its `min_size`: the size of a control a host draws in the box in
+    /// place of its children.
+    pub content_min_size: Size<Option<f32>>,
 }
 
 impl<S: CheapCloneStr> RareStyle<S> {
+    /// EXACT PATCH 71: keep an opaque calculation alive for this style and every clone of it.
+    #[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
+    pub fn keep_calc<T: Send + Sync + 'static>(&mut self, owner: Arc<T>) {
+        self.calc_owners.push(CalcOwner(owner));
+    }
+
     /// Initial values, without allocating.
     pub const DEFAULT: Self = Self {
+        absolute_clearance: Rect::ZERO,
+        inset_credit: 0,
+        outset: Rect::ZERO,
+        outset_padding: Rect::zero(),
+        no_baseline: false,
+        shift: Point::ZERO,
+        bar: None,
+        bars: false,
+        bar_inset: Rect::ZERO,
+        bar_scrollport: false,
+        bar_regions: [None; 4],
+        bar_region: false,
+        fixed_cb: false,
+        fixed_viewport_fit: [false; 2],
         dummy: core::marker::PhantomData,
+        #[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
+        calc_owners: crate::sys::Vec::new(),
         // Grid
         #[cfg(feature = "grid")]
         grid_template_rows: GridTrackVec::new(),
@@ -69,6 +167,8 @@ impl<S: CheapCloneStr> RareStyle<S> {
         #[cfg(feature = "grid")]
         grid_template_row_names: GridTrackVec::new(),
         #[cfg(feature = "grid")]
+        grid_line_limit: crate::compute::grid::MAX_GRID_TRACKS,
+        #[cfg(feature = "grid")]
         grid_auto_rows: GridTrackVec::new(),
         #[cfg(feature = "grid")]
         grid_auto_columns: GridTrackVec::new(),
@@ -78,6 +178,7 @@ impl<S: CheapCloneStr> RareStyle<S> {
         grid_column: Line { start: GridPlacement::<S>::Auto, end: GridPlacement::<S>::Auto },
         #[cfg(feature = "block_layout")]
         multicol: None,
+        content_min_size: Size::NONE,
     };
 
     #[cfg(any(feature = "alloc", feature = "std"))]

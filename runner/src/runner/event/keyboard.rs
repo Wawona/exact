@@ -1,4 +1,4 @@
-//! `key`'s and `keyup`'s record (#140): DOM's `KeyboardEvent` as a host
+//! `key`'s and `keyup`'s record: DOM's `KeyboardEvent` as a host
 //! reports a keydown or a keyup — the key's name, the modifiers held, the
 //! physical key, whether a keydown is the platform's auto-repeat and whether
 //! the key came while an input method composed text.
@@ -13,6 +13,46 @@
 
 use super::KeyModifiers;
 use exact_plan::Value;
+
+impl KeyModifiers {
+    /// The modifiers a host writes as a chord prefix with no key —
+    /// `Shift+Meta`, `Control+`, or nothing — as [`KeyModifiers::split`]
+    /// names them; `None` for any other word.
+    pub fn held(prefix: &str) -> Option<Self> {
+        let mut held = Self::default();
+        for name in prefix.split('+').filter(|n| !n.is_empty()) {
+            *match name {
+                "Shift" => &mut held.shift,
+                "Control" => &mut held.ctrl,
+                "Alt" => &mut held.alt,
+                "Meta" => &mut held.meta,
+                _ => return None,
+            } = true;
+        }
+        Some(held)
+    }
+
+    /// A key as a host writes it, split: the modifiers named before it with
+    /// any of `Shift+`, `Control+`, `Alt+` and `Meta+`, and the key's name —
+    /// the chord syntax of `aria-keyshortcuts` and Playwright
+    /// (`"Shift+Enter"`, `"Meta+s"`, `"+"`, `"Shift++"`). A bare name holds
+    /// no modifier.
+    pub fn split(chord: &str) -> (Self, &str) {
+        let mut held = Self::default();
+        let mut rest = chord;
+        while let Some((name, key)) = rest.split_once('+').filter(|(_, key)| !key.is_empty()) {
+            *match name {
+                "Shift" => &mut held.shift,
+                "Control" => &mut held.ctrl,
+                "Alt" => &mut held.alt,
+                "Meta" => &mut held.meta,
+                _ => break,
+            } = true;
+            rest = key;
+        }
+        (held, rest)
+    }
+}
 
 /// A key going down (`key`, DOM's `keydown`) or coming up (`keyup`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -1,3 +1,4 @@
+import { hostFixtureFile } from '../web/tests/glue-fixture.mjs';
 import { test, expect } from 'bun:test';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 
@@ -5,7 +6,7 @@ test('structural selectors retain the front modal and later popovers, with modal
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === '/dataset.js') return new Response(Bun.file(new URL('./dataset.js', import.meta.url)));
-    if (path === '/navigation.js') return new Response(Bun.file(new URL('../web/navigation.js', import.meta.url)));
+    if (path === '/navigation.js') return new Response(hostFixtureFile(new URL('../web/navigation.js', import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     return new Response(`<main id="exact-root">
       <div id="page" data-mood="accent"></div>
       <div id="ancestor">
@@ -23,6 +24,7 @@ test('structural selectors retain the front modal and later popovers, with modal
     </main><script type="module">
       import { x_querySelectorAll } from '/dataset.js';
       window.read = () => x_querySelectorAll('[data-mood~="accent"]');
+      window.readWord = selector => x_querySelectorAll(selector);
     </script>`, { headers: { 'content-type': 'text/html' } });
   } });
   let browser;
@@ -31,6 +33,10 @@ test('structural selectors retain the front modal and later popovers, with modal
     const page = await browser.newPage();
     await page.goto(server.url.href);
     await page.waitForFunction(() => !!window.read);
+    expect(await page.evaluate(() => ['v-2', 'v--2', 'v-', 'v--'].map(word => {
+      document.getElementById('page').setAttribute('data-' + word, 'accent');
+      return window.readWord('[data-' + word + '~="accent"]');
+    }))).toEqual([['page'], ['page'], ['page'], ['page']]);
     const snapshots = await page.evaluate(() => {
       const el = id => document.getElementById(id), snapshots = { page: read() };
       el('lower').showModal();
@@ -85,7 +91,7 @@ test('dialog modality excludes fullscreen and orders nested or intercepted openi
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === '/dataset.js') return new Response(Bun.file(new URL('./dataset.js', import.meta.url)));
-    if (path === '/navigation.js') return new Response(Bun.file(new URL('../web/navigation.js', import.meta.url)));
+    if (path === '/navigation.js') return new Response(hostFixtureFile(new URL('../web/navigation.js', import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     return new Response(`<main id="exact-root">
       <div id="page" data-mood="accent"></div>
       <video id="video"></video>
@@ -141,7 +147,7 @@ test('unobserved modals rank below observed openings and auto popovers replace t
   const server = Bun.serve({ port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === '/dataset.js') return new Response(Bun.file(new URL('./dataset.js', import.meta.url)));
-    if (path === '/navigation.js') return new Response(Bun.file(new URL('../web/navigation.js', import.meta.url)));
+    if (path === '/navigation.js') return new Response(hostFixtureFile(new URL('../web/navigation.js', import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
     return new Response(`<main id="exact-root">
       <div id="page" data-mood="accent"></div>
       <dialog id="d" data-mood="accent"></dialog>

@@ -14,15 +14,26 @@
   "shapes": {
     "NotificationStatus": {
       "available": "bool",
-      "state": "enum<granted|prompt|denied|unknown>",
+      "state": "enum<unknown|granted|prompt|denied>",
       "badge": "bool",
-      "apple": "option<AppleNotificationSettings>"
+      "apple": "option<AppleNotificationSettings>",
+      "android": "option<AndroidNotificationSettings>"
     },
     "NotificationEvent": {
       "tag": "string",
       "data": "option<string>",
       "title": "string",
-      "body": "option<string>"
+      "body": "option<string>",
+      "action": "option<string>",
+      "reply": "option<string>"
+    },
+    "NotificationAction": {
+      "action": "string",
+      "title": "string",
+      "foreground": "bool",
+      "destructive": "bool",
+      "authenticationRequired": "bool",
+      "placeholder": "option<string>"
     }
   },
   "names": [
@@ -39,19 +50,24 @@
         "silent": "option<bool>",
         "data": "option<string>",
         "showTrigger": "option<number>",
-        "navigate": "option<string>"
+        "navigate": "option<string>",
+        "actions": {
+          "type": "option<NotificationAction[]>",
+          "literal": true,
+          "declares": "action"
+        }
       },
       "answers": null,
       "substitute": {
         "unsupported": [
           "linux",
           "tvos",
-          "android",
           "windows",
           "terminal"
         ],
         "list": {
           "state": "notifications",
+          "androidGroups": true,
           "key": "tag",
           "at": "showTrigger",
           "launch": "notification",
@@ -63,10 +79,26 @@
                 "tag": "tag",
                 "data": "data",
                 "title": "title",
-                "body": "body"
+                "body": "body",
+                "action": "action",
+                "reply": "reply"
               }
             ],
-            "navigate": "navigate"
+            "navigate": "navigate",
+            "actions": "actions"
+          },
+          "show": {
+            "targets": ["ios", "macos", "web", "android"],
+            "event": "notificationshow",
+            "args": [
+              "tag",
+              {
+                "tag": "tag",
+                "data": "data",
+                "title": "title",
+                "body": "body"
+              }
+            ]
           }
         }
       }
@@ -82,7 +114,6 @@
         "unsupported": [
           "linux",
           "tvos",
-          "android",
           "windows",
           "terminal"
         ],
@@ -162,8 +193,8 @@
             "badge": false
           },
           "android": {
-            "available": false,
-            "state": "unknown",
+            "available": true,
+            "state": "prompt",
             "badge": false
           },
           "windows": {
@@ -190,7 +221,6 @@
         "unsupported": [
           "linux",
           "tvos",
-          "android",
           "windows",
           "terminal"
         ],
@@ -201,6 +231,16 @@
       "event": "notificationclick",
       "on": "root",
       "raised": "activation",
+      "args": [
+        "string",
+        "NotificationEvent"
+      ],
+      "hold": 16
+    },
+    {
+      "event": "notificationshow",
+      "on": "root",
+      "raised": "emit",
       "args": [
         "string",
         "NotificationEvent"

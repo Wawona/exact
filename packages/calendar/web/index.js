@@ -9,8 +9,10 @@
 
 const STATUS = { available: false, state: 'unknown', access: 'unknown', editor: true, apple: null, android: null };
 
-/** RFC 5545 §3.3.11's TEXT escapes. */
-const text = s => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+/** RFC 5545 §3.3.11's TEXT escapes; any line break, a lone CR too, is `\n`. */
+const text = s => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r\n?|\n/g, '\\n');
+/** A value that is not TEXT on one content line: without CR and LF, as the URL Standard's parser drops them. */
+const line = s => String(s).replace(/[\r\n]/g, '');
 
 /** A content line folded at 75 octets (§3.1), each continuation led by a space. */
 function fold(line) {
@@ -34,17 +36,20 @@ const parts = local => {
   return m ? m.slice(1).map(n => Number(n ?? 0)) : null;
 };
 
-/** The instant a local time in IANA zone `zone` names: the offset found by asking the zone what its wall reads. */
+/** The instant a local time in IANA zone `zone` names. The zone's offsets a day either side are the candidates; the
+ * earliest that reads back as the wall time wins, so a time in a fold is its first occurrence, and a time in a gap
+ * takes the offset before the transition (RFC 5545 §3.3.5), whichever side of UTC the zone is on. */
 function zoned(p, zone) {
   const wall = Date.UTC(p[0], p[1] - 1, p[2], p[3], p[4], p[5]);
   const format = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  let t = wall;
-  for (let i = 0; i < 3; i++) {
+  const seen = t => {
     const f = Object.fromEntries(format.formatToParts(new Date(t)).map(x => [x.type, x.value]));
-    const seen = Date.UTC(+f.year, +f.month - 1, +f.day, +f.hour, +f.minute, +f.second);
-    t += wall - seen;
-  }
-  return t;
+    return Date.UTC(+f.year, +f.month - 1, +f.day, +f.hour, +f.minute, +f.second);
+  };
+  const day = 86400000;
+  const before = wall - (seen(wall - day) - (wall - day));
+  const after = wall - (seen(wall + day) - (wall + day));
+  return [Math.min(before, after), Math.max(before, after)].find(t => seen(t) === wall) ?? before;
 }
 
 const pad = (n, w = 2) => String(n).padStart(w, '0');
@@ -60,13 +65,14 @@ export function ics(event, now = Date.now()) {
     : `DTSTART:${p[0]}${pad(p[1])}${pad(p[2])}T${pad(p[3])}${pad(p[4])}${pad(p[5])}`;
   const lines = [
     'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Exact//@exact/calendar//EN', 'BEGIN:VEVENT',
-    `UID:${event.uid ?? `${now.toString(36)}-${Math.random().toString(36).slice(2)}@exact`}`,
-    `DTSTAMP:${utc(now)}`, start, `DURATION:${event.duration || (event.showWithoutTime ? 'P1D' : 'PT1H')}`,
+    // UID is TEXT (§3.8.4.7).
+    `UID:${event.uid != null ? text(event.uid) : `${now.toString(36)}-${Math.random().toString(36).slice(2)}@exact`}`,
+    `DTSTAMP:${utc(now)}`, start, `DURATION:${line(event.duration || (event.showWithoutTime ? 'P1D' : 'PT1H'))}`,
     `SUMMARY:${text(event.title)}`,
   ];
   if (event.description) lines.push(`DESCRIPTION:${text(event.description)}`);
   if (event.location) lines.push(`LOCATION:${text(event.location)}`);
-  if (event.url) lines.push(`URL:${event.url}`);
+  if (event.url) lines.push(`URL:${line(event.url)}`);
   if (event.status) lines.push(`STATUS:${event.status.toUpperCase()}`);
   if (event.freeBusyStatus) lines.push(`TRANSP:${event.freeBusyStatus === 'free' ? 'TRANSPARENT' : 'OPAQUE'}`);
   lines.push('END:VEVENT', 'END:VCALENDAR');

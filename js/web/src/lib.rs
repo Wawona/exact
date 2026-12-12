@@ -6,7 +6,8 @@ use exact_js_value::Shape;
 use exact_plan::{Plan, Value};
 pub use exact_runner::Placement;
 use exact_runner::{
-    Answer, DataError, DataSource, Dispatch, InFlight, Outcome, Request, Store, Target,
+    Answer, CacheMode, DataError, DataSource, Dispatch, InFlight, LongPoll, Outcome, Redirect,
+    Request, Store, Target,
 };
 use sha2::{Digest, Sha256};
 
@@ -30,6 +31,11 @@ fn call_key(target: &Json, source: &str, args: &[Json]) -> String {
     ])
     .text()
 }
+
+/// A module's timer, wait or background round in a page: the browser's own
+/// event loop runs it, and a page links no executor (LLP 1047.001 D12).
+struct BrowserTurn;
+impl exact_runner::HostWork for BrowserTurn {}
 
 /// A few named entries: a module's sources, its calls in flight. A scan of
 /// a vector costs less code than a hash table per value type.
@@ -168,6 +174,9 @@ pub struct Module {
     /// said once in the journal, and what is still to say.
     told_overlay: Vec<String>,
     overlay_notes: Vec<String>,
+    /// Module-level ambient clock / Math.random() taint (LLP 1195.000 D2.4).
+    ambient_clock: bool,
+    ambient_entropy: bool,
 }
 
 impl Module {
@@ -188,6 +197,8 @@ impl Module {
             background_out: false,
             told_overlay: Vec::new(),
             overlay_notes: Vec::new(),
+            ambient_clock: false,
+            ambient_entropy: false,
         }
     }
 
@@ -252,6 +263,7 @@ impl Module {
             ("store", store_pairs(&snapshot)),
             ("grants", grants),
             ("clock", store.clock_ms().into()),
+            ("epoch", store.epoch_at_zero().into()),
         ]);
         // Its next turn's request, should this one wait for its own timer.
         let resume = input.clone();
@@ -284,7 +296,10 @@ impl Module {
                             ))
                         }
                         Outcome::Response(response) => response.body,
-                        Outcome::Message(_) | Outcome::Closed { .. } => {
+                        Outcome::FetchBody(_)
+                        | Outcome::Message(_)
+                        | Outcome::Messages(_)
+                        | Outcome::Closed { .. } => {
                             return Err(unavailable(
                                 "a stream message supplied to JavaScript checkpoint",
                             ))
@@ -315,7 +330,9 @@ impl Module {
                 .as_u64()
                 .ok_or_else(|| unavailable("a timer's turn has no continuation"))?;
             self.waiting.insert(key, true);
-            return Ok(Answer::Later(Request::continuation(token).due(due)));
+            return Ok(Answer::Later(
+                Request::continuation::<BrowserTurn>(token).due(due),
+            ));
         }
         Ok(answer)
     }
@@ -335,7 +352,7 @@ impl Module {
         let timer = response["timer"].as_u64();
         if let (Some(token), None) = (response["continuation"].as_u64(), timer) {
             self.waiting.insert(key, true);
-            return Ok(Answer::Later(Request::continuation(token)));
+            return Ok(Answer::Later(Request::continuation::<BrowserTurn>(token)));
         }
         if let Some(topics) = response["topics"].as_array() {
             for topic in topics.iter().filter_map(|t| t.as_str()) {
@@ -348,6 +365,16 @@ impl Module {
         // LLP 1069.005 D2: the realm's `crypto` drew entropy, as Hermes marks it.
         if response["entropy"] == true {
             store.observe_entropy();
+        }
+        // LLP 1195.000 D2.4: ambient clock reads and module-level taint.
+        if response["clockRead"] == true {
+            store.observe_clock();
+        }
+        if response["moduleClock"] == true {
+            self.ambient_clock = true;
+        }
+        if response["moduleEntropy"] == true {
+            self.ambient_entropy = true;
         }
         if let Some(reads) = response["reads"].as_array() {
             for name in reads {
@@ -406,6 +433,20 @@ impl Module {
                     .as_str()
                     .ok_or_else(|| unavailable("fetch has no URL"))?,
             );
+            if let Some(names) = r.get("protocols") {
+                let names = names
+                    .as_array()
+                    .and_then(|names| {
+                        names
+                            .iter()
+                            .map(|name| name.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| {
+                        unavailable("exactProtocols must be an array of protocol names")
+                    })?;
+                request = request.protocols(names).map_err(unavailable)?;
+            }
             request.method = r["method"]
                 .as_str()
                 .ok_or_else(|| unavailable("fetch has no method"))?
@@ -426,10 +467,41 @@ impl Module {
                         .map_err(|_| unavailable("a request timeout must be 1 to 3600000 ms"))?,
                 );
             }
+            // `exactIdleTimeout` (LLP 1016.000 D11): this host's sockets
+            // do not carry it, so it is refused rather than dropped.
+            if !r["idle_timeout_ms"].is_null() {
+                return Err(unavailable(
+                    "exactIdleTimeout is unavailable on the web's wasm host",
+                ));
+            }
+            // `redirect`, `cache` and `exactLongPoll`, which the page runs
+            // (`host/web/src/batch.rs`): a value no host runs is refused.
+            request.redirect = Redirect::parse(r["redirect"].as_str()).map_err(unavailable)?;
+            request.cache = CacheMode::parse(r["cache"].as_str()).map_err(unavailable)?;
+            let poll = &r["long_poll"];
+            if !poll.is_null() {
+                let name = |k: &str| {
+                    poll[k]
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| unavailable(format!("exactLongPoll.{k} must be a name")))
+                };
+                request.long_poll = Some(Box::new(LongPoll {
+                    cursor: name("cursor")?,
+                    from: name("from")?,
+                    same_cursor_event: poll["same_cursor_event"] == true,
+                }));
+            }
             // `exactHeld` (LLP 1016.000 D9): no clock waits on it.
             request.held = r["held"] == true;
             // `exactUploadProgress`: the page sends it with XMLHttpRequest.
             request.upload_progress = r["upload_progress"] == true;
+            // `exactStreamOpen` (LLP 1016.000 D12): the page delivers the 2xx head on open.
+            request.stream_open = match &r["stream_open"] {
+                Json::Null => false,
+                Json::Bool(b) => *b,
+                _ => return Err(unavailable("exactStreamOpen is true or false")),
+            };
             // `exactBodyFrom`: the page reads the file into the body.
             match &r["body_from"] {
                 Json::Null => {}
@@ -447,16 +519,26 @@ impl Module {
                 let n = u32::try_from(n).map_err(|_| unavailable("invalid response ceiling"))?;
                 request = request.independent_http(n);
             }
-            if r["stream"] == true {
+            let is_stream = r["stream"] == true;
+            if is_stream {
                 // The page opens it; its events come back as messages.
                 request = match Answer::stream(request) {
                     Answer::Later(request) => request,
                     Answer::Now(_) => unreachable!("a stream is a request"),
                 };
-                self.streams.insert(key, ());
             } else {
                 // What an app's abort names it by (`take_aborted`).
                 request.fetch = response["ticket"].as_u64();
+            }
+            if let Some(why) = request
+                .long_poll_refusal()
+                .or(request.stream_open_refusal())
+            {
+                return Err(unavailable(why));
+            }
+            if is_stream {
+                self.streams.insert(key, ());
+            } else {
                 self.waiting.insert(key, false);
             }
             Answer::Later(request)
@@ -482,6 +564,9 @@ impl Module {
 /// A reply as the browser module's `resume` and `message` take it.
 fn outcome_json(outcome: Outcome) -> Result<Json, DataError> {
     Ok(match outcome {
+        Outcome::FetchBody(_) => {
+            return Err(unavailable("native response reader supplied to web fetch"))
+        }
         Outcome::Storage(_) => return Err(unavailable("storage result supplied to fetch")),
         Outcome::Surface(_) => return Err(unavailable("surface result supplied to fetch")),
         Outcome::Response(r) => object([(
@@ -500,18 +585,41 @@ fn outcome_json(outcome: Outcome) -> Result<Json, DataError> {
                 ("message", message.into()),
             ]),
         )]),
+        Outcome::Message(m) if m.head.is_some() => {
+            let head = m.head.as_deref().unwrap();
+            object([(
+                "message",
+                object([
+                    ("event", m.event.into()),
+                    ("id", String::from(m.id).into()),
+                    ("data", "".into()),
+                    ("coalesced", m.coalesced.into()),
+                    ("protocol", m.protocol.to_string().into()),
+                    (
+                        "head",
+                        object([
+                            ("status", head.status.into()),
+                            ("headers", pairs(&head.headers)),
+                        ]),
+                    ),
+                ]),
+            )])
+        }
         Outcome::Message(m) => object([(
             "message",
             object([
                 ("event", m.event.into()),
-                ("id", m.id.into()),
+                ("id", String::from(m.id).into()),
                 ("data", m.data.into()),
                 ("coalesced", m.coalesced.into()),
+                ("protocol", m.protocol.to_string().into()),
             ]),
         )]),
         // The web's wasm host keeps every socket listening (LLP 1016.000 D7):
         // no two-way socket ends here.
         Outcome::Closed { .. } => return Err(unavailable("a socket close supplied to fetch")),
+        // The runner hands a mapper a batch's messages one at a time.
+        Outcome::Messages(_) => return Err(unavailable("a batch of messages supplied to fetch")),
     })
 }
 
@@ -549,7 +657,7 @@ impl DataSource for Module {
                 | DataError::BadArguments(e)
                 | DataError::UnknownSource(e)
                 | DataError::Interface(e)
-                | DataError::DeferredAtBake(e)
+                | DataError::DeferredAtBake { message: e, .. }
                 | DataError::Overrun(e)
                 | DataError::Failed(_, e, _),
             ) => exact_runner::DrawReply {
@@ -722,11 +830,18 @@ impl DataSource for Module {
         let mut next = Self::new(&self.app, &self.grants, revision);
         next.id = id;
         next.placement = self.placement;
+        // The roster comes from the binary's bake, which a swap does not
+        // change; `Placed` snapshots it from this module.
+        next.canvas_surfaces.clone_from(&self.canvas_surfaces);
         Ok(next)
     }
 
     fn placement(&self) -> Placement {
         self.placement
+    }
+
+    fn ambient_taint(&self, _source: &str) -> (bool, bool) {
+        (self.ambient_clock, self.ambient_entropy)
     }
 
     /// The turn takes its snapshot now, from the store as committed (LLP
@@ -751,6 +866,7 @@ impl DataSource for Module {
             ("store", store_pairs(&snapshot)),
             ("grants", grants),
             ("clock", store.clock_ms().into()),
+            ("epoch", store.epoch_at_zero().into()),
         ]))
         .and_then(|bytes| json::parse(&bytes).map_err(|e| unavailable(e.to_string())))
         {
@@ -769,7 +885,7 @@ impl DataSource for Module {
         let state = self.realm("background").ok()?;
         (state["head"] == true).then(|| {
             self.background_out = true;
-            Request::continuation(exact_runner::BACKGROUND)
+            Request::continuation::<BrowserTurn>(exact_runner::BACKGROUND)
         })
     }
 
@@ -970,6 +1086,20 @@ mod tests {
         );
     }
 
+    /// A live swap keeps the Canvas 2D roster: a canvas named in it is still
+    /// drawn in 2D, not sent to the GPU path.
+    #[test]
+    fn a_replacement_keeps_the_canvas_2d_roster() {
+        let module = Module::new("test", "", "revision").with_canvas_surfaces(&[("chart", 1)]);
+        let plan = b"plan";
+        let receipt = format!(
+            r#"{{"version":1,"abi":1,"appId":"test","grants":"","plan":{{"bytes":4,"sha256":"{:x}"}},"module":{{"sha256":"next"}}}}"#,
+            Sha256::digest(plan)
+        );
+        let next = module.replacement(plan, &receipt, b"7".to_vec()).unwrap();
+        assert_eq!(next.canvas_surfaces(), vec![("chart".to_string(), 1)]);
+    }
+
     #[test]
     fn two_targets_asking_one_source_with_equal_arguments_keep_their_own_turns() {
         let mut module = Module::new("test", "", "revision");
@@ -1040,6 +1170,7 @@ mod tests {
                 target: Target::Mutation(0),
                 source: "source",
                 args: &[Value::str("ab")],
+                fetch: None,
                 continuation: Some(1),
             }],
         );
@@ -1152,6 +1283,53 @@ mod tests {
     }
 
     /// LLP 1016.000: a turn that ends at a stream's `fetch` answers a stream
+    /// A fetch's `redirect`, `cache` and `exactLongPoll` reach the request
+    /// the page runs (`host/web/src/batch.rs`); a value no host runs is
+    /// refused, not dropped.
+    #[test]
+    fn a_fetch_keeps_its_redirect_cache_and_long_poll() {
+        let mut module = Module::new("test", "", "revision");
+        module.ready = true;
+        module
+            .signatures
+            .insert("feed".into(), (vec![], Shape::String));
+        let mut store = Store::new("", []);
+        let key = || call_key(&target_json(Some(Target::Resource(0))), "feed", &[]);
+        let turn =
+            |request: &str| format!(r#"{{"tag":1,"call":3,"ticket":1,"request":{request}}}"#);
+        let plain = turn(
+            r#"{"method":"GET","url":"https://example.test/r","headers":[],"body":"","redirect":"manual","cache":"no-store"}"#,
+        );
+        let Ok(Answer::Later(request)) = module.step(&mut store, "feed", key(), plain.as_bytes())
+        else {
+            panic!("a request")
+        };
+        assert_eq!(request.redirect, exact_runner::Redirect::Manual);
+        assert_eq!(request.cache, exact_runner::CacheMode::NoStore);
+        let poll = turn(
+            r#"{"method":"GET","url":"https://example.test/p","headers":[],"body":"","stream":true,"long_poll":{"cursor":"since","from":"seq","same_cursor_event":true}}"#,
+        );
+        let Ok(Answer::Later(request)) = module.step(&mut store, "feed", key(), poll.as_bytes())
+        else {
+            panic!("a long poll")
+        };
+        let terms = request.long_poll.as_deref().expect("its terms");
+        assert_eq!(
+            (
+                terms.cursor.as_str(),
+                terms.from.as_str(),
+                terms.same_cursor_event
+            ),
+            ("since", "seq", true)
+        );
+        let wrong = turn(
+            r#"{"method":"GET","url":"https://example.test/r","headers":[],"body":"","redirect":"sideways"}"#,
+        );
+        assert!(module
+            .step(&mut store, "feed", key(), wrong.as_bytes())
+            .is_err());
+    }
+
     /// request; its messages go to the realm's mapper, never back as turns.
     #[test]
     fn a_stream_answer_maps_its_messages_in_the_realm_until_it_ends() {
@@ -1187,6 +1365,52 @@ mod tests {
             .parse_for(target, &mut store, "feed", &[], end)
             .is_err());
         assert_eq!(module.streams.len(), 0, "its end closes it");
+    }
+
+    #[test]
+    fn stream_protocol_names_cross_the_browser_module_seam() {
+        let mut module = Module::new("test", "", "revision");
+        module
+            .signatures
+            .insert("feed".into(), (vec![], Shape::String));
+        let mut store = Store::new("", []);
+        for (names, expected) in [
+            (serde_json::json!([]), Ok(vec![])),
+            (
+                serde_json::json!(["chat.v2", "chat.v1"]),
+                Ok(vec!["chat.v2", "chat.v1"]),
+            ),
+            (
+                serde_json::json!(["bad/name"]),
+                Err("invalid WebSocket protocol"),
+            ),
+            (
+                serde_json::json!(["chat", "chat"]),
+                Err("duplicate WebSocket protocol"),
+            ),
+            (
+                serde_json::json!("chat"),
+                Err("exactProtocols must be an array"),
+            ),
+        ] {
+            let turn = serde_json::json!({"tag":1,"request":{"method":"GET",
+                "url":"ws://example.test", "headers":[], "stream":true,"protocols":names}});
+            let answer = module.step(
+                &mut store,
+                "feed",
+                "feed".into(),
+                &serde_json::to_vec(&turn).unwrap(),
+            );
+            match expected {
+                Ok(names) => {
+                    let Answer::Later(request) = answer.unwrap() else {
+                        panic!("a stream request")
+                    };
+                    assert_eq!(request.protocols, names);
+                }
+                Err(message) => assert!(format!("{:?}", answer.unwrap_err()).contains(message)),
+            }
+        }
     }
 
     #[test]
@@ -1248,10 +1472,8 @@ mod tests {
 mod overlay_probe_tests {
     use super::overlay_present;
 
-    /// Only an explicit answer decides: `{has: false}` is no overlay, `{has:
-    /// true}` (a page realm with one, or a worker realm, which can't say) is
-    /// one, and a probe that threw or answered nothing usable fails, as the
-    /// overlay call's own failure did.
+    /// Only an explicit boolean decides whether a realm has an overlay;
+    /// a probe that threw or answered nothing usable fails.
     #[test]
     fn only_an_explicit_answer_decides_whether_a_realm_has_an_overlay() {
         assert!(!overlay_present(br#"{"has":false}"#).unwrap());

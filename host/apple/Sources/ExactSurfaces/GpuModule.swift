@@ -101,12 +101,26 @@ final class GpuModule {
     }
 
     typealias LoadFn = @convention(c) () -> UInt32
+    typealias StorageFn = @convention(c) (UInt32, UnsafePointer<UInt8>?, Int, UnsafePointer<UInt8>?, Int, UnsafePointer<UInt8>?, Int) -> Bool
+    var storage: StorageFn?
+
+    func giveStorage(_ id: UInt32, session: ExactSession) -> Bool {
+        guard let data = session.appFileRoots["data"], let cache = session.appFileRoots["cache"],
+              let temporary = session.appFileRoots["tmp"] else { return true }
+        let d = Array(data.utf8), c = Array(cache.utf8), t = Array(temporary.utf8)
+        return d.withUnsafeBufferPointer { dp in c.withUnsafeBufferPointer { cp in t.withUnsafeBufferPointer { tp in
+            storage?(id, dp.baseAddress, d.count, cp.baseAddress, c.count, tp.baseAddress, t.count) ?? true
+        } } }
+    }
     typealias TierFn = @convention(c) (UInt32) -> UInt32
     typealias RetierFn = @convention(c) () -> Void
     typealias CreateFn = @convention(c) (UnsafePointer<UInt8>?, Int, UnsafeMutableRawPointer?, UInt32, UInt32) -> UInt32
     typealias BindFn = @convention(c) (UInt32, UnsafePointer<UInt8>?, Int) -> UInt32
     typealias BindAtFn = @convention(c) (UInt32, UnsafePointer<UInt8>?, Int, Double) -> UInt32
     var bindAt: BindAtFn?
+    typealias SizeFn = @convention(c) (UInt32, Float, Float) -> UInt32
+    /// The canvas's size in points, given before each bind (`Surface::size`).
+    var canvasSize: SizeFn?
     typealias RenderFn = @convention(c) (UInt32, Float, Float, Float, Double) -> UInt32
     typealias DirtyFn = @convention(c) (UInt32) -> UInt32
     typealias DestroyFn = @convention(c) (UInt32) -> Void
@@ -114,6 +128,9 @@ final class GpuModule {
     typealias TextureMetalFn = @convention(c) (UInt32, UInt32, UInt32, UnsafeMutableRawPointer?) -> UInt32
     typealias SyncFn = @convention(c) () -> UInt32
     typealias WantsFn = @convention(c) (UInt32) -> UInt32
+    typealias SampleFrameFn = @convention(c) (UInt32, UnsafeMutablePointer<UInt32>) -> Int
+    var sampleFrame: SampleFrameFn?
+    var renderOffscreen: RenderFn?
     typealias ReadbackFn = @convention(c) (UInt32, Float, Float, Float, Double, UnsafeMutablePointer<UInt8>?, Int) -> UInt32
     typealias ChildFn = @convention(c) (UInt32, UInt32, UnsafePointer<UInt8>?, Int, Float, Float, Float, Float, UInt32, UInt32, UnsafePointer<UInt8>?, Int) -> UInt32
     typealias CountFn = @convention(c) (UInt32, UInt32) -> UInt32
@@ -129,9 +146,38 @@ final class GpuModule {
     var period: PeriodFn?
 
     typealias SeekableFn = @convention(c) (Bool) -> Void
+    private var reducedMotion: SeekableFn?
+    private var lastReducedMotion: Bool?
+    private var preferenceObservers: [NSObjectProtocol] = []
+
+    func followReducedMotion(_ send: @escaping SeekableFn) {
+        reducedMotion = send
+        tellReducedMotion()
+        preferenceObservers = DisplayPreferences.observe { [weak self] in self?.tellReducedMotion() }
+    }
+
+    private func tellReducedMotion() {
+        let reduce = DisplayPreferences.reducedMotion
+        guard lastReducedMotion != reduce else { return }
+        lastReducedMotion = reduce
+        reducedMotion?(reduce)
+        for owner in canvases.allObjects { owner.session?.frames.requestCanvas() }
+    }
+
     typealias PeriodFn = @convention(c) (Double) -> Void
+    typealias HostFrameFn = @convention(c) (Double, Double, Double, UInt32) -> Void
+    typealias DueFn = @convention(c) (UInt32, Double) -> UInt32
+    /// The display callback (raw timestamp, when it ran, fastest period) and the thermal state's code.
+    var hostFrame: HostFrameFn?
+    /// Whether a canvas's next frame is due at a frame time under its cap (`Module::due`), and its cap.
+    var due: DueFn?
+    var maxFps: WantsFn?
+    var presentationFlags: WantsFn?
 
     let wantsInput: WantsFn?
+    /// Whether a canvas's world reads gamepads; absent from an older module,
+    /// whose canvases that take input all hear them.
+    var wantsPads: WantsFn?
     let input: BindFn?
     typealias HeadroomFn = @convention(c) (UInt32, Float) -> Void
     /// An HDR surface (LLP 1100 D12b): whether a canvas is one, and the
@@ -146,6 +192,10 @@ final class GpuModule {
     var carry: WantsFn?
     var restore: RestoreFn?
     let published: WantsFn?
+    typealias PerformanceReportingFn = @convention(c) (UInt32, Bool) -> Bool
+    typealias PerformanceFn = @convention(c) (UInt32, Double) -> UInt32
+    var performanceReporting: PerformanceReportingFn?
+    var performance: PerformanceFn?
     let messages: WantsFn?
     let agent: BindFn?
     private let outPtr: ErrorPtrFn?
@@ -228,6 +278,7 @@ final class GpuModule {
     }
 
     deinit {
+        DisplayPreferences.forget(preferenceObservers)
         #if os(macOS)
         if let deviceObserver { MTLRemoveDeviceObserver(deviceObserver) }
         #endif
@@ -250,6 +301,9 @@ final class GpuModule {
     /// The children as a Metal texture the presenter rendered, imported as it
     /// is (LLP 1008 §9) — when the module exports it (Apple targets).
     let textureMetal: TextureMetalFn?
+    /// Snapshot a canvas's Metal children texture into `previous` and wait for
+    /// GPU reads to complete before overwriting it in place (LLP 1008 §9).
+    var prepareTextureMetal: WantsFn?
     /// The module's GPU work complete — before a texture it read is drawn
     /// into again.
     let sync: SyncFn?
@@ -288,7 +342,8 @@ final class GpuModule {
             guard let p = dlsym(handle, name) else { return nil }
             return unsafeBitCast(p, to: T.self)
         }
-        guard let load = sym("gpu_load", LoadFn.self), let create = sym("gpu_create", CreateFn.self), let bind = sym("gpu_bind", BindFn.self),
+        guard let storage = sym("gpu_storage", StorageFn.self),
+              let load = sym("gpu_load", LoadFn.self), let reducedMotion = sym("gpu_reduced_motion", SeekableFn.self), let create = sym("gpu_create", CreateFn.self), let bind = sym("gpu_bind", BindFn.self),
               let render = sym("gpu_render", RenderFn.self), let flush = sym("gpu_flush", SyncFn.self), let dirty = sym("gpu_dirty", DirtyFn.self), let destroy = sym("gpu_destroy", DestroyFn.self),
               let texture = sym("gpu_texture", TextureFn.self), let childrenMode = sym("gpu_children_mode", WantsFn.self),
               let readback = sym("gpu_readback", ReadbackFn.self),
@@ -298,12 +353,33 @@ final class GpuModule {
             return .failure(GpuLoadError(message: "\(path) is not an exact GPU module (missing exports)"))
         }
         let module = GpuModule(create: create, bind: bind, render: render, dirty: dirty, destroy: destroy, texture: texture, textureMetal: sym("gpu_texture_metal", TextureMetalFn.self), sync: sym("gpu_sync", SyncFn.self), childrenMode: childrenMode, readback: readback, child: child, childrenCount: childrenCount, placement: placement, shader: sym("gpu_shader", ShaderFn.self), validateShader: sym("gpu_shader_validate", ShaderFn.self), clearShaders: sym("gpu_shaders_clear", ClearShadersFn.self), errorLen: errorLen, errorPtr: errorPtr, wantsInput: sym("gpu_wants_input", WantsFn.self), input: sym("gpu_input", BindFn.self), messages: sym("gpu_messages", WantsFn.self), published: sym("gpu_published", WantsFn.self), agent: sym("gpu_agent", BindFn.self), outPtr: sym("gpu_out_ptr", ErrorPtrFn.self))
+        module.performanceReporting = sym("gpu_performance_reporting", PerformanceReportingFn.self)
+        module.prepareTextureMetal = sym("gpu_prepare_texture_metal", WantsFn.self)
+        module.storage = storage
+        module.performance = sym("gpu_performance", PerformanceFn.self)
         module.flushFn = flush
+        if artifact.isEmpty,
+           let owners = (bakedCompatibility["inputs"] as? [String: Any])?["gpuModules"] as? [String: [String]], !owners.isEmpty {
+            guard let roster = sym("gpu_surfaces", ErrorFn.self), let pointer = sym("gpu_out_ptr", ErrorPtrFn.self) else {
+                return .failure(GpuLoadError(message: "GPU ABI lacks gpu_surfaces or gpu_out_ptr"))
+            }
+            let count = Int(roster())
+            if let bytes = pointer(), let names = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count)) as? [String] {
+                for (owner, surfaces) in owners {
+                    let conflicts = names.filter { surfaces.contains($0) }
+                    if conflicts.isEmpty { continue }
+                    let message = "GPU surfaces \(conflicts.joined(separator: ", ")) are registered by the primary and owned by module \(owner)"
+                    if !BakedCompatibility.production(bakedCompatibility) { return .failure(GpuLoadError(message: message)) }
+                    NSLog("%@", message)
+                }
+            }
+        }
         // The GPU tier (LLP 1139.003 D2): the drive's, told before the device
         // is made, under the agent; else the module's own from its device.
         let tier = sym("gpu_tier", TierFn.self)
         if PageFacts.substituted { _ = tier?(PageFacts.agentGpuTier) }
         if load() != 0 { return .failure(GpuLoadError(message: "gpu_load: \(module.error())")) }
+        module.followReducedMotion(reducedMotion)
         if let tier, !PageFacts.substituted { PageFacts.gpuTier = tier(3) }
         if let tier, let retier = sym("gpu_retier", RetierFn.self) {
             PageFacts.retiers[artifact] = { code in _ = tier(code); retier() }
@@ -317,7 +393,16 @@ final class GpuModule {
         module.observeDevice()
         module.lifecycle = sym("gpu_lifecycle", LifecycleFn.self)
         module.period = sym("gpu_period", PeriodFn.self)
+        module.hostFrame = sym("gpu_host_frame", HostFrameFn.self)
+        module.due = sym("gpu_due", DueFn.self)
+        module.maxFps = sym("gpu_max_fps", WantsFn.self)
+        module.presentationFlags = sym("gpu_presentation_flags", WantsFn.self)
+        if ExactEnv.agentMode { sym("gpu_enable_frame_samples", RetierFn.self)?() }
+        module.sampleFrame = sym("gpu_sample_frame", SampleFrameFn.self)
+        module.renderOffscreen = sym("gpu_render_offscreen", RenderFn.self)
         module.bindAt = sym("gpu_bind_at", BindAtFn.self)
+        module.canvasSize = sym("gpu_size", SizeFn.self)
+        module.wantsPads = sym("gpu_wants_pads", WantsFn.self)
         module.assets = sym("gpu_assets", WantsFn.self); module.asset = sym("gpu_asset", AssetFn.self); module.assetFailed = sym("gpu_asset_failed", AssetFn.self)
         module.carry = sym("gpu_carry", WantsFn.self); module.restore = sym("gpu_restore", RestoreFn.self)
         sym("gpu_seekable", SeekableFn.self)?(ExactEnv.agentFreezes)
@@ -328,9 +413,8 @@ final class GpuModule {
         module.landed = sym("gpu_landed", WantsFn.self)
         if module.starved != nil { sym("gpu_on_acquire", OnAcquireFn.self)?(gpuAcquired) }
         module.seen = sym("gpu_seen", WantsFn.self)
-        #if os(iOS) || os(tvOS)
         if module.seen != nil { sym("gpu_on_presented", OnAcquireFn.self)?(gpuPresented) }
-        #endif
+        sym("gpu_on_wake", OnAcquireFn.self)?(gpuWoken)
         return .success(module)
     }
 
@@ -340,20 +424,32 @@ final class GpuModule {
         self.childView = child; self.childrenCount = childrenCount; self.placement = placement; self.shader = shader; self.validateShader = validateShader; self.clearShaders = clearShaders; self.errorLen = errorLen; self.errorPtr = errorPtr
     }
 
-    #if os(iOS) || os(tvOS)
     /// First frames are with the compositor: every session's canvases that
-    /// waited hidden on a reused layer show theirs.
+    /// waited hidden on a reused layer show theirs, each canvas's record
+    /// carries its `presented` (LLP 1009), and the launch marks `world`.
     static func presented() {
+        ExactLaunch.shared.worldPresented()
         for case .success(let module) in shared.values {
-            for owner in module.canvases.allObjects { owner.revealPresented() }
+            for owner in module.canvases.allObjects {
+                #if os(iOS) || os(tvOS)
+                owner.revealPresented()
+                #endif
+                owner.publishPresented()
+            }
         }
     }
-    #endif
 
     /// A starved canvas's drawable arrived: every session's starved canvases render.
     static func acquired() {
         for case .success(let module) in shared.values {
             for owner in module.canvases.allObjects { owner.renderStarved() }
+        }
+    }
+
+    /// A resting surface called `SurfaceWaker::wake` (LLP 1009 D12).
+    static func woken() {
+        for case .success(let module) in shared.values {
+            for owner in module.canvases.allObjects { owner.surfaceWoken() }
         }
     }
 
@@ -446,15 +542,15 @@ struct DisplayPeriod {
     }
 }
 
-#if os(iOS) || os(tvOS)
-/// The module's callback when canvases' first frames have been handed to the
-/// compositor, on the thread Metal scheduled the frame on (gpu/src/frame.rs):
-/// the layers that waited hidden are shown on the main thread. Entries are
-/// looked up again there, so a canvas that went meanwhile is not touched.
+/// The module's callback when canvases' first frames, or the first of a
+/// canvas's current picture, have been handed to the compositor, on the
+/// thread Metal scheduled the frame on (gpu/src/frame.rs): the main thread
+/// shows the layers that waited hidden and gives the app the records whose
+/// `presented` changed. Entries are looked up again there, so a canvas that
+/// went meanwhile is not touched.
 private let gpuPresented: GpuModule.AcquiredFn = {
     DispatchQueue.main.async { GpuModule.presented() }
 }
-#endif
 
 /// The module's callback on the thread that acquired a starved canvas's
 /// drawable (gpu/src/acquire.rs): the render belongs on the main thread.
@@ -484,6 +580,30 @@ private enum AcquiredPass {
     }
 }
 
+/// The module's callback on any thread when a resting surface calls
+/// `SurfaceWaker::wake` (LLP 1009 D12): coalesces onto one main-thread pass.
+private let gpuWoken: GpuModule.AcquiredFn = {
+    guard WakePass.schedule() else { return }
+    DispatchQueue.main.async {
+        WakePass.begin()
+        GpuModule.woken()
+    }
+}
+
+private enum WakePass {
+    nonisolated(unsafe) static var queued = false
+    static let lock = NSLock()
+    static func schedule() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if queued { return false }
+        queued = true
+        return true
+    }
+    static func begin() {
+        lock.lock(); queued = false; lock.unlock()
+    }
+}
+
 extension GpuModule {
     /// Before a frame, an HDR GPU surface's headroom (the display's, or 1
     /// where the limit or display rules HDR out) and its layer's range
@@ -492,7 +612,7 @@ extension GpuModule {
         guard let headroom, highDynamicRange?(id) == 1 else { return }
         let limit = view.style["dynamic_range_limit"]?.string
         headroom(id, DisplayRange.showsHDR(view, limit: limit) ? Float(DisplayRange.headroom(view)) : 1)
-        if #available(iOS 26, macOS 26, tvOS 26, *), let layer {
+        if #available(iOS 26, macOS 26, tvOS 26, visionOS 26, *), let layer {
             let range = layerRange(limit)
             if layer.preferredDynamicRange != range { layer.preferredDynamicRange = range }
         }

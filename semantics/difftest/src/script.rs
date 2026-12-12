@@ -22,13 +22,39 @@ pub enum Event {
     Land,
     /// The landing belonging to an input; printed and replayed as `land`.
     InputLand,
+    /// A test's `answer source` line after boot: the source answers this
+    /// JSON from now on, and every resource reading it is asked again.
+    Answer(String, String),
+    /// A key pressed with the element with this `testId` focused, by its
+    /// chord (`"Escape"`, `"Shift+Enter"`). Keydown and keyup each follow
+    /// the receiving element's path (`crate::observe`).
+    Key(String, String),
+}
+
+/// The modifier keys named in a chord stay held through the press. The
+/// pressed modifier itself changes on each edge, as in a host event.
+pub(crate) fn key_press(chord: &str) -> [exact_runner::KeyboardEvent; 2] {
+    let down = exact_runner::KeyboardEvent::chord(chord);
+    let up = down.clone();
+    let mut edges = [down, up];
+    for (event, pressed) in edges.iter_mut().zip([true, false]) {
+        match event.key.as_str() {
+            "Shift" => event.held.shift = pressed,
+            "Control" => event.held.ctrl = pressed,
+            "Alt" => event.held.alt = pressed,
+            "Meta" => event.held.meta = pressed,
+            _ => {}
+        }
+    }
+    edges
 }
 
 /// What a corpus test expects of the runner after the steps before it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expect {
-    /// `expect state name == literal`: the observation line's value text.
-    State(String, String),
+    /// Compare a resolved state value with literals using `==`, `!=`, `>=`, `<=` or `in`.
+    /// State-path operands stop delivery under this synchronous oracle.
+    State(String, contract_syntax::StateComparison, Vec<String>),
     /// `expect text "id" == "value"`.
     Text(String, String),
     /// `expect tree has|missing "id"`.
@@ -78,6 +104,9 @@ pub struct Case {
     pub prerendered: bool,
     /// Fixed host facts supplied before boot.
     pub launch: exact_runner::time::Launch,
+    /// What each source a test's leading `answer source` lines name answers
+    /// from boot on, as JSON text, by source.
+    pub answers: Vec<(String, String)>,
 }
 
 /// A corpus case: a [`Case`] whose script also holds expectations.
@@ -114,7 +143,30 @@ pub struct Delivery {
     pub expansion: Option<std::path::PathBuf>,
 }
 
+/// Replay each change with the calls its source answered until its next change.
+pub fn lean_events(events: &[Event], oracle: Option<&crate::oracle::Oracle>) -> Vec<String> {
+    let mut revisions = std::collections::BTreeMap::new();
+    events
+        .iter()
+        .map(|e| {
+            let calls = if let Event::Answer(source, _) = e {
+                let revision = revisions.entry(source).or_insert(0);
+                *revision += 1;
+                oracle.map_or_else(String::new, |o| o.calls_text(Some(source), *revision))
+            } else {
+                String::new()
+            };
+            e.lean(&calls)
+        })
+        .collect()
+}
+
 impl Event {
+    /// Whether a host lands the event's work as an input's (`InputLand`).
+    pub fn is_input(&self) -> bool {
+        matches!(self, Event::Tap(_) | Event::Type(..) | Event::Key(..))
+    }
+
     /// The step's label, exactly as `Contract.Observe.ScriptEvent.label` prints it.
     pub fn label(&self) -> String {
         match self {
@@ -128,11 +180,17 @@ impl Event {
                 format!("clock +{}", exact_runner::stdlib::format_number(*ms))
             }
             Event::Land | Event::InputLand => "land".into(),
+            Event::Answer(source, json) => format!("answer source {source} with {json}"),
+            Event::Key(t, k) => format!(
+                "type {} key {}",
+                crate::observe::quote(t),
+                crate::observe::quote(k)
+            ),
         }
     }
 
     /// The event as a `Contract.Observe.ScriptEvent` term.
-    pub fn lean(&self) -> String {
+    fn lean(&self, calls: &str) -> String {
         use contract::lean::string;
         match self {
             Event::Tap(t) => format!("(.tap {})", string(t)),
@@ -141,6 +199,26 @@ impl Event {
                 format!("(.clock (F64.ofBits 0x{:016x}))", ms.to_bits())
             }
             Event::Land | Event::InputLand => "(.land)".into(),
+            Event::Answer(source, _) => format!(
+                "(.answerSource {} {} (OracleText.parse! {}))",
+                string(source),
+                string(&self.label()),
+                string(calls)
+            ),
+            Event::Key(target, chord) => {
+                let edges = key_press(chord);
+                let name = string(&edges[0].key);
+                let [down, up] = edges.map(|key| {
+                    let held = key.held;
+                    format!("(.record \"KeyboardEvent\" [(.str {name}), (.bool {}), (.bool {}), (.bool {}), (.bool {}), (.str \"\"), (.bool false), (.bool false)])",
+                        held.shift, held.ctrl, held.alt, held.meta)
+                });
+                format!(
+                    "(.keyPress {} {name} {} {down} {up})",
+                    string(target),
+                    string(&self.label())
+                )
+            }
         }
     }
 }
@@ -176,6 +254,25 @@ pub fn scripted(
         .collect()
 }
 
+/// Validate every authored answer, including those after a host-only step.
+pub(crate) fn check_answers(
+    plan: &exact_plan::Plan,
+    test: &contract_syntax::TestDecl,
+) -> Result<(), String> {
+    for step in &test.steps {
+        if let Step::AnswerSource {
+            source,
+            value,
+            span,
+        } = step
+        {
+            crate::oracle::check_answer(plan, source, value)
+                .map_err(|e| format!("{}:{}: test {:?}: {e}", span.line, span.col, test.name))?;
+        }
+    }
+    Ok(())
+}
+
 /// One `test` block as a scripted case over the program `source`, which
 /// may be another file's (an `app.test.contract` beside its
 /// `app.contract`). Inputs include a following `land`; settles expand from
@@ -189,7 +286,8 @@ pub fn test_case(
 ) -> Result<Scripted, String> {
     let mut items = Vec::new();
     let mut delivery = Delivery::default();
-    let (mut epoch, mut zone) = (None, None);
+    let (mut epoch, mut zone, mut platform) = (None, None, None);
+    let mut answers = Vec::new();
     let mut leading = true;
     let mut launch_steps = 0;
     for step in &t.steps {
@@ -206,6 +304,21 @@ pub fn test_case(
                     continue;
                 }
                 Step::Size { .. } => {
+                    launch_steps += 1;
+                    continue;
+                }
+                Step::PreferPlatform {
+                    platform: value, ..
+                } => {
+                    platform = Some(
+                        exact_runner::page::Platform::from_name(value)
+                            .ok_or_else(|| format!("unknown platform `{value}`"))?,
+                    );
+                    launch_steps += 1;
+                    continue;
+                }
+                Step::AnswerSource { source, value, .. } => {
+                    answers.push((source.clone(), value.clone()));
                     launch_steps += 1;
                     continue;
                 }
@@ -229,7 +342,7 @@ pub fn test_case(
             if matches!(item, Item::Event(_)) {
                 delivery.events.push(step.span());
             }
-            let input = matches!(item, Item::Event(Event::Tap(_) | Event::Type(_, _)));
+            let input = matches!(&item, Item::Event(e) if e.is_input());
             items.push(item);
             if input {
                 items.push(Item::Event(Event::InputLand));
@@ -244,6 +357,8 @@ pub fn test_case(
             _ => None,
         })
         .collect();
+    let mut launch = crate::launch::facts(epoch, zone)?;
+    launch.platform = platform;
     let mut script = Scripted {
         case: Case {
             seed: None,
@@ -253,16 +368,26 @@ pub fn test_case(
             path: path.map(std::path::Path::to_path_buf),
             stored: false,
             prerendered: false,
-            launch: crate::launch::facts(epoch, zone)?,
+            launch,
+            answers,
         },
         items,
         delivery,
     };
-    crate::settle::expand(&mut script, plan)?;
+    let compiled;
+    let plan = match plan {
+        Some(plan) => plan,
+        None => {
+            compiled = crate::compile(&script.case)?;
+            &compiled
+        }
+    };
+    check_answers(plan, t).map_err(|e| format!("{file}:{e}"))?;
+    crate::settle::expand(&mut script, Some(plan))?;
     if let Some((span, kind, _)) = script.delivery.stopped.as_ref().filter(|(_, kind, _)| {
         matches!(
             kind.as_str(),
-            "clock (mutation bound)" | "clock until (not met)"
+            "clock (mutation bound)" | "clock until (not met)" | KEY_DEFAULT
         )
     }) {
         script.delivery.taken = t
@@ -279,6 +404,12 @@ pub fn test_case(
 }
 
 fn deliver(step: &Step) -> Result<Option<Item>, String> {
+    if matches!(step, Step::FailSource { .. } | Step::PassSource { .. }) {
+        return Err(
+            "source failure is outside the synchronous Lean oracle (LLP 1109 D3); run on a host drive"
+                .into(),
+        );
+    }
     if !delivered_kind(step.kind()) {
         return Err(format!(
             "{} is not delivered by the synchronous oracle",
@@ -290,6 +421,7 @@ fn deliver(step: &Step) -> Result<Option<Item>, String> {
             target,
             form: contract_syntax::TapForm::Press,
             modifiers,
+            at: None,
             ..
         } if modifiers.is_empty() => Item::Event(Event::Tap(target.clone())),
         Step::Type {
@@ -298,16 +430,51 @@ fn deliver(step: &Step) -> Result<Option<Item>, String> {
             append: false,
             ..
         } => Item::Event(Event::Type(target.clone(), text.clone())),
+        Step::AnswerSource { source, value, .. } => {
+            Item::Event(Event::Answer(source.clone(), value.clone()))
+        }
+        Step::Key {
+            target,
+            key,
+            phase: None,
+            duration: None,
+            ..
+        } => Item::Event(Event::Key(target.clone(), key.clone())),
         Step::Clock { arg, span } if arg.starts_with("until ") => until(arg, *span)?,
         Step::Clock { arg, .. } if arg == "data" => Item::Event(Event::Land),
         Step::Clock { arg, .. } => match arg.strip_prefix('+').map(str::parse::<f64>) {
             Some(Ok(ms)) if ms.is_finite() && ms >= 0.0 => Item::Event(Event::Clock(ms)),
             _ => return Err("only clock +ms, data, settle and until state are delivered".into()),
         },
-        Step::ExpectState { name, value, .. } => match literal(value) {
-            Some(v) => Item::Expect(Expect::State(name.clone(), v), step.span()),
-            None => return Err(format!("expect state {name} needs a literal")),
-        },
+        // A record of the host's `state` reply (`expect state.<record>`) has no Lean oracle (LLP 1017.000 P7).
+        Step::ExpectState { name, .. } if name.starts_with('.') => Item::Observe(step.span()),
+        Step::ExpectState {
+            name,
+            comparison,
+            value,
+            ..
+        } => {
+            let contract_syntax::StateOperand::Literal(value) = value else {
+                return Err(
+                    "state path operands are not delivered by the synchronous oracle".into(),
+                );
+            };
+            let values = if *comparison == contract_syntax::StateComparison::In {
+                let Expr::List(values, _) = value else {
+                    return Err("state membership needs literals".into());
+                };
+                values.iter().map(literal).collect::<Option<Vec<_>>>()
+            } else {
+                literal(value).map(|value| vec![value])
+            };
+            match values {
+                Some(values) => Item::Expect(
+                    Expect::State(name.clone(), *comparison, values),
+                    step.span(),
+                ),
+                None => return Err(format!("expect state {name} needs a literal")),
+            }
+        }
         Step::ExpectText { target, value, .. } => {
             Item::Expect(Expect::Text(target.clone(), value.clone()), step.span())
         }
@@ -320,8 +487,15 @@ fn deliver(step: &Step) -> Result<Option<Item>, String> {
         Step::ExpectSound { .. } => Item::Observe(step.span()),
         // Displayed wake-lock holders have no Lean oracle (LLP 1125 D11).
         Step::ExpectWakelock { .. } => Item::Observe(step.span()),
-        // A control's `disabled` is read from the host's tree (LLP 1116.010 D3), which Lean has no model of.
-        Step::ExpectDisabled { .. } => Item::Observe(step.span()),
+        // What a drag carries is the host's props, which Lean has no model of (LLP 1094.000 D10).
+        Step::ExpectDrag { .. } => Item::Observe(step.span()),
+        // A control's `disabled` and the focus are read from the host's tree (LLP 1116.010 D3), and a box from its
+        // layout, which Lean has no model of.
+        Step::ExpectDisabled { .. }
+        | Step::ExpectFocused { .. }
+        | Step::ExpectLayout { .. }
+        | Step::ExpectSample { .. }
+        | Step::ExpectScreenshot { .. } => Item::Observe(step.span()),
         // The media session is the host's (LLP 1098 D12): an assertion on
         // it has no oracle, and a test that only asserts it still runs.
         // Its `tap` form is not a press, so it reaches `other` and the
@@ -338,16 +512,15 @@ fn deliver(step: &Step) -> Result<Option<Item>, String> {
     }))
 }
 
+/// The kind of a key step whose default at its target is the host's: the
+/// block stops there (`crate::settle::expand`).
+pub(crate) const KEY_DEFAULT: &str = "type key (a control's default)";
+
 fn until(arg: &str, span: contract_syntax::Span) -> Result<Item, String> {
     let (path, rest) = arg
         .strip_prefix("until state ")
         .and_then(|s| s.split_once(" == "))
         .ok_or("clock until needs a state path and a literal")?;
-    if path.contains('.') {
-        return Err(format!(
-            "clock until: {path} needs a field adapter; expect state reads only top-level observation values"
-        ));
-    }
     let (literal, within) = rest
         .rsplit_once(" within ")
         .ok_or("clock until needs a bound")?;
@@ -359,26 +532,25 @@ fn until(arg: &str, span: contract_syntax::Span) -> Result<Item, String> {
     })
 }
 
-/// The same top-level value for expectations and state waits.
-pub(crate) fn state_value<'a>(step: &'a [String], name: &str) -> Option<&'a str> {
-    ["slot", "derive", "resource"].iter().find_map(|kind| {
-        let prefix = format!("{kind} {name} ");
-        step.iter().find_map(|line| line.strip_prefix(&prefix))
-    })
-}
-
 fn delivered_kind(kind: &str) -> bool {
     matches!(
         kind,
         "Tap"
             | "Type"
+            | "AnswerSource"
+            | "Key"
             | "Clock"
             | "ExpectState"
             | "ExpectText"
             | "ExpectTree"
             | "ExpectSound"
             | "ExpectWakelock"
+            | "ExpectDrag"
             | "ExpectDisabled"
+            | "ExpectFocused"
+            | "ExpectLayout"
+            | "ExpectSample"
+            | "ExpectScreenshot"
             | "ExpectMediaSession"
             | "ExpectMediaSessionAction"
     )
@@ -391,6 +563,7 @@ pub(crate) fn undeliverable_kinds() -> String {
         .filter(|kind| !delivered_kind(kind))
         .map(|kind| match *kind {
             "Size" => "size (after launch)".into(),
+            "PreferPlatform" => "prefer platform (after launch)".into(),
             other => kind_name(other),
         })
         .collect::<Vec<_>>()
@@ -414,21 +587,55 @@ fn kind_name(kind: &str) -> String {
 
 fn step_kind(step: &Step) -> String {
     match step {
-        Step::Clock { arg, .. }
-            if arg.strip_prefix("until state ").is_some_and(|s| {
-                s.split_once(" == ")
-                    .is_some_and(|(path, _)| path.contains('.'))
-            }) =>
-        {
-            "clock until (field path)".into()
-        }
         Step::Clock { arg, .. } => format!("clock {}", arg.split_whitespace().next().unwrap_or("")),
+        // The oracle sends events to a node by id and has no layout or hit testing.
+        Step::Tap { at: Some(_), .. } => "tap at a point".into(),
         Step::Tap {
             form, modifiers, ..
         } if *form != contract_syntax::TapForm::Press || !modifiers.is_empty() => {
             "tap (not a plain press)".into()
         }
+        Step::Key {
+            phase, duration, ..
+        } if phase.is_some() || duration.is_some() => "type key (held)".into(),
         other => kind_name(other.kind()),
+    }
+}
+
+/// Compare canonical observations with the same literal and numeric rules as the device driver.
+pub(crate) fn state_holds(
+    got: Option<&str>,
+    comparison: contract_syntax::StateComparison,
+    values: &[String],
+) -> bool {
+    use contract_syntax::StateComparison as C;
+    // Numbers compare as numbers, as the device's `===` does: -0 equals 0, NaN nothing.
+    let equal = |got: &str, value: &str| match (
+        crate::property::number(got),
+        crate::property::number(value),
+    ) {
+        (Some(got), Some(value)) => got == value,
+        _ => got == value,
+    };
+    match comparison {
+        C::NotEqual => {
+            got.is_some_and(|got| values.first().is_some_and(|value| !equal(got, value)))
+        }
+        C::Equal | C::In => got.is_some_and(|got| values.iter().any(|value| equal(got, value))),
+        C::AtLeast | C::AtMost => got
+            .and_then(crate::property::number)
+            .zip(
+                values
+                    .first()
+                    .and_then(|value| crate::property::number(value)),
+            )
+            .is_some_and(|(got, bound)| {
+                if comparison == C::AtLeast {
+                    got >= bound
+                } else {
+                    got <= bound
+                }
+            }),
     }
 }
 
@@ -439,11 +646,26 @@ mod tests {
     const APP: &str = "component App\n  state n = 0\n  action add\n    n = n + 1\n  view\n    button \"add\" testId=\"add\" press=add\n";
 
     #[test]
+    fn state_equality_treats_signed_zeros_as_equal() {
+        use crate::observe::number;
+        use contract_syntax::StateComparison as C;
+        let (zero, negative) = (number(0.0), number(-0.0));
+        assert!(state_holds(Some(&negative), C::Equal, &[zero.clone()]));
+        assert!(state_holds(Some(&zero), C::In, &[negative.clone()]));
+        assert!(!state_holds(Some(&negative), C::NotEqual, &[zero]));
+        assert!(!state_holds(
+            Some(&number(f64::NAN)),
+            C::Equal,
+            &[number(f64::NAN)]
+        ));
+    }
+
+    #[test]
     fn land_printers_use_the_semantics_label() {
         assert_eq!(Event::Land.label(), "land");
-        assert_eq!(Event::Land.lean(), "(.land)");
+        assert_eq!(Event::Land.lean(""), "(.land)");
         assert_eq!(Event::InputLand.label(), Event::Land.label());
-        assert_eq!(Event::InputLand.lean(), Event::Land.lean());
+        assert_eq!(Event::InputLand.lean(""), Event::Land.lean(""));
         // The corpus runs this term and compares the resulting label byte for byte.
         let s = scripted(
             "label",
@@ -498,8 +720,15 @@ mod tests {
             ("pass fetch \"https://example.test\"", "pass fetch"),
             ("back", "back"),
             ("close", "close"),
-            ("type \"add\" key \"Enter\"", "type key"),
+            ("type \"add\" key \"Enter\" down", "type key (held)"),
             ("tap \"add\" hover", "tap (not a plain press)"),
+            ("tap \"add\" at 4 2", "tap at a point"),
+            ("tap \"add\" contextmenu at 4 2", "tap at a point"),
+            ("tap \"add\" dblclick at 4 2", "tap at a point"),
+            (
+                "tap \"add\" drag 0 -40 mouse hold 300 during \"expect state n >= 1\"",
+                "drag",
+            ),
             ("pick \"file\" cancel", "pick"),
             ("resize 800x600", "resize"),
             ("prefer color-scheme dark", "prefer"),
@@ -580,16 +809,23 @@ mod tests {
     }
 
     #[test]
-    fn until_field_and_index_paths_stop_apart() {
+    fn until_missing_field_and_index_paths_land_then_stop() {
         for path in ["session.phase", "rows.0"] {
             let source = format!("{APP}\ntest \"field\"\n  clock data\n  clock until state {path} == \"ready\" within 100\n  tap \"add\"\n");
             let s = scripted("until", &source, None).unwrap().remove(0);
             assert_eq!(s.delivery.taken, 1);
-            assert_eq!(s.case.events, [Event::Land]);
+            assert_eq!(s.case.events, [Event::Land, Event::Land]);
             assert_eq!(
                 s.delivery.stopped.as_ref().unwrap().1,
-                "clock until (field path)"
+                "clock until (not met)"
             );
+            assert!(s
+                .delivery
+                .stopped
+                .as_ref()
+                .unwrap()
+                .2
+                .contains("<not printed>"));
         }
     }
 

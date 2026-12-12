@@ -5,8 +5,8 @@
 //! flattened: every arm's children under the region's parent node), with
 //! its literal bindings applied through the runner's own bridge
 //! (`exact_runner::bridge`). `exact_web::host::template::parts` then gives
-//! the tag, props and CSS the live host would compute. A binding that is an
-//! expression is left out, and emitted as an effect instead.
+//! the tag, props and CSS the live host would compute. A computed binding or
+//! a refused SVG length is left out and emitted as an effect instead.
 
 use exact_kernel::{
     Kernel, NodeType, Op, PropId, PropKind, PropValue, StyleCodec, StyleId, ViewId,
@@ -16,38 +16,49 @@ use exact_runner::bridge;
 use exact_runner::vm::instructions;
 use exact_web::host::template::{self, Parts};
 
-/// A canvas's explicit bitmap size (LLP 1056 D6 r3) and getContext settings
+mod bound;
+pub(crate) mod owner_rows;
+pub(crate) use bound::binding_literal;
+pub use bound::bound_tokens;
+
+/// A canvas's literal bitmap size (LLP 1056 D6 r3) and getContext settings
 /// (LLP 1100 D12a) as the attributes canvas2d.js reads, as the runner reads
-/// the node's props; a dynamic one is refused.
+/// the node's props. A computed one is bound instead (`canvas_setting`).
 pub fn canvas_bitmap(
     plan: &Plan,
     row: &exact_plan::NodesRow,
 ) -> Result<Vec<(String, String)>, String> {
     let mut attrs = Vec::new();
     for b in row.bindings.iter().map(|b| plan.binding(b)) {
-        let name = match b.id {
-            _ if b.kind != BindingKind::Prop => continue,
-            id if id == PropId::BitmapWidth as u16 => "data-bitmap-width",
-            id if id == PropId::BitmapHeight as u16 => "data-bitmap-height",
-            id if id == PropId::ColorSpace as u16 => "data-color-space",
-            id if id == PropId::ColorType as u16 => "data-color-type",
-            _ => continue,
+        let Some(name) = canvas_setting(&b) else {
+            continue;
         };
         let value = match literal(plan, plan.code(b.expr)) {
             Some(exact_plan::Value::Number(n)) => Some((n.max(0.0) as u32).to_string()),
             Some(v) if name.starts_with("data-color") => v.as_str().map(str::to_string),
             _ => None,
         };
-        let Some(value) = value else {
-            return Err("a dynamic canvas bitmap size or setting is not in the JS target".into());
-        };
-        attrs.push((name.into(), value));
+        attrs.extend(value.map(|value| (name.into(), value)));
     }
     Ok(attrs)
 }
 
+/// The attribute canvas2d.js reads for a canvas's bitmap size or getContext
+/// setting, if the binding is one.
+pub fn canvas_setting(b: &exact_plan::BindingsRow) -> Option<&'static str> {
+    match b.id {
+        _ if b.kind != BindingKind::Prop => None,
+        id if id == PropId::BitmapWidth as u16 => Some("data-bitmap-width"),
+        id if id == PropId::BitmapHeight as u16 => Some("data-bitmap-height"),
+        id if id == PropId::ColorSpace as u16 => Some("data-color-space"),
+        id if id == PropId::ColorType as u16 => Some("data-color-type"),
+        _ => None,
+    }
+}
+
 /// A literal binding's value, if the code is one push and `Return`.
 pub fn literal(plan: &Plan, code: &[u8]) -> Option<exact_plan::Value> {
+    let code = plan.read_code(code).0;
     let ins: Vec<_> = instructions(code).collect::<Result<_, _>>().ok()?;
     match ins.as_slice() {
         [a, r] if r.op == Opcode::Return => match a.op {
@@ -65,7 +76,7 @@ pub fn literal(plan: &Plan, code: &[u8]) -> Option<exact_plan::Value> {
 /// Whether a binding's code pushes a string `used` accepts: what it can be,
 /// as runner/src/uses.rs asks it.
 pub fn can_be(plan: &Plan, code: &[u8], used: &dyn Fn(&str) -> bool) -> bool {
-    instructions(code).any(|i| {
+    exact_runner::vm::transitive_instructions(plan, code).any(|i| {
         i.is_ok_and(|i| i.op == Opcode::Str && used(plan.str(exact_plan::StrId(i.args[0] as u32))))
     })
 }
@@ -78,7 +89,7 @@ pub fn can_be(plan: &Plan, code: &[u8], used: &dyn Fn(&str) -> bool) -> bool {
 fn decides_tag(plan: &Plan, node: &exact_plan::NodesRow, p: PropId) -> bool {
     matches!(
         p,
-        PropId::Href | PropId::SemanticTag | PropId::Start | PropId::End
+        PropId::Href | PropId::PanelHref | PropId::SemanticTag | PropId::Start | PropId::End
     ) || p == PropId::Value
         && node.bindings.iter().any(|b| {
             let row = plan.binding(b);
@@ -129,7 +140,8 @@ pub fn element_children(plan: &Plan, sites: &crate::emit::Sites) -> Vec<Vec<u32>
 /// with its literal rows and props, under its element parent with every
 /// region's arms flattened in; with each node's element children. Its
 /// rows are what the parts are made from, and what the inspect table
-/// (inspect.rs) reads.
+/// (inspect.rs) reads. An SVG element's DOM id is named for its view here,
+/// which a served document follows (`exact_web` `NodeTables::view`).
 pub fn static_tree(
     plan: &Plan,
     sites: &crate::emit::Sites,
@@ -147,8 +159,7 @@ pub fn static_tree(
         let mut styled = false;
         for b in node.bindings.iter() {
             let row = plan.binding(b);
-            let code = plan.code(row.expr);
-            match (row.kind, literal(plan, code)) {
+            match (row.kind, binding_literal(plan, &row)) {
                 (BindingKind::Prop, Some(v)) => match bridge::prop_value(row.id, &v) {
                     Ok((prop, value)) => ops.push(Op::SetProp {
                         id: view(i),
@@ -156,6 +167,7 @@ pub fn static_tree(
                         value,
                     }),
                     Err(bridge::BridgeError::Unset(_)) => {}
+                    Err(e) if crate::svg_lengths::refused(&e) => {}
                     Err(e) => return Err(format!("node {i}: {e:?}")),
                 },
                 (BindingKind::Prop, None) => {
@@ -181,7 +193,7 @@ pub fn static_tree(
                 // implied it: LLP 1115.000 D2), which the page's marks read (`data-exact-said`).
                 (BindingKind::Style, Some(v)) => {
                     bridge::set_binding_style(&mut patch, &row, &v, plan)
-                        .map_err(|e| format!("node {i}: {e:?}"))?;
+                        .map_err(|e| style_binding_error(i, e))?;
                     styled = true;
                 }
                 (BindingKind::Style, None) => {}
@@ -193,7 +205,7 @@ pub fn static_tree(
         for row in node.bindings.iter().map(|b| plan.binding(b)) {
             let bound = row.kind == BindingKind::Style
                 && row.written
-                && literal(plan, plan.code(row.expr)).is_none();
+                && binding_literal(plan, &row).is_none();
             if let Some(other) = StyleId::from_bit(row.id as u32)
                 .filter(|_| bound)
                 .and_then(other_side)
@@ -204,6 +216,9 @@ pub fn static_tree(
             }
         }
         if styled {
+            let keyframes = bridge::keyframes(plan);
+            let _ = keyframes.resolve(&mut patch.animation);
+            let _ = keyframes.resolve(&mut patch.rare.exit_animation);
             ops.push(Op::SetStyle {
                 id: view(i),
                 patch: Box::new(patch),
@@ -228,7 +243,7 @@ pub fn static_tree(
                     continue;
                 }
                 bridge::set_binding_style(&mut patch, &row, &v, plan)
-                    .map_err(|e| format!("node {i}: {e:?}"))?;
+                    .map_err(|e| style_binding_error(i, e))?;
             }
             looks.push((look.state, patch));
         }
@@ -254,6 +269,18 @@ pub fn static_tree(
     Ok((kernel, tree))
 }
 
+fn style_binding_error(node: usize, err: bridge::BridgeError) -> String {
+    match err {
+        bridge::BridgeError::StyleKind {
+            style: StyleId::FontFamily,
+            value,
+        } => format!(
+            "node {node}: computed `font-family` cannot take a CSS family string ({value:?}): declare `style` classes with literal `font-family` stacks (or theme tokens) and switch `class` instead"
+        ),
+        other => format!("node {node}: {other:?}"),
+    }
+}
+
 /// Every node's parts, by node index (`None` for a head, which is no element).
 pub fn project(
     plan: &Plan,
@@ -272,19 +299,7 @@ pub fn project(
     for i in each_rows(plan, sites) {
         repeated[i] = true;
     }
-    let bound = |i: usize, only_text: bool| {
-        plan.nodes
-            .get(i)
-            .unwrap()
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b))
-            .any(|b| {
-                literal(plan, plan.code(b.expr)).is_none()
-                    && !(only_text && b.kind == BindingKind::Prop && b.id == PropId::Text as u16)
-                    && (only_text || b.kind == BindingKind::Style)
-            })
-    };
+    let bound = |i: usize, only_text: bool| crate::media::has_dynamic_or_media(plan, i, only_text);
     let parents = {
         let mut p = vec![None; plan.nodes.len()];
         for (i, c) in tree.iter().enumerate() {
@@ -313,21 +328,57 @@ pub fn project(
             continue;
         }
         let child_may_fold = matches!(tree[i].as_slice(), [c] if may_fold[*c as usize]);
-        let mut parts = template::parts_with(&kernel, plan, view(i), may_fold[i], child_may_fold)
-            .ok_or("a view the kernel lost")?;
+        let mut bound_press = exact_kernel::StyleMask::default();
+        for binding in node.bindings.iter().map(|b| plan.binding(b)) {
+            if binding.kind == BindingKind::Style
+                && literal(plan, plan.code(binding.expr)).is_none()
+            {
+                for (id, _) in exact_web::css::PRESS_ROWS {
+                    if id as u16 == binding.id {
+                        bound_press.set(id);
+                    }
+                }
+            }
+        }
+        let mut parts = template::parts_with(
+            &kernel,
+            plan,
+            view(i),
+            may_fold[i],
+            child_may_fold,
+            bound_press,
+        )
+        .ok_or("a view the kernel lost")?;
+        let node_ref = kernel.node(view(i)).ok_or("a view the kernel lost")?;
+        bound::popover_position(
+            plan,
+            &node,
+            node_ref.style.written.has(StyleId::PositionType),
+            &mut parts.css,
+        );
+        crate::media::populate(plan, i, node_ref, &mut parts)?;
+        if node_ref.style.rare.animation_trigger == exact_kernel::AnimationTrigger::None {
+            parts
+                .props
+                .insert("data-exact-animation-trigger".into(), "none".into());
+        }
         if let Some(writes) = exact_runner::press_writes_router(plan, exact_plan::NodesId(i as u32))
         {
             parts
                 .props
                 .insert("data-exact-router-press".into(), writes.to_string());
         }
-        // A sampled prop decided the tag; its value is the effect's.
+        // A sampled prop decided the tag; its value is the effect's. A drag's
+        // `url` and `files` are bound, whatever their value.
         for b in node.bindings.iter() {
             let row = plan.binding(b);
-            if row.kind == BindingKind::Prop && literal(plan, plan.code(row.expr)).is_none() {
-                if let Some(prop) =
-                    PropId::from_wire(row.id).filter(|p| decides_tag(plan, &node, *p))
-                {
+            if row.kind == BindingKind::Prop
+                && (literal(plan, plan.code(row.expr)).is_none()
+                    || crate::emit::admitted_on_the_page(row.id))
+            {
+                if let Some(prop) = PropId::from_wire(row.id).filter(|p| {
+                    decides_tag(plan, &node, *p) || crate::emit::admitted_on_the_page(row.id)
+                }) {
                     if let Ok(name) = prop_name(NodeType::from_wire(node.node_type).unwrap(), prop)
                     {
                         parts.props.remove(&name);
@@ -335,11 +386,14 @@ pub fn project(
                 }
             }
         }
+        crate::emit::commands::authored_link(plan, &node, kernel.node(view(i)), &mut parts);
         // @ref LLP 1084 D7 — a grouped row (a native button's too) its
         // author hid is no row the page's sheet counts (index.html); a bound
-        // `display` says so as it runs (rows.rs).
+        // `display` says so as it runs (rows.rs). A hidden tablist is no tab
+        // bar for the sheet to find before the runtime places one (neutral.css).
         if (parts.props.contains_key("data-groupedrowseparator")
-            || parts.props.contains_key("data-native"))
+            || parts.props.contains_key("data-native")
+            || parts.props.get("role").is_some_and(|r| r == "tablist"))
             && parts.css.split(';').any(|d| d.trim() == "display:none")
         {
             parts
@@ -347,9 +401,10 @@ pub fn project(
                 .insert("data-exact-hidden".into(), String::new());
         }
         for (row, reason) in &parts.skipped {
-            warnings.push(format!(
-                "node {i}: style row {row} skipped by the web host: {reason}"
-            ));
+            let form = StyleId::from_name(row).and_then(|id| owner_rows::warning(i, id));
+            warnings.push(form.unwrap_or_else(|| {
+                format!("node {i}: style row {row} skipped by the web host: {reason}")
+            }));
         }
         out.push(Some(parts));
     }
@@ -384,139 +439,7 @@ pub fn project(
             crate::sized::own_css(&node, canvas[i], reads_alt, &mut parts.css);
         }
     }
-    symbol_marks(plan, &kernel, &parents, &mut out);
     Ok(out)
-}
-
-/// Whether image `i` draws a symbol in its author's `color` (LLP 1121 stage
-/// 9 B; `NodeRef::symbol_color_said`), as far as the static tree says:
-/// `None` where it can't be a symbol (a literal source that is none) or is
-/// a native button's face; else the nodes between it and the nearest node
-/// whose static rows decide that decide at run time ([`Ink`]: a bound
-/// `color`, a mode boundary's implied row), and that decision. A bound source may be a symbol whatever
-/// its code names (a state's or a data's role), and the sheet asks for a
-/// symbol's path, so a photo's mark draws nothing. A bound `color` decides
-/// while it has a value: written as its binding is, a CSS-wide clear
-/// included; `none` takes it away, as the runner clears the written bit,
-/// and the next node up decides (symbols.js `inked`). A colour only a state
-/// look sets (`:hover`) does not count. `modes`: whether the plan has modes
-/// ([`crate::modes::active`]).
-fn symbol_color(
-    plan: &Plan,
-    kernel: &Kernel,
-    parents: &[Option<usize>],
-    i: usize,
-    modes: bool,
-) -> Option<(Vec<(usize, Ink)>, bool)> {
-    let view = |i: usize| -> ViewId { i as u32 + 1 };
-    let rows = |i: usize| {
-        plan.nodes
-            .get(i)
-            .unwrap()
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b))
-    };
-    let bound = |i: usize, kind: BindingKind, id: u16| {
-        rows(i).find(|b| b.kind == kind && b.id == id && literal(plan, plan.code(b.expr)).is_none())
-    };
-    let node = kernel.node(view(i)).expect("template node");
-    let symbol = node
-        .props
-        .str(PropId::ImageSource)
-        .is_some_and(|s| s.starts_with("symbol:"))
-        || bound(i, BindingKind::Prop, PropId::ImageSource as u16).is_some();
-    let face = parents[i].is_some_and(|p| {
-        kernel
-            .node(view(p))
-            .is_some_and(|p| p.node_type == NodeType::Control)
-    });
-    if !symbol || face {
-        return None;
-    }
-    // A mode boundary (a pin or a scheme, LLP 1121 D7) writes again a row
-    // it does not set when the one around read a token: an implied row, no
-    // author's, which `says` stops at (modes.js `apply`, `$xs`).
-    let mut writers = Vec::new();
-    let mut at = Some(i);
-    while let Some(j) = at {
-        let node = kernel.node(view(j)).expect("template node");
-        let boundary = modes
-            && !node.style.mask.has(StyleId::TextColor)
-            && [StyleId::Mode, StyleId::ColorScheme]
-                .iter()
-                .any(|id| rows(j).any(|b| b.kind == BindingKind::Style && b.id == *id as u16));
-        let row = bound(j, BindingKind::Style, StyleId::TextColor as u16);
-        match (row, boundary) {
-            (Some(row), _) => writers.push((j, Ink::Bound(row.written, boundary))),
-            (None, true) => writers.push((j, Ink::Boundary)),
-            (None, false) => {}
-        }
-        if node.style.written.has(StyleId::TextColor) {
-            return Some((writers, true));
-        }
-        if node.style.mask.has(StyleId::TextColor) || node.starts(StyleId::TextColor) {
-            return Some((writers, false));
-        }
-        at = parents[j];
-    }
-    Some((writers, false))
-}
-
-/// A node between a symbol and what decides its ink statically, which
-/// decides it at run time.
-#[derive(Clone, Copy)]
-enum Ink {
-    /// A bound `color` (its author wrote it, and whether the node is also a
-    /// mode boundary, whose implied row stands when the binding has none).
-    Bound(bool, bool),
-    /// A mode boundary that sets no `color` of its own.
-    Boundary,
-}
-
-/// The marks of [`symbol_color`]: `data-symbol-color` on an image the
-/// static tree decides; else `data-symbol-ink` (how many bound colours up,
-/// then the decision past them, `1` or `0`) for symbols.js to decide after
-/// each commit, and `data-exact-ink` (written, `1` or `0`) on each node a
-/// bound `color` makes one of those.
-fn symbol_marks(
-    plan: &Plan,
-    kernel: &Kernel,
-    parents: &[Option<usize>],
-    out: &mut [Option<Parts>],
-) {
-    let mut writers = Vec::new();
-    let modes = crate::modes::active(plan);
-    for (i, parts) in out.iter_mut().enumerate() {
-        let Some(parts) = parts.as_mut().filter(|p| p.tag == "img") else {
-            continue;
-        };
-        parts.props.remove("data-symbol-color");
-        match symbol_color(plan, kernel, parents, i, modes) {
-            Some((up, true)) if up.is_empty() => {
-                parts
-                    .props
-                    .insert("data-symbol-color".into(), String::new());
-            }
-            Some((up, said)) if !up.is_empty() => {
-                let ink = format!("{}{}", up.len(), u8::from(said));
-                parts.props.insert("data-symbol-ink".into(), ink);
-                writers.extend(up);
-            }
-            _ => {}
-        }
-    }
-    for (j, ink) in writers {
-        if let Some(parts) = out[j].as_mut() {
-            let ink = match ink {
-                Ink::Bound(written, boundary) => {
-                    format!("{}{}", u8::from(written), if boundary { "b" } else { "" })
-                }
-                Ink::Boundary => "b".into(),
-            };
-            parts.props.insert("data-exact-ink".into(), ink);
-        }
-    }
 }
 
 /// Every `for` row's roots, through any region at its top.
@@ -609,6 +532,10 @@ pub struct Write {
 /// `url(label.png)` stay as written.
 pub static SYSTEM_COLOR_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use exact_kernel::{ColorValue, COLOR_ROLES};
+    // `main` sets the web's column before it emits; a test process does here,
+    // so the map does not depend on which test builds it first.
+    #[cfg(test)]
+    exact_kernel::style::roles::set_column(exact_kernel::style::roles::Column::Neutral);
     let mut pairs = Vec::new();
     for (i, r) in COLOR_ROLES.iter().enumerate() {
         let mut css = String::new();
@@ -703,7 +630,7 @@ fn theme_map(plan: &Plan) -> Option<String> {
         names.join(","),
         roles.join(","),
         // Whether a row read a token, which a mode boundary asks (modes.js).
-        match crate::modes::active(plan) {
+        match crate::modes::runtime(plan) {
             true => "v=>((globalThis.exact??={}).$th=1,v)",
             false => "v=>v",
         }
@@ -746,7 +673,7 @@ const PLATFORM: &str = "-exact-platform-color(";
 pub fn metric_map(plan: &Plan, code: &[u8]) -> Option<String> {
     use exact_kernel::style::metrics::{column, named, value};
     let mut pairs: Vec<String> = Vec::new();
-    for i in instructions(code).flatten() {
+    for i in exact_runner::vm::transitive_instructions(plan, code).flatten() {
         if i.op != Opcode::Str {
             continue;
         }
@@ -791,21 +718,22 @@ fn ramp_rem(text: &str) -> Option<String> {
     };
     Some(format!(
         "{}rem",
-        exact_web::css::num(unit.basis(MEDIUM, MEDIUM, 1.0) / MEDIUM)
+        exact_web::css::num(
+            unit.basis(MEDIUM, MEDIUM, 1.0, &exact_kernel::Env::default()) / MEDIUM
+        )
     ))
 }
 
-/// A computed `transition`'s entries as an author's (LLP 1081 D5), shared by
-/// the ordinary and the pressed mappers: comments go (CSS removes them, so a
-/// check must too); springs on non-physics properties become `linear()`;
-/// an entry naming the host's `--exact-*` or an old spelling is dropped,
-/// as the native parser refuses it. `-exact-tint-color` becomes the property
-/// the browser animates, `--exact-tint`. `p` is the list of kept entries.
-pub static TRANSITION_ENTRIES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+/// The shared sampler for CSS transitions and press tracks.
+pub(super) fn transition_spring() -> String {
+    include_str!("../transition-spring.js").into()
+}
+
+fn spring_entries(sampler: &str) -> String {
     use exact_motion::Property;
     let mut properties: std::collections::BTreeMap<_, Vec<&str>> = Property::ALL
         .into_iter()
-        .chain([Property::D])
+        .chain(Property::TRANSITION_ONLY)
         .filter(|p| *p != Property::ShadowColor)
         .map(|p| {
             (
@@ -822,7 +750,7 @@ pub static TRANSITION_ENTRIES: std::sync::LazyLock<String> = std::sync::LazyLock
     properties.insert("all", vec![]);
     let all: Vec<_> = Property::ALL
         .into_iter()
-        .chain([Property::D])
+        .chain(Property::TRANSITION_ONLY)
         .filter(|p| !p.springs() && *p != Property::ShadowColor)
         .map(|p| {
             if p == Property::BorderTopColor {
@@ -833,19 +761,17 @@ pub static TRANSITION_ENTRIES: std::sync::LazyLock<String> = std::sync::LazyLock
         })
         .filter(|n| !n.starts_with("border-") || *n == "border-color")
         .collect();
-    let spring = include_str!("../transition-spring.js")
+    include_str!("../transition-spring-entry.js")
+        .replace("SAMPLER", sampler)
         .replace("ALL_PROPERTIES", &serde_json::to_string(&all).unwrap())
-        .replace("PROPERTIES", &serde_json::to_string(&properties).unwrap());
-    format!("const spring={spring};const p=v.replace(/\\/\\*[\\s\\S]*?\\*\\//g,\" \").split(/,(?![^(]*\\))/).map(t=>t.trim()).filter(t=>t&&!/(^|\\s)(--exact-\\S*|tint-color|exit-animation|layout-transition|press-scale|drag-timeline|symbol-rendering|symbol-palette|symbol-value|symbol-effect|press-haptic|content-transition|scroll-edge-effect|hover-effect|smart-invert|animation-trigger)(?=\\s|$)/i.test(t)).flatMap(t=>/spring\\(/i.test(t)?spring(t):[t]).map(t=>t.replace(/(^|\\s)-exact-tint-color(?=\\s|$)/i,\"$1--exact-tint\"));")
-});
+        .replace("PROPERTIES", &serde_json::to_string(&properties).unwrap())
+}
 
-/// A computed `transition`, as the browser takes it: [`TRANSITION_ENTRIES`].
-pub static TRANSITION_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    format!(
-        "v=>{{if(v==null)return v;{}return p.join(\",\")||\"none\"}}",
-        TRANSITION_ENTRIES.as_str()
-    )
-});
+/// Map computed CSS transitions, filtering private rows and lowering springs (LLP 1081 D5).
+pub(super) fn transition_entries(sampler: &str) -> String {
+    let spring = spring_entries(sampler);
+    format!("v=>{{const spring={spring};return v.replace(/\\/\\*[\\s\\S]*?\\*\\//g,\" \").split(/,(?![^(]*\\))/).map(t=>t.trim().replace(/[A-Z]+/g,c=>c.toLowerCase())).filter(t=>t&&!/(^|\\s)(--exact-\\S*|tint-color|exit-animation|layout-transition|press-scale|drag-timeline|symbol-rendering|symbol-palette|symbol-value|symbol-effect|press-haptic|content-transition|scroll-edge-effect|hover-effect|smart-invert|animation-trigger)(?=\\s|$)/i.test(t)).flatMap(t=>/spring\\(/i.test(t)?spring(t):[t]).map(t=>t.replace(/(^|\\s)-exact-tint-color(?=\\s|$)/i,\"$1--exact-tint\"))}}")
+}
 
 /// `text` with each `-exact-platform-color()` in it as its CSS (its `web` colour or
 /// its fallback), as the kernel writes a literal's.
@@ -882,51 +808,8 @@ fn platform_css(text: &str) -> String {
     out
 }
 
-/// A bound `font-size` naming a platform text style (LLP 1115 D3) as css.rs
-/// writes a literal one: the ramp's size at CSS's `medium`, in `rem`. Any
-/// other value is written as it is (a number takes the row's `px`).
-pub static TEXT_STYLE_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    use exact_kernel::style::relative::{Unit, MEDIUM};
-    let mut pairs = Vec::new();
-    for (i, s) in exact_kernel::TEXT_STYLES.iter().enumerate() {
-        let rem = Unit::TextStyle(i as u8).basis(MEDIUM, MEDIUM, 1.0) / MEDIUM;
-        let css = format!("{rem}rem");
-        pairs.push(format!("{:?}:{css:?}", format!("-exact-{}", s.name)));
-        if !s.alias.is_empty() {
-            pairs.push(format!("{:?}:{css:?}", s.alias));
-        }
-    }
-    format!(
-        r#"(M=>v=>typeof v==="string"?M[v.trim().toLowerCase()]??v:v)({{{}}})"#,
-        pairs.join(",")
-    )
-});
-
-/// A bound `font` shorthand's text style (LLP 1115.000 D12.2), the weight
-/// and the leading the web's column gives it, as the template writes a
-/// literal one's: `[weight, line-height]` maps, `null` for any other value.
-pub static TEXT_STYLE_ROWS: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
-    use exact_kernel::style::metrics::Column;
-    use exact_kernel::style::relative::{text_style_leading, text_style_weight};
-    let (mut weights, mut leadings) = (Vec::new(), Vec::new());
-    for (i, s) in exact_kernel::TEXT_STYLES.iter().enumerate() {
-        let weight = text_style_weight(i as u8, Column::Web).to_string();
-        let leading = text_style_leading(i as u8, Column::Web).css();
-        for name in [format!("-exact-{}", s.name), s.alias.to_string()] {
-            if !name.is_empty() {
-                weights.push(format!("{name:?}:{weight:?}"));
-                leadings.push(format!("{name:?}:{leading:?}"));
-            }
-        }
-    }
-    let map = |pairs: &[String]| {
-        format!(
-            r#"(M=>v=>typeof v==="string"?M[v.trim().toLowerCase()]??null:null)({{{}}})"#,
-            pairs.join(",")
-        )
-    };
-    [map(&weights), map(&leadings)]
-});
+mod lengths;
+pub use lengths::{length_value, TEXT_STYLE_MAP, TEXT_STYLE_ROWS};
 
 /// The custom property a bound `font` shorthand writes its style's
 /// `font-weight` or `line-height` to when that longhand is bound as well
@@ -938,6 +821,27 @@ pub fn style_fallback(name: &str) -> String {
 /// A row's value `none` (or the keyword `auto`/`normal`) writes nothing, as
 /// css.rs writes no declaration for the row's empty value.
 const NONE: &str = "v=>v==null||/^\\s*none\\s*$/i.test(v)?null:v";
+
+/// `animation-timeline` as CSS's own row where a name may be a drag's: `none`,
+/// `scroll()` and `view()` (css.rs).
+pub(super) const ANONYMOUS_TIMELINE: &str =
+    "v=>v!=null&&/^\\s*(?:none\\s*$|(?:scroll|view)\\()/i.test(v)?v:null";
+
+/// `animation-range` as CSS's own row.
+pub(super) const ANIMATION_RANGE: &str = "v=>v==null||/^\\s*normal\\s*$/i.test(v)?null:v";
+
+/// Per-entry authored `animation-play-state` from an `animation` shorthand,
+/// recorded only when at least one entry has a standalone `paused` token so
+/// `motion-glue.js` and the unsupported-browser fallback preserve pauses.
+pub(super) const AUTHORED_PLAY_STATE: &str =
+    "v=>{if(v==null)return null;const s=v.replace(/\\([^()]*\\)/g,\"\").split(\",\").map(e=>/(?:^|[\\t\\n\\f\\r ])(running|paused)(?:$|[\\t\\n\\f\\r ])/i.exec(e)?.[1]?.toLowerCase()===\"paused\"?\"paused\":\"running\");return s.includes(\"paused\")?s.join(\",\"):null}";
+
+/// A name's consumer is paused for the drag code; `scroll()`, `view()`, `none`,
+/// `auto`, `unset` and clocks leave an authored `animation-play-state`
+/// untouched (browsers without `animation-timeline` cancel `--exact-css-timeline`
+/// or pause `--exact-animation-timeline: none` in index.html).
+pub(super) const TIMELINE_PLAY_STATE: &str =
+    "v=>v==null||/^\\s*(unset|auto|none|(-exact-)?clock\\([\\s\\S]*\\)|(scroll|view)\\([\\s\\S]*\\))?\\s*$/i.test(v)?null:\"paused\"";
 
 /// A bound corner's map: a list (white space outside parentheses, or a
 /// `/`) is the elliptical radius no row holds, refused whole with the
@@ -955,6 +859,14 @@ fn invalid_unset(row: &str) -> String {
     format!("(()=>{{const e=globalThis.exact;e?.journal?.push(`t=${{e.now?.()??0}} invalid {row} value ${{JSON.stringify(v)}}; unset`);return \"unset\"}})()")
 }
 
+static Z_INDEX_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "v=>{{const z=({})(v);return Number.isNaN(z)?{}:z}}",
+        crate::paint::Z_INDEX,
+        invalid_unset("z-index")
+    )
+});
+
 // The bounded cursor vocabulary is the schema's, including dynamic bindings.
 static CURSOR_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
@@ -962,9 +874,27 @@ static CURSOR_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         StyleId::Cursor.enum_names(), invalid_unset("cursor")
     )
 });
+// Match the kernel's basic-shape subset for computed values too: the browser
+// also accepts relative units and calculations that the native parser refuses.
+const BASIC_CLIP: &str = r#"v=>{
+ if(typeof v!=="string")return false;
+ const m=v.trim().toLowerCase().match(/^(polygon|inset|circle|ellipse)\(([^()]*)\)$/);
+ if(!m)return false;
+ const tokens=s=>s.trim()?s.trim().split(/[ \t\r\n\f]+/):[];
+ const length=s=>{const m=s?.match(/^([+-]?(?:[0-9]*\.)?[0-9]+(?:e[+-]?[0-9]+)?)(px|%)?$/);return !!m&&Number.isFinite(Math.fround(+m[1]))&&(!!m[2]||+m[1]===0)};
+ const positive=s=>length(s)&&parseFloat(s)>=0;
+ const radius=s=>s==='closest-side'||s==='farthest-side'||positive(s);
+ const axis=(s,a,b)=>s==='center'||s===a||s===b||length(s);
+ const position=p=>p.length===1?(axis(p[0],'left','right')||p[0]==='top'||p[0]==='bottom'):p.length===2?((p[0]==='top'||p[0]==='bottom'||p[1]==='left'||p[1]==='right')?['top','bottom','center'].includes(p[0])&&['left','right','center'].includes(p[1]):axis(p[0],'left','right')&&axis(p[1],'top','bottom')):false;
+ const [_,kind,body]=m;
+ if(kind==='polygon'){const parts=body.split(',');if(['nonzero','evenodd'].includes(parts[0].trim()))parts.shift();return parts.length>0&&parts.every(p=>{const t=tokens(p);return t.length===2&&t.every(length)})}
+ if(kind==='inset'){const parts=body.split(/[ \t\r\n\f]+round[ \t\r\n\f]+/);if(parts.length>2)return false;const edges=tokens(parts[0]);if(edges.length<1||edges.length>4||!edges.every(length))return false;if(parts.length===1)return true;const radii=parts[1].split('/');return radii.length<=2&&radii.every(r=>{const t=tokens(r);return t.length>=1&&t.length<=4&&t.every(positive)})}
+ const t=tokens(body),at=t.indexOf('at'),r=at<0?t:t.slice(0,at);
+ return (r.length===0||r.length===(kind==='circle'?1:2)&&r.every(radius))&&(at<0||position(t.slice(at+1)));
+}"#;
 static CLIP_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        r#"v=>v==null||/^\s*(unset\s*$|none\s*$|path\(|url\()/i.test(v)?v:{}"#,
+        r#"v=>v==null||/^\s*(unset\s*$|none\s*$|path\(|url\()/i.test(v)||({BASIC_CLIP})(v)?v:{}"#,
         invalid_unset("clip-path")
     )
 });
@@ -997,6 +927,14 @@ static CONTROL_SIZE_MAPS: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock
     ]
 });
 
+static OBJECT_POSITION_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let regions = exact_kernel::style::env::Region::ALL.map(|region| region.prefix());
+    format!(
+        r#"v=>typeof v!=='string'?v:/^\s*(unset|initial)?\s*$/i.test(v)?'50% 50%':v.replace(/(env\(\s*)(?:{})(top|right|bottom|left)(?=\s*[,\)])/g,'$1safe-area-inset-$2')"#,
+        regions.join("|")
+    )
+});
+
 static TINT_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut initial = String::new();
     exact_kernel::gradient::color_css(
@@ -1014,6 +952,41 @@ fn one(name: impl Into<String>, unit: impl Into<String>) -> Vec<Write> {
         unit: unit.into(),
         map: None,
     }]
+}
+
+/// A blank's declarations come from the wasm serializer, including companion properties.
+pub(super) fn clear_css(id: StyleId, press: bool, has_press: bool) -> String {
+    use StyleId::{PressOpacity, PressScale, PressTransition, Transition};
+    let mut style = exact_kernel::StyleProps::default();
+    style.written.set(id);
+    if let Some((row, val)) = match (id, press, has_press) {
+        (i, true, _) if i != PressScale => Some((PressScale, 0.9)),
+        (Transition | PressTransition, _, true) => Some((PressOpacity, 0.5)),
+        _ => None,
+    } {
+        let v = exact_kernel::StyleValue::Number(val);
+        style.set_dynamic(row, &v).expect("a press row");
+    }
+    exact_web::css::css_text(&style, &[]).0
+}
+
+/// The value a clear's declarations (`clear_css`) give the write of
+/// `property`: the stroke shorthand takes its longhands' `unset`, and a bare
+/// button's copy of its padding (sides.rs) the padding's, as button_css.rs
+/// `face` copies the clear.
+pub(super) fn cleared<'a>(clear_css: &'a str, property: &str) -> Option<&'a str> {
+    let property = property
+        .strip_prefix("--exact-")
+        .filter(|p| p.starts_with("padding-"))
+        .unwrap_or(property);
+    clear_css
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .find(|(p, _)| {
+            *p == property
+                || property == "-webkit-text-stroke" && p.starts_with("-webkit-text-stroke-")
+        })
+        .map(|(_, v)| v)
 }
 
 /// A dynamic style row's writes (see [`style_row`]), with what css.rs
@@ -1042,7 +1015,23 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
             with("--exact-touch-floor", &CONTROL_SIZE_MAPS[1]),
         ],
         StyleId::TintColor => vec![with("--exact-tint", &TINT_MAP)],
+        StyleId::ObjectPosition => vec![
+            with("--exact-object-position", &OBJECT_POSITION_MAP),
+            with("object-position", "v=>v==null?v:'var(--exact-object-position,50% 50%)'"),
+        ],
+        // The rendered page has this fallback before the browser reads the computed fit.
+        StyleId::ObjectFit => vec![
+            with("object-fit", "v=>v"),
+            with(
+                "--exact-tint-size",
+                concat!(
+                    "v=>v==null?v:({fill:'100% 100%',contain:'contain',cover:'cover',none:'auto',",
+                    "'scale-down':'var(--exact-tint-fit,contain)'})[String(v).trim().toLowerCase()]??'100% 100%'",
+                ),
+            ),
+        ],
         StyleId::PlaceholderColor => vec![with("--exact-placeholder-color", "v=>v==null?v:/^\\s*(unset)?\\s*$/i.test(v)?'initial':v")],
+        StyleId::BackdropColor => vec![with("--exact-backdrop-color", "v=>v==null?v:/^\\s*(unset)?\\s*$/i.test(v)?'initial':v")],
         // A capsule's ends are half-circles, so it takes no curve (index.html).
         StyleId::ControlCornerStyle => vec![
             with("--exact-control-radius", "v=>v==null?v:v==='capsule'?'calc(infinity * 1px)':'revert'"),
@@ -1077,7 +1066,7 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         }
         StyleId::TextAlign => vec![with("text-align", "v=>v"), with("--exact-button-align", "v=>v==null?v:({left:'start',start:'start',right:'end',end:'end'})[v]??'center'")],
         StyleId::Cursor => vec![with("cursor", &CURSOR_MAP)],
-        StyleId::ZIndex => vec![with("z-index", crate::paint::Z_INDEX)],
+        StyleId::ZIndex => vec![with("z-index", &Z_INDEX_MAP)],
         // @ref LLP 1055 D5/D7 — the browser runs it; its `@keyframes` are in
         // the stylesheet (emit.rs), under the author's names.
         StyleId::Animation if timeline => vec![
@@ -1097,16 +1086,26 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         | StyleId::ContentTransition
         | StyleId::ScrollEdgeEffect
         | StyleId::HoverEffect
-        | StyleId::SmartInvert => vec![],
-        // @ref LLP 1055 D13 — the browser starts an animation at insertion;
-        // this target does not hold one for its row (a declared deviation).
-        StyleId::AnimationTrigger => vec![],
+        | StyleId::SmartInvert
+        | StyleId::LiftShape
+        | StyleId::LiftBackground => vec![],
+        // @ref LLP 1123 §"What it replaces" — main's route clearance opt-out, not CSS, as
+        // css.rs has it: the web host executes no route clearance for it to turn off.
+        StyleId::SafeArea => vec![],
+        // @ref LLP 1123 D17 — no browser counterpart, as on the web host (`owner_rows`); rows.rs warns
+        id if owner_rows::unwritten(id) => vec![],
+        // @ref LLP 1055 D13 — tree.js `css` gives the list's hold rule this value as an attribute.
+        StyleId::AnimationTrigger => vec![with(
+            "--exact-animation-trigger",
+            "v=>v===\"none\"?\"none\":\"view\"",
+        )],
         StyleId::Animation => vec![with("animation", NONE)],
         // @ref LLP 1069.011 D8 — and the custom property a native button reads.
         // The accent role must inherit, never write a self-reference.
         StyleId::AccentColor => vec![
             with("accent-color", "v=>v"),
             with("--exact-accent", "v=>v==null||typeof v===\"string\"&&v.trim()===\"var(--exact-accent, AccentColor)\"?null:/^\\s*auto\\s*$/i.test(v)?\"AccentColor\":typeof v===\"string\"&&v.trim()===\"var(--exact-accent-text, AccentColorText)\"?\"AccentColorText\":v"),
+            with("--exact-accent-said", "v=>typeof v===\"string\"&&/^\\s*auto\\s*$/i.test(v)?\"var(--exact-accent-design)\":null"),
         ],
         StyleId::PositionTryFallbacks => vec![with(
             "position-try-fallbacks",
@@ -1115,10 +1114,17 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         StyleId::DragTimeline => vec![with("--exact-drag-timeline", NONE)],
         // @ref LLP 1055.002 — `-exact-clock(Name)` is css.rs's clock property and
         // leaves the play state alone; a drag timeline pauses.
+        // @ref LLP 1057.003 D5 — `scroll()` and `view()` as CSS's own row
+        // too, which the browser runs; a name the glue resolves (css.rs).
         StyleId::AnimationTimeline => vec![
             with(
                 "--exact-animation-timeline",
-                "v=>v==null||/^\\s*(auto|(-exact-)?clock\\(.*\\))\\s*$/i.test(v)?null:v",
+                "v=>v==null||/^\\s*(unset|auto|(-exact-)?clock\\([\\s\\S]*\\))?\\s*$/i.test(v)?null:/^\\s*none\\s*$/i.test(v)?\"none\":v",
+            ),
+            with("animation-timeline", ANONYMOUS_TIMELINE),
+            with(
+                "--exact-css-timeline",
+                "v=>v!=null&&/^\\s*(?:scroll|view)\\(/i.test(v)?\"1\":null",
             ),
             with(
                 "--exact-animation-clock",
@@ -1126,17 +1132,31 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
             ),
             with(
                 "animation-play-state",
-                "v=>v==null||/^\\s*(auto|(-exact-)?clock\\(.*\\))\\s*$/i.test(v)?null:\"paused\"",
+                TIMELINE_PLAY_STATE,
             ),
         ],
-        StyleId::AnimationRange => vec![with(
-            "--exact-animation-range",
-            "v=>v==null||/^\\s*normal\\s*$/i.test(v)?null:v",
-        )],
+        StyleId::AnimationRange => vec![
+            with(
+                "--exact-animation-range",
+                "v=>v==null||/^\\s*normal\\s*$/i.test(v)?null:v",
+            ),
+            with("animation-range", ANIMATION_RANGE),
+        ],
+        StyleId::ScrollTimelineName => vec![
+            with("scroll-timeline-name", NONE),
+            with("--exact-scroll-timeline", NONE),
+        ],
+        StyleId::ViewTimelineName => vec![
+            with("view-timeline-name", NONE),
+            with("--exact-view-timeline", NONE),
+        ],
         StyleId::TimelineScope => vec![
             with("timeline-scope", NONE),
             with("--exact-timeline-scope", NONE),
         ],
+        // @ref LLP 1123 D5 — a node's custom properties, which tree.js `css`
+        // writes one declaration at a time
+        StyleId::SafeAreaProperties => vec![with("--", "v=>v")],
         StyleId::GridTemplateColumns | StyleId::GridTemplateRows => vec![with(
             &css_property(row),
             "v=>gridValue(\"tracks\",v)",
@@ -1153,14 +1173,7 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
             "justify-items",
             "v=>gridValue(\"justify\",v)",
         )],
-        // A spring on a physics property is the engine's (motion.js); on
-        // any other it is its `linear()`, as css.rs `transition_css` writes.
-        StyleId::Transition => vec![with(
-            "transition",
-            TRANSITION_MAP.as_str(),
-        )],
-        // The kernel's `clip-path` is `none`, `url(#id)` or `path()` (clip.rs);
-        // any other shape, which the browser would take, is refused: unset.
+        // CSS shapes and paths are drawn by the browser.
         StyleId::ClipPath => vec![with(
             "clip-path",
             &CLIP_MAP,
@@ -1178,15 +1191,12 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
         StyleId::TextWrapStyle => one("text-wrap-style", ""),
         // @ref LLP 1019 D12 — css.rs writes Firefox's Mac spelling too.
         StyleId::FontSmoothing => vec![
-            Write {
-                name: "-webkit-font-smoothing".into(),
-                unit: String::new(),
-                map: None,
-            },
-            with(
-                "-moz-osx-font-smoothing",
-                "v=>v==null?v:v==\"antialiased\"?\"grayscale\":\"auto\"",
-            ),
+            Write { name: "-webkit-font-smoothing".into(), unit: String::new(), map: None },
+            with("-moz-osx-font-smoothing", "v=>v==null?v:v==\"antialiased\"?\"grayscale\":\"auto\""),
+        ],
+        StyleId::BoxDecorationBreak => vec![
+            Write { name: "-webkit-box-decoration-break".into(), unit: String::new(), map: None },
+            Write { name: "box-decoration-break".into(), unit: String::new(), map: None },
         ],
         // A row's word to CSS's two (host/web/src/css.rs `text_box_edge`).
         StyleId::TextBoxEdge => vec![with(
@@ -1225,10 +1235,12 @@ pub fn style_writes(id: u16, timeline: bool, written: bool) -> Result<Vec<Write>
 /// css.rs names it, its logical side.
 pub fn style_row(id: u16, written: bool) -> Result<(String, String), String> {
     let row = StyleId::from_bit(id as u32).ok_or("unknown style row")?;
-    // `translate` is one declaration of the author's two lengths (css.rs
-    // `lowered`): written as the author wrote them.
-    if row == StyleId::Translate {
-        return Ok(("translate".into(), String::new()));
+    if row == StyleId::TranslateVelocity {
+        return Ok(("--exact-translate-velocity".into(), String::new()));
+    }
+    // Both pairs are one CSS declaration, written as the author wrote them.
+    if matches!(row, StyleId::Translate | StyleId::Scale) {
+        return Ok((css_property(row), String::new()));
     }
     // `line-height` is CSS's own (kernel `LineHeight::css`): a number is a
     // multiple of the font size, unitless; a length is written with its unit;
@@ -1252,6 +1264,7 @@ pub fn style_row(id: u16, written: bool) -> Result<(String, String), String> {
             | StyleCodec::Paint
             | StyleCodec::DashArray
             | StyleCodec::TransformOrigin
+            | StyleCodec::ObjectPosition
             | StyleCodec::PaintOrder
             | StyleCodec::Filter
             | StyleCodec::BackgroundImage
@@ -1260,6 +1273,7 @@ pub fn style_row(id: u16, written: bool) -> Result<(String, String), String> {
             | StyleCodec::BoxShadow
             | StyleCodec::TextShadow
             | StyleCodec::FontVariations
+            | StyleCodec::FontFeatures
             | StyleCodec::CornerShape
     ) {
         return Ok((css_property(row), String::new()));
@@ -1269,13 +1283,14 @@ pub fn style_row(id: u16, written: bool) -> Result<(String, String), String> {
         StyleCodec::Dimension
             | StyleCodec::Enum
             | StyleCodec::ColorValue
-            | StyleCodec::Rgba8
             | StyleCodec::KeywordColor
+            | StyleCodec::TextDecorationThickness
             | StyleCodec::F32
             | StyleCodec::U8
             | StyleCodec::U16
             | StyleCodec::U32
             | StyleCodec::I32
+            | StyleCodec::AutoI32
     ) || matches!(
         row,
         StyleId::FontFamily
@@ -1330,12 +1345,16 @@ pub(crate) fn css_property(id: StyleId) -> String {
         StyleId::TintColor => return "--exact-tint".into(),
         // @ref LLP 1104 D3 — css.rs's `spell_property`.
         StyleId::PlaceholderColor => return "--exact-placeholder-color".into(),
+        StyleId::BackdropColor => return "--exact-backdrop-color".into(),
+        StyleId::GlassTint => return "--exact-glass-tint".into(),
         StyleId::PositionType => return "position".into(),
         StyleId::BackdropFilter => return "backdrop-filter".into(),
         StyleId::SvgMask => return "mask".into(),
         StyleId::TextStrokeWidth => return "-webkit-text-stroke-width".into(),
         StyleId::TextStrokeColor => return "-webkit-text-stroke-color".into(),
         StyleId::FontSmoothing => return "-webkit-font-smoothing".into(),
+        StyleId::AnchorTop => return "top".into(),
+        StyleId::AnchorBottom => return "bottom".into(),
         id => id.name(),
     };
     for (prefix, suffix) in [
@@ -1388,12 +1407,16 @@ pub(crate) fn other_side(id: StyleId) -> Option<StyleId> {
 }
 
 /// Right to left, a side its author binds keeps the sheet's other side
-/// physical in the class (`static_tree`) while it has a value. Unset, neither
+/// physical in the class (`static_tree`) while it is declared. Absent, neither
 /// side is the author's and the sheet's pair mirrors, as the kernel's
 /// `mirror_unsaid` has it: inline logical sides, which outrank the class's
 /// physical ones, say the pair as css.rs would. The writes for the bound side
 /// `id`, given its class's `css`; none when the sheet sets no other side.
-pub(crate) fn unset_mirrors(id: StyleId, css: &str) -> Vec<(String, String, Option<String>)> {
+pub(crate) fn unset_mirrors(
+    id: StyleId,
+    css: &str,
+    absent: &str,
+) -> Vec<(String, String, Option<String>)> {
     let sheet = |row: StyleId| {
         let name = format!("{}:", css_property(row));
         css.split(';')
@@ -1412,7 +1435,7 @@ pub(crate) fn unset_mirrors(id: StyleId, css: &str) -> Vec<(String, String, Opti
     [("start", start), ("end", end)]
         .into_iter()
         .map(|(edge, value)| {
-            let map = format!("v=>v==null?{value:?}:null");
+            let map = format!("v=>{absent}?{value:?}:null");
             (format!("{side}-inline-{edge}"), String::new(), Some(map))
         })
         .collect()
@@ -1420,3 +1443,58 @@ pub(crate) fn unset_mirrors(id: StyleId, css: &str) -> Vec<(String, String, Opti
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Map a bound transition to CSS, including the base properties of a composed scale or translation.
+pub(super) fn transition_map(entries: &str, press: bool, shift: bool) -> String {
+    if !press && !shift {
+        return format!(r#"v=>v==null?v:({entries})(v).join(",")||"none""#);
+    }
+    let names: Vec<_> = [(press, "scale"), (shift, "translate")]
+        .into_iter()
+        .filter_map(|(yes, name)| yes.then_some(name))
+        .collect();
+    format!(
+        r#"v=>{{if(v==null)return v;const p=({entries})(v);let o=[...p];for(const n of {}){{const bases=n==='scale'?['--exact-scale','--exact-scale-y']:['--exact-translate-x','--exact-translate-y','--exact-translate-z'],m=p.filter(t=>new RegExp('^('+n+'|all)(\\s|$)').test(t)).pop();o=o.map(t=>t.replace(new RegExp('^'+n+'(?=\\s)'),bases[0]));if(m)o.push(n+' 0s',...bases.map(base=>m.replace(new RegExp('^('+n+'|all)'),base)));}}return o.join(',')||'none'}}"#,
+        serde_json::to_string(&names).unwrap()
+    )
+}
+
+/// The live offset and its CSS axes; `none` removes the composition selector.
+pub(crate) fn press_translation_writes() -> Vec<(String, String, Option<String>)> {
+    let valid = r#"v=>{const t=String(v??'').trim();return /^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:px|%)|[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?\d+)?)(?:\s+(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:px|%)|[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?\d+)?))?$/i.test(t)&&(typeof CSS==='undefined'||!CSS.supports||CSS.supports('translate',t))?t:null}"#;
+    let mut writes = vec![(
+        "--exact-press-translate".into(),
+        String::new(),
+        Some(valid.into()),
+    )];
+    for (i, axis) in ["x", "y"].iter().enumerate() {
+        writes.push((
+            format!("--exact-press-{axis}"),
+            String::new(),
+            Some(format!(
+                "v=>{{const t=({valid})(v);return t?.split(/\\s+/)[{i}]??'0px'}}"
+            )),
+        ));
+    }
+    writes
+}
+
+#[cfg(test)]
+mod font_family_error_tests {
+    use super::*;
+
+    #[test]
+    fn computed_font_family_string_error_suggests_style_classes() {
+        let msg = style_binding_error(
+            4,
+            bridge::BridgeError::StyleKind {
+                style: StyleId::FontFamily,
+                value: exact_plan::Value::str("Inter, sans-serif"),
+            },
+        );
+        assert!(
+            msg.contains("computed `font-family`") && msg.contains("`style` classes"),
+            "{msg}"
+        );
+    }
+}

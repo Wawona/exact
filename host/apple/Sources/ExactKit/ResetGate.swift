@@ -3,7 +3,7 @@
 // teardown sets off (a cover cleared, a sheet giving focus back, an edit ended, a key window moving, a due timer, a
 // list's report) once reached the new runtime first, and the stale committed batch then undid what it answered: feed
 // rows the runtime kept mounted with no view (the Apple pass's blank rows, every dev-joined iOS launch that reloaded).
-// So every batch-answering runtime call is held over the teardown at its one entry (ExactCore `Runtime.on`, `held`):
+// So every batch-answering call main makes is held over the teardown at its one entry (ExactCore `Runtime.on`, `held`):
 // it reaches nothing and is named. Here, per call, what becomes of it once the committed batch is in: DROPPED, being
 // about the old tree, or REPLAYED, being work the new runtime must still see, recomputed from the live presenter (the
 // held call's own arguments name the old tree's views) and run once each, in this order. Not held: answers that
@@ -34,9 +34,10 @@ enum ResetGate {
     /// The held calls replayed after the batch, by `Runtime` method, and why.
     static let replayed: [String: (Replay, String)] = [
         "advance(now:untilRequest:)": (.advance, "a timer due over the teardown is the new tree's: it advances once its tree is in"),
-        "tick(now:frame:)": (.advance, "a frame's tick is the clock's: the new runtime's due work advances once its tree is in"),
+        "tick(now:frame:presentOnly:)": (.advance, "a frame's tick is the clock's: the new runtime's due work advances once its tree is in"),
         "frame(now:wall:admitted:)": (.advance, "a display frame is the clock's, as a tick is"),
         "covers(_:)": (.covers, "the old tree's covers clearing is moot, but the new tree's bar covers its content: they are told again"),
+        "coversAsync(_:done:)": (.covers, "a cover report sent to the owner, as `covers`'s"),
         "view(_:)": (.fit, "a resize the teardown set off (a keyboard it ended) is the window's: the view fits again"),
         "resize(width:height:)": (.fit, "the AppKit view's size, as `view` is the UIKit one's: it fits again"),
         "insets(top:right:bottom:left:)": (.fit, "the AppKit view's insets, told with its size: it fits again"),
@@ -44,16 +45,17 @@ enum ResetGate {
         "deliverModuleEvents()": (.modules, "module events wait for the runner that hears them: they are delivered after, in order, once"),
         "regions(_:)": (.fit, "the window's layout regions, told with its size: it fits again"),
         "titlebarArea(_:)": (.fit, "the title-bar area, told with its size: it fits again"),
-        "tickAsync(now:frame:capture:measureFrame:done:)": (.advance, "a frame's tick sent to the owner, as `tick` is"),
+        "tickAsync(now:frame:capture:measureFrame:presentOnly:done:)": (.advance, "a frame's tick sent to the owner, as `tick` is"),
         "advanceAsync(now:frame:admitted:capture:measureFrame:done:)": (.advance, "a timer's advance sent to the owner, as `advance` is"),
         "landThenFirst()": (.advance, "the `then`s due when a batch landed: the new runtime's due work advances once its tree is in"),
-        "landThen()": (.advance, "the agent's `then`s of an input, as `landThenFirst`'s"),
+        "landThen(queuesOnly:)": (.advance, "the agent's `then`s of an input or close/quit queue turns, as `landThenFirst`'s"),
         "collectionFeedbackAsync(_:now:done:)": (.collections, "a list's fill sent to the owner: the new list fills its own"),
         "pump(now:)": (.pump, "the replies the network owes, pumped at once, as `pumpAsync`'s"),
         "pumpAsync(now:done:)": (.pump, "the replies the network owes are the new runtime's: they are pumped again (the held pump answered cancelled)"),
         "later(_:done:)": (.page, "a notice's calls, as `tellSoon`'s"),
         "setPage(_:)": (.page, "a key window or activation the teardown moved (a sheet closing) is the page's: it is told again"),
         "setRootFontSize(_:)": (.page, "the page's root font, told with its key window: told again with it"),
+        "preferPresented(_:)": (.page, "the agent's `prefer presented`, told again with the page's facts"),
         "setDisplayScale(_:)": (.page, "the page's display scale, told with its key window: told again with it"),
         "tellSoon(_:)": (.page, "a notice the teardown set off (a key window moving) is the page's: it is told again, at once"),
         "collectionFeedback(_:now:)": (.collections, "a list's report is of its old rows; the new list reports its own port and rows"),
@@ -61,17 +63,22 @@ enum ResetGate {
 
     /// Held calls dropped, by `Runtime` method, and why; any other held call is dropped too (as about the old tree).
     static let dropped: [String: String] = [
+        "ownerReports(updates:registrations:session:)": "the old tree's owner and session updates are moot, and the new tree's owners and session report their own; a registration is the session's, and the new kernel is told every live one when the new tree is in (`treeIsIn`)",
         "holdBegin(_:property:now:)": "a gesture beginning on the old tree",
+        "hostRoot(_:now:)": "a link in another window retargeting this rooted one over the teardown (LLP 1030.004 D2): it keeps its screen, as a press on the old tree would",
         "heightDragBegin(_:targetKey:now:)": "a height drag beginning on the old tree",
         "transformMotion(_:)": "a transform drag's packet for the old tree",
-        "holdUpdate(_:x:y:now:)": "a gesture moving on the old tree",
-        "holdEnd(_:cancel:measured:vx:vy:now:)": "a gesture ending as its view goes",
+        "holdUpdate(_:x:y:now:at:)": "a gesture moving on the old tree",
+        "holdEnd(_:cancel:measured:vx:vy:now:at:)": "a gesture ending as its view goes",
         "pointer(_:_:_:now:)": "a pointer event on the old tree",
         "pan(_:dx:dy:now:)": "a pan on the old tree",
         "panRelease(_:vx:vy:now:)": "a pan released as its view goes",
-        "scrolled(_:left:top:)": "an old scroller's offset as its view goes",
+        "scrolled(_:left:top:observing:)": "an old scroller's offset as its view goes",
+        "noteCollectionScroll(_:revision:sequence:offset:)": "the old list's travel; the replacement reports its own port",
+        "timelineScrolled(_:left:top:)": "an old scroller's timelines as its view goes; the new tree's layout places its own",
         "canvasDrawAsync(done:)": "a draw of the old tree's canvases; the new tree's draw on mount",
         "intrinsics(_:)": "the old views' sizes; the new tree's views measure and report their own",
+        "tableColumnWidths(_:)": "an old table's dragged column widths; the new tree's table restores the window's stored widths and reports them",
         "focus(_:now:)": "focus a teardown gives back (a dismissed sheet's) lands on the old tree",
         "blur(_:now:)": "the old tree's field losing focus as it goes",
         "focusEvent(_:entering:target:related:now:)": "focusin and focusout across the old tree",
@@ -82,11 +89,12 @@ enum ResetGate {
         "fieldEvent(_:_:_:now:)": "a field's beforeinput, input or change as the teardown ends its edit: the old field's",
         "submit(_:now:)": "a form the teardown submits (a return key's) is the old tree's",
         "clipboard(_:_:_:now:)": "a copy or a context menu line from the old tree",
-        "blocks(_:placements:shows:)": "an old sheet's block or placement as it goes; the new tree's owners publish their own",
+        "blocks(_:)": "an old sheet's block or placement as it goes; the new tree's owners publish their own",
         "checked(_:_:commit:now:)": "a toggle's state from the old tree",
         "fieldSelect(_:_:_:now:)": "a field's selection from the old tree",
-        "press(_:held:at:now:)": "a press on a view going away",
+        "press(_:held:at:splitRow:now:)": "a press on a view going away",
         "hover(_:over:now:)": "a pointer leaving views going away",
+        "lookMotion(_:states:now:)": "hover or focus state of an old view; the new views report their own states",
         "key(_:_:up:capture:now:)": "a key down on the old tree",
         "scroll(_:metrics:now:)": "an old scroller's offset",
         // #1144's timer calls: each recovers by itself, so a replay would fire it twice.
@@ -97,13 +105,18 @@ enum ResetGate {
         // Events on the old tree's views: as the gestures and inputs above.
         "contextmenu(_:now:)": "a context menu asked of the old tree",
         "dblclick(_:now:)": "a double click on the old tree",
-        "swiperight(_:now:)": "a swipe on the old tree",
+        "swipe(_:_:now:)": "a swipe on the old tree",
         "historySwipe(_:phase:direction:amount:client:now:)": "a history swipe's progress told to the old tree's root",
         "scrollend(_:now:)": "an old scroller's end",
+        "scrolldragstart(_:now:)": "a drag of an old scroller",
+        "scrolldragend(_:velocity:target:now:)": "a drag of an old scroller let go",
         "refresh(_:now:)": "a pull to refresh on the old tree's list",
         "intoView(_:key:block:inline:)": "the agent's scroll into an old list",
-        "heightDragUpdate(_:height:now:)": "a height drag moving on the old tree",
-        "heightDragRelease(_:height:now:)": "a height drag released as its view goes",
+        "dropStream(_:)": "the test reports that the runtime is held",
+        "releaseFetch(_:)": "the test reports that the runtime is held",
+        "setPictureHold(_:)": "a picture's transition hold belongs to the old tree",
+        "heightDragUpdate(_:height:now:at:)": "a height drag moving on the old tree",
+        "heightDragRelease(_:height:now:at:)": "a height drag released as its view goes",
         "reorderBegin(_:scrollTop:now:)": "a reorder beginning on the old tree",
         "reorderMove(_:dy:scrollTop:inside:now:)": "a reorder moving on the old tree",
         "reorderEnd(_:drop:dy:scrollTop:inside:velocity:now:)": "a reorder ending as its list goes",
@@ -111,18 +124,24 @@ enum ResetGate {
         "moveInto(_:target:contentY:scrollTop:inside:now:)": "a grouped reorder moving on the old tree",
         "groupStep(_:step:now:)": "a grouped reorder's keyboard step on the old tree",
         "groupEnd(_:drop:now:)": "a grouped reorder ending as its list goes",
+        "drop(before:)": "a queued grouped reorder's token and view ids belong to the old tree; the replacement list shows the new runtime's order",
         "groupFinish(_:now:)": "a grouped reorder finishing as its list goes",
         "media(_:event:payload:now:)": "an old media view's event as it goes",
         "load(_:now:)": "an old image's or frame's load",
+        "atomIconReady(geometryChanged:)": "an old atom icon's load; the new tree's text loads and measures its own",
         "frameNavigation(_:event:record:now:)": "an old web frame's navigation",
         "message(_:_:now:)": "an old web frame's message",
-        "dialogClose(_:now:)": "an old dialog closing as its view goes",
-        "pickerCancel(_:now:)": "an old picker dismissed as its view goes",
+        "closeEvent(_:now:)": "an old dialog or frame channel closing as its view goes",
+        "cancel(_:now:)": "an old picker, dialog or search dismissed as its view goes",
         "hostBack(_:now:)": "a back gesture the teardown set off is the old navigation's",
         "hostBack(from:to:now:)": "a back the teardown set off is the old navigation's",
+        "hostForward(_:now:)": "a forward gesture belongs to the old navigation, whose forward history is not carried",
+        "buildTabs(_:now:)": "the old tree's tab panels; the new tree's are built when More shows them",
         "beforeunload(_:now:)": "the old page's unload as it goes",
-        "surfaceRecord(_:_:)": "an old canvas publisher released as the teardown ends it: the new runner starts with no surface records (none is carried), and the new tree's publishers record their own",
+        "surfaceRecord(_:_:)": "an old canvas publisher released during teardown: its release must not clear a kept launch answer, and the new publishers record their own",
+        "canvasPerformanceRecord(_:_:)": "an old canvas publisher's performance sample or release; the new publishers report their own metrics",
         "regionComplete(_:)": "an old generation's region artifact: `RegionController` drops one from another generation before it is told, and the new tree asks its own",
+        "regionFallback(_:)": "an old generation's flow fallback: `RegionController` checks generation and the current request before it is told",
         "fulfillSurface(_:kind:body:now:)": "an old-tree surface completing as its view goes: `completeSurface` drops a completion from another generation before it is told",
         // Told again before the reset returns (Session `presentCommitted`, `applyTogether`): moot.
         "setPreferences(_:)": "the person's preferences: `tellTime` tells the new runtime them again (`tellPreferences`)",
@@ -132,7 +151,10 @@ enum ResetGate {
         "segments(_:)": "the posture and viewport segments: the view's `rebooted` tells them again",
         "listMargins(_:)": "UIKit's cell margins: the presenter's reset clears what was told (`RowCells.reset`), and the new rows report their own",
         "groupedMargins(_:)": "UIKit's grouped-card margins: the new tree's grouped lists measure and report their own",
+        "localInsets(_:)": "content owners' local insets (LLP 1123 D9): the navigation's reset clears what was told, and each route and block reports its own as the new tree lays out",
+        "localInsetsAsync(_:done:)": "content owners' local insets sent to the owner, as `localInsets`'s",
         "resizeBox(_:width:height:)": "a resize grip's drag on the old tree: a restart takes the size back to the plan's, as a reload does the browser's",
+        "setTime(epochAtZero:utcOffset:)": "the date, told by a check an input the teardown sets off makes (`followOffset`): forgotten when held, so the next check tells it again (boot and the agent tell it outside the hold)",
         // Never reached while held: their entry points wait for the replay first.
         "dataReady()": "never held: `activateData` holds first and is replayed (.activation), which asks it",
         "landShare()": "never held: a cold share lands from `activateData`, which holds first and is replayed",
@@ -140,12 +162,11 @@ enum ResetGate {
         // The session's own steps, which run outside the hold: never set off by a teardown.
         "boot(width:height:)": "the session's boot, outside any hold",
         "bootPlan(_:width:height:)": "the session's boot, outside any hold",
-        "bootEntry(_:kind:props:width:height:)": "a widget entry's boot, outside any hold",
+        "bootEntry(_:kind:props:configuration:width:height:)": "a widget entry's boot, outside any hold",
         "preparePlan(_:width:height:token:)": "a restart's own preparation, before its reset",
         "prepareModule(_:module:token:width:height:letGo:)": "a restart's own preparation, before its reset",
         "commitPlan()": "a restart's own commit, before its reset",
         "startOnFrame(_:at:)": "a setting the session gives at boot, outside the hold",
-        "setTime(epochAtZero:utcOffset:)": "the clock's epoch, told at boot and by the agent, outside the hold",
         "setPlace(locale:timeZone:seed:formatLocale:)": "the place, told at boot, by the agent and when the Region or the hour cycle changes, outside the hold",
         "setLaunchPlace(locale:timeZone:seed:formatLocale:)": "the launch place, told at boot, outside the hold",
     ]
@@ -168,8 +189,8 @@ enum ResetGate {
         "designRows(_:)": "a live design frame: the old design shows until the next",
         "setModes(_:check:)": "mode pins: not applied",
         "navigate(_:_:now:)": "a URL opened from outside (`openIncoming`), or a navigation from the old tree: the URL is not followed",
-        "hostGo(_:now:)": "a forward the platform delivers, or the old navigation's: not taken",
-        "share(_:now:)": "an incoming share: its inbox is deleted after delivery (`ShareReceive.claimInbox`), so it is gone",
+        "hostGo(_:now:)": "a URL followed without a navigate handler: not taken",
+        "share(_:now:)": "an incoming share: held shares stay in the inbox and are retried after the reset (`ShareReceive.claimDeferredInbox`)",
         "picked(_:_:now:)": "a picker's chosen files, copied before the pick is told: told once, not again",
         "change(_:_:selection:now:)": "an edit the teardown ends (the Mac commits it as its field goes) is the old field's, moot; but a document's delivered file paths ride it too (`ExactDocuments.deliver`), and are lost",
         "deliverySync()": "the delivery facts after an app-level event: `applyTogether` asks again after its resets, but a dev-menu fresh boot or a single session's `apply` does not",
@@ -188,10 +209,18 @@ enum ResetGate {
 }
 
 extension ExactSession {
+    /// UIKit has finished its move, but its drop still belongs to the retiring list (LLP 1121 X1).
+    package func discardQueuedReorder() {
+        let call = "drop(before:)"
+        guard runtime.holds(call) else { return }
+        ExactJournal.shared.record("reset.drop", ["call": call, "reason": ResetGate.dropped[call]!])
+    }
+
     /// The presenter's reset with this runtime held (the one it replaces the old tree's with): nothing the
     /// teardown sets off reaches it. Its calls wait in `heldCalls` for `replayHeld`, after the committed batch.
     func resetHeld() {
         let entered = runtime.entered
+        cancelStage() // what it prepared was the old tree's (LLP 1072 T13)
         runtime.held = true
         presenter.reset()
         runtime.held = false
@@ -201,23 +230,26 @@ extension ExactSession {
     /// After the committed batch: the held calls ResetGate replays, each once, in order; the rest dropped.
     @discardableResult func replayHeld() -> [ResetGate.Replay] {
         let replays = ResetGate.replays(runtime.takeHeldCalls()), entered = runtime.entered
-        defer { if !replays.isEmpty { ResetGate.spy?(.replayed(replays, entered: runtime.entered - entered)) } }
+        defer {
+            if !replays.isEmpty { ResetGate.spy?(.replayed(replays, entered: runtime.entered - entered)) }
+            shareHost.claimPending(self)
+        }
         for replay in replays {
             switch replay {
             case .advance: advanceIfDue()
             case .covers:
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 presenter.navigation.reportCovers()
                 #endif
                 // (AppKit's presentations report the new tree's covers as they present it: `CoversMac`.)
             case .fit:
-                #if os(iOS) || os(tvOS)
+                #if os(iOS) || os(visionOS) || os(tvOS)
                 view?.fit()
                 #else
                 view?.needsLayout = true
                 #endif
             case .page: tellPage()
-            case .collections: presenter.collections.flush()
+            case .collections: presenter.collections.flushIfNeeded()
             case .pump: pumpReplies()
             case .activation: if let held = pendingActivation, held.generation == generation { pendingActivation = nil; activateData(held.generation, token: held.token) } // (this turn: its batch, then its module events)
             case .modules: if dataGeneration == generation, !replays.contains(.activation) { deliverModuleEvents() } // (else this generation's activation drains them)

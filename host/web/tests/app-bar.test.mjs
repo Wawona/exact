@@ -1,3 +1,4 @@
+import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // LLP 1116.000 D4 in a real browser: a default build's stylesheet and the
 // navigation glue's projection (navigation.js, which both web targets run)
 // over nodes as the hosts write them. A pushed route's app bar draws Back,
@@ -10,15 +11,15 @@
 // what is left of the stack it showed (LLP 1035.001 D1), so a closed sheet
 // never leaves the route beneath it inert.
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { cdpBrowser, chromium } from '../../../scripts/agent-launch.mjs';
 import { withLook } from '../look.mjs';
 import { need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
+import { fileURLToPath } from 'node:url';
 
-const WEB = resolve(new URL('..', import.meta.url).pathname);
+const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 
@@ -90,11 +91,32 @@ async function inChrome(test, html = page) {
       return reply.result.value;
     };
     await readyPage(cdp, sessionId, `http://127.0.0.1:${server.address().port}/`);
-    await test(evaluate, call);
+    await test(evaluate, call, cdp);
   } finally {
     await suite.close();
     server.close();
   }
+}
+
+/** How many times Chrome laid the page out while `expression` ran, from a trace of it. */
+async function layoutsDuring(evaluate, call, cdp, expression) {
+  const events = [];
+  let complete;
+  const ended = new Promise(resolve => { complete = resolve; });
+  const listener = message => {
+    if (message.method === 'Tracing.dataCollected') events.push(...message.params.value);
+    if (message.method === 'Tracing.tracingComplete') complete();
+  };
+  cdp.listeners.push(listener);
+  try {
+    await call('Tracing.start', { categories: 'devtools.timeline,blink.user_timing', transferMode: 'ReportEvents' });
+    await evaluate(`performance.mark('traced-start'); ${expression}; performance.mark('traced-end')`);
+    await call('Tracing.end');
+    await ended;
+  } finally { cdp.listeners.splice(cdp.listeners.indexOf(listener), 1); }
+  const start = events.find(e => e.name === 'traced-start'), end = events.find(e => e.name === 'traced-end');
+  if (!start || !end) throw new Error('the trace holds no mark for the traced expression');
+  return events.filter(e => e.name === 'Layout' && e.pid === start.pid && e.tid === start.tid && e.ts >= start.ts && e.ts < end.ts).length;
 }
 
 check('a pushed route draws Back at its app bar\'s leading edge, and goes back as the browser\'s Back does', () => inChrome(async (evaluate, call) => {
@@ -130,6 +152,23 @@ check('a pushed route draws Back at its app bar\'s leading edge, and goes back a
   expect(await evaluate(`select('12'); press('t3'); calls.splice(0)`)).toEqual(['pressed t3']);
 }), 60000);
 
+// A browser without `:popover-open` (Safari 16, Firefox 124) throws on a selector that names it and presents a popover
+// route as a sheet; Escape still closes a sheet there (LLP 1123 D17)
+const unknownPopoverOpen = `<script>
+  for (const proto of [Document.prototype, Element.prototype]) for (const name of ['querySelector', 'querySelectorAll']) {
+    const own = proto[name];
+    proto[name] = function (selector) { if (String(selector).includes(':popover-open')) throw new DOMException(selector, 'SyntaxError'); return own.call(this, selector); };
+  }
+  const supports = CSS.supports.bind(CSS);
+  CSS.supports = (...args) => String(args[0]).includes(':popover-open') ? false : supports(...args);
+</script>`;
+check('Escape closes a sheet in a browser that does not know :popover-open', () => inChrome(async (evaluate, call) => {
+  await evaluate(`document.querySelector('#r4 #back').addEventListener('click', () => calls.push('pressed r4')); select('4'); calls.splice(0)`);
+  await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+  expect(await evaluate('calls.splice(0)')).toEqual(['pressed r4']);
+}, page.replace('<script type="module">', unknownPopoverOpen + '<script type="module">')), 60000);
+
 check('Escape closes a sheet as its Cancel does; with no Cancel the root names, as the app bar\'s Back does', () => inChrome(async (evaluate, call) => {
   const escape = async () => {
     await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
@@ -138,6 +177,16 @@ check('Escape closes a sheet as its Cancel does; with no Cancel the root names, 
   };
   await evaluate(`document.querySelector('#r4 #back').addEventListener('click', () => calls.push('pressed r4')); select('4'); calls.splice(0)`);
   expect(await escape()).toEqual(['pressed r4']);
+  // While an input method composes text in a field of the sheet, Escape is the input method's: it cancels the
+  // composition and the sheet stays, as AppKit and UIKit give a composing field every key. Composition over, it closes.
+  await evaluate(`{ const field = document.createElement('input'); field.id = 'field'; document.getElementById('r4').append(field); field.focus(); }`);
+  await call('Input.imeSetComposition', { text: 'にほん', selectionStart: 3, selectionEnd: 3 });
+  expect(await escape()).toEqual([]);
+  await call('Input.imeSetComposition', { text: '', selectionStart: 0, selectionEnd: 0 });
+  expect(await escape()).toEqual(['pressed r4']);
+  // WebKit ends a composition before the keydown of the key that ended it, which then says so only by keyCode 229.
+  expect(await evaluate(`document.getElementById('field').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true, cancelable: true })); calls.splice(0)`)).toEqual([]);
+  await evaluate(`document.getElementById('field').remove()`);
   // It presses a Cancel in the sheet header's closed menu too, as iOS presses the control wherever it is.
   await evaluate(`{ const menu = document.createElement('div'); menu.popover = 'manual'; document.querySelector('#r4 > header').append(menu); menu.append(document.querySelector('#r4 #back')); } select('4')`);
   expect(await escape()).toEqual(['pressed r4']);
@@ -200,7 +249,7 @@ const keyed = '<title>Starter</title>' + page.match(/<style>[\s\S]*?<\/style>/)[
   const show = window.show = removed => {
     const [top, url] = stack.at(-1);
     nav.setAttribute('navigationKey', stack.length === 1 && !byVisit ? 'items' : String(top));
-    navigation.project(root, line => calls.push('log ' + line)); navigation.apply({ top, url, removed });
+    navigation.project(root, line => calls.push('log ' + line)); navigation.apply({ top, url, removed, visits: stack.map(visit => [...visit]), roots: [stack[0][0]], tab: 'items' });
   };
   window.pop = () => { const [id] = stack.pop(); nav.lastElementChild.remove(); show([id]); };
   window.push = (id, url, sheet = false) => {
@@ -371,3 +420,281 @@ check('an app bar Back control remains live inside a modal beneath an inert ance
   expect(await evaluate(`document.querySelector('#r3 #back').inert = false; document.querySelector('dialog').inert = true; press('r3'); calls.splice(0)`))
     .toEqual(['log app bar: Back refused: its id="back" control is disabled or inert']);
 }), 60000);
+
+// Focus leaves a route the projection hides, and the blur handler commits: `leave(key, change)` shows route `key`
+// from the focused field's route, the handler making `change` and projecting it as a commit does.
+const leaving = page.match(/^<style>[\s\S]*?<\/style>/)[0] + `
+<div id="exact-root">
+  <main id="nav" navigationKey="4" navigationBack="back">
+    <section navigationKey="1" id="under">Underneath</section>
+    <section navigationKey="2" id="cover" navigationPresentation="fullscreen">Cover</section>
+    <section navigationKey="3" id="detail"><header style="display:none"><button id="back" data-exact-on="press">Go Back</button><h2 role="heading" data-exact-text>Detail</h2></header></section>
+    <section navigationKey="4"><input id="field"></section>
+  </main>
+</div>
+<script type="module">
+  import { navigation } from './navigation.js';
+  const root = document.getElementById('exact-root'), nav = document.getElementById('nav'), field = document.getElementById('field');
+  navigation.connect(root, () => false, () => {});
+  const project = () => navigation.project(root, () => {});
+  window.leave = (key, change) => {
+    nav.setAttribute('navigationKey', '4'); project(); field.focus();
+    field.onblur = () => { change(); project(); };
+    nav.setAttribute('navigationKey', key); project();
+    return document.activeElement === document.body;
+  };
+  project();
+  window.ready = true;
+</script>`;
+
+check('a commit made as focus leaves a hidden route keeps its projection', () => inChrome(async evaluate => {
+  // The handler writes a full-screen route's background, so the page beneath it shows.
+  const beneath = await evaluate(`[leave('2', () => { document.getElementById('cover').style.backgroundColor = 'rgba(255, 0, 0, .5)'; }), getComputedStyle(document.getElementById('under')).visibility]`);
+  // The handler shows the header that holds the route's Back, so the bar draws Back and hides the author's.
+  const backs = await evaluate(`[leave('3', () => { document.querySelector('#detail > header').style.display = 'flex'; }),
+    ...[document.querySelector('#detail > header').shadowRoot?.querySelector('button'), document.getElementById('back')].map(b => !!b?.checkVisibility({ visibilityProperty: true }))]`);
+  // The handler goes on to another route, which is the one shown.
+  const onward = await evaluate(`[leave('2', () => document.getElementById('nav').setAttribute('navigationKey', '1')),
+    getComputedStyle(document.getElementById('cover')).visibility, document.getElementById('under').inert]`);
+  expect([beneath, backs, onward]).toEqual([[true, 'visible'], [true, true, false], [true, 'hidden', false]]);
+}, leaving), 60000);
+
+// A route that says `navigationBar="transparent"` lays its bar over its top, clear, as iOS draws the bar's scroll-edge
+// appearance: its content starts under the bar and reads the bar's height in its top inset, and the bar's ground and
+// line come while its scroller's content is under it. A header drawn as written keeps its place.
+const clear = page.match(/^<style>[\s\S]*?<\/style>/)[0] + `
+<div id="exact-root">
+  <main id="nav" navigationKey="2" navigationBack="back" style="display:block;position:relative;height:600px">
+    <div navigationKey="1"><header><h1>Photos</h1></header></div>
+    <div navigationKey="2" id="photo" data-navigationbar="transparent" style="position:absolute;inset:0;display:flex;flex-direction:column">
+      <header style="display:flex;align-items:center"><h2>Photo</h2></header>
+      <div id="scroller" style="flex:1;min-height:0;overflow-y:auto"><div style="height:1600px"></div></div>
+      <span id="below" style="position:absolute;top:var(--exact-safe-area-inset-top)"></span>
+    </div>
+  </main>
+</div>
+<script type="module">
+  import { navigation } from './navigation.js';
+  const root = document.getElementById('exact-root');
+  navigation.connect(root, () => false, () => {});
+  window.project = () => navigation.project(root, () => {});
+  window.look = () => {
+    const header = document.querySelector('#photo > header'), style = getComputedStyle(header), top = document.getElementById('photo').getBoundingClientRect().top;
+    return { ground: style.backgroundColor, line: style.borderBottomColor, header: header.offsetHeight, content: document.getElementById('scroller').getBoundingClientRect().top - top, below: document.getElementById('below').getBoundingClientRect().top - top };
+  };
+  window.scrolled = (y) => new Promise((done) => { document.getElementById('scroller').scrollTop = y; requestAnimationFrame(() => requestAnimationFrame(() => done(look()))); });
+  project();
+  window.ready = true;
+</script>`;
+
+// With a top inset of 47 a route's bar holds the band: its box starts at the route's top, and its title and Back
+// stand below 47. What follows an opaque bar starts at the bar's bottom and still reads 47. What follows a transparent
+// one starts at the route's top and reads the bar's height, 47 more than at a zero inset, and the scrolled bar's
+// ground covers the band. Where an author's padding leaves the bar shorter than the band, what follows reads the band.
+// A header drawn as written pads by nothing of the shell's, and a sheet's bar, the bar of a route that says
+// `navigationBar="none"` and the bar of a route the browser shows as a popover pad by no band.
+check('a route\'s bar, opaque or transparent, holds the window\'s top inset', () => inChrome(async (evaluate, call) => {
+  const setInsets = top => call('Emulation.setSafeAreaInsetsOverride', { insets: { top, right: 16, bottom: 34, left: 24 } });
+  const measure = (scrollTop = 0) => evaluate(`(async () => {
+    const layout = await scrolled(${scrollTop});
+    const route = document.getElementById('photo'), header = route.querySelector('header');
+    const routeTop = route.getBoundingClientRect().top;
+    return {
+      ...layout,
+      band: parseFloat(getComputedStyle(route).getPropertyValue('--exact-safe-area-inset-top')),
+      barTop: header.getBoundingClientRect().top - routeTop,
+      barBottom: header.getBoundingClientRect().bottom - routeTop,
+      titleTop: header.querySelector('h2').getBoundingClientRect().top - routeTop,
+      backTop: header.shadowRoot.querySelector('button').getBoundingClientRect().top - routeTop,
+    };
+  })()`);
+  await setInsets(0);
+  const zero = await measure();
+  expect(zero.band).toBe(0);
+  expect(zero.below).toBe(zero.header);
+
+  await setInsets(47);
+  await evaluate(`document.getElementById('photo').removeAttribute('data-navigationbar'); project()`);
+  const opaque = await measure();
+  expect(opaque.band).toBe(47);
+  expect(opaque.barTop).toBe(0);
+  expect(opaque.titleTop).toBeGreaterThanOrEqual(47);
+  expect(opaque.backTop).toBeGreaterThanOrEqual(47);
+  expect(opaque.content).toBe(opaque.barBottom);
+  expect(opaque.below).toBe(47);
+
+  await evaluate(`document.getElementById('photo').setAttribute('data-navigationbar', 'transparent'); project()`);
+  const transparent = await measure();
+  expect(transparent.barTop).toBe(0);
+  expect(transparent.titleTop).toBeGreaterThanOrEqual(47);
+  expect(transparent.backTop).toBeGreaterThanOrEqual(47);
+  expect(transparent.content).toBe(0);
+  expect(transparent.header).toBe(zero.header + 47);
+  expect(transparent.below).toBe(transparent.header);
+  expect(transparent.ground).toBe('rgba(0, 0, 0, 0)');
+
+  const scrolled = await measure(200);
+  expect(scrolled.barTop).toBe(0);
+  expect(scrolled.barBottom).toBe(transparent.barBottom);
+  expect(scrolled.ground).toBe(opaque.ground);
+  expect(scrolled.ground).not.toBe(transparent.ground);
+
+  await evaluate(`document.querySelector('#photo > header').style.paddingTop = '0px'`);
+  const authored = await measure();
+  expect(authored.header).toBeLessThan(47);
+  expect(authored.below).toBe(47);
+
+  expect(await evaluate(`{
+    const header = document.querySelector('#photo > header'), padding = () => getComputedStyle(header).paddingTop;
+    header.style.paddingTop = '';
+    const bar = padding(), photo = document.getElementById('photo');
+    const marked = (el, name, value) => { el.setAttribute(name, value); const seen = padding(); el.removeAttribute(name); return seen; };
+    const written = [marked(header, 'data-exact-said', 'appearance'), marked(header, 'data-exact-site', '')];
+    const sheet = marked(photo, 'navigationPresentation', 'modal');
+    photo.setAttribute('data-navigationbar', 'none');
+    const none = padding();
+    photo.setAttribute('data-navigationbar', 'transparent');
+    photo.setAttribute('popover', 'manual'); photo.setAttribute('data-exact-route-popover', ''); photo.showPopover();
+    [bar, written, sheet, none, padding(), getComputedStyle(photo).getPropertyValue('--exact-safe-area-inset-top')];
+  }`)).toEqual(['53px', ['0px', '0px'], '6px', '6px', '6px', '47px']);
+}, '<meta name="viewport" content="width=device-width, viewport-fit=cover">' + clear), 60000);
+
+check('nested transparent bars retain inherited insets through resize and projection', () => inChrome(async evaluate => {
+  const measured = `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(look()))))`;
+  await evaluate(`document.getElementById('photo').insertAdjacentHTML('beforeend',
+    '<main navigationKey="inner" navigationBack="inner-back"><section id="inner" navigationKey="inner" data-navigationbar="transparent"><header><h2>Inner</h2></header><span id="inner-below" style="position:absolute;top:var(--exact-safe-area-inset-top)"></span></section></main>');
+    window.nested = () => ({
+      inset: parseFloat(getComputedStyle(document.getElementById('inner-below')).top),
+      outer: document.querySelector('#photo > header').offsetHeight,
+      inner: document.querySelector('#inner > header').offsetHeight
+    }); project()`);
+  await evaluate(measured);
+  const initial = await evaluate('nested()');
+  expect(initial.inner).toBeGreaterThan(initial.outer);
+  expect(initial.inset).toBe(initial.inner);
+  await evaluate(`document.querySelector('#inner > header').style.minHeight = '90px'`);
+  await evaluate(measured);
+  const resized = await evaluate('nested()');
+  expect(resized.inner).toBeGreaterThan(initial.inner);
+  expect(resized.inset).toBe(resized.inner);
+  await evaluate('project()');
+  await evaluate(measured);
+  expect(await evaluate('nested()')).toEqual(resized);
+  // Width-only resize reports do not remove and rewrite either route's unchanged inset.
+  expect(await evaluate(`(async () => {
+    const photo = document.getElementById('photo');
+    photo.style.width = '590px';
+    let writes = 0;
+    const seen = new MutationObserver(records => { writes += records.length; });
+    seen.observe(photo, { subtree: true, attributes: true, attributeFilter: ['style'] });
+    await ${measured};
+    writes += seen.takeRecords().length;
+    seen.disconnect();
+    return writes;
+  })()`)).toBe(0);
+}, clear), 60000);
+
+for (const narrow of [true, false]) {
+  check(`nested transparent bars update inherited insets when ${narrow ? 'their width transitions' : 'only the outer bar grows'}`, () => inChrome(async evaluate => {
+    await evaluate(`
+      const photo = document.getElementById('photo');
+      photo.style.width = '600px';
+      photo.querySelector('h2').textContent = 'A long outer title whose words wrap onto more lines as the route becomes narrower';
+      photo.querySelector('h2').style.whiteSpace = 'normal';
+      photo.insertAdjacentHTML('beforeend',
+        '<main navigationKey="inner" navigationBack="inner-back"><section id="inner" navigationKey="inner" data-navigationbar="transparent"><header><h2>Inner</h2></header><span id="inner-below" style="position:absolute;top:var(--exact-safe-area-inset-top)"></span></section></main>');
+      window.nested = () => ({
+        inset: parseFloat(getComputedStyle(document.getElementById('inner-below')).top),
+        outer: photo.querySelector('header').offsetHeight,
+        inner: document.querySelector('#inner > header').offsetHeight
+      });
+      window.measured = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(nested()))));
+      project();
+    `);
+    const before = await evaluate('measured()');
+    expect(before.inner).toBeGreaterThan(before.outer);
+    expect(before.inset).toBe(before.inner);
+    if (narrow) {
+      await evaluate(`new Promise(resolve => {
+        photo.style.transition = 'width 80ms linear';
+        photo.addEventListener('transitionend', resolve, { once: true });
+        photo.style.width = '300px';
+      })`);
+    } else {
+      await evaluate(`photo.querySelector('header').style.minHeight = '193px'`);
+    }
+    const after = await evaluate('measured()');
+    expect(after.outer).toBeGreaterThan(before.outer);
+    expect(after.inner - after.outer).toBe(before.inner - before.outer);
+    expect(after.inset).toBe(after.inner);
+  }, clear), 60000);
+}
+
+// The bar reads its route's band and what follows it the bar's height (LLP 1123 D17), so a bar that pads by its top
+// inset keeps its height frame after frame; a popover in the top layer reads the window's band, which is 0 in a
+// desktop browser, not the bar's.
+check('a transparent bar reads its route\'s band, and the top layer the window\'s', () => inChrome(async evaluate => {
+  const measured = `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(look()))))`;
+  await evaluate(`document.querySelector('#photo > header').style.paddingTop = 'calc(var(--exact-safe-area-inset-top) + 10px)';
+    document.getElementById('scroller').insertAdjacentHTML('beforeend', '<div id="pop" popover><span id="pop-top" style="position:absolute;top:var(--exact-safe-area-inset-top)"></span></div>');
+    project()`);
+  const first = await evaluate(measured), again = await evaluate(`project(); ${measured}`);
+  expect([again.header, again.below]).toEqual([first.header, first.header]);
+  expect(await evaluate(`document.getElementById('pop').showPopover(); parseFloat(getComputedStyle(document.getElementById('pop-top')).top)`)).toBe(0);
+}, clear), 60000);
+
+// With a band of 30 coming in, the route, its bar and a sibling before the bar that is leaving read 30, and what
+// follows the bar reads the bar's height, which holds the 30 (LLP 1123 D17).
+check('a transparent bar composes its band only for what follows it', () => inChrome(async evaluate => {
+  const measured = `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(look()))))`;
+  await evaluate(`document.getElementById('nav').style.setProperty('--exact-safe-area-inset-top', '30px');
+    document.querySelector('#photo > header').insertAdjacentHTML('beforebegin', '<span id="before" data-exiting style="position:absolute"></span>');
+    project()`);
+  const look = await evaluate(measured);
+  const top = (el) => `parseFloat(getComputedStyle(${el}).getPropertyValue('--exact-safe-area-inset-top'))`;
+  // What follows the bar reads an unresolved `max()`, so its probe's resolved `top` stands for it
+  expect([...await evaluate(`[${top("document.getElementById('photo')")}, ${top("document.querySelector('#photo > header')")}, ${top("document.getElementById('before')")}]`), look.below])
+    .toEqual([30, 30, 30, look.header]);
+}, clear), 60000);
+
+check('a transparent bar lies clear over its route until the content scrolls under it', () => inChrome(async (evaluate, call, cdp) => {
+  const measured = `new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(look()))))`;
+  const none = 'rgba(0, 0, 0, 0)', top = await evaluate(measured);
+  expect([top.ground, top.line, top.content, top.below === top.header && top.header > 0]).toEqual([none, none, 0, true]);
+  // The bar is measured in the next frame: the task that projects a route whose header grew lays nothing out.
+  expect(await layoutsDuring(evaluate, call, cdp, `document.querySelector('#photo > header').style.minHeight = '90px'; project()`)).toBe(0);
+  const taller = await evaluate(measured);
+  expect(taller.header).toBeGreaterThan(top.header);
+  expect([taller.below, taller.content]).toEqual([taller.header, 0]);
+  await evaluate(`document.getElementById('photo').style.setProperty('--exact-safe-area-inset-top', '7px'); project(); project()`);
+  expect((await evaluate(measured)).below).toBe(taller.header + 7);
+  await evaluate(`project(); project()`);
+  expect((await evaluate(measured)).below).toBe(taller.header + 7);
+  await evaluate(`document.getElementById('photo').style.cssText = 'position:absolute;inset:0;display:flex;flex-direction:column'; project()`);
+  expect((await evaluate(measured)).below).toBe(taller.header);
+  const under = await evaluate('scrolled(200)');
+  expect([under.ground, under.line].map(c => c !== none)).toEqual([true, true]);
+  expect((await evaluate('scrolled(0)')).ground).toBe(none);
+  // A route that stops saying it, or whose header is drawn as written, has the plain bar above its content.
+  for (const change of [`document.getElementById('photo').removeAttribute('data-navigationbar')`, `document.querySelector('#photo > header').setAttribute('data-exact-said', 'appearance')`]) {
+    const plain = await evaluate(`${change}; project(); look()`);
+    expect([plain.content === plain.header, plain.below]).toEqual([true, 0]);
+    await evaluate(`document.getElementById('photo').setAttribute('data-navigationbar', 'transparent'); document.querySelector('#photo > header').removeAttribute('data-exact-said'); project()`);
+    await evaluate(measured);
+  }
+  // A bar shown again is measured once, and its height written once: the observer's first report of the header finds
+  // that height written.
+  expect(await evaluate(`(async () => {
+    let writes = 0;
+    const photo = document.getElementById('photo'), seen = new MutationObserver(records => { writes += records.length; });
+    photo.removeAttribute('data-navigationbar'); project();
+    seen.observe(photo, { attributes: true, attributeFilter: ['style'] });
+    photo.setAttribute('data-navigationbar', 'transparent'); project();
+    await ${measured};
+    return writes + seen.takeRecords().length;
+  })()`)).toBe(1);
+  // An inline header in a block route has a height in layout, and none a ResizeObserver reports.
+  await evaluate(`document.getElementById('photo').style.display = 'block'; document.querySelector('#photo > header').style.cssText = 'display:inline'; project()`);
+  const inline = await evaluate(measured);
+  expect([inline.header > 0, inline.below]).toEqual([true, inline.header]);
+}, clear), 60000);

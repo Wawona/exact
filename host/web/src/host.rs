@@ -15,21 +15,25 @@ use exact_kernel::{CommitReceipt, Kernel, NodeKey, NodeType, PropId, ViewId};
 use exact_motion::{EngineError, HoldEnd, HoldStart, Property, Value as MotionValue};
 use exact_plan::{EventKind, Plan};
 use exact_runner::{
-    Carried, DataSource, Dispatch, Event, FailureKind, Outcome, RequestOut, Response, Runner,
-    RunnerError, SurfaceOutcome, Timed, Work,
+    Carried, DataSource, Event, FailureKind, Outcome, RequestOut, Runner, RunnerError, Timed,
 };
 use mode::mirror::Mirror;
 
 #[path = "auth.rs"]
 mod auth;
+mod boot;
 #[path = "canvas2d.rs"]
 mod canvas2d;
 mod complete;
+mod facts;
 pub mod fonts;
 mod mode;
+mod outcome;
+pub use outcome::outcome_from;
 mod scale;
 pub(crate) use fonts::{decode_plan, plan_font_catalog};
-use fonts::{font_catalog, font_faces, font_names, font_names_for_runner};
+use fonts::{font_catalog, font_faces, font_names_for_runner};
+pub use scale::PageGeometry;
 #[path = "document.rs"]
 pub mod document;
 #[path = "element.rs"]
@@ -53,66 +57,6 @@ mod own;
 mod reorder_drag;
 #[path = "transform_drag.rs"]
 mod transform_drag;
-/// A reply as the ABI carries it, as the runner's `Outcome`. Kind 8 is one
-/// message of a stream: `event`, `id` and `coalesced` as header lines, the
-/// data as the body (LLP 1016.000).
-pub fn outcome_from(kind: u32, status: u32, headers: &str, body: Vec<u8>) -> Outcome {
-    match kind {
-        8 => {
-            let field = |name: &str| {
-                headers
-                    .lines()
-                    .find_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
-                    .unwrap_or("")
-                    .to_string()
-            };
-            Outcome::Message(exact_runner::Message {
-                event: field("event"),
-                id: field("id"),
-                coalesced: field("coalesced").parse().unwrap_or(0),
-                data: String::from_utf8_lossy(&body).into_owned(),
-                binary: None,
-            })
-        }
-        5 => Outcome::Storage(body),
-        6 if body.len() <= exact_runner::MAX_HOST_WORK_BYTES => {
-            Outcome::Surface(SurfaceOutcome::Captured(body))
-        }
-        6 => Outcome::Failed {
-            kind: FailureKind::Refused,
-            message: "surface capture exceeds 16 MiB".into(),
-        },
-        7 => Outcome::Surface(SurfaceOutcome::Restored),
-        0 => Outcome::Response(Response {
-            status: status as u16,
-            // A line that starts with a colon is a pseudo-header the page
-            // names (`:exact-body-to`, exactBodyTo's size): no browser header
-            // name has a colon, so it keeps its leading one.
-            headers: headers
-                .lines()
-                .filter_map(|l| {
-                    let (pseudo, l) = l.strip_prefix(':').map_or((false, l), |l| (true, l));
-                    l.split_once(':').map(|(k, v)| {
-                        let k = k.trim();
-                        let k = if pseudo { format!(":{k}") } else { k.into() };
-                        (k, v.trim().to_string())
-                    })
-                })
-                .collect(),
-            body,
-        }),
-        k => Outcome::Failed {
-            kind: match k {
-                2 => FailureKind::Refused,
-                3 => FailureKind::Unsupported,
-                4 => FailureKind::Aborted,
-                10 => FailureKind::Timeout,
-                _ => FailureKind::Network,
-            },
-            message: String::from_utf8_lossy(&body).into_owned(),
-        },
-    }
-}
 use exact_kernel::id::IdMap;
 use exact_kernel::{SortedMap, SortedSet};
 use std::fmt::Write as _;
@@ -134,6 +78,9 @@ impl std::fmt::Display for HostError {
     }
 }
 
+/// A runner hook that hands a scripted HTTP stream to the page.
+pub type StreamFixtureHook<D> = fn(&mut Runner<D>, u64, &[u8]) -> Result<Vec<Timed>, RunnerError>;
+
 /// What a host links that is generic over its data source (LLP 1047 D3):
 /// drags' hooks into every commit. An entry passes [`HostLinks::of`] its
 /// `EXACT_LINKED`, so an app without drags carries none of them; tests and
@@ -143,6 +90,8 @@ pub struct HostLinks<D: DataSource> {
     pub drag: Option<DragHooks<D>>,
     /// The agent API's reads (LLP 1012): `exact_runner::agent::handle`.
     pub inspect: Option<fn(&Runner<D>, &str) -> String>,
+    /// Scripted HTTP stream fixture handoff (`answer stream`, LLP 1103), linked with inspection only.
+    pub stream_fixture: Option<StreamFixtureHook<D>>,
     /// The runner's device capabilities (LLP 1069, linked by use).
     pub device: exact_runner::DeviceLinks<D>,
     /// The page's word on an auth session (LLP 1069.006 D4): `auth.rs`.
@@ -162,6 +111,7 @@ impl<D: DataSource> HostLinks<D> {
     pub const ALL: HostLinks<D> = HostLinks {
         drag: Some(DragHooks::LINKED),
         inspect: Some(exact_runner::agent::handle::<D>),
+        stream_fixture: Some(exact_runner::agent::open_web_stream_fixture::<D>),
         device: exact_runner::DeviceLinks::ALL,
         auth: Some(Host::<D>::auth_linked),
     };
@@ -170,6 +120,7 @@ impl<D: DataSource> HostLinks<D> {
     pub const CORE: HostLinks<D> = HostLinks {
         drag: None,
         inspect: None,
+        stream_fixture: None,
         device: exact_runner::DeviceLinks::CORE,
         auth: None,
     };
@@ -184,6 +135,11 @@ impl<D: DataSource> HostLinks<D> {
             },
             inspect: if linked.inspection {
                 Some(exact_runner::agent::handle::<D>)
+            } else {
+                None
+            },
+            stream_fixture: if linked.inspection {
+                Some(exact_runner::agent::open_web_stream_fixture::<D>)
             } else {
                 None
             },
@@ -300,6 +256,8 @@ pub struct Host<D: DataSource> {
     drag: Option<DragHooks<D>>,
     /// The agent API's reads, when the artifact links inspection.
     inspect: Option<fn(&Runner<D>, &str) -> String>,
+    /// Scripted HTTP stream fixture handoff, when the artifact links inspection.
+    stream_fixture: Option<StreamFixtureHook<D>>,
     /// The page's word on an auth session, when the artifact links auth.
     auth_word: Option<fn(&mut Host<D>, &str) -> String>,
     /// The page's clock at the last call, milliseconds from script start.
@@ -319,9 +277,12 @@ pub struct Host<D: DataSource> {
     collections: String,
     /// Head nodes (LLP 1048.003 D1): the page's `<head>`, never an element.
     heads: SortedSet<ViewId>,
+    /// The boundaries that do not set their own colour (LLP 1121 D7, D8).
+    boundaries: SortedSet<ViewId>,
     /// The head the page was last told, and whether a commit may move it.
     head: exact_runner::Head,
     language: Option<String>,
+    large_title_size: Option<f32>,
     head_dirty: bool,
     /// While the first batch is made: what a page's projection computed for
     /// each view (LLP 1048.000 D6), taken instead of computing it again.
@@ -332,120 +293,17 @@ pub struct Host<D: DataSource> {
     canvas2d: canvas2d::Watch,
     /// Which views the page makes `relative` (LLP 1001 §1).
     layers: layers::Layers,
+    /// The shown and declaration parents last sent for each displaced
+    /// `portal` mover. A hidden mover has no shown parent.
+    movers: std::collections::BTreeMap<ViewId, (Option<ViewId>, ViewId)>,
 }
 
 impl<D: DataSource> Host<D> {
-    /// Boot from plan bytes: decode (a validation pass), boot the runner, and
-    /// produce the first batch, which creates the whole tree.
-    pub fn boot(
-        plan_bytes: &[u8],
-        data: D,
-        viewport: exact_runner::Viewport,
-        launch: &str,
-    ) -> Result<(Host<D>, String), HostError> {
-        Host::boot_delivered(plan_bytes, data, None, Vec::new(), None, viewport, launch)
-    }
-
     /// Whether `location` names a pattern the plan's route table declares —
     /// never only its notfound fallback. The page follows a same-origin link
     /// to one in place (LLP 1038 §7) instead of loading a document.
     pub fn route_matches(&self, location: &str) -> bool {
         self.runner.route_matches(location)
-    }
-
-    /// Boot with the page's snapshot of the app's kept secrets (LLP 1018
-    /// D6): what `localStorage` holds under `exact.secret.<name>`, read by
-    /// the glue before boot; the runner keeps the granted names.
-    pub fn boot_stored(
-        plan_bytes: &[u8],
-        data: D,
-        snapshot: Vec<(String, Vec<u8>)>,
-        viewport: exact_runner::Viewport,
-        launch: &str,
-    ) -> Result<(Host<D>, String), HostError> {
-        Host::boot_delivered(plan_bytes, data, None, snapshot, None, viewport, launch)
-    }
-
-    /// Boot carrying an earlier host's state (the dev loop's reload, LLP
-    /// 1007 §6): slots by name where their types still fit, settled
-    /// resources where their arguments still match, the clock. Carried state
-    /// is never why a boot fails — what no longer fits starts fresh.
-    pub fn boot_with(
-        plan_bytes: &[u8],
-        data: D,
-        carried: Option<&Carried>,
-        viewport: exact_runner::Viewport,
-        launch: &str,
-    ) -> Result<(Host<D>, String), HostError> {
-        Host::boot_delivered(
-            plan_bytes,
-            data,
-            carried,
-            Vec::new(),
-            None,
-            viewport,
-            launch,
-        )
-    }
-
-    /// Boot knowing what this wasm was built as (LLP 1030 D7): `compat` is
-    /// the archive's `compat.json`, which the `delivery` resource answers
-    /// from. The other three boots are this one with nothing to say.
-    pub fn boot_delivered(
-        plan_bytes: &[u8],
-        data: D,
-        carried: Option<&Carried>,
-        snapshot: Vec<(String, Vec<u8>)>,
-        compat: Option<&str>,
-        viewport: exact_runner::Viewport,
-        launch: &str,
-    ) -> Result<(Host<D>, String), HostError> {
-        Host::boot_linked(
-            HostLinks::ALL,
-            plan_bytes,
-            data,
-            carried,
-            snapshot,
-            compat,
-            viewport,
-            launch,
-        )
-    }
-
-    /// [`Host::boot_delivered`], with what the artifact links (LLP 1047 D3).
-    #[allow(clippy::too_many_arguments)]
-    pub fn boot_linked(
-        links: HostLinks<D>,
-        plan_bytes: &[u8],
-        data: D,
-        carried: Option<&Carried>,
-        snapshot: Vec<(String, Vec<u8>)>,
-        compat: Option<&str>,
-        viewport: exact_runner::Viewport,
-        launch: &str,
-    ) -> Result<(Host<D>, String), HostError> {
-        let plan = decode_plan(plan_bytes).map_err(HostError::Plan)?;
-        crate::link::admit(&plan)?;
-        let kernel = browser_kernel();
-        // @ref LLP 1039 D3 — both host facts precede the first settlement.
-        let delivery = compat.map_or_else(Default::default, |json| {
-            exact_runner::Delivery::default().with_compat(json)
-        });
-        let mut runner = Runner::boot_with_delivery_linked(
-            crate::link::runner_links(),
-            plan,
-            data,
-            kernel,
-            carried,
-            snapshot,
-            delivery,
-            viewport,
-            launch,
-        )
-        .map_err(HostError::Runner)?;
-        runner.measure_unless_production(compat, false); // LLP 1079 D1: the browser lays out
-        runner.admit_live(compat);
-        Host::open(links, runner, launch, Batch::new(), Default::default())
     }
 
     /// The host over a booted runner, and its first batch — `batch`'s ops,
@@ -460,6 +318,8 @@ impl<D: DataSource> Host<D> {
         let mut runner = runner;
         let _roles = runner.bind_roles(); // Its own while it opens (LLP 1121 stage 5).
         runner.set_device_links(links.device);
+        batch.package_views(runner.plan());
+        batch.hatch_words(runner.plan());
         // @ref LLP 1095 D4 — the theme's reach into the host's own sheet (a
         // new runner's page drops the last one's, glue.js).
         batch.theme(&exact_kernel::style::roles::theme_css());
@@ -479,6 +339,7 @@ impl<D: DataSource> Host<D> {
             reorder_drags: reorder_drag::ReorderDrags::new()?,
             drag: links.drag,
             inspect: links.inspect,
+            stream_fixture: links.stream_fixture,
             auth_word: links.auth,
             now_ms: 0.0,
             font_names,
@@ -490,17 +351,25 @@ impl<D: DataSource> Host<D> {
             exclusions: Default::default(),
             textflow: String::new(),
             heads: Default::default(),
+            boundaries: Default::default(),
             head: Default::default(),
             language: None,
+            large_title_size: None,
             head_dirty: false,
             computed,
             keyframes: Default::default(),
             canvas2d: Default::default(),
             layers: Default::default(),
+            movers: Default::default(),
         };
-        // Everything live is new to the page.
-        let roots = host.runner.roots();
-        let mut stack: Vec<ViewId> = roots.iter().rev().copied().collect();
+        // LLP 1057.001.000 §5: the JS target zooms; this host does not.
+        if exact_runner::uses::zooms(host.runner.plan()) {
+            host.runner.log("this host has no zoomable scroller: each draws at zoom 1, reports 1 and drops a `scrollZoom` write (LLP 1057.001.000 §5)");
+        }
+        // Everything live is new to the page, a hidden `portal` mover's
+        // subtree included: live, unattached, shown later (LLP 1013.002 D5).
+        let tops = (host.runner.roots().into_iter()).chain(host.runner.hidden_movers());
+        let mut stack: Vec<ViewId> = tops.rev().collect();
         let mut order = Vec::new();
         while let Some(id) = stack.pop() {
             order.push(id);
@@ -511,6 +380,9 @@ impl<D: DataSource> Host<D> {
         }
         host.relayer(&order, &mut batch);
         let handlers = host.runner.handlers();
+        for (id, kinds) in &handlers {
+            host.mirror.entry(*id).or_default().handled = !kinds.is_empty();
+        }
         for id in &order {
             host.create(*id, &mut batch, handlers.get(id).map_or(&[], Vec::as_slice));
         }
@@ -518,6 +390,7 @@ impl<D: DataSource> Host<D> {
         for id in &order {
             host.emit_children(*id, &mut batch);
         }
+        host.emit_hold(&mut batch);
         host.springs.adopt(host.runner.kernel(), &order);
         // A boot's consumers are sought as a commit's are (LLP 1057.003 D4).
         if host.runner.kernel().has_timelines() {
@@ -547,7 +420,8 @@ impl<D: DataSource> Host<D> {
         for w in host.runner.take_store_writes() {
             batch.store(&w);
         }
-        batch.grants(host.runner.data().grants());
+        // The origins its declared sources carry too (LLP 1162.001 D3).
+        batch.grants(&host.runner.grants());
         host.emit_textflow(&mut batch);
         let batch = host.complete(batch, None);
         Ok((host, batch))
@@ -589,10 +463,13 @@ impl<D: DataSource> Host<D> {
     /// reported in the batch's `error`, and the page is untouched (as the
     /// kernel was).
     pub fn dispatch_at(&mut self, view: ViewId, event: Event, now_ms: f64) -> String {
-        if self.drag.is_some_and(|drag| !(drag.valid_event)(&event)) {
+        if self
+            .drag
+            .is_some_and(|drag| !(drag.valid_event)(event.bare()))
+        {
             return self.finish(Batch::new(), Some("invalid transform event"));
         }
-        if let Event::HeightRelease { height, velocity } = &event {
+        if let Event::HeightRelease { height, velocity } = event.bare() {
             if !height.is_finite()
                 || !(0.0..=f32::MAX as f64).contains(height)
                 || !velocity.is_finite()
@@ -658,7 +535,7 @@ impl<D: DataSource> Host<D> {
     /// and a resource's re-ask.
     /// CSS transitions are the browser's; the glue folds their end times in.
     pub fn agent(&self, request: &str) -> String {
-        if exact_runner::agent::field_str(request, "op").as_deref() == Some("settle") {
+        if exact_runner::json::field_str(request, "op").as_deref() == Some("settle") {
             // A re-ask after a turn over its budget: no I/O to wait on, so the
             // clock goes to it (exact-runner's `overrun.rs`).
             return match (self.springs.settle_time().map(|t| t * 1000.0))
@@ -668,13 +545,13 @@ impl<D: DataSource> Host<D> {
                 .chain(self.runner.data_timer_due_ms())
                 .reduce(f64::max)
             {
-                Some(t) => format!("{{\"settle\":{}}}", exact_runner::agent::num(t)),
+                Some(t) => format!("{{\"settle\":{}}}", exact_runner::json::num(t)),
                 None => "{\"settle\":null}".to_string(),
             };
         }
         match self.inspect {
             Some(inspect) => inspect(&self.runner, request),
-            None => exact_runner::agent::error("this build links no inspection (LLP 1047 D6)"),
+            None => exact_runner::json::error("this build links no inspection (LLP 1047 D6)"),
         }
     }
 
@@ -733,14 +610,44 @@ impl<D: DataSource> Host<D> {
     /// The size, the display preferences and the fold, in one batch.
     /// @ref LLP 1039 D2; LLP 1061 D4; LLP 1078 D6
     pub fn resize(&mut self, viewport: exact_runner::Viewport, now_ms: f64) -> String {
+        self.resize_with(viewport, now_ms, None)
+    }
+
+    /// [`Host::resize`] with the page's geometry, answered in the size's
+    /// commit (LLP 1039 D9).
+    pub fn resize_with(
+        &mut self,
+        viewport: exact_runner::Viewport,
+        now_ms: f64,
+        geometry: Option<PageGeometry>,
+    ) -> String {
         let a = self.runner.advance_timed(now_ms);
         self.now_ms = a.now_ms.max(self.now_ms);
         let mut receipts = a.receipts;
         let mut error = a.error.map(|e| format!("{e:?}"));
+        let size = Some((viewport.width, viewport.height));
+        // The geometry is checked whole before anything of the report
+        // changes: a refused part refuses it all (LLP 1039 D9).
+        let checked = match geometry.map(|g| (self.checked_view(size, &g, viewport.fold), g.2)) {
+            Some((Err(refused), _)) => {
+                let error = error.map_or(refused.clone(), |e| format!("{e}; {refused}"));
+                return self.batch_for(&receipts, Some(&error));
+            }
+            Some((Ok(env), keyboard)) => Some((env, keyboard)),
+            None => None,
+        };
+        let viewport_error = |e| format!("viewport: {e:?}");
         let answers = [
-            self.runner.set_viewport(viewport.width, viewport.height),
-            self.runner.set_preferences(viewport.preferences),
-            self.runner.set_fold(viewport.fold), // the fold rides the same report (LLP 1078 D6)
+            match checked {
+                Some((env, keyboard)) => self.put_view(env, size, keyboard),
+                None => self
+                    .runner
+                    .set_view(size, None, None, None)
+                    .map_err(viewport_error),
+            },
+            (self.runner.set_preferences(viewport.preferences)).map_err(viewport_error),
+            // the fold rides the same report (LLP 1078 D6)
+            (self.runner.set_fold(viewport.fold)).map_err(viewport_error),
         ];
         for answer in answers {
             match answer {
@@ -749,8 +656,7 @@ impl<D: DataSource> Host<D> {
                     receipt,
                 }),
                 Ok(None) => {}
-                Err(e) => {
-                    let viewport_error = format!("viewport: {e:?}");
+                Err(viewport_error) => {
                     error = Some(match error {
                         Some(timer_error) => format!("{timer_error}; {viewport_error}"),
                         None => viewport_error,
@@ -770,8 +676,64 @@ impl<D: DataSource> Host<D> {
     /// The page's visibility, connectivity or share sheet (LLP 1069.000 D2):
     /// the `exactPage()` readers, in one batch.
     pub fn set_page(&mut self, page: exact_runner::Page) -> String {
+        let freeze = page.frozen && !self.runner.page().frozen;
         let answer = self.runner.set_page(page);
-        self.told(answer, "page")
+        let freeze = freeze && self.runner.page().frozen;
+        let mut batch = Batch::new().freeze(freeze);
+        // A hidden or frozen page presents nothing: what waits for the
+        // browser's ready time starts at its commit (LLP 1003.001 D9).
+        let now = self.runner.page();
+        self.springs.set_presentable(!now.hidden && !now.frozen);
+        self.emit_springs(&mut batch, &[], self.now_ms / 1000.0);
+        self.told_in(batch, answer, "page")
+    }
+
+    /// The present of the page's first picture since this runner booted
+    /// (LLP 1069.000 D2 r7): `exactPage().presented` is true from here.
+    pub fn page_presented(&mut self) -> String {
+        let answer = self.runner.page_presented();
+        self.told(answer, "presented")
+    }
+
+    /// `prefer presented` (LLP 1069.000 D6): the fact held at a value, or
+    /// given back to the page.
+    pub fn prefer_presented(&mut self, preferred: Option<bool>) -> String {
+        let answer = self.runner.prefer_presented(preferred);
+        self.told(answer, "presented")
+    }
+
+    /// The browser made a held spring's animation ready at `at_ms` (LLP
+    /// 1003.001 D9, "The web"): the engine's curve starts there, and the
+    /// batch re-emits it pinned at that instant. `None` when it was not held.
+    pub fn present_curve(
+        &mut self,
+        view: ViewId,
+        property: exact_motion::Property,
+        at_ms: f64,
+        now_ms: f64,
+    ) -> Option<String> {
+        let kernel = self.runner.kernel();
+        if !self
+            .springs
+            .present_curve(kernel, view, property, at_ms / 1000.0)
+        {
+            return None;
+        }
+        Some(self.hold_batch(now_ms.max(self.now_ms)))
+    }
+
+    /// What waited [`exact_motion::HOLD_DEADLINE`] by `now_ms` for a ready
+    /// time starts at its commit (LLP 1003.001 D9, "The bound").
+    pub fn release_overdue(&mut self, now_ms: f64) -> String {
+        let now_ms = now_ms.max(self.now_ms);
+        self.springs.release_overdue(now_ms / 1000.0);
+        self.hold_batch(now_ms)
+    }
+
+    /// The first-frame rule on (the page's clock owns time) or off (the
+    /// agent's), for this host's engine (LLP 1003.001 D7, D9).
+    pub fn set_start_on_frame(&mut self, on: bool) {
+        self.springs.set_start_on_frame(on);
     }
 
     /// The root font size `rem` follows (LLP 1069.000 D3): a relayout in one
@@ -805,6 +767,15 @@ impl<D: DataSource> Host<D> {
     /// A told fact's answer as one batch: its commit, nothing when the
     /// fact is unchanged, or the refusal named by `what`.
     fn told(&mut self, answer: Result<Option<CommitReceipt>, RunnerError>, what: &str) -> String {
+        self.told_in(Batch::new(), answer, what)
+    }
+
+    fn told_in(
+        &mut self,
+        batch: Batch,
+        answer: Result<Option<CommitReceipt>, RunnerError>,
+        what: &str,
+    ) -> String {
         let (receipts, error) = match answer {
             Ok(Some(receipt)) => (
                 vec![Timed {
@@ -816,7 +787,7 @@ impl<D: DataSource> Host<D> {
             Ok(None) => (vec![], None),
             Err(e) => (vec![], Some(format!("{what}: {e:?}"))),
         };
-        self.batch_for(&receipts, error.as_deref())
+        self.batch_from(batch, &receipts, error.as_deref())
     }
 
     /// Actual nested scrollport and mounted row geometry, in the shared LE wire
@@ -889,12 +860,24 @@ impl<D: DataSource> Host<D> {
     }
 
     fn emit_receipts(&mut self, receipts: &[Timed], batch: &mut Batch) {
+        if !receipts.is_empty() {
+            self.emit_hold(batch);
+        }
         // Paint isolation in the final tree, before creates and updates.
         let changed: Vec<ViewId> = (receipts.iter())
             .flat_map(|t| t.receipt.created.iter().chain(&t.receipt.touched))
             .filter_map(|key| self.runner.kernel().node_by_key(*key).map(|n| n.id))
             .collect();
         self.relayer(&changed, batch);
+        let handlers = if receipts.iter().any(|t| !t.receipt.created.is_empty()) {
+            self.runner.handlers()
+        } else {
+            SortedMap::new()
+        };
+        // A parent's text fold needs its children's handlers before their creates.
+        for (id, kinds) in &handlers {
+            self.mirror.entry(*id).or_default().handled = !kinds.is_empty();
+        }
         for t in receipts {
             let r = &t.receipt;
             batch.at(t.at_ms);
@@ -907,7 +890,7 @@ impl<D: DataSource> Host<D> {
                         .runner
                         .kernel()
                         .node(*id)
-                        .is_some_and(|n| crate::css::press_composes(n.style));
+                        .is_some_and(|n| crate::css::press_animations(n.style));
                     batch.exit(*id, &(link.list)(&exit.animations, press));
                 }
             }
@@ -917,9 +900,7 @@ impl<D: DataSource> Host<D> {
                         self.head_dirty = true;
                         continue;
                     }
-                    if self.mirror.remove(&id).is_some_and(|m| !m.looks.is_empty()) {
-                        batch.looks(id, "");
-                    }
+                    self.forget_looks(id, batch);
                     self.layers.forget(id);
                     self.exclusions.remove(&id);
                     if let Some(drag) = self.drag {
@@ -928,11 +909,6 @@ impl<D: DataSource> Host<D> {
                     batch.destroy(id);
                 }
             }
-            let handlers = if r.created.is_empty() {
-                SortedMap::new()
-            } else {
-                self.runner.handlers()
-            };
             for key in &r.created {
                 if let Some(node) = self.runner.kernel().node_by_key(*key) {
                     let id = node.id;
@@ -947,6 +923,14 @@ impl<D: DataSource> Host<D> {
                     self.update(id, batch);
                 }
             }
+            if let Some(node) = r
+                .reconcile_field
+                .and_then(|k| self.runner.kernel().node_by_key(k))
+            {
+                let value = exact_kernel::control::bound_field_value(node.props);
+                batch.props(node.id, &[("value", value.into_owned())], &[]);
+            }
+            self.reveal_animations(r, batch);
             // This commit's springs, at its own time: the style (the target)
             // is in the page before the frames that approach it start playing.
             // Adopt this receipt's time/targets/transitions while the hold is
@@ -965,6 +949,8 @@ impl<D: DataSource> Host<D> {
         }
         // Earlier receipts also read the final tree, whose children can be
         // created by a later receipt in this seek. Attach only after all creates.
+        // Creates and updates already projected the final tree with final handler metadata.
+        let mut visited = changed.iter().copied().collect();
         let mut refold = std::collections::BTreeSet::new();
         for id in changed {
             let parent = self.runner.kernel().node(id).and_then(|n| n.parent);
@@ -974,7 +960,7 @@ impl<D: DataSource> Host<D> {
         // One parent visit per batch: a theme flip touches every text row,
         // but their shared parent's fold needs to be decided only once.
         for id in refold {
-            self.refold(id, batch);
+            self.refold(id, batch, &mut visited);
         }
         let roots = self.page_roots();
         if roots != self.roots {
@@ -987,9 +973,9 @@ impl<D: DataSource> Host<D> {
         }
         if !receipts.is_empty() {
             self.emit_textflow(batch);
+            self.emit_boundaries(batch);
         }
-        // A canvas's inputs (LLP 1009 D2): the runner's side-output, only
-        // from commits that applied.
+        // Canvas inputs come only from applied commits (LLP 1009 D2).
         for s in self.runner.take_surface_updates() {
             batch.surface(&s);
         }
@@ -1002,68 +988,13 @@ impl<D: DataSource> Host<D> {
         for c in self.runner.take_commands() {
             batch.command(&c.name, &c.args, c.source);
         }
+        for (prefix, method, url, hit, failure) in self.runner.take_stream_fixture_failures() {
+            batch.stream_failure(&prefix, method.as_deref(), &url, hit, failure);
+        }
         batch.timed(&mut self.runner, false);
         // What the commit kept or forgot (LLP 1018 D1), for the page to persist.
         for w in self.runner.take_store_writes() {
             batch.store(&w);
-        }
-    }
-
-    fn emit_request(
-        &mut self,
-        r: RequestOut,
-        batch: &mut Batch,
-        immediate: &mut Vec<(u64, Outcome)>,
-    ) {
-        if let Some(message) = crate::batch::request_refusal(&r.request) {
-            batch.refuse(r.ticket, message);
-            return;
-        }
-        if r.request.is_auth() {
-            return self.emit_auth(r, batch);
-        }
-        let Some(token) = r.request.continuation else {
-            batch.request(&r);
-            return;
-        };
-        let dispatch = self.runner.dispatch_work(token);
-        self.emit_dispatch(r, dispatch, batch, immediate);
-    }
-
-    fn emit_dispatch(
-        &mut self,
-        mut r: RequestOut,
-        dispatch: Dispatch,
-        batch: &mut Batch,
-        immediate: &mut Vec<(u64, Outcome)>,
-    ) {
-        match dispatch {
-            Dispatch::Host(registry) => {
-                r.request.continuation = Some(registry);
-                batch.request(&r);
-            }
-            Dispatch::Run(Work::Now(work)) => immediate.push((r.ticket, work())),
-            // A re-ask settles at once, as the no-op it replaces did.
-            Dispatch::Again => immediate.push((r.ticket, Dispatch::again_outcome())),
-            Dispatch::Run(Work::Later(_)) => immediate.push((
-                r.ticket,
-                Outcome::Failed {
-                    kind: FailureKind::Unsupported,
-                    message: "an owner thread is unavailable on this host".into(),
-                },
-            )),
-            Dispatch::Held => {
-                if let Some(token) = r.request.continuation {
-                    self.parked.insert(token, r);
-                }
-            }
-            Dispatch::Missing => immediate.push((
-                r.ticket,
-                Outcome::Failed {
-                    kind: FailureKind::Unsupported,
-                    message: "missing or consumed browser continuation".into(),
-                },
-            )),
         }
     }
 
@@ -1182,11 +1113,18 @@ impl<D: DataSource> Host<D> {
     }
 
     /// Complete the authored swipe while its translate hold still owns the
-    /// live node. An action may destroy that node; its later end is then stale.
-    pub fn dispatch_held(&mut self, serial: u64, now_ms: f64) -> Option<String> {
+    /// live node: `swiperight` for a presented offset `shown` to the right,
+    /// `swipeleft` to the left. An action may destroy that node; its later
+    /// end is then stale.
+    pub fn dispatch_held(&mut self, serial: u64, shown: f64, now_ms: f64) -> Option<String> {
         if !self.has_hold(serial) || !now_ms.is_finite() || now_ms / 1000.0 < self.springs.now() {
             return None;
         }
+        let swipe = match shown {
+            x if x > 0.0 => Event::Swiperight,
+            x if x < 0.0 => Event::Swipeleft,
+            _ => return None,
+        };
         let token = self.springs.token(serial)?;
         if token.property() != Property::Translate {
             return None;
@@ -1199,7 +1137,7 @@ impl<D: DataSource> Host<D> {
                 generation: (token.node() >> 32) as u32,
             })?
             .id;
-        Some(self.dispatch_at(view, Event::Swiperight, now_ms))
+        Some(self.dispatch_at(view, swipe, now_ms))
     }
 
     /// The page brought back request `ticket`'s outcome (LLP 1016 D2):
@@ -1217,6 +1155,17 @@ impl<D: DataSource> Host<D> {
         now_ms: f64,
     ) -> String {
         self.now_ms = now_ms.max(self.now_ms);
+        // Kind 12: scripted HTTP stream fixture opened on the page (`answer stream`, LLP 1103).
+        // Linked only with inspection (never in release builds).
+        if kind == 12 {
+            let Some(open_fixture) = self.stream_fixture else {
+                return self.batch_for(&[], None);
+            };
+            return match open_fixture(&mut self.runner, ticket, &body) {
+                Ok(receipts) => self.batch_for(&receipts, None),
+                Err(e) => self.batch_for(&[], Some(&format!("{e:?}"))),
+            };
+        }
         // Kind 9: the answer the runner settled for an auth session (`auth.rs`).
         let outcome = match kind {
             9 => match exact_runner::auth::take_settled(&mut self.runner, ticket) {
@@ -1259,6 +1208,24 @@ impl<D: DataSource> Host<D> {
                         property.name(),
                         (delay * 1000.0, duration * 1000.0),
                         &pairs,
+                    );
+                }
+                Lowered::Held {
+                    view,
+                    property,
+                    delay,
+                    duration,
+                    values,
+                    due,
+                } => {
+                    let pairs: Vec<[f64; 4]> =
+                        values.iter().map(|v| [v.x, v.y, v.z, v.w]).collect();
+                    batch.held_spring(
+                        view,
+                        property.name(),
+                        (delay * 1000.0, duration * 1000.0),
+                        &pairs,
+                        due * 1000.0,
                     );
                 }
                 Lowered::Cancel { view, property } => {
@@ -1319,6 +1286,7 @@ impl<D: DataSource> Host<D> {
                 (props, self.paint_css(&node, css))
             }
         };
+        self.image_hints(id, node.node_type, &mut props);
         element::router_press(&mut props, self.runner.press_writes_router(id));
         let handlers: Vec<&str> = kinds
             .iter()
@@ -1327,16 +1295,16 @@ impl<D: DataSource> Host<D> {
             .collect();
         let pairs: Vec<(&str, String)> =
             props.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        batch.create(id, tag, &pairs, &css, &handlers);
+        let svg = node.node_type == NodeType::Svg || node.node_type.is_svg_element();
+        batch.create(id, tag, svg, &pairs, &css, &handlers);
         self.mirror.insert(
             id,
             Mirror {
                 props,
                 css,
-                children: Vec::new(),
                 in_button,
                 handled: !kinds.is_empty(),
-                looks: String::new(),
+                ..Default::default()
             },
         );
         self.emit_looks(id, batch);
@@ -1372,6 +1340,7 @@ impl<D: DataSource> Host<D> {
             .zip(crate::link::linked().materials)
             .and_then(|(name, material)| (material.1)(name));
         let mut props = props_for(&node);
+        self.image_hints(id, node.node_type, &mut props);
         // A decoration's and an atom kind's paint rows as CSS text by name (LLP 1114.007, 1045.000 D3).
         for name in ["data-decoration-styles", "data-atom-styles"] {
             if let Some(raw) = props.get(name) {
@@ -1379,6 +1348,7 @@ impl<D: DataSource> Host<D> {
                 props.insert(name.into(), css);
             }
         }
+        self.image_hints(id, node.node_type, &mut props);
         element::router_press(&mut props, self.runner.press_writes_router(id));
         svg_props(self.runner.kernel(), &node, &mut props);
         let css = self.view_css(&node);
@@ -1408,6 +1378,28 @@ impl<D: DataSource> Host<D> {
         }
     }
 
+    fn image_hints(
+        &self,
+        id: ViewId,
+        node_type: NodeType,
+        props: &mut exact_kernel::SortedMap<String, String>,
+    ) {
+        if node_type != NodeType::Image {
+            return;
+        }
+        let decoding = element::image_decoding(props.get("decoding").map(String::as_str));
+        let repeated = self
+            .runner
+            .plan_site_of(id)
+            .is_some_and(|site| exact_runner::rows::repeated(self.runner.plan(), site));
+        if decoding != "sync" && repeated {
+            props.insert("loading".into(), "lazy".into());
+        } else {
+            props.remove("loading");
+        }
+        props.insert("decoding".into(), decoding.into());
+    }
+
     fn emit_children(&mut self, id: ViewId, batch: &mut Batch) {
         if self.heads.contains(&id) {
             return;
@@ -1423,6 +1415,31 @@ impl<D: DataSource> Host<D> {
 }
 
 impl<D: DataSource> Host<D> {
+    /// @ref LLP 1013.002 D6 — each `portal` mover whose shown parent changed
+    /// waits in the page's connected holder before this batch's destroys and
+    /// child lists can disconnect it, and the list that shows it takes it from
+    /// there; one shown nowhere stays. Its element, media and state go on.
+    fn emit_hold(&mut self, batch: &mut Batch) {
+        let kernel = self.runner.kernel();
+        let parent = |m: ViewId| kernel.node(m).and_then(|n| n.parent);
+        let now = (self.runner.declared_parents().into_iter())
+            .map(|(m, declared)| (m, (parent(m), declared)))
+            .collect();
+        let told = std::mem::replace(&mut self.movers, now);
+        // A mover that came home is in `told` alone.
+        let home = (told.keys())
+            .filter(|m| !self.movers.contains_key(m) && kernel.node(**m).is_some())
+            .map(|&m| (m, parent(m), None));
+        let moved: Vec<_> = (self.movers.iter())
+            .filter(|(m, parents)| told.get(m) != Some(*parents))
+            .map(|(&m, &(shown, declared))| (m, shown, Some(declared)))
+            .chain(home)
+            .collect();
+        if !moved.is_empty() {
+            batch.hold(&moved);
+        }
+    }
+
     /// The roots the page holds: every root but a head.
     fn page_roots(&self) -> Vec<ViewId> {
         let mut roots = self.runner.roots();

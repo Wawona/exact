@@ -15,13 +15,22 @@ export function axLimit(limit) {
   return limit;
 }
 
-/** Cut a string field at 200 characters, counting the cut. */
+/** Cut a string field at 200 characters, counting the cut. A whitespace-only
+ * string cuts to empty so an unnamed control cannot masquerade as `"…"`. */
 function cut(value, truncated) {
   if (value == null) return undefined;
   const s = String(value);
   if (s.length <= FIELD) return s;
   truncated.fields++;
+  if (!s.trim()) return '';
   return s.slice(0, FIELD - 1) + '…';
+}
+
+/** Whether truncation dropped elements or coverage metadata rather than only
+ * shortening long string fields (LLP 1080.002 D8). */
+export function axCoverageTruncated(ax) {
+  const t = ax?.truncated;
+  return Boolean(t && (t.elements || t.excluded || t.ancestors));
 }
 
 /** The views' own intent, from the plain `tree` the host already answers:
@@ -64,14 +73,17 @@ export async function webAx(carrier, opts = {}, readPlain = async () => null) {
       const joined = new Set(last.reply.ax.elements.map(e => e.part).filter(Boolean));
       last.reply.ax.coverage.parts = before.parts.map(p => ({ node: p.node, id: p.id, ax: joined.has(`${p.node}/${p.id}`) ? 'exposed' : 'not exposed' }));
     }
-    const same = ['epoch', 'incarnation', 'nonce'].every(k => before[k] === after[k]) && (!plain || (plain.epoch === before.epoch && plain.incarnation === before.incarnation));
+    const same = ['generation', 'epoch', 'incarnation', 'nonce'].every(k => before[k] === after[k]) && (!plain || (plain.generation === before.generation && plain.epoch === before.epoch && plain.incarnation === before.incarnation));
     if (same) break;
     last.spanned = true;
   }
   const { reply, before, spanned, plain } = last;
   reply.ax.platform = carrier.axEnabled;
-  return { reply: { epoch: before.epoch, incarnation: before.incarnation, clock: before.clock, ...(spanned ? { spanned: true } : {}), ...reply }, plain };
+  return { reply: { generation: before.generation, epoch: before.epoch, incarnation: before.incarnation, clock: before.clock, ...(spanned ? { spanned: true } : {}), ...reply }, plain };
 }
+
+/** CDP boolean and tristate AX values arrive as booleans, strings, or numeric flags (`busy: 1`). */
+const axBool = v => v === true || v === 'true' || (typeof v === 'number' && Number.isFinite(v) && v !== 0);
 
 function collectWeb(nodes, snapshot, limit) {
   const truncated = { fields: 0 };
@@ -112,13 +124,18 @@ function collectWeb(nodes, snapshot, limit) {
         }
       }
       const states = {};
-      for (const name of ['disabled', 'selected', 'expanded', 'focused', 'busy', 'modal', 'required']) { const v = prop(n, name); if (v != null) states[name] = v === true || v === 'true'; }
+      for (const name of ['disabled', 'selected', 'expanded', 'focused', 'busy', 'modal', 'required']) { const v = prop(n, name); if (v != null) states[name] = axBool(v); }
       // ARIA's word-valued states, kept as their words; `false` is their absence.
       for (const [name, as] of [['invalid', 'invalid'], ['hasPopup', 'haspopup']]) { const v = prop(n, name); if (v != null && v !== 'false' && v !== false) states[as] = String(v); }
-      const checked = prop(n, 'checked'); if (checked != null) states.checked = checked === 'mixed' ? 'mixed' : checked === true || checked === 'true';
+      const orientation = prop(n, 'orientation');
+      if (orientation === 'horizontal' || orientation === 'vertical') states.orientation = orientation;
+      const checked = prop(n, 'checked'); if (checked != null) states.checked = checked === 'mixed' ? 'mixed' : axBool(checked);
       // An aria-pressed toggle's state (Chrome's `pressed`), as `checked` is kept.
-      const pressed = prop(n, 'pressed'); if (pressed != null) states.pressed = pressed === 'mixed' ? 'mixed' : pressed === true || pressed === 'true';
+      const pressed = prop(n, 'pressed'); if (pressed != null) states.pressed = pressed === 'mixed' ? 'mixed' : axBool(pressed);
       const level = prop(n, 'level'); if (level != null) states.level = Number(level);
+      // The option a focused field names as active (LLP 1166.001 D2), as the view Chrome resolved it to.
+      const active = n.properties?.find(p => p.name === 'activedescendant')?.value?.relatedNodes?.[0]?.backendDOMNodeId;
+      if (active != null && dom.has(active)) { const view = stamp(dom.get(active)); if (view != null) states.activedescendant = view; }
       const el = d !== undefined && isElement(d) ? attrs(d) : {};
       const tag = d !== undefined ? str(doc.nodes.nodeName[d]) : null;
       if (tag === 'INPUT' && el.type === 'password') states.protected = true;
@@ -260,9 +277,10 @@ export function axFindings(reply) {
     const h = hiddenBy(e);
     if (h) flagged.set(e.i, h.id);
     if (h && flagged.get(e.parent) !== h.id) out.push({ kind: 'exposed-hidden', i: e.i, id: e.id, testId: e.testId, detail: `${e.role} "${e.name}" under #${h.id} (${h.why})`, under: h.id });
-    // UIKit's rule is the host's to apply (it knows the modal view's siblings); elsewhere, outside the modal element.
+    // UIKit applies its own rule. Elsewhere, the modal's ancestor chain is structural; siblings can leak.
     const leaks = ax.source === 'uikit' ? e.outsideModal === true : ax.modal?.present && ax.modal.element != null && e.via !== 'none'
-      && !inside(e, ax.modal.element) && !(ax.source === 'appkit' && ax.modal.presented?.some(i => inside(e, i)));
+      && !inside(e, ax.modal.element) && !inside(byIndex.get(ax.modal.element), e.i)
+      && !(ax.source === 'appkit' && ax.modal.presented?.some(i => inside(e, i)));
     if (leaks) out.push({ kind: 'outside-modal', i: e.i, id: e.id, testId: e.testId, detail: `${e.role} "${e.name}"`, basis: ax.source === 'uikit' ? 'documented-rule' : ax.source === 'appkit' ? 'sheet' : 'platform' });
   }
   return out;
@@ -397,11 +415,13 @@ export function axParity(web, other, testIds) {
   return { findings, unjoined };
 }
 
-/** Whether a read with no findings means anything (D8): complete, untruncated,
- * unspanned, and every expected testId present and joined self or owner. */
+/** Whether a read with no findings means anything (D8): complete, unspanned,
+ * no elements or coverage metadata dropped, and every expected testId present
+ * and joined self or owner. Shortening a long field at 200 characters does not
+ * make single-host coverage incomplete (`axParity` still refuses it). */
 export function axClean(reply, expected = []) {
   const ax = reply.ax;
-  if (!ax || ax.unavailable || reply.spanned || ax.truncated || !ax.coverage?.complete) return false;
+  if (!ax || ax.unavailable || reply.spanned || axCoverageTruncated(ax) || !ax.coverage?.complete) return false;
   return expected.every(t => ax.elements.some(e => e.testId === t && (e.via === 'self' || e.via === 'owner')));
 }
 
@@ -459,7 +479,7 @@ export async function axTree(s, target, { limit, excluded, shallow } = {}) {
     const resolved = await resolve();
     const reply = await s.op({ op: 'tree', ax: true, ...(limit != null ? { limit } : {}), ...(excluded ? { excluded: true } : {}) });
     const after = await s.op({ op: 'tree', target: plain.roots?.[0] ?? 1, shallow: true }).catch(() => plain);
-    const same = [reply, after].every(r => r.epoch === plain.epoch && r.incarnation === plain.incarnation);
+    const same = [reply, after].every(r => r.generation === plain.generation && r.epoch === plain.epoch && r.incarnation === plain.incarnation);
     if (!same && attempt < 2) continue;
     if (!same) reply.spanned = true;
     return axFinish(reply, plain, resolved);

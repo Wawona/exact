@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactCollections
 @testable import ExactGroupedLists
 
 final class GroupedPaddingIOSTests: GroupedListFixture {
@@ -45,10 +46,13 @@ final class GroupedPaddingIOSTests: GroupedListFixture {
                         XCTAssertEqual(after.minX, before.minX + left, accuracy: 0.5, note)
                         XCTAssertEqual(after.maxX, before.maxX - right, accuracy: 0.5, note)
                     }
+                    // The card's and the cell's margins are UIKit's, which CSS padding takes no part of; the cell is as
+                    // wide as the padding leaves it
                     let reported = try XCTUnwrap(l.margins())
-                    for (before, after) in zip(margins, reported) {
+                    for (before, after) in [(margins.cardLeft, reported.cardLeft), (margins.cellLeft, reported.cellLeft), (margins.cellRight, reported.cellRight)] {
                         XCTAssertEqual(after, before, accuracy: 0.5, "CSS padding is not a native margin: \(note)")
                     }
+                    XCTAssertEqual(reported.width, margins.width - left - right, accuracy: 0.5, "the cell is as wide as the padding leaves it: \(note)")
                     XCTAssertEqual(collection.frame, port, "padding leaves the scroll port intact")
                     XCTAssertEqual(collection.contentInset, insets, "horizontal padding preserves the other inset owners")
                     p.apply(wireBatch([]))
@@ -145,14 +149,14 @@ final class GroupedMarginsIOSTests: XCTestCase {
         }
         let wide = try starts()
         XCTAssertEqual(wide.margin, 20, "UIKit's cell margin on a screen this wide; the test needs one other than the sheet's 16")
-        XCTAssertEqual(host.told[list.owner.id]?[2], wide.margin, "the kernel was told UIKit's margin")
+        XCTAssertEqual(host.told[list.owner.id]?.cellLeft, wide.margin, "the kernel was told UIKit's margin")
         XCTAssertEqual(wide.row, wide.margin, accuracy: 0.5, "the custom row's content starts at the margin")
         // An iPhone's width, as a fold or a turn changes it, while a
         // collection's slice is in flight: the change lands with the slice,
         // first in line behind it, and a report owed before it (the kernel
         // told nothing yet) runs after. Sampled when it runs, the report
         // tells the margin that shows, not the one when it was owed.
-        p.collections.onFill?(list.owner.id, Data())
+        p.listHost.onFill?(list.owner.id, Data())
         XCTAssertTrue(session.fillInFlight)
         session.whenIdle {
             window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
@@ -168,11 +172,19 @@ final class GroupedMarginsIOSTests: XCTestCase {
         XCTAssertNil(agent.reveal(["id": Int(button.id)])["error"])
         settle()
         let narrow = try starts()
-        XCTAssertEqual(host.told[list.owner.id]?[2], narrow.margin)
+        XCTAssertEqual(host.told[list.owner.id]?.cellLeft, narrow.margin)
         XCTAssertEqual(narrow.row, narrow.margin, accuracy: 0.5, "the custom row follows the margin that shows")
         guard narrow.margin != wide.margin else {
             throw XCTSkip("UIKit's list margin is \(narrow.margin) at both widths on this device (the iPhone Duo's), so a report sampled when it was owed would pass too")
         }
+        // The kernel's side reach of 30, given between batches, widens the collection, and UIKit gives its cells the
+        // wider list's margin: the margin told changes to the one that shows once the list has laid out by it
+        list.owner.setReach(UIEdgeInsets(top: 0, left: 30, bottom: 0, right: 0))
+        settle()
+        let reached = try starts()
+        XCTAssertNotEqual(reached.margin, narrow.margin, "UIKit's margin at the reached width")
+        XCTAssertEqual(host.told[list.owner.id]?.cellLeft, reached.margin)
+        XCTAssertEqual(reached.row, reached.margin, accuracy: 0.5, "the custom row follows it")
         XCTAssertEqual(narrow.margin, 16, "UIKit's cell margin at an iPhone's width")
     }
 }

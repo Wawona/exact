@@ -9,12 +9,17 @@ mod real {
     /// The one door from the module into Rust: `(ctx, op, a, b, out)`; 0
     /// with `out` null is `undefined`, 0 with a string is that string, and
     /// anything else throws the string in the module.
+    /// `(ctx, op, a, a_len, b, b_len, out, out_len)`: each string with its
+    /// length, since a JavaScript string may hold U+0000.
     pub type HostFn = unsafe extern "C" fn(
         *mut c_void,
         u32,
         *const c_char,
+        usize,
         *const c_char,
+        usize,
         *mut *mut c_char,
+        *mut usize,
     ) -> i32;
 
     /// The door for byte input (`__exact_bytes`, LLP 1069.005 D1):
@@ -41,6 +46,8 @@ mod real {
             host: HostFn,
             bytes: BytesFn,
             ctx: *mut c_void,
+            console: *const u8,
+            console_len: usize,
             queue: *const c_void,
             bindings: *const c_void,
             grants: *const c_void,
@@ -53,10 +60,17 @@ mod real {
         fn exact_js_call(
             h: *mut c_void,
             name: *const c_char,
-            a: *const c_char,
-            b: *const c_char,
-            c: *const c_char,
-            out: *mut *mut c_char,
+            name_len: usize,
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+            c: *const u8,
+            c_len: usize,
+            out_ctx: *mut c_void,
+            reserve_out: unsafe extern "C" fn(*mut c_void, usize),
+            write_chunk: unsafe extern "C" fn(*mut c_void, bool, *const c_void, usize),
+            err_out: *mut *mut c_char,
         ) -> i32;
         fn exact_js_capture_count(h: *mut c_void) -> usize;
         fn exact_js_capture(
@@ -85,11 +99,17 @@ mod real {
             delivered: *mut bool,
             out: *mut *mut c_char,
         ) -> i32;
+        fn exact_js_storage_image_task(h: *mut c_void, id: *mut u64, out: *mut *mut c_char) -> i32;
         fn exact_js_drain(h: *mut c_void, out: *mut *mut c_char) -> i32;
         fn exact_js_interrupt(h: *mut c_void);
-        fn exact_js_take_log(h: *mut c_void, out: *mut *mut c_char);
+        fn exact_js_take_log(
+            h: *mut c_void,
+            ctx: *mut c_void,
+            record: unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize),
+        );
         fn exact_js_free(p: *mut c_char);
         fn exact_js_destroy(h: *mut c_void);
+        fn exact_js_out_of_memory(h: *mut c_void) -> bool;
     }
 
     /// One runtime with one module evaluated into it, and the bytecode
@@ -114,6 +134,205 @@ mod real {
         }
     }
 
+    struct OutBuf {
+        text: String,
+        pending_high: Option<u16>,
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn has_neon() -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            true
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            std::arch::is_aarch64_feature_detected!("neon")
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn is_all_ascii_neon(bytes: &[u8]) -> Option<usize> {
+        use std::arch::aarch64::{vld1q_u8, vmaxvq_u8, vorrq_u8};
+        let mut i = 0;
+        let ptr = bytes.as_ptr();
+        while i + 32 <= bytes.len() {
+            let a = vld1q_u8(ptr.add(i));
+            let b = vld1q_u8(ptr.add(i + 16));
+            if vmaxvq_u8(vorrq_u8(a, b)) >= 0x80 {
+                return None;
+            }
+            i += 32;
+        }
+        if i + 16 <= bytes.len() {
+            if vmaxvq_u8(vld1q_u8(ptr.add(i))) >= 0x80 {
+                return None;
+            }
+            i += 16;
+        }
+        Some(i)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn append_utf16_ascii_neon(out: &mut String, units: &[u16], mut i: usize) -> usize {
+        use std::arch::aarch64::{
+            vld1q_u16, vmaxvq_u16, vmovn_high_u16, vmovn_u16, vorrq_u16, vst1_u8, vst1q_u8,
+        };
+        let vec = out.as_mut_vec();
+        let remaining = units.len() - i;
+        if vec.capacity() - vec.len() < remaining {
+            vec.reserve(remaining);
+        }
+        let mut len = vec.len();
+        let dst = vec.as_mut_ptr();
+        let src = units.as_ptr();
+        while i + 16 <= units.len() {
+            let lo = vld1q_u16(src.add(i));
+            let hi = vld1q_u16(src.add(i + 8));
+            if vmaxvq_u16(vorrq_u16(lo, hi)) >= 0x80 {
+                break;
+            }
+            let packed = vmovn_high_u16(vmovn_u16(lo), hi);
+            vst1q_u8(dst.add(len), packed);
+            len += 16;
+            i += 16;
+        }
+        while i + 8 <= units.len() {
+            let v = vld1q_u16(src.add(i));
+            if vmaxvq_u16(v) >= 0x80 {
+                break;
+            }
+            vst1_u8(dst.add(len), vmovn_u16(v));
+            len += 8;
+            i += 8;
+        }
+        vec.set_len(len);
+        i
+    }
+
+    fn is_all_ascii(bytes: &[u8]) -> bool {
+        let mut i = 0;
+        #[cfg(target_arch = "aarch64")]
+        if bytes.len() >= 16 && has_neon() {
+            // SAFETY: `has_neon()` verified NEON support; chunk checks bound every load.
+            let Some(next) = (unsafe { is_all_ascii_neon(bytes) }) else {
+                return false;
+            };
+            i = next;
+        }
+        while i + 8 <= bytes.len() {
+            let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if word & 0x8080_8080_8080_8080 != 0 {
+                return false;
+            }
+            i += 8;
+        }
+        while i < bytes.len() {
+            if bytes[i] >= 0x80 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn append_utf16(out: &mut String, pending_high: &mut Option<u16>, units: &[u16]) {
+        let mut i = 0usize;
+        if let Some(hi) = pending_high.take() {
+            if let Some(&lo) = units.first() {
+                if (0xDC00..=0xDFFF).contains(&lo) {
+                    let cp = 0x10000 + (u32::from(hi - 0xD800) << 10) + u32::from(lo - 0xDC00);
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    i = 1;
+                } else {
+                    out.push('\u{FFFD}');
+                }
+            } else {
+                *pending_high = Some(hi);
+                return;
+            }
+        }
+        if i < units.len() {
+            out.reserve(units.len() - i);
+        }
+        #[cfg(target_arch = "aarch64")]
+        let neon = has_neon();
+        while i < units.len() {
+            #[cfg(target_arch = "aarch64")]
+            if neon && units[i] < 0x80 && i + 8 <= units.len() {
+                // SAFETY: `neon` verified NEON support; only verified ASCII (< 0x80) is written.
+                i = unsafe { append_utf16_ascii_neon(out, units, i) };
+                if i == units.len() {
+                    break;
+                }
+            }
+            let u = units[i];
+            if u < 0x80 {
+                // SAFETY: `u < 0x80` is a valid single-byte UTF-8 sequence.
+                unsafe { out.as_mut_vec().push(u as u8) };
+                i += 1;
+            } else if !(0xD800..=0xDFFF).contains(&u) {
+                out.push(char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'));
+                i += 1;
+            } else if u <= 0xDBFF {
+                if i + 1 < units.len() {
+                    let lo = units[i + 1];
+                    if (0xDC00..=0xDFFF).contains(&lo) {
+                        let cp = 0x10000 + (u32::from(u - 0xD800) << 10) + u32::from(lo - 0xDC00);
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                        i += 2;
+                    } else {
+                        out.push('\u{FFFD}');
+                        i += 1;
+                    }
+                } else {
+                    *pending_high = Some(u);
+                    i += 1;
+                }
+            } else {
+                out.push('\u{FFFD}');
+                i += 1;
+            }
+        }
+    }
+
+    unsafe extern "C" fn reserve_out(ctx: *mut c_void, len: usize) {
+        let buf = &mut *ctx.cast::<OutBuf>();
+        buf.text.reserve(len);
+    }
+
+    unsafe extern "C" fn write_chunk(
+        ctx: *mut c_void,
+        ascii: bool,
+        data: *const c_void,
+        num: usize,
+    ) {
+        if data.is_null() || num == 0 {
+            return;
+        }
+        let buf = &mut *ctx.cast::<OutBuf>();
+        if ascii {
+            if buf.pending_high.take().is_some() {
+                buf.text.push('\u{FFFD}');
+            }
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), num);
+            if is_all_ascii(bytes) {
+                // SAFETY: `is_all_ascii` verified every byte is `< 0x80`.
+                buf.text.as_mut_vec().extend_from_slice(bytes);
+            } else {
+                for &b in bytes {
+                    buf.text.push(char::from(b));
+                }
+            }
+        } else {
+            let units = std::slice::from_raw_parts(data.cast::<u16>(), num);
+            append_utf16(&mut buf.text, &mut buf.pending_high, units);
+        }
+    }
+
     fn take(out: *mut c_char) -> String {
         if out.is_null() {
             return String::new();
@@ -132,6 +351,11 @@ mod real {
     }
 
     impl Engine {
+        pub fn out_of_memory(&self) -> bool {
+            // SAFETY: reads only the shim's terminal flag, never the runtime.
+            unsafe { exact_js_out_of_memory(self.0) }
+        }
+
         pub fn new(
             max_heap_bytes: u32,
             host: HostFn,
@@ -141,8 +365,8 @@ mod real {
         ) -> Result<Engine, String> {
             hermes_lean_sys::ensure_linked();
             use ibex2::bindings::Groups;
-            let groups = Groups::PURE | Groups::CRYPTO | Groups::ABORT;
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let groups = Groups::PURE | Groups::CRYPTO | Groups::EVENTS | Groups::ABORT;
+            #[cfg(exact_js_intl)]
             let groups = groups | Groups::INTL;
             let compiled =
                 ibex2::bindings::compiled_scripts(groups).map_err(|error| error.to_string())?;
@@ -159,15 +383,19 @@ mod real {
                     len: script.bytes.len(),
                 })
                 .collect::<Vec<_>>();
+            let console = include_bytes!(concat!(env!("OUT_DIR"), "/console.hbc"));
             // SAFETY: the shim returns null or a pointer we own until destroy;
             // `ctx` and Context outlive the engine. Installation consumes the
-            // script descriptors synchronously and retains its own JSI roots.
+            // script descriptors synchronously and retains its own JSI roots;
+            // the console bytecode is static.
             let h = unsafe {
                 exact_js_create(
                     max_heap_bytes,
                     host,
                     bytes,
                     ctx,
+                    console.as_ptr(),
+                    console.len(),
                     context.state_ptr(),
                     context.bindings_ptr().cast(),
                     context.grants_ptr(),
@@ -219,6 +447,23 @@ mod real {
             let text = take(out);
             if status == 0 {
                 Ok(())
+            } else {
+                Err(text)
+            }
+        }
+
+        /// Retain the queue head's image work before pumping can retire its mapping.
+        pub fn storage_image_work(
+            &mut self,
+            context: &ibex2::bindings::Context,
+        ) -> Result<Option<ibex2::stdlib::fs_image::WorkHandle>, String> {
+            let mut id = 0;
+            let mut out = std::ptr::null_mut();
+            // SAFETY: the engine is live; both output pointers outlive the call.
+            let status = unsafe { exact_js_storage_image_task(self.0, &mut id, &mut out) };
+            let text = take(out);
+            if status == 0 {
+                Ok(context.image_work_handle(id))
             } else {
                 Err(text)
             }
@@ -284,28 +529,42 @@ mod real {
 
         pub fn call(&mut self, name: &str, args: [&str; 3]) -> Result<String, String> {
             self.clear_reply();
-            let name = c(name)?;
-            let a = c(args[0])?;
-            let b = c(args[1])?;
-            let cc = c(args[2])?;
-            let mut out: *mut c_char = std::ptr::null_mut();
-            // SAFETY: every CString outlives the call; `out` receives an owned string.
+            if name.as_bytes().contains(&0) {
+                return Err("a NUL byte in a string crossing the seam".to_string());
+            }
+            let [a, b, c] = args;
+            let mut out_buf = OutBuf {
+                text: String::new(),
+                pending_high: None,
+            };
+            let mut err_out: *mut c_char = std::ptr::null_mut();
+            // SAFETY: the name, all three UTF-8 ranges, and `out_buf` outlive
+            // the synchronous call; `err_out` receives an owned string on error.
             let status = unsafe {
                 exact_js_call(
                     self.0,
-                    name.as_ptr(),
+                    name.as_ptr().cast::<c_char>(),
+                    name.len(),
                     a.as_ptr(),
+                    a.len(),
                     b.as_ptr(),
-                    cc.as_ptr(),
-                    &mut out,
+                    b.len(),
+                    c.as_ptr(),
+                    c.len(),
+                    (&mut out_buf as *mut OutBuf).cast(),
+                    reserve_out,
+                    write_chunk,
+                    &mut err_out,
                 )
             };
-            let text = take(out);
             if status == 0 {
+                if out_buf.pending_high.take().is_some() {
+                    out_buf.text.push('\u{FFFD}');
+                }
                 self.collect_reply()?;
-                Ok(text)
+                Ok(out_buf.text)
             } else {
-                Err(text)
+                Err(take(err_out))
             }
         }
 
@@ -401,16 +660,45 @@ mod real {
             }
         }
 
-        pub fn take_log(&mut self) -> Vec<String> {
-            let mut out: *mut c_char = std::ptr::null_mut();
-            // SAFETY: `out` receives an owned string.
-            unsafe { exact_js_take_log(self.0, &mut out) };
-            let text = take(out);
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                text.lines().map(str::to_string).collect()
+        /// The console's lines since the last take, each with the method
+        /// that wrote it, or none for the runtime's own (js/src/console.js);
+        /// a record of several lines is one line each.
+        pub fn take_log(&mut self) -> crate::Logs {
+            type Logs = crate::Logs;
+            unsafe extern "C" fn record(
+                ctx: *mut c_void,
+                method: *const u8,
+                method_len: usize,
+                bytes: *const u8,
+                len: usize,
+            ) {
+                // SAFETY: the shim borrows each record and its method for this
+                // call, even when empty; `ctx` exclusively borrows the Vec
+                // until the drain returns.
+                let (logs, method, text) = unsafe {
+                    (
+                        &mut *ctx.cast::<Logs>(),
+                        std::slice::from_raw_parts(method, method_len),
+                        String::from_utf8_lossy(std::slice::from_raw_parts(bytes, len)),
+                    )
+                };
+                let method = match std::str::from_utf8(method).unwrap_or("log") {
+                    "" => crate::Writer::Runtime,
+                    "uncaught" => crate::Writer::Uncaught,
+                    name => crate::Writer::App(
+                        exact_runner::Console::named(name).unwrap_or(exact_runner::Console::Log),
+                    ),
+                };
+                if text.is_empty() {
+                    logs.push((method, String::new()));
+                } else {
+                    logs.extend(text.lines().map(|line| (method, line.to_string())));
+                }
             }
+            let mut logs = Logs::new();
+            // SAFETY: the live engine calls `record` synchronously with this Vec.
+            unsafe { exact_js_take_log(self.0, (&mut logs as *mut Logs).cast(), record) };
+            logs
         }
     }
 
@@ -420,6 +708,99 @@ mod real {
             unsafe { exact_js_destroy(self.0) }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{append_utf16, is_all_ascii};
+
+        #[test]
+        fn ascii_and_utf16_decoding_match_std_across_alignments_and_surrogates() {
+            for len in 0..=32 {
+                let ascii = vec![b'a'; len];
+                assert!(is_all_ascii(&ascii));
+                for pos in 0..len {
+                    let mut non_ascii = ascii.clone();
+                    non_ascii[pos] = 0x80;
+                    assert!(!is_all_ascii(&non_ascii), "len={len} pos={pos}");
+                }
+            }
+
+            let samples = [
+                "",
+                "a",
+                "0123456789abcdef0123456789abcdef",
+                "prefix\0nul",
+                "café",
+                "雨の日の便り · café · 😀",
+                "01234567é89abcdef😀0123456789abcdef雨",
+            ];
+            for sample in samples {
+                let units: Vec<u16> = sample.encode_utf16().collect();
+                let mut out = String::new();
+                let mut pending = None;
+                append_utf16(&mut out, &mut pending, &units);
+                assert_eq!(pending, None);
+                assert_eq!(out, sample);
+
+                // Split at every possible boundary, including inside surrogate pairs.
+                for split in 0..=units.len() {
+                    let mut chunked = String::new();
+                    let mut pending = None;
+                    append_utf16(&mut chunked, &mut pending, &units[..split]);
+                    append_utf16(&mut chunked, &mut pending, &units[split..]);
+                    if pending.is_some() {
+                        chunked.push('\u{FFFD}');
+                    }
+                    assert_eq!(chunked, sample, "sample={sample:?} split={split}");
+                }
+            }
+
+            // Lone high and low surrogates become U+FFFD at any alignment.
+            for prefix in 0..=16 {
+                let mut units = vec![b'x' as u16; prefix];
+                units.push(0xD800);
+                units.push(b'y' as u16);
+                units.push(0xDC00);
+                units.push(0xD83D);
+                let mut out = String::new();
+                let mut pending = None;
+                append_utf16(&mut out, &mut pending, &units);
+                if pending.is_some() {
+                    out.push('\u{FFFD}');
+                }
+                let expected = format!("{}\u{FFFD}y\u{FFFD}\u{FFFD}", "x".repeat(prefix));
+                assert_eq!(out, expected, "prefix={prefix}");
+            }
+        }
+
+        #[test]
+        fn is_all_ascii_and_append_utf16_handle_all_simd_lengths() {
+            for len in 0..=48 {
+                let ascii = vec![b'a'; len];
+                assert!(is_all_ascii(&ascii), "len={len}");
+                for pos in 0..len {
+                    let mut bad = ascii.clone();
+                    bad[pos] = 0x80;
+                    assert!(!is_all_ascii(&bad), "len={len} pos={pos}");
+                }
+                let units: Vec<u16> = (0..len).map(|i| b'a' as u16 + (i % 26) as u16).collect();
+                let mut out = String::new();
+                let mut pending = None;
+                append_utf16(&mut out, &mut pending, &units);
+                assert!(pending.is_none());
+                assert_eq!(out, String::from_utf16(&units).unwrap());
+                for pos in 0..len {
+                    let mut mixed = units.clone();
+                    mixed[pos] = 0x00E9; // 'é'
+                    let mut out = String::new();
+                    let mut pending = None;
+                    append_utf16(&mut out, &mut pending, &mixed);
+                    assert!(pending.is_none());
+                    assert_eq!(out, String::from_utf16(&mixed).unwrap());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(exact_js_engine))]
@@ -427,12 +808,17 @@ mod real {
     use std::ffi::{c_char, c_void};
 
     /// The host door's signature, kept identical so `Module` is one type.
+    /// `(ctx, op, a, a_len, b, b_len, out, out_len)`: each string with its
+    /// length, since a JavaScript string may hold U+0000.
     pub type HostFn = unsafe extern "C" fn(
         *mut c_void,
         u32,
         *const c_char,
+        usize,
         *const c_char,
+        usize,
         *mut *mut c_char,
+        *mut usize,
     ) -> i32;
 
     /// The bytes door's signature, likewise.
@@ -459,6 +845,10 @@ mod real {
     const NONE: &str = "this binary links no engine (built without a lean Hermes; see js/build.rs)";
 
     impl Engine {
+        pub fn out_of_memory(&self) -> bool {
+            false
+        }
+
         pub fn new(
             _max_heap_bytes: u32,
             _host: HostFn,
@@ -478,6 +868,12 @@ mod real {
             Err(NONE.into())
         }
         pub fn deliver_storage_one(&mut self) -> Result<bool, String> {
+            Err(NONE.into())
+        }
+        pub fn storage_image_work(
+            &mut self,
+            _context: &ibex2::bindings::Context,
+        ) -> Result<Option<ibex2::stdlib::fs_image::WorkHandle>, String> {
             Err(NONE.into())
         }
         pub fn drain(&mut self) -> Result<(), String> {
@@ -502,13 +898,30 @@ mod real {
         pub fn restore_reply(&mut self, _reply: &mut serde_json::Value) -> Result<(), String> {
             Err(NONE.into())
         }
-        pub fn take_log(&mut self) -> Vec<String> {
+        pub fn take_log(&mut self) -> crate::Logs {
             Vec::new()
         }
     }
 }
 
 pub(crate) use real::{BytesFn, Engine, HostFn, Raw};
+
+/// Make `en_US` ICU's default locale for this process, which renders the web's pages (`render_web`). Linux's ICU
+/// otherwise reads the environment's (`LC_ALL`, `LC_MESSAGES`, `LANG`), and Hermes there collates every
+/// `localeCompare` in the process with one collator, made in the default locale at its first use: the one read of
+/// a locale the prelude cannot answer. Every other engine reads the operating system's. The default is the
+/// process's, so a module there that renders nothing formats as en_US too from then on; a render host holds none.
+pub(crate) fn pin_locale() {
+    #[cfg(all(exact_js_engine, target_os = "linux"))]
+    {
+        extern "C" {
+            fn exact_js_pin_locale();
+        }
+        static PINNED: std::sync::Once = std::sync::Once::new();
+        // SAFETY: ICU sets its default under its own lock and keeps the locale it replaces.
+        PINNED.call_once(|| unsafe { exact_js_pin_locale() });
+    }
+}
 
 /// Whether this binary links an engine at all.
 pub const ENGINE_LINKED: bool = cfg!(exact_js_engine);

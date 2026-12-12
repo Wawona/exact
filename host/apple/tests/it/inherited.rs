@@ -420,14 +420,15 @@ fn an_authored_min_height_reaches_the_presenter() {
 
 /// A percentage minimum has no basis for an in-flow grouped row: its
 /// containing block is its section's card, as tall as its rows, so the
-/// kernel lays the row out as it would without one (CSS 2.2 §10.7), and the
+/// kernel treats it as zero (CSS 2.2 §10.7), replacing the sheet's row
+/// floor. The Mac's block padding can hide that difference. The
 /// host, reading the crossed percentage against 0, leaves UIKit's cell its
 /// own height.
 #[test]
 fn a_percentage_min_height_on_a_list_row_has_no_basis() {
-    let frame = |min: &str| {
+    let frame = |min: &str, padding: &str| {
         let plan = contract::compile(&format!(
-            "component App\n  view\n    column height=\"100%\"\n      list appearance=\"auto\" listStyle=\"inset-grouped\" height=400\n        section\n          button \"Row\" {min}testId=\"row\"\n"
+            "component App\n  view\n    column height=\"100%\"\n      list appearance=\"auto\" listStyle=\"inset-grouped\" height=400\n        section\n          button \"Row\" {min}{padding}testId=\"row\"\n"
         ))
         .unwrap();
         let (host, first) = Host::boot(
@@ -442,10 +443,19 @@ fn a_percentage_min_height_on_a_list_row_has_no_basis() {
         let crossed = op(&first, row).contains("\"min_height\":{\"pct\":50}");
         (host.runner().kernel().node(row).unwrap().frame, crossed)
     };
-    let (none, _) = frame("");
-    let (half, crossed) = frame("min-height=\"50%\" ");
-    assert_eq!(half, none, "laid out as it is without a minimum");
-    assert!(crossed, "the percentage crosses as written");
+    for padding in ["", "padding=0 "] {
+        let (none, _) = frame("", padding);
+        let (zero, _) = frame("min-height=0 ", padding);
+        let (half, crossed) = frame("min-height=\"50%\" ", padding);
+        assert_eq!(half, zero, "an unresolved percentage minimum is zero");
+        assert!(crossed, "the percentage crosses as written");
+        if !padding.is_empty() {
+            assert!(
+                half.height < none.height,
+                "the authored row replaces the platform floor"
+            );
+        }
+    }
 }
 
 #[test]
@@ -460,7 +470,7 @@ import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync,
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {resolveApp, bakeOutput, claimBuildOutput, cargoLibraryTarget, appleCargoClaims} from './scripts/app.mjs';
+import {resolveApp, bakeOutput, claimBuildOutput, cargoLibraryTarget, cargoProductClaims} from './scripts/app.mjs';
 import {appleArtifacts, appleBuildLock, placeAppleArtifact, assertAppleIdentity, captureAppleProduct} from './host/apple/build.mjs';
 const run = mkdtempSync(resolve(tmpdir(), 'exact-apple-ownership-'));
 try {
@@ -480,8 +490,9 @@ try {
       [false,true].map(host => appleArtifacts(a,{destination,composition,trust,host})))));
   for (const key of ['products','binary']) assert.equal(new Set(forms.map(p => p[key])).size, forms.length, key);
   for (const key of ['scratch','embed']) assert.equal(new Set(forms.map(p => p[key])).size, forms.length / 2, key);
-  // One Swift compile per destination, whatever the app, composition, trust or product.
-  assert.equal(new Set(forms.map(p => p.swift)).size, 3);
+  // One Swift compile per destination and trust (production compiles whole-module or for size),
+  // whatever the app, composition or product.
+  assert.equal(new Set(forms.map(p => p.swift)).size, 6);
   assert.equal(appleArtifacts(b).swift, first.swift);
   assert.equal(new Set(forms.map(p => p.lock)).size, 1);
   assert.equal(appleArtifacts(a,{trust:'production'}).bundle, first.bundle);
@@ -497,15 +508,15 @@ try {
   // follows Cargo metadata's selected library target, through capture.
   const libraries = apps.map((app, i) => {
     const name = ['alpha-beta-apple','alpha_beta-apple'][i];
-    writeFileSync(resolve(app.dir,'Cargo.toml'), `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\ncrate-type = ["staticlib"]\n`);
+    writeFileSync(resolve(app.dir,'Cargo.toml'), `[workspace]\n[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\ncrate-type = ["staticlib"]\n`);
     writeFileSync(resolve(app.dir,'lib.rs'), `#[no_mangle] pub extern "C" fn alpha() -> u32 { ${i} }`);
     const metadata = spawnSync('cargo',['metadata','--no-deps','--format-version','1','--manifest-path',resolve(app.dir,'Cargo.toml')],{encoding:'utf8',env:{...process.env}});
     assert.equal(metadata.status,0,metadata.stderr);
     return cargoLibraryTarget(JSON.parse(metadata.stdout).packages[0]);
   });
-  const firstClaims = appleCargoClaims(a,'host',[libraries[0]]);
-  assert.deepEqual(firstClaims,appleCargoClaims(b,'host',[libraries[1]]));
-  assert.equal(appleCargoClaims(a,'host',[...libraries,{name:'alpha-beta-apple'}]).length,1);
+  const firstClaims = cargoProductClaims(a,'host',[libraries[0]]);
+  assert.deepEqual(firstClaims,cargoProductClaims(b,'host',[libraries[1]]));
+  assert.equal(cargoProductClaims(a,'host',[...libraries,{name:'alpha-beta-apple'}]).length,1);
   const buildLibrary = app => {
     const built = spawnSync('cargo',['build','--manifest-path',resolve(app.dir,'Cargo.toml'),'--message-format=json'],{encoding:'utf8',env:{...process.env}});
     assert.equal(built.status,0,built.stderr);
@@ -514,7 +525,7 @@ try {
   const releaseLibrary = claimBuildOutput(a,firstClaims[0]);
   const library = buildLibrary(a), bytesBefore = readFileSync(library);
   const aliasContender = spawnSync(process.execPath,['--input-type=module','-e',
-    `import {claimBuildOutput,appleCargoClaims} from './scripts/app.mjs'; const app=${JSON.stringify(b)}; claimBuildOutput(app,appleCargoClaims(app,'host',${JSON.stringify([libraries[1]])})[0]);`],{encoding:'utf8',env:{...process.env}});
+    `import {claimBuildOutput,cargoProductClaims} from './scripts/app.mjs'; const app=${JSON.stringify(b)}; claimBuildOutput(app,cargoProductClaims(app,'host',${JSON.stringify([libraries[1]])})[0]);`],{encoding:'utf8',env:{...process.env}});
   assert.notEqual(aliasContender.status,0); assert.match(aliasContender.stderr,/Apple build busy/);
   assert.deepEqual(readFileSync(library),bytesBefore); releaseLibrary();
   const releaseOther = claimBuildOutput(b,firstClaims[0]);
@@ -534,11 +545,13 @@ try {
   assert.throws(()=>captureAppleProduct(build,source,captured),/changed before Apple capture/);
   assert.deepEqual(readFileSync(captured),bytes);
   const binary = resolve(placed,'ExactMac'), compat = 'a'.repeat(32);
+  const header = Buffer.alloc(32); header.writeUInt32LE(0xfeedfacf);
+  const writeBinary = text => writeFileSync(binary, Buffer.concat([header, Buffer.from(text)]));
   const embedded = id => JSON.stringify({id:compat,inputs:{abi:{c:4},app:id}});
-  writeFileSync(binary, embedded(a.id)); assertAppleIdentity(a,binary,compat);
-  writeFileSync(binary, embedded('org.foreign.app') + a.id);
+  writeBinary(embedded(a.id)); assertAppleIdentity(a,binary,compat);
+  writeBinary(embedded('org.foreign.app') + a.id);
   assert.throws(()=>assertAppleIdentity(a,binary), /embedded app identity/);
-  writeFileSync(binary, a.id); assert.throws(()=>assertAppleIdentity(a,binary), /missing/);
+  writeBinary(a.id); assert.throws(()=>assertAppleIdentity(a,binary), /missing/);
 } finally { rmSync(run,{recursive:true,force:true}); }
 "#])
         .output()
@@ -561,7 +574,7 @@ fn a_kept_module_is_taken_only_by_a_checkout_of_the_same_bytes() {
 import assert from 'node:assert/strict';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, utimesSync, readdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {resolve} from 'node:path';
+import {dirname, resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {keptModules} from './host/apple/modules.mjs';
 const run = mkdtempSync(resolve(tmpdir(), 'exact-kept-modules-')), home = resolve(run, 'home');
@@ -581,11 +594,13 @@ const checkout = (name, source = 'pub fn draw() {}\n') => {
 // What Cargo leaves after compiling the module there: the dylib, its dep-info, a build script's output.
 const compiled = (root, bytes) => {
   const moduleTarget = resolve(root, 'target/apple-modules'), lib = resolve(moduleTarget, 'aarch64-apple-darwin/host-dev');
-  mkdirSync(resolve(lib, 'build/dep-1/out'), {recursive:true});
-  writeFileSync(resolve(lib, 'build/dep-1/output'), 'cargo:rerun-if-env-changed=DEP_FLAVOR\n');
-  writeFileSync(resolve(lib, 'build/dep-1/out/made.rs'), '');
+  const unit = resolve(lib, 'build/dep/0000000000000001'), generated = resolve(unit, 'out/made.rs');
+  mkdirSync(dirname(generated), {recursive:true});
+  mkdirSync(resolve(unit, 'run'), {recursive:true});
+  writeFileSync(resolve(unit, 'run/stdout'), 'cargo:rerun-if-env-changed=DEP_FLAVOR\n');
+  writeFileSync(generated, '');
   writeFileSync(resolve(lib, 'libexact_canvas_vello.dylib'), bytes);
-  writeFileSync(resolve(lib, 'libexact_canvas_vello.d'), `${resolve(lib, 'libexact_canvas_vello.dylib')}: ${resolve(root, 'canvas/src/lib.rs')} ${resolve(root, 'canvas/shaders')} ${resolve(lib, 'build/dep-1/out/made.rs')}\n`);
+  writeFileSync(resolve(lib, 'libexact_canvas_vello.d'), `${resolve(lib, 'libexact_canvas_vello.dylib')}: ${resolve(root, 'canvas/src/lib.rs')} ${resolve(root, 'canvas/shaders')} ${generated}\n`);
 };
 const kept = (root, env = {}) => keptModules({root, moduleTarget: resolve(root, 'target/apple-modules'), target: 'aarch64-apple-darwin', profile: 'host-dev',
   env: {HOME: home, PATH: process.env.PATH, MACOSX_DEPLOYMENT_TARGET: '14.0', ...env}, sdk: resolve(run, 'no-sdk'), metal: 'metal 1'});
@@ -653,7 +668,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, utimesSync, readdirSync, statSync, realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {resolve, dirname} from 'node:path';
-import {keptCrates, registryPackages} from './host/apple/crates.mjs';
+import {keptCrates, keptStoreDir, registryPackages} from './scripts/kept-crates.mjs';
 const run = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-kept-crates-'))), home = resolve(run, 'home');
 const put = (file, text, at) => { mkdirSync(dirname(file), {recursive:true}); writeFileSync(file, text); if (at) utimesSync(file, at, at); };
 const lock = resolve(run, 'Cargo.lock');
@@ -667,56 +682,69 @@ put(lock, ['kernel', 'vendored'].map(n => `[[package]]\nname = "${n}"\nversion =
 assert.deepEqual([...registryPackages(lock)].sort(), ['over-plain', 'plain']);
 const TRIPLE = 'aarch64-apple-darwin/host-dev', HOST = 'host-dev', then = new Date(Date.now() - 3_600_000);
 // What Cargo leaves for one compiled unit: its fingerprint, its files, rustc's dep-info naming the target directory.
-const unit = (target, dir, pkg, hash, build = false) => {
-  const at = resolve(target, dir), lib = pkg.replaceAll('-', '_');
-  put(resolve(at, '.fingerprint', `${pkg}-${hash}`, `lib-${lib}`), hash, then);
-  put(resolve(at, 'deps', `lib${lib}-${hash}.rlib`), `${pkg} compiled in ${target}`, then);
-  put(resolve(at, 'deps', `${lib}-${hash}.d`), `${at}/deps/lib${lib}-${hash}.rlib: /registry/${pkg}/src/lib.rs\n`, then);
-  if (build) { put(resolve(at, 'build', `${pkg}-${hash}`, 'output'), 'cargo:rustc-cfg=x\n', then); put(resolve(at, 'build', `${pkg}-${hash}`, `build_script_build-${hash}.d`), `${at}/build/${pkg}-${hash}/build_script_build-${hash}: /registry/${pkg}/build.rs\n`, then); }
+// rustc's dep-info names itself first, then the unit's other outputs.
+const depInfo = (file, outputs, source) => [file, ...outputs].map(output => `${output}: ${source}\n`).join('\n');
+const unit = (target, dir, pkg, hash) => {
+  const at = resolve(target, dir, 'build', pkg, hash), lib = pkg.replaceAll('-', '_');
+  put(resolve(at, 'fingerprint', `lib-${lib}`), hash, then);
+  const artifact = resolve(at, 'out', `lib${lib}-${hash}.rlib`), dep = resolve(at, 'out', `${lib}-${hash}.d`);
+  put(artifact, `${pkg} compiled in ${target}`, then);
+  put(dep, depInfo(dep, [artifact], `/registry/${pkg}/src/lib.rs`), then);
 };
 const A = '0'.repeat(15), kept = (lockFile = lock) => keptCrates({root: run, env: {HOME: home, RUSTUP_TOOLCHAIN: '1.0.0'}, profile: 'host-dev'});
-const store = resolve(home, '.cache/exact/apple-crates/1.0.0-host-dev/app'), generations = () => existsSync(store) ? readdirSync(store).filter(n => n.startsWith('gen-')).sort() : [];
-const units = (target, dir) => existsSync(resolve(target, dir, '.fingerprint')) ? readdirSync(resolve(target, dir, '.fingerprint')).sort() : [];
+const store = resolve(keptStoreDir({env: {HOME: home}, channel: '1.0.0', profile: 'host-dev'}), 'app'), generations = () => existsSync(store) ? readdirSync(store).filter(n => n.startsWith('gen-')).sort() : [];
+const units = (target, dir) => {
+  const build = resolve(target, dir, 'build');
+  return readdirSync(build).flatMap(pkg => readdirSync(resolve(build, pkg)).map(hash => `${pkg}/${hash}`)).sort();
+};
 try {
   // The first directory to build makes the first generation: its registry units, not its own crates nor what stands on them.
   const first = resolve(run, 'first/target');
   kept().take(first, 'app'); assert.ok(!existsSync(first), 'nothing is kept yet');
-  for (const [dir, pkg, hash, build] of [[TRIPLE, 'plain', A + '1', true], [TRIPLE, 'over-plain', A + '2'], [TRIPLE, 'kernel', A + '3'], [TRIPLE, 'over-path', A + '4'], [TRIPLE, 'vendored', A + '5'], [HOST, 'plain', A + '6', true]]) unit(first, dir, pkg, hash, build);
+  for (const [dir, pkg, hash] of [[TRIPLE, 'plain', A + '1'], [TRIPLE, 'over-plain', A + '2'], [TRIPLE, 'kernel', A + '3'], [TRIPLE, 'over-path', A + '4'], [TRIPLE, 'vendored', A + '5'], [HOST, 'plain', A + '6']]) unit(first, dir, pkg, hash);
+  const lib = `build/plain/${A}1/out`, script = `build/plain/${A}0/out/build_script_build`;
+  const compiled = resolve(first, TRIPLE, script);
+  put(resolve(first, TRIPLE, `build/plain/${A}0/fingerprint/build-script-build-script-build`), A + '0', then);
+  put(compiled, 'compiled build script', then);
+  put(`${compiled}.d`, depInfo(`${compiled}.d`, [compiled], '/registry/plain/build.rs'), then);
+  const depFiles = [`${lib}/plain-${A}1.d`, `${script}.d`];
   kept().keep(first, 'app', lock);
   assert.equal(generations().length, 1);
   const one = resolve(store, generations()[0]);
-  assert.deepEqual(units(one, TRIPLE), [`over-plain-${A}2`, `plain-${A}1`]); assert.deepEqual(units(one, HOST), [`plain-${A}6`]);
-  assert.deepEqual(readdirSync(resolve(one, TRIPLE, 'deps')).sort(), [`libover_plain-${A}2.rlib`, `libplain-${A}1.rlib`, `over_plain-${A}2.d`, `plain-${A}1.d`]);
-  for (const file of [`deps/plain-${A}1.d`, `build/plain-${A}1/build_script_build-${A}1.d`]) assert.ok(readFileSync(resolve(one, TRIPLE, file), 'utf8').startsWith('@exact-target@/aarch64-apple-darwin/host-dev/'), file);
+  assert.deepEqual(units(one, TRIPLE), [`over-plain/${A}2`, `plain/${A}0`, `plain/${A}1`]); assert.deepEqual(units(one, HOST), [`plain/${A}6`]);
+  assert.deepEqual(readdirSync(resolve(one, TRIPLE, lib)).sort(), [`libplain-${A}1.rlib`, `plain-${A}1.d`]);
+  for (const file of depFiles) assert.ok(readFileSync(resolve(one, TRIPLE, file), 'utf8').startsWith('@exact-target@/aarch64-apple-darwin/host-dev/'), file);
   kept().keep(first, 'app', lock); assert.equal(generations().length, 1, 'nothing new, no new generation');
   // A directory that has compiled nothing starts with that generation: its files, their times, and dep-info naming this directory.
   const second = resolve(run, 'second/target');
   kept().take(second, 'app');
   assert.deepEqual(units(second, TRIPLE), units(one, TRIPLE)); assert.deepEqual(units(second, HOST), units(one, HOST));
-  assert.equal(readFileSync(resolve(second, TRIPLE, 'deps', `libplain-${A}1.rlib`), 'utf8'), `plain compiled in ${first}`);
-  for (const file of [`deps/plain-${A}1.d`, `build/plain-${A}1/build_script_build-${A}1.d`]) {
+  const artifact = resolve(second, TRIPLE, lib, `libplain-${A}1.rlib`);
+  assert.equal(readFileSync(artifact, 'utf8'), `plain compiled in ${first}`);
+  for (const file of depFiles) {
     assert.ok(readFileSync(resolve(second, TRIPLE, file), 'utf8').startsWith(`${second}/aarch64-apple-darwin/host-dev/`), file);
     assert.equal(Math.round(statSync(resolve(second, TRIPLE, file)).mtimeMs), Math.round(statSync(resolve(first, TRIPLE, file)).mtimeMs), `${file} keeps its time`);
   }
-  assert.equal(Math.round(statSync(resolve(second, TRIPLE, 'deps', `libplain-${A}1.rlib`)).mtimeMs), then.getTime());
+  assert.equal(Math.round(statSync(artifact).mtimeMs), then.getTime());
+  assert.notEqual(statSync(artifact).ino, statSync(resolve(one, TRIPLE, lib, `libplain-${A}1.rlib`)).ino, 'restored artifacts have independent inodes');
   // One that has compiled is left alone, and one that compiled apart from every generation adds nothing to them.
   const apart = resolve(run, 'apart/target');
   unit(apart, HOST, 'plain', A + '7'); unit(apart, TRIPLE, 'over-plain', A + '8');
-  kept().take(apart, 'app'); assert.deepEqual(units(apart, TRIPLE), [`over-plain-${A}8`]);
+  kept().take(apart, 'app'); assert.deepEqual(units(apart, TRIPLE), [`over-plain/${A}8`]);
   kept().keep(apart, 'app', lock); assert.equal(generations().length, 1);
   // One that took a generation and compiled a new registry unit makes the next: everything it has, taken or compiled.
   unit(second, TRIPLE, 'over-plain', A + '9'); unit(second, TRIPLE, 'kernel', A + 'a');
   kept().keep(second, 'app', lock);
   assert.equal(generations().length, 2);
   const two = resolve(store, generations()[1]);
-  assert.deepEqual(units(two, TRIPLE), [`over-plain-${A}2`, `over-plain-${A}9`, `plain-${A}1`]);
-  assert.ok(readFileSync(resolve(two, TRIPLE, 'deps', `plain-${A}1.d`), 'utf8').startsWith('@exact-target@/'));
+  assert.deepEqual(units(two, TRIPLE), [`over-plain/${A}2`, `over-plain/${A}9`, `plain/${A}0`, `plain/${A}1`]);
+  assert.ok(readFileSync(resolve(two, TRIPLE, depFiles[0]), 'utf8').startsWith('@exact-target@/'));
   // A unit it took is carried on even where its own lock no longer names the package.
   const other = resolve(run, 'other.lock'); put(other, '[[package]]\nname = "plain"\nversion = "1.0.0"\nsource = "registry+x"\n');
   const third = resolve(run, 'third/target');
   kept().take(third, 'app'); unit(third, TRIPLE, 'plain', A + 'b');
   kept().keep(third, 'app', other);
-  assert.deepEqual(units(resolve(store, generations().at(-1)), TRIPLE), [`over-plain-${A}2`, `over-plain-${A}9`, `plain-${A}1`, `plain-${A}b`]);
+  assert.deepEqual(units(resolve(store, generations().at(-1)), TRIPLE), [`over-plain/${A}2`, `over-plain/${A}9`, `plain/${A}0`, `plain/${A}1`, `plain/${A}b`]);
   // Two generations stay: the newest, and the one a build may still be cloning.
   assert.equal(generations().length, 2); assert.ok(!existsSync(one));
 } finally { rmSync(run,{recursive:true,force:true}); }
@@ -750,7 +778,7 @@ fn a_reloaded_plan_resolves_line_height_kinds_against_the_new_receiving_font() {
             .node(view(&host, "child"))
             .unwrap()
             .text_style()
-            .line_height,
+            .used_line_height(),
         Some(30.0)
     );
     let carry = host.carry();
@@ -777,9 +805,82 @@ fn a_reloaded_plan_resolves_line_height_kinds_against_the_new_receiving_font() {
                 .node(view(&reloaded, "child"))
                 .unwrap()
                 .text_style()
-                .line_height,
+                .used_line_height(),
             expected
         );
+    }
+}
+
+#[test]
+fn inline_image_labels_follow_their_own_computed_visibility() {
+    let plan = contract::compile(
+        r#"component App
+  state visibility = "visible"
+  action hide
+    visibility = "hidden"
+  action collapse
+    visibility = "collapse"
+  action show
+    visibility = "visible"
+  view
+    column
+      button "Hide" testId="hide" press=hide
+      button "Collapse" testId="collapse" press=collapse
+      button "Show" testId="show" press=show
+      text testId="paragraph" visibility=visibility
+        image "symbol:star" aria-label="Inherited" testId="inherited" width=16 height=16
+        image "symbol:star" aria-label="Shown" aria-hidden=true testId="shown" width=16 height=16 visibility="visible"
+      text testId="own"
+        image "symbol:star" aria-label="Own" testId="image" width=16 height=16 visibility=visibility
+"#,
+    )
+    .unwrap();
+    let (mut host, first) = Host::boot(
+        &plan.encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        400.0,
+        800.0,
+    )
+    .unwrap();
+    let check = |batch: &str, hidden: bool, creating: bool| {
+        let batch: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let ops = batch["ops"].as_array().unwrap();
+        let runs: Vec<_> = ops
+            .iter()
+            .filter(|op| op["op"] == "paragraph")
+            .flat_map(|op| op["runs"].as_array().unwrap())
+            .collect();
+        for name in ["inherited", "shown", "image"] {
+            let run = runs
+                .iter()
+                .find(|run| run["props"]["testId"] == name)
+                .unwrap();
+            assert_eq!(
+                run["props"]["inlineBoxHidden"] == "true",
+                hidden && name != "shown",
+                "{name}: {batch}"
+            );
+            assert_eq!(
+                run["props"]
+                    .get("accessibilityElementsHidden")
+                    .and_then(serde_json::Value::as_str),
+                (name == "shown").then_some("true"),
+                "{name}: only an authored `aria-hidden` marks the run: {batch}"
+            );
+            if creating {
+                let image = ops
+                    .iter()
+                    .find(|op| op["op"] == "create" && op["id"] == run["id"])
+                    .unwrap();
+                assert_eq!(image["props"]["accessibilityElementsHidden"], "true");
+            }
+        }
+    };
+    check(&first, false, true);
+    for (action, hidden) in [("hide", true), ("collapse", true), ("show", false)] {
+        let batch = host.dispatch(view(&host, action), Event::Press);
+        check(&batch, hidden, false);
     }
 }
 
@@ -1149,4 +1250,86 @@ fn a_cleared_pressed_paint_sends_no_row() {
         "{cleared}"
     );
     assert!(!cleared.contains("\"press_opacity\":"), "{cleared}");
+}
+
+#[test]
+fn image_rendering_reaches_images_when_their_ancestor_changes() {
+    let plan = contract::compile(
+        r#"component App
+  state mode = "pixelated"
+  action change
+    mode = "crisp-edges"
+  view
+    column image-rendering=mode
+      button "Change" press=change testId="change"
+      image "sprite.png" testId="inherited"
+      image "sprite.png" image-rendering="auto" testId="own"
+"#,
+    )
+    .unwrap();
+    let (mut host, first) = Host::boot(
+        &plan.encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        320.,
+        200.,
+    )
+    .unwrap();
+    let image = view(&host, "inherited");
+    let own = view(&host, "own");
+    assert!(op(&first, image).contains("\"image_rendering\":\"pixelated\""));
+    assert!(op(&first, own).contains("\"image_rendering\":\"auto\""));
+    let batch = host.dispatch(view(&host, "change"), Event::Press);
+    assert!(op(&batch, image).contains("\"image_rendering\":\"crisp-edges\""));
+    assert!(!batch.contains(&format!("\"op\":\"style\",\"id\":{own},")));
+}
+
+#[test]
+fn moving_a_paragraph_updates_only_its_frame_until_its_text_changes() {
+    let plan = contract::compile(
+        r#"component App
+  state x = 0
+  state label = "before"
+  action move
+    x = x + 10
+  action edit
+    x = x + 10
+    label = "after"
+  view
+    column
+      button "Move" testId="move" press=move
+      button "Edit" testId="edit" press=edit
+      text label position="absolute" left=x top=60 testId="plain"
+      text position="absolute" translate=`${x}px 0px` top=100 testId="rich"
+        text label
+"#,
+    )
+    .unwrap();
+    let (mut host, _) = Host::boot(
+        &plan.encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        400.,
+        300.,
+    )
+    .unwrap();
+    let labels = ["plain", "rich"].map(|name| view(&host, name));
+    for (action, paragraphs) in [("move", 0), ("edit", 1)] {
+        let batch = host.dispatch(view(&host, action), Event::Press);
+        let json: serde_json::Value = serde_json::from_str(&batch).unwrap();
+        let ops = json["ops"].as_array().unwrap();
+        for id in labels {
+            let count = |kind| {
+                ops.iter()
+                    .filter(|o| o["id"] == id && o["op"] == kind)
+                    .count()
+            };
+            let movement = if id == labels[0] { "frame" } else { "present" };
+            assert_eq!(count(movement), 1, "{batch}");
+            assert_eq!(count("paragraph"), paragraphs, "{batch}");
+        }
+        if action == "edit" {
+            assert!(batch.contains("after"), "{batch}");
+        }
+    }
 }

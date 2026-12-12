@@ -1,4 +1,4 @@
-//! A root task's timer row: its schedule and, for a gated task, its gate
+//! A task's timer row: its schedule and, for a gated task, its gate
 //! and key as plan code (LLP 1092 D9), compiled the way a slot's
 //! initializer is and evaluated by the runner at each commit.
 
@@ -8,9 +8,31 @@ use contract_types::Scope;
 use exact_plan::{SequencesRow, Value};
 
 impl Lowerer<'_> {
-    /// Every task of the root, in declaration order.
-    pub(crate) fn timers(&mut self, tasks: &[Task], scope: &Scope) -> Result<(), Vec<LowerError>> {
-        for t in tasks {
+    /// Every task, in declaration order, in its owning instance’s scope.
+    pub(crate) fn timers(
+        &mut self,
+        tasks: &[Task],
+        ex: &contract_syntax::Expanded,
+        root_scope: &Scope,
+    ) -> Result<(), Vec<LowerError>> {
+        for (i, t) in tasks.iter().enumerate() {
+            let (owner, scope) = match ex.task_owners[i] {
+                contract_syntax::Owner::Arm { tag, arm } => {
+                    let (owner, scope) =
+                        self.arm_scopes.get(&(tag, arm)).cloned().ok_or_else(|| {
+                            err_one(
+                                "lower-row-slot",
+                                format!("task `{}` names a region that was not lowered", t.name),
+                                t.span,
+                            )
+                        })?;
+                    (Some(owner), scope)
+                }
+                _ => (None, root_scope.clone()),
+            };
+            let scope = &scope;
+            self.sharing.instance = ex.task_instances[i];
+            self.sharing.arm = owner;
             let action = self.actions[self
                 .root
                 .actions
@@ -21,14 +43,24 @@ impl Lowerer<'_> {
                 TaskKind::Every => "every",
                 TaskKind::After => "after",
                 TaskKind::Frame => "frame",
+                TaskKind::Change => "change",
             };
-            let id = if t.kind == TaskKind::Frame {
+            let id = if t.kind == TaskKind::Change {
+                if t.key.is_none() || !t.options.is_empty() {
+                    return Err(err_one(
+                        "lower-change-task",
+                        "`change(action)` requires `task NAME [when COND] key=EXPR` and takes no scheduling options",
+                        t.span,
+                    ));
+                }
+                self.b.change_task(action)
+            } else if t.kind == TaskKind::Frame {
                 self.b.frame_timer(action)
             } else {
                 let Expr::Number(ms, _) = &t.timer.0 else {
                     return Err(err_one(
                         "lower-timer-literal",
-                        format!("`{word}` needs a literal number of milliseconds (`{word}(1000, …)`). For a computed wait, gate an `every(frame, check)` task on waiting and have `check` compare `performanceNow()` with the wait; one that follows the tempo follows the transport (docs/contract-for-agents.md, \"Following the transport\")"),
+                        format!("`{word}` needs a literal number of milliseconds (`{word}(1000, …)`). For bounded retry backoff, use one gated task per step: `task retry1 when waiting and attempt == 1` with `after(250, again)`, then steps with `after(500, again)` and `after(1000, again)` (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"),
                         t.timer.2,
                     ));
                 };
@@ -119,6 +151,13 @@ impl Lowerer<'_> {
             });
             let key = code(self, &t.key)?;
             self.b.set_timer_gate(id, gate, key);
+            let args = ex.task_args[i]
+                .iter()
+                .map(|a| self.expr_code(a, scope, 0))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| vec![e])?;
+            self.b.set_timer_owner(id, owner, &args);
+            self.sharing.arm = None;
         }
         Ok(())
     }

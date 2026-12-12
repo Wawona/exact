@@ -2,15 +2,16 @@
 use super::Directories;
 use exact_runner::{FailureKind, Outcome};
 use ibex2::{
-    grant::GrantSet,
+    grant::{Grant, GrantSet, PathPrefix},
     stdlib::{
         app_fs::{self, AppDirectories},
         fs::{self, FsOp, FsResult},
         fs_image::{self, ImageJob, ImageRequest, ImageService, ImageWork},
-        sqlite::{self, Location, Provider},
+        sqlite::{self, Location},
     },
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -80,6 +81,11 @@ fn value(v: sqlite::Value) -> Value {
     }
 }
 fn commands(args: &Value) -> Result<Vec<(String, sqlite::Command)>, String> {
+    // `storage.sqlite`'s `foreignKeys: "check"` has no form here; refused,
+    // so a request that names it never runs enforced.
+    if args.get("foreignKeys").is_some() {
+        return Err("storage: a Rust source's SQLite request has no foreignKeys mode; run the migration from app.ts with transaction(statements, { foreignKeys: \"check\" })".into());
+    }
     let rows = args["commands"]
         .as_array()
         .ok_or("storage: commands must be an array")?;
@@ -125,7 +131,8 @@ fn execute(
         }
         let path = app_fs::resolve_sqlite(grants, directories, path).map_err(error)?;
         let db = sqlite::Database::new(
-            ibex2_sqlite::SqliteProvider
+            sqlite::linked()
+                .ok_or("Unlinked(\"sqlite\")")?
                 .open(Location { path })
                 .map_err(error)?,
         );
@@ -148,10 +155,12 @@ fn execute(
         };
     }
     if op == "fs.compressImage" || op == "fs.transformImage" {
-        return image(op == "fs.transformImage", grants, directories, args);
+        return image_request(op == "fs.transformImage", grants, directories, None, args);
     }
     let (operation, destination, data) = operation(op, args)?;
-    if path.starts_with("app:/") && destination.is_some_and(|d| !d.starts_with("app:/")) {
+    if path.starts_with("app:/")
+        && destination.is_some_and(|d| !d.starts_with("app:/") && !fs::is_known_folder(d))
+    {
         return Err("portable storage needs an app:/ destination".into());
     }
     let result = fs::run_with_limits(
@@ -213,10 +222,11 @@ fn operation<'a>(op: &str, args: &'a Value) -> Result<Operation<'a>, String> {
 /// same in either language. The record is the TypeScript options beside
 /// `path` and `destination`; what the codec reads travels as one JSON value
 /// (D17), as the prelude sends it.
-fn image(
+fn image_request(
     transform: bool,
     grants: &GrantSet,
     directories: Option<&AppDirectories>,
+    documents: Option<std::sync::Arc<fs::Documents>>,
     args: &Value,
 ) -> Result<Value, String> {
     let (from, to) = (text(args, "path")?, text(args, "destination")?);
@@ -234,6 +244,7 @@ fn image(
         let file = run_image(
             grants,
             directories,
+            documents.clone(),
             from,
             to,
             ImageRequest {
@@ -260,13 +271,19 @@ fn image(
         record["height"] = json!(file.height);
         return Ok(record);
     }
-    let number = |k: &str| {
-        args[k]
+    // `maxBytes` and `quality` (A1.12) may be absent; null is absent.
+    let number = |k: &str| match &args[k] {
+        Value::Null => Ok(None),
+        v => v
             .as_f64()
-            .ok_or_else(|| format!("storage: {k} must be a number"))
+            .map(Some)
+            .ok_or_else(|| format!("storage: {k} must be a number")),
     };
-    let (max_dimension, max_bytes) =
-        exact_data::image::check_limits(number("maxDimension")?, number("maxBytes")?)?;
+    let limits = exact_data::image::check_limits(
+        number("maxDimension")?.ok_or("storage: maxDimension must be a number")?,
+        number("maxBytes")?,
+        number("quality")?,
+    )?;
     // `type` (A1.11): absent is a JPEG.
     let format = match &args["type"] {
         Value::Null => exact_data::image::Format::Jpeg,
@@ -278,16 +295,17 @@ fn image(
     let file = run_image(
         grants,
         directories,
+        documents,
         from,
         to,
         ImageRequest {
-            max_dimension,
-            max_bytes,
+            max_dimension: limits.max_dimension,
+            max_bytes: limits.max_bytes,
             format: match format {
                 exact_data::image::Format::Jpeg => fs_image::ImageFormat::Jpeg,
                 exact_data::image::Format::Png => fs_image::ImageFormat::Png,
             },
-            options: options(&["rotate", "flip", "crop"]),
+            options: options(&["rotate", "flip", "crop", "quality"]),
             transform: false,
         },
     )?;
@@ -302,6 +320,7 @@ fn image(
 fn run_image(
     grants: &GrantSet,
     directories: Option<&AppDirectories>,
+    documents: Option<std::sync::Arc<fs::Documents>>,
     from: &str,
     to: &str,
     request: ImageRequest,
@@ -315,6 +334,7 @@ fn run_image(
         &work,
         service.as_ref(),
         directories.cloned().map(std::sync::Arc::new),
+        documents,
         std::sync::Arc::new(grants.clone()),
         from,
         to,
@@ -459,7 +479,7 @@ fn document_request(
         .flatten();
     let written = run(operation, data.as_deref())?;
     if let Some(replaced) = kept {
-        exact_data::documents::kept::carry(owner, replaced);
+        exact_data::documents::kept::carry(owner, replaced)?;
     }
     Ok(fs_value(written))
 }
@@ -481,7 +501,7 @@ fn kept_request(spec: &str, op: &str, args: &Value, owner: u64) -> Option<Result
         _ => text(args, "path").and_then(|path| {
             kept::forget(owner, path)
                 .map(|()| Value::Null)
-                .map_err(|_| format!("document ENOENT: {path} is not a document this app keeps"))
+                .map_err(|e| e.into_storage_error(path))
         }),
     })
 }
@@ -516,10 +536,12 @@ pub(super) const AGENT_REFUSAL: &str =
 /// Classify malformed disk spellings too: the filesystem adapter refuses them
 /// after source/grant admission, before opening any handle. This is not authority.
 fn native_filesystem(op: &str, args: &Value) -> bool {
-    cfg!(windows)
-        && op.starts_with("fs.")
+    op.starts_with("fs.")
         && args["path"].as_str().is_some_and(|path| {
-            !path.starts_with("app:/") && !exact_data::documents::is_document(path)
+            fs::is_known_folder(path)
+                || (cfg!(windows)
+                    && !path.starts_with("app:/")
+                    && !exact_data::documents::is_document(path))
         })
 }
 /// `copyFile` from a chosen document into an app file (LLP 1069.010 D1,
@@ -549,8 +571,10 @@ pub(super) fn independent_storage(payload: &[u8]) -> bool {
 pub(super) fn run(
     paths: Option<&Directories>,
     grants: &str,
+    app_grants: &str,
     payload: &[u8],
     owner: u64,
+    changed: &AtomicBool,
 ) -> Outcome {
     let result = (|| {
         if payload.len() > exact_data::storage::MAX_BYTES {
@@ -566,13 +590,23 @@ pub(super) fn run(
             return kept;
         }
         let grants = GrantSet::parse(&exact_runner::io_grants(grants)).map_err(error)?;
-        // Two app files, never a document or a disk path (LLP 1069.002 A1.1).
-        if (op == "fs.compressImage" || op == "fs.transformImage")
-            && ![&args["path"], &args["destination"]]
-                .iter()
-                .all(|p| p.as_str().is_some_and(|p| p.starts_with("app:/")))
+        // A sibling source's refresh can read files this writer cannot read.
+        let app_grants = GrantSet::parse(&exact_runner::io_grants(app_grants)).map_err(error)?;
+        // An image is read from an app file or a chosen document and written to an app file, never a document or a
+        // disk path (LLP 1069.002 A1.1, A1.13)
+        let image = op == "fs.compressImage" || op == "fs.transformImage";
+        if image
+            && !(args["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("app:/") || exact_data::documents::is_document(p))
+                && args["destination"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("app:/")))
         {
-            return Err(format!("{}: needs app:/ paths", &op[3..]));
+            return Err(format!(
+                "{}: needs an app:/ destination and an app:/ or doc: source",
+                &op[3..]
+            ));
         }
         let app_directories = || {
             let paths = paths.ok_or("storage is unavailable in an unconfigured host")?;
@@ -581,22 +615,37 @@ pub(super) fn run(
             }
             AppDirectories::new(&paths.data, &paths.cache, &paths.temporary).map_err(error)
         };
-        if args["path"]
+        let result = if image {
+            // A chosen document opens through the session's lease (`documents`)
+            let provider: std::sync::Arc<fs::Documents> =
+                std::sync::Arc::new(move |path: &str, _| documents(path, owner));
+            image_request(
+                op == "fs.transformImage",
+                &grants,
+                Some(&app_directories()?),
+                Some(provider),
+                args,
+            )
+        } else if args["path"]
             .as_str()
             .is_some_and(exact_data::documents::is_document)
         {
             let directories = copies_into_app(op, args)
                 .then(app_directories)
                 .transpose()?;
-            return document_request(&grants, directories.as_ref(), op, args, owner);
+            document_request(&grants, directories.as_ref(), op, args, owner)
+        } else if native_filesystem(op, args) {
+            execute(&grants, None, op, args)
+        } else {
+            if !text(args, "path")?.starts_with("app:/") {
+                return Err("portable storage needs an app:/ path".into());
+            }
+            execute(&grants, Some(&app_directories()?), op, args)
+        }?;
+        if changes_readable_files(&app_grants, op, args, &result) {
+            changed.store(true, Ordering::Release);
         }
-        if native_filesystem(op, args) {
-            return execute(&grants, None, op, args);
-        }
-        if !text(args, "path")?.starts_with("app:/") {
-            return Err("portable storage needs an app:/ path".into());
-        }
-        execute(&grants, Some(&app_directories()?), op, &request["args"])
+        Ok(result)
     })();
     match result {
         Ok(v) => {
@@ -617,5 +666,108 @@ pub(super) fn run(
             }
         }
         Err(message) => Outcome::Storage(serde_json::to_vec(&json!({"error":message})).unwrap()),
+    }
+}
+
+// Keep the prelude's storageCounts.writes rule: refreshes read app files only.
+fn changes_readable_files(grants: &GrantSet, op: &str, args: &Value, result: &Value) -> bool {
+    let paths = match op {
+        "fs.writeFile" | "fs.atomicWriteFile" | "fs.appendFile" | "fs.mkdir" | "fs.rm" => {
+            [args["path"].as_str(), None]
+        }
+        "fs.rename" => [args["path"].as_str(), args["destination"].as_str()],
+        "fs.copyFile" | "fs.compressImage" => [args["destination"].as_str(), None],
+        "fs.transformImage" => [result["path"].as_str(), None],
+        _ => return false,
+    };
+    paths.into_iter().flatten().any(|path| {
+        if !path.starts_with("app:/") {
+            return false;
+        }
+        let Some(path) = PathPrefix::new(path) else {
+            return false;
+        };
+        grants.iter().any(|grant| {
+            let Grant::FsRead(root) = grant else {
+                return false;
+            };
+            path.components().starts_with(root.components())
+                || root.components().starts_with(path.components())
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_paths_follow_destinations_and_read_grant_overlap() {
+        let grants = GrantSet::parse("fs.read app:/data/output.jpg/\nfs.write app:/").unwrap();
+        for (op, path, destination, actual, expected) in [
+            (
+                "fs.compressImage",
+                "app:/data/input",
+                "app:/data/output.jpg",
+                "",
+                true,
+            ),
+            (
+                "fs.compressImage",
+                "app:/data/output.jpg",
+                "app:/cache/hidden",
+                "",
+                false,
+            ),
+            (
+                "fs.transformImage",
+                "app:/data/input",
+                "app:/data/output",
+                "app:/data/output.jpg",
+                true,
+            ),
+            (
+                "fs.transformImage",
+                "app:/data/output.jpg",
+                "app:/cache/hidden",
+                "app:/cache/hidden.jpg",
+                false,
+            ),
+            (
+                "fs.transformImage",
+                "app:/data/input",
+                "app:/data/output.jpg",
+                "app:/data/output.jpg.png",
+                false,
+            ),
+            (
+                "fs.rename",
+                "app:/cache/hidden",
+                "app:/data/output.jpg",
+                "",
+                true,
+            ),
+            (
+                "fs.rename",
+                "app:/data/output.jpg",
+                "app:/cache/hidden",
+                "",
+                true,
+            ),
+            ("fs.rm", "app:/data", "", "", true),
+            ("fs.writeFile", "app:/data/output.jpg2", "", "", false),
+            ("fs.chmod", "app:/data/output.jpg", "", "", false),
+        ] {
+            assert_eq!(
+                changes_readable_files(
+                    &grants,
+                    op,
+                    &json!({"path":path,"destination":destination}),
+                    &json!({"path":actual}),
+                ),
+                expected,
+                "{op} {path} -> {destination} ({actual})",
+            );
+        }
     }
 }

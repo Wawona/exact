@@ -25,7 +25,7 @@
 // spelling and wins on a node that has both, on every host.
 import CExact
 import CoreGraphics
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 import UIKit
 #else
 import AppKit
@@ -33,7 +33,7 @@ import AppKit
 
 /// `backgroundMaterial`'s vocabulary (LLP 1053.000 D4): the schema's table,
 /// read through `exact_material_platform`, as this platform's own names.
-enum Materials {
+package enum Materials {
     #if os(iOS) || os(tvOS)
     static let platformCode: UInt8 = 0
     #else
@@ -41,7 +41,7 @@ enum Materials {
     #endif
 
     /// Whether `name` is a glass effect (`UIGlassEffect`, `NSGlassEffectView`).
-    static func glass(_ name: String?) -> Bool { name == "glass" || name == "glass-clear" }
+    package static func glass(_ name: String?) -> Bool { name == "glass" || name == "glass-clear" }
 
     /// The schema's name on this platform for `name`, and whether that is a
     /// stand-in for a material this platform lacks; nil for no such name.
@@ -75,7 +75,7 @@ enum Materials {
         return ["name": name, "drawn": apple, "standIn": standIn]
     }
 
-    #if os(iOS) || os(tvOS)
+    #if os(iOS) || os(visionOS) || os(tvOS)
     /// A `UIBlurEffect.Style` by its Swift name.
     static func blurStyle(_ apple: String) -> UIBlurEffect.Style? {
         switch apple {
@@ -141,6 +141,10 @@ enum BackdropOperation: Equatable {
 }
 
 extension NodeView {
+    /// Its `-exact-glass-tint` in its colour scheme, nil where unset: the
+    /// tint of its glass material (`UIGlassEffect`, `NSGlassEffectView`).
+    var glassTint: CGColor? { cgColor("glass_tint") }
+
     var backdropOperations: [BackdropOperation] {
         style["backdrop_filter"]?.array?.compactMap(BackdropOperation.init) ?? []
     }
@@ -162,46 +166,91 @@ extension NodeView {
     /// glass's ultra-thin stand-in with that corner and shadow, unmeasured
     /// against the pre-glass popover, no older runtime being installed). It
     /// is a popover while `popover` says so; a menu, by its role or as a
-    /// node's context menu, is the platform's own. Nil: none here.
+    /// node's context menu, is the platform's own, which the Mac draws
+    /// under one it paints (`paintedMenuRadius`). Nil: none here.
     var defaultSurfaceRadius: CGFloat? {
+        #if os(macOS)
+        if let radius = paintedMenuRadius { return radius }
+        #endif
         guard props["defaultSurface"] == "true", props["popover"] != nil, props["accessibilityRole"] != "menu",
               let radius = props["defaultSurfaceRadius"].flatMap(Double.init) else { return nil }
         #if os(iOS)
-        if let id = props["id"], presenter?.carrying("contextPopover").contains(where: { $0.props["contextPopover"] == id }) == true { return nil }
+        if let id = props["id"], let presenter,
+           presenter.carrying("contextPopover").contains(where: { $0.props["contextPopover"] == id })
+            || presenter.textViews.values.contains(where: { $0.hasInlineContextPopover && $0.inlineText.contains { $0.props["contextPopover"] == id } }) { return nil }
         #endif
         return CGFloat(radius)
     }
 
     /// The corners actually painted, including the platform's unsaid popover surface.
     func effectiveCornerSizes(in rect: CGRect) -> [CGSize] {
-        #if os(iOS) || os(tvOS)
         if materialView != nil, !writesCorner, let radius = defaultSurfaceRadius {
             return BorderPaint.reduced(Array(repeating: CGSize(width: radius, height: radius), count: 4), in: rect)
         }
-        #endif
         return cornerSizes(in: rect)
     }
 
     #if os(iOS) || os(tvOS)
-    /// A scrolling popover's children are its scroll view's, not the glass's
-    /// content view's: the scroll view takes the default surface's corner
-    /// while that applies, and gives it up when it no longer does.
-    func syncDefaultSurfaceScroll() {
-        // The corner the glass has: the author's (one circle) or the default's.
-        let corner = materialView == nil || defaultSurfaceRadius == nil ? nil : effectiveCornerSizes(in: bounds).first?.width
-        guard let scroll, corner != nil || scrollCornered else { return }
-        scroll.layer.cornerRadius = corner ?? 0
-        scroll.layer.cornerCurve = corner == nil ? .circular : .continuous
-        scrollCornered = corner != nil
+    /// A scroller's children are its scroll view's, which clips them to its own square bounds, so the scroll view
+    /// takes the corner that clips them ([CSS Backgrounds 3 §5.3](https://drafts.csswg.org/css-backgrounds-3/#corner-clipping)):
+    /// a default surface's while that applies, as its glass has it, else its author's one radius over the corners
+    /// that have one. The author's is left off where the node's own layer clips the scroll view (`clipsItself`) and
+    /// where the scroll view is drawn past the box (`scrollOutset`).
+    ///
+    /// CSS clips at the padding edge, whose corners are the box's less the borders beside them. With no border and
+    /// one circular or Apple-continuous radius over any subset of corners, that edge is the scroll view's bounds and
+    /// its layer's radius says it. With a border, differing or elliptical corners, or another `corner-shape`, the
+    /// scroll view masks its layer with the padding edge (`ScrollView.clip(toPaddingEdge:inset:)`), so a translucent
+    /// border shows the box's ground and not the children, and keeps its scroll indicators inside the border.
+    func syncScrollCorner() {
+        guard let scroll else { return }
+        let each: [CACornerMask] = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner, .layerMinXMaxYCorner]
+        var radius: CGFloat = 0, corners = CACornerMask(each), curve = CALayerCornerCurve.circular, edge: CGPath?, border = UIEdgeInsets.zero
+        if materialView != nil, defaultSurfaceRadius != nil {
+            // The corner the glass has: the author's (one circle) or the default's.
+            radius = effectiveCornerSizes(in: bounds).first?.width ?? 0
+            curve = .continuous
+        } else if scrollOutset == .zero {
+            let sizes = cornerSizes(in: bounds), shape = CornerShape(style["corner_shape"])
+            let uniform = number("border_width")
+            let widths = ["top", "right", "bottom", "left"].map { devicePixels(number("border_width_" + $0, uniform)) }
+            let hasBorder = widths.contains { $0 > 0 }
+            let hasRadius = sizes.contains { $0.width > 0 && $0.height > 0 }
+            if hasBorder {
+                let inner = CGRect(x: widths[3], y: widths[0], width: max(0, bounds.width - widths[1] - widths[3]),
+                                   height: max(0, bounds.height - widths[0] - widths[2]))
+                edge = BorderPaint.roundedRect(inner, BorderPaint.contentRadii(sizes, outer: bounds, inner: inner), shape: shape)
+                border = UIEdgeInsets(top: widths[0], left: widths[3], bottom: widths[2], right: widths[1])
+            } else if !clipsItself, hasRadius {
+                let widest = sizes.map(\.width).max() ?? 0
+                // One circle within Core Animation's own limit, half the shorter side, as `applyBoxLayer` asks of the box's.
+                let oneCircle = widest <= min(bounds.width, bounds.height) / 2 + 0.01 && (shape?.isAppleContinuous ?? true)
+                    && sizes.allSatisfy { abs($0.width - $0.height) < 0.01 && ($0.width == 0 || abs($0.width - widest) < 0.01) }
+                if oneCircle {
+                    radius = widest
+                    corners = CACornerMask(zip(sizes, each).filter { $0.0.width > 0 }.map(\.1))
+                    if shape != nil { curve = .continuous }
+                } else {
+                    edge = BorderPaint.roundedRect(bounds, sizes, shape: shape)
+                }
+            }
+        }
+        let layer = scroll.layer
+        if layer.cornerRadius != radius { layer.cornerRadius = radius }
+        if layer.cornerCurve != curve { layer.cornerCurve = curve }
+        if radius > 0, layer.maskedCorners != corners { layer.maskedCorners = corners }
+        // A layout transition's surface masks the scroll view itself until it ends (`Surface.swift`).
+        if surface == nil { scroll.clip(toPaddingEdge: edge, inset: border) }
+        else { scroll.paddingInset = border }
     }
     #endif
 
-    /// Whether its author's corners are not one circle, as written (a row
-    /// each, or `border-radius` for the ones it covers, an unwritten one 0),
-    /// whatever the box: they differ, or one isn't points (a percentage,
-    /// `{"pct"}`, is an ellipse on a box that isn't square; a calculation
-    /// waits on its basis), which the glass can't follow.
+    /// Whether its author's corners cannot be taken by a default glass surface:
+    /// a non-Apple `corner-shape`, corners that differ, or a non-point radius (a
+    /// percentage is an ellipse on a box that isn't square; a calculation waits on
+    /// its basis).
     var unevenCorners: Bool {
+        if let shape = CornerShape(style["corner_shape"]), !shape.isAppleContinuous { return true }
         let corners = ["top_left", "top_right", "bottom_right", "bottom_left"].map { style["border_radius_" + $0] ?? style["border_radius"] ?? .number(0) }
         return Set(corners.map(\.key)).count > 1 || corners.contains { $0.number == nil }
     }
@@ -223,7 +272,7 @@ extension NodeView {
     }
 }
 
-#if os(iOS) || os(tvOS)
+#if os(iOS) || os(visionOS) || os(tvOS)
 /// The system material approximation, remembering its authored functions.
 final class BackdropEffectView: UIVisualEffectView {
     var operations: [BackdropOperation] = []
@@ -235,16 +284,26 @@ extension NodeView {
         (materialView as? BackdropEffectView).map { $0.operations != backdropOperations } ?? false
     }
 
+    /// Whether its glass reacts to a touch (`UIGlassEffect.isInteractive`):
+    /// its `glassInteractive`, else whether it can be pressed now.
+    var glassInteracts: Bool {
+        props["glassInteractive"].map { $0 == "true" } ?? (handlers.contains("press") && !disabled)
+    }
+
     /// The effect for material `kind` (LLP 1053.000 D4): a glass effect on
     /// iOS 26 (else ultra-thin), otherwise the table's blur style.
     func materialEffect(_ kind: String, interactive: Bool) -> UIVisualEffect {
         let apple = Materials.resolve(kind) { [weak self] in self?.presenter?.session?.log($0) }
         if apple == "glass" || apple == "glassClear" {
+            // visionOS has no UIGlassEffect: its windows are glass already.
+            #if !os(visionOS)
             if #available(iOS 26.0, tvOS 26.0, *) {
                 let glass = UIGlassEffect(style: apple == "glass" ? .regular : .clear)
                 glass.isInteractive = interactive
+                glass.tintColor = glassTint.map { UIColor(cgColor: $0) }
                 return glass
             }
+            #endif
             #if os(tvOS)
             // tvOS has no system materials; .regular is its nearest blur.
             return UIBlurEffect(style: .regular)

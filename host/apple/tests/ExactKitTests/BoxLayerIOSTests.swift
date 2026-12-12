@@ -4,6 +4,10 @@ import ImageIO
 import CExact
 import XCTest
 @testable import ExactKit
+@testable import ExactVideo
+@testable import ExactEffects
+@testable import ExactSvg
+@testable import ExactImages
 
 /// A box Core Animation can paint keeps no bitmap: background, one radius
 /// over a mask of corners, and a uniform border are layer properties; a
@@ -61,8 +65,8 @@ final class BoxLayerIOSTests: XCTestCase {
     /// The radius retains its viewport and resolves percentages per axis.
     func testACalculatedRadiusReadsTheKernelOnEachAxis() throws {
         let radius = try XCTUnwrap(CalculatedLength([
-            "calc": .number(calc("min(50%, 10vw)")),
-            "env": [0, 0, 0, 0, 300, 600, 1, 1, 0, 0]
+            "calc": .string("min(50%, 10vw)"),
+            "env": [0, 0, 0, 0, 300, 600, 1, 1, 0, 0, 16]
         ]))
         var style: NodeStyle = ["background_color": [36, 104, 172, 255]]
         for corner in ["top_left", "top_right", "bottom_right", "bottom_left"] {
@@ -73,8 +77,8 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertNil(FlatPaint(style), "a calculated radius needs the final box")
         // Cancellation precedes the final conversion to layout precision.
         let steep = BatchValue.calculation(try XCTUnwrap(CalculatedLength([
-            "calc": .number(calc("calc(1e9 * (min(0.1%, 1px) - 0.2px) + 10px)")),
-            "env": [0, 0, 0, 0, 300, 600, 1, 1, 0, 0]
+            "calc": .string("calc(1e9 * (min(0.1%, 1px) - 0.2px) + 10px)"),
+            "env": [0, 0, 0, 0, 300, 600, 1, 1, 0, 0, 16]
         ])))
         XCTAssertEqual(steep.length(basis: 200), 10)
     }
@@ -230,12 +234,12 @@ final class BoxLayerIOSTests: XCTestCase {
     private let blue: BatchValue = [0, 136, 255, 255]
 
     /// LLP 1116: a padding that resolves at layout (`min(10%, 20px)`
-    /// arrives as a calculation's handle) reads the content box the kernel published,
+    /// arrives as a calculation) reads the content box the kernel published,
     /// for the box and for each side; without one, the box's bounds.
     func testAPaddingResolvedAtLayoutReadsTheKernelsContentBox() throws {
         let padding = try XCTUnwrap(CalculatedLength([
-            "calc": .number(calc("min(10%, 20px)")),
-            "env": [0, 0, 0, 0, 300, 600, 1, 1, 0, 0]
+            "calc": .string("min(10%, 20px)"),
+            "env": [0, 0, 0, 0, 300, 600, 1, 1, 0, 0, 16]
         ]))
         let knots: NodeStyle = ["padding_top": .calculation(padding)]
         var style = knots
@@ -248,10 +252,51 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertEqual(n.contentBox(), CGRect(x: 0, y: 0, width: 300, height: 120), "a box sent none is its own content box")
     }
 
-    /// The kernel's handle for a CSS length text that is a calculation.
-    private func calc(_ text: String) -> Double {
-        let bytes = Array(text.utf8)
-        return Double(bytes.withUnsafeBufferPointer { exact_calc_parse($0.baseAddress, $0.count) })
+    /// A layout transition's size reaches a material as well as the painted
+    /// surface: the material is a view the node holds, so without it a glass
+    /// box jumps to its laid-out size while its border animates. It takes the
+    /// laid-out bounds back when the transition ends.
+    func testLayoutResizeSizesTheMaterialAndGivesItBack() throws {
+        for kind in ["glass", "ultra-thin"] {
+            let n = node([:], size: CGSize(width: 300, height: 48))
+            n.props["backgroundMaterial"] = kind
+            n.updateMaterial()
+            n.applyBoxLayer()
+            let material = try XCTUnwrap(n.glassSlot ?? n.materialView, kind)
+            XCTAssertEqual(material.frame, n.bounds, kind)
+            n.layoutResize = CGSize(width: 120, height: -8)
+            n.applySurface()
+            XCTAssertEqual(material.frame, CGRect(x: 0, y: 0, width: 420, height: 40), "\(kind) takes the shown size")
+            n.layoutResize = CGSize(width: 60, height: 0)
+            n.applySurface()
+            XCTAssertEqual(material.frame, CGRect(x: 0, y: 0, width: 360, height: 48), "\(kind) follows each frame")
+            n.layoutResize = .zero
+            n.applySurface()
+            XCTAssertNil(n.surface, kind)
+            XCTAssertEqual(material.frame, n.bounds, "\(kind) gives the size back")
+        }
+    }
+
+    /// A material's corners resolve at the shown size: a `50%` radius on a
+    /// box that is not square is an elliptical mask, which follows the box a
+    /// layout transition resizes and returns to `bounds` when it ends.
+    func testLayoutResizeReshapesTheMaterialsCorners() throws {
+        var style: NodeStyle = [:]
+        for corner in ["top_left", "top_right", "bottom_right", "bottom_left"] { style["border_radius_" + corner] = ["pct": 50] }
+        for kind in ["glass", "ultra-thin"] {
+            let n = node(style, size: CGSize(width: 300, height: 48))
+            n.props["backgroundMaterial"] = kind
+            n.updateMaterial()
+            let material = try XCTUnwrap(n.materialView, kind)
+            let outline = { (material.layer.mask as? CAShapeLayer)?.path?.boundingBoxOfPath }
+            XCTAssertEqual(outline(), n.bounds, kind)
+            n.layoutResize = CGSize(width: 120, height: -8)
+            n.applySurface()
+            XCTAssertEqual(outline(), CGRect(x: 0, y: 0, width: 420, height: 40), "\(kind) is clipped to the shown box")
+            n.layoutResize = .zero
+            n.applySurface()
+            XCTAssertEqual(outline(), n.bounds, "\(kind) is clipped to its bounds again")
+        }
     }
 
     private func node(_ style: NodeStyle, size: CGSize = CGSize(width: 300, height: 120)) -> NodeView {
@@ -281,14 +326,14 @@ final class BoxLayerIOSTests: XCTestCase {
         n.frame = CGRect(x: 0, y: 0, width: 300, height: 120)
         p.viewport.addSubview(n)
         n.applyStyle(plain)
-        XCTAssertTrue(p.boxFilters.isEmpty)
+        XCTAssertTrue(p.boxFilters!.isEmpty)
         XCTAssertNil(n.layer.mask)
         var filtered = plain; filtered["filter"] = filter
         n.applyStyle(filtered)
-        XCTAssertFalse(p.boxFilters.isEmpty, "the style that brings a filter makes the box's picture")
+        XCTAssertFalse(p.boxFilters!.isEmpty, "the style that brings a filter makes the box's picture")
         XCTAssertNotNil(n.layer.mask, "the box itself is hidden behind its picture")
         n.applyStyle(plain)
-        XCTAssertTrue(p.boxFilters.isEmpty)
+        XCTAssertTrue(p.boxFilters!.isEmpty)
         XCTAssertNil(n.layer.mask)
     }
 
@@ -350,11 +395,49 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertEqual(corners.layer.cornerRadius, 0)
     }
 
-    /// An image's decoded pixels are a sublayer's contents: the visible part
-    /// of the fitted image (`contentsRect`), carrying the radius, with no
-    /// bitmap painted for the view. An image whose clip the sublayer cannot
-    /// say (padding under a radius) draws as before.
-    func testAnImagesPixelsAreASublayersContents() throws {
+    /// A photo the pixel grid draws a device pixel wider than layout's box
+    /// fills the drawn box: clipped at layout's width, its last column was
+    /// bare, a hairline between two photos that meet.
+    func testAnImageFillsItsBoxAsTheGridDrawsIt() throws {
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 60, height: 40)).image { context in
+            UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 60, height: 40))
+        }.pngData())
+        let p = Presenter(), loader = RasterLoader(), resolver = AssetResolver(root: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        defer { loader.shutdown(); window.isHidden = true }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        p.viewport.traitOverrides.displayScale = 3
+        p.viewport.updateTraitsIfNeeded(); p.root.updateTraitsIfNeeded()
+        let image = NodeView(id: 1, kind: "image", presenter: p)
+        p.views[1] = image; p.viewport.addSubview(image)
+        image.applyStyle(["object_fit": .string("cover")])
+        // 6 to 81.5 points is 18 to 244.5 device pixels, drawn as 18 to 245
+        p.applyFrame(image, CGRect(x: 6, y: 6, width: 75.5, height: 75.5))
+        XCTAssertEqual(image.bounds.width, 227.0 / 3, accuracy: 1e-9)
+        image.loadGeneration = 1
+        loader.load(image, source: "data:image/png;base64," + png.base64EncodedString(), resolver: resolver)
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while image.raster == nil, Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        image.layer.displayIfNeeded()
+        let clip = try XCTUnwrap(image.imageLayer)
+        XCTAssertEqual(clip.frame, image.bounds, "the picture's clip is the drawn box, not layout's 75.5 points")
+        // The drawn box's last device-pixel column, 226, past layout's 75.5 points (226.5), is painted
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 227, height: 3, bitsPerComponent: 8, bytesPerRow: 227 * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.scaleBy(x: 3, y: 3)
+        image.layer.render(in: ctx)
+        let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+        XCTAssertEqual([bytes[226 * 4], bytes[226 * 4 + 3]], [255, 255], "its last column is the picture's")
+    }
+
+    /// An image's decoded pixels are its clip's own contents where the clip's
+    /// gravity says the fit (LLP 1171 D25), carrying the radius, with no
+    /// bitmap painted for the view. Placed off centre (`object-position`), or
+    /// decoded at another aspect than the natural one that `contain` and
+    /// `cover` fit by, they are a fitted sublayer's, which keeps the natural
+    /// aspect; under a radius the clip cannot say (padding over a radius),
+    /// they draw.
+    func testAnImagesPixelsAreItsClipsContents() throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("exact-image-layer-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -385,20 +468,23 @@ final class BoxLayerIOSTests: XCTestCase {
         let padded = image(2, ["object_fit": .string("cover"), "padding_left": 4, "border_radius_top_left": 20,
             "border_radius_top_right": 20, "border_radius_bottom_right": 20, "border_radius_bottom_left": 20])
         padded.applyContentBox(padding: [0, 0, 0, 4])
-        let skewed = image(3, ["object_fit": .string("cover")], "skewed.png")
+        let centred: BatchValue = .array([.object(["pct": .number(50)]), .object(["pct": .number(50)])])
+        let topLeft: BatchValue = .array([.object(["pct": .number(0)]), .object(["pct": .number(0)])])
+        let skewed = image(3, ["object_fit": .string("cover"), "object_position": topLeft], "skewed.png")
+        let skewedCentred = image(5, ["object_fit": .string("cover"), "object_position": centred], "skewed.png")
+        let explicit = image(6, ["object_fit": .string("cover"), "object_position": centred])
         let letterboxed = image(4, ["object_fit": .string("contain"), "border_radius_top_left": 8, "border_radius_top_right": 8,
             "border_radius_bottom_right": 8, "border_radius_bottom_left": 8])
         let end = Date(timeIntervalSinceNow: 5)
-        while (avatar.raster == nil || padded.raster == nil || skewed.raster == nil || letterboxed.raster == nil) && Date() < end { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
-        avatar.layer.displayIfNeeded(); padded.layer.displayIfNeeded(); skewed.layer.displayIfNeeded(); letterboxed.layer.displayIfNeeded()
+        while (avatar.raster == nil || padded.raster == nil || skewed.raster == nil || letterboxed.raster == nil || skewedCentred.raster == nil || explicit.raster == nil) && Date() < end { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+        for n in [avatar, padded, skewed, letterboxed, skewedCentred, explicit] { n.layer.displayIfNeeded() }
 
         let sub = try XCTUnwrap(avatar.imageLayer)
-        let whole = try XCTUnwrap(sub.sublayers?.first)
-        XCTAssertTrue((whole.contents as AnyObject?) === avatar.raster?.image.image)
+        XCTAssertTrue((sub.contents as AnyObject?) === avatar.raster?.image.image)
+        XCTAssertNil(sub.sublayers, "no fitted sublayer")
         XCTAssertNil(avatar.layer.contents, "no bitmap of the view's size")
         XCTAssertEqual(sub.frame, avatar.bounds)
-        XCTAssertEqual(whole.frame, CGRect(x: -20, y: 0, width: 80, height: 40))
-        XCTAssertEqual(whole.contentsGravity, .resize)
+        XCTAssertEqual(sub.contentsGravity, .resizeAspectFill)
         XCTAssertEqual(sub.cornerRadius, 20); XCTAssertTrue(sub.masksToBounds)
 
         XCTAssertNil(padded.imageLayer)
@@ -409,19 +495,26 @@ final class BoxLayerIOSTests: XCTestCase {
         let boxed = try XCTUnwrap(letterboxed.imageLayer)
         XCTAssertNil(letterboxed.layer.contents)
         XCTAssertEqual(boxed.frame, letterboxed.bounds)
-        XCTAssertEqual(boxed.sublayers?.first?.frame, CGRect(x: 0, y: 10, width: 40, height: 20))
+        XCTAssertTrue((boxed.contents as AnyObject?) === letterboxed.raster?.image.image)
+        XCTAssertEqual(boxed.contentsGravity, .resizeAspect)
         XCTAssertEqual(boxed.cornerRadius, 8); XCTAssertTrue(boxed.masksToBounds)
 
-        // The decoded aspect differs; the fitted rectangle retains the natural one.
+        XCTAssertNil(explicit.imageLayer?.sublayers, "an explicit 50% 50% centres it")
+        XCTAssertTrue((explicit.imageLayer?.contents as AnyObject?) === explicit.raster?.image.image)
+
+        // Decoded at the box's size, the aspect differs from the natural one,
+        // which `cover` fits by: centred or not, the fitted rectangle keeps it.
         let reduced = try XCTUnwrap(skewed.raster?.image.image)
         XCTAssertLessThan(reduced.width, 4000, "decoded at the box's size")
-        XCTAssertNotEqual(Double(reduced.width) / Double(reduced.height), 4000.0 / 1001, accuracy: 0.01)
+        XCTAssertNotEqual(Double(reduced.width) / Double(reduced.height), 4000.0 / 1001, accuracy: 0.001)
+        XCTAssertNil(skewedCentred.imageLayer?.contents)
+        XCTAssertEqual(try XCTUnwrap(skewedCentred.imageLayer?.sublayers?.first).bounds.width, 40 * 4000.0 / 1001, accuracy: 0.0001)
         let skewedSub = try XCTUnwrap(skewed.imageLayer)
         let skewedWhole = try XCTUnwrap(skewedSub.sublayers?.first)
         XCTAssertEqual(skewedWhole.contentsGravity, .resize)
         let fitted = 40 * 4000.0 / 1001
         XCTAssertEqual(skewedWhole.bounds.width, fitted, accuracy: 0.0001)
-        XCTAssertEqual(skewedWhole.frame.midX, 20, accuracy: 0.0001)
+        XCTAssertEqual(skewedWhole.frame.minX, 0, accuracy: 0.0001, "at the box's left edge")
 
         window.layoutIfNeeded(); CATransaction.flush()
         // UIKit's animated bounds and the pixels must cover the same box throughout a resize.
@@ -436,8 +529,8 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertEqual(pixelsBounds.fromValue as? NSValue, viewBounds.fromValue as? NSValue)
         XCTAssertEqual(sub.bounds.size, avatar.bounds.size)
         XCTAssertEqual(sub.animation(forKey: "position")?.duration ?? 0, viewBounds.duration, accuracy: 0.001, "its centre moves with the box")
-        XCTAssertEqual(whole.bounds.width / whole.bounds.height, 2, accuracy: 0.0001)
-        XCTAssertFalse(sub.animationKeys()?.contains { $0.hasPrefix("contentsRect") } ?? false)
+        XCTAssertEqual(sub.contentsGravity, .resizeAspectFill, "which crops the pixels in each frame")
+        XCTAssertFalse(sub.animationKeys()?.contains { $0.hasPrefix("contents") } ?? false)
         UIView.animate(withDuration: 0.8) {
             skewed.frame.size = CGSize(width: 160, height: 80)
             skewed.applyImageLayer()
@@ -467,14 +560,183 @@ final class BoxLayerIOSTests: XCTestCase {
         avatar.raster = nil
         XCTAssertNil(avatar.imageLayer, "no pixels outlive the lease")
         XCTAssertNil(sub.superlayer)
-        padded.raster = nil; skewed.raster = nil; letterboxed.raster = nil
+        padded.raster = nil; skewed.raster = nil; letterboxed.raster = nil; skewedCentred.raster = nil; explicit.raster = nil
+    }
+
+    /// An image's pixels move between its clip and a fitted picture in the caller's animation: taken from the clip,
+    /// the fitted picture starts where the clip showed it, centred or letterboxed, and moves to its place; moving back
+    /// to the centre, it finishes the move, through further passes and showing their sampling, before the clip takes
+    /// the pixels.
+    func testAnImageMovesBetweenItsClipAndAFittedPictureInUIKitsAnimation() throws {
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 80, height: 40)).image { context in
+            UIColor.red.setFill(); context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+            UIColor.blue.setFill(); context.fill(CGRect(x: 40, y: 0, width: 40, height: 40))
+        }.pngData())
+        let p = Presenter(), loader = RasterLoader(), resolver = AssetResolver(root: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        defer { loader.shutdown(); window.isHidden = true }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        let centred: BatchValue = .array([.object(["pct": .number(50)]), .object(["pct": .number(50)])])
+        let left: BatchValue = .array([.object(["pct": .number(0)]), .object(["pct": .number(50)])])
+        let image = NodeView(id: 1, kind: "image", presenter: p)
+        p.views[1] = image; p.viewport.addSubview(image)
+        image.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        image.applyStyle(["object_fit": .string("cover"), "object_position": centred])
+        image.loadGeneration = 1
+        loader.load(image, source: "data:image/png;base64," + png.base64EncodedString(), resolver: resolver)
+        let end = Date(timeIntervalSinceNow: 5)
+        while image.raster == nil && Date() < end { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        image.layer.displayIfNeeded(); window.layoutIfNeeded(); CATransaction.flush()
+        let clip = try XCTUnwrap(image.imageLayer)
+        XCTAssertNotNil(clip.contents, "centred, the clip holds the pixels")
+        func start(_ layer: CALayer) throws -> CGPoint {
+            let key = try XCTUnwrap(layer.animationKeys()?.first { $0.hasPrefix("position") })
+            let move = try XCTUnwrap(layer.animation(forKey: key) as? CABasicAnimation)
+            let from = try XCTUnwrap(move.fromValue as? NSValue).cgPointValue
+            return move.isAdditive ? CGPoint(x: layer.position.x + from.x, y: layer.position.y + from.y) : from
+        }
+
+        UIView.animate(withDuration: 0.3) {
+            image.applyStyle(["object_fit": .string("cover"), "object_position": left])
+            image.applyImageLayer()
+        }
+        let picture = try XCTUnwrap(clip.sublayers?.first)
+        XCTAssertNil(clip.contents)
+        XCTAssertEqual(picture.frame, CGRect(x: 0, y: 0, width: 80, height: 40), "its left half in the box")
+        XCTAssertEqual(try start(picture), CGPoint(x: 20, y: 20), "from the centre, where the clip showed it")
+
+        picture.removeAllAnimations()
+        UIView.animate(withDuration: 0.3) {
+            image.applyStyle(["object_fit": .string("cover"), "object_position": centred])
+            image.applyImageLayer()
+        }
+        XCTAssertTrue(clip.sublayers?.first === picture, "the fitted picture finishes its move")
+        XCTAssertNil(clip.contents)
+        XCTAssertEqual(try start(picture), CGPoint(x: 40, y: 20))
+        XCTAssertEqual(picture.frame, CGRect(x: -20, y: 0, width: 80, height: 40))
+        // Applied again while it moves, with another sampling, it keeps moving and shows that sampling
+        image.applyStyle(["object_fit": .string("cover"), "object_position": centred, "image_rendering": .string("crisp-edges")])
+        image.applyImageLayer(); image.layer.displayIfNeeded()
+        XCTAssertTrue(clip.sublayers?.first === picture, "still moving")
+        XCTAssertNil(clip.contents)
+        XCTAssertEqual(picture.magnificationFilter, .nearest)
+        let landed = Date(timeIntervalSinceNow: 5)
+        while clip.contents == nil && Date() < landed { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        XCTAssertNotNil(clip.contents, "the clip takes the pixels once the move lands")
+        XCTAssertNil(clip.sublayers)
+        XCTAssertEqual(clip.magnificationFilter, .nearest)
+
+        // Taken from a clip that letterboxed them (`contain`), the fitted picture starts at the letterbox
+        image.applyStyle(["object_fit": .string("contain"), "object_position": centred])
+        image.applyImageLayer(); CATransaction.flush()
+        XCTAssertEqual(clip.contentsGravity, .resizeAspect)
+        UIView.animate(withDuration: 0.3) {
+            image.applyStyle(["object_fit": .string("cover"), "object_position": left])
+            image.applyImageLayer()
+        }
+        let boxed = try XCTUnwrap(clip.sublayers?.first)
+        let grow = try XCTUnwrap((boxed.animation(forKey: "bounds") ?? boxed.animation(forKey: "bounds.size")) as? CABasicAnimation)
+        let delta = try XCTUnwrap(grow.fromValue as? NSValue)
+        let size = grow.keyPath == "bounds.size" ? delta.cgSizeValue : delta.cgRectValue.size
+        let from = grow.isAdditive ? CGSize(width: boxed.bounds.width + size.width, height: boxed.bounds.height + size.height) : size
+        XCTAssertEqual(from, CGSize(width: 40, height: 20), "the letterboxed picture, not the cover's")
+        XCTAssertEqual(boxed.bounds.size, CGSize(width: 80, height: 40))
+        clip.removeAllAnimations(); boxed.removeAllAnimations(); CATransaction.flush()
+
+        // Centred while only the clip moves (a box widening to the left-placed cover), the fitted picture stays until
+        // the clip lands
+        UIView.animate(withDuration: 0.3) { image.frame.size = CGSize(width: 80, height: 40); image.applyImageLayer() }
+        XCTAssertNotNil(clip.animation(forKey: "bounds") ?? clip.animation(forKey: "bounds.size"))
+        XCTAssertNil(boxed.animationKeys())
+        image.applyStyle(["object_fit": .string("cover"), "object_position": centred]); image.applyImageLayer()
+        XCTAssertTrue(clip.sublayers?.first === boxed, "kept while the clip moves")
+        let clipLanded = Date(timeIntervalSinceNow: 5)
+        while clip.contents == nil && Date() < clipLanded { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        XCTAssertNotNil(clip.contents, "the clip takes the pixels once it lands")
+        XCTAssertNil(clip.sublayers)
+
+        // Centred while a move that began placed at the left goes on, the fitted picture stays until it lands
+        image.applyStyle(["object_fit": .string("cover"), "object_position": left])
+        UIView.performWithoutAnimation { image.frame.size = CGSize(width: 40, height: 30); image.applyImageLayer() }
+        CATransaction.flush()
+        let shrunk = try XCTUnwrap(clip.sublayers?.first)
+        XCTAssertEqual(shrunk.frame, CGRect(x: 0, y: 0, width: 60, height: 30))
+        UIView.animate(withDuration: 0.3) { image.frame.size = CGSize(width: 80, height: 40); image.applyImageLayer() }
+        XCTAssertNotNil(shrunk.animation(forKey: "bounds") ?? shrunk.animation(forKey: "bounds.size"))
+        image.applyStyle(["object_fit": .string("cover"), "object_position": centred]); image.applyImageLayer()
+        XCTAssertTrue(clip.sublayers?.first === shrunk, "kept while it moves")
+        let moveLanded = Date(timeIntervalSinceNow: 5)
+        while clip.contents == nil && Date() < moveLanded { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        XCTAssertNotNil(clip.contents, "the clip takes the pixels once the move lands")
+        XCTAssertNil(clip.sublayers)
+        image.raster = nil
+    }
+
+    /// An image's half-transparent pixels show once: in the GPU capture (`Shadow`) while they change hands in the
+    /// transaction it captures in, between the clip's own contents and a fitted sublayer, the clip animating, since it
+    /// mirrors the model's contents and sublayers and only what an animation drives as presented; and in a box whose
+    /// sides `draw(_:)` paints, which paints no pixels a layer shows.
+    func testAnImagesPixelsShowOnce() throws {
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 40, height: 40)).image { context in
+            UIColor(red: 1, green: 0, blue: 0, alpha: 0.5).setFill(); context.fill(CGRect(x: 0, y: 0, width: 40, height: 40))
+        }.pngData())
+        let p = Presenter(), loader = RasterLoader(), resolver = AssetResolver(root: URL(fileURLWithPath: NSTemporaryDirectory()))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+        defer { loader.shutdown(); window.isHidden = true }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        func image(_ id: UInt32, _ style: NodeStyle) -> NodeView {
+            let n = NodeView(id: id, kind: "image", presenter: p)
+            p.views[id] = n; p.viewport.addSubview(n)
+            n.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+            n.applyStyle(style)
+            n.loadGeneration = 1
+            loader.load(n, source: "data:image/png;base64," + png.base64EncodedString(), resolver: resolver)
+            return n
+        }
+        let centred: BatchValue = .array([.object(["pct": .number(50)]), .object(["pct": .number(50)])])
+        let topLeft: BatchValue = .array([.object(["pct": .number(0)]), .object(["pct": .number(0)])])
+        let held = image(1, ["object_position": centred])
+        let blue: BatchValue = .array([0, 0, 255, 255].map { .number($0) }), red: BatchValue = .array([255, 0, 0, 255].map { .number($0) })
+        let sided = image(2, ["border_width": 2, "border_color_top": red, "border_color_right": blue, "border_color_bottom": blue, "border_color_left": blue])
+        let end = Date(timeIntervalSinceNow: 5)
+        while (held.raster == nil || sided.raster == nil) && Date() < end { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        held.layer.displayIfNeeded(); sided.layer.displayIfNeeded()
+
+        func alpha(_ bitmap: Bitmap) throws -> Int { Int(try XCTUnwrap(bitmap.bytes).assumingMemoryBound(to: UInt8.self)[(20 * 40 + 20) * 4 + 3]) }
+        XCTAssertTrue(sided.boxDrawn)
+        XCTAssertNotNil(sided.imageLayer)
+        let drawn = try XCTUnwrap(Bitmap.blank(width: 40, height: 40))
+        sided.layer.render(in: drawn.context)
+        XCTAssertEqual(try alpha(drawn), 128, accuracy: 2, "the clip's pixels, not drawn under them again")
+
+        guard let shadow = Shadow.shared else { throw XCTSkip("the GPU capture needs a Metal device") }
+        let clip = try XCTUnwrap(held.imageLayer)
+        XCTAssertNotNil(clip.contents)
+        // An animation that holds the opacity at 1 keeps the clip animating
+        let pulse = CABasicAnimation(keyPath: "opacity"); pulse.fromValue = 1; pulse.toValue = 1; pulse.duration = 60
+        clip.add(pulse, forKey: "pulse")
+        CATransaction.flush()
+        func captured() throws -> Int {
+            let bitmap = try XCTUnwrap(Bitmap.blank(width: 40, height: 40))
+            XCTAssertTrue(shadow.render(held, scale: 1, into: bitmap))
+            return try alpha(bitmap)
+        }
+        XCTAssertEqual(try captured(), 128, accuracy: 2)
+        held.applyStyle(["object_position": topLeft]); held.applyImageLayer()
+        XCTAssertNil(clip.contents); XCTAssertNotNil(clip.sublayers?.first)
+        XCTAssertEqual(try captured(), 128, accuracy: 2, "handed to a fitted sublayer in this transaction, once")
+        CATransaction.flush()
+        held.applyStyle(["object_position": centred]); held.applyImageLayer()
+        XCTAssertNotNil(clip.contents); XCTAssertNil(clip.sublayers)
+        XCTAssertEqual(try captured(), 128, accuracy: 2, "taken back by the clip in this transaction, once")
+        held.raster = nil; sided.raster = nil
     }
 
     /// A `-exact-tint-color` draws the bitmap as a template from the same decoded
     /// pixels, through `draw(_:)` (a canvas capture drops a mask layer): the
     /// opaque half takes the tint, the transparent half stays clear, and a
     /// `light-dark()` tint follows a live appearance change. Without the row
-    /// the pixels are the sublayer's contents again.
+    /// the pixels are a layer's contents again.
     /// A bordered rounded image's pixels end at the border's inner curve
     /// (CSS Backgrounds 3 §5.3), as `BoxLayerMacTests` checks on AppKit.
     func testABorderedRoundedImageIsClippedToTheBordersInnerCurve() throws {
@@ -557,9 +819,374 @@ final class BoxLayerIOSTests: XCTestCase {
 
         mark.applyStyle(["object_fit": .string("contain")])
         mark.layer.displayIfNeeded()
-        let sub = try XCTUnwrap(mark.imageLayer)
-        XCTAssertTrue((sub.sublayers?.first?.contents as AnyObject?) === mark.raster?.image.image)
+        XCTAssertTrue((mark.imageContentLayer?.contents as AnyObject?) === mark.raster?.image.image)
         mark.raster = nil
+    }
+
+    /// A scroller's children are its scroll view's, so its radius reaches them as the scroll view's corner
+    /// (expo/exact#1442): one radius over the corners that have one, on Apple's continuous curve where the style
+    /// asks, following the style, the box's size and a reach past the box. Under a border the clip is the padding
+    /// edge's, a mask that stays over the box as the scroll view scrolls and comes back after a layout transition.
+    /// A zoomed scroller keeps its zoom. Corners that differ leave the scroll view square, and so does a box whose
+    /// own layer clips.
+    func testAScrollersRadiusClipsItsContent() throws {
+        let p = Presenter(), window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        defer { window.isHidden = true }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        let all: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner, .layerMinXMaxYCorner]
+        let red: [UInt8] = [255, 0, 0, 255], blue: [UInt8] = [0, 0, 255, 255], clear: [UInt8] = [0, 0, 0, 0]
+        func look(_ rows: [String: Any], x: String = "auto") -> [String: Any] {
+            ["op": "style", "id": 2, "style": rows.merging(["overflow_x": x, "overflow_y": "auto", "min_zoom": 1, "max_zoom": 4,
+                                                             "background_color": [0, 0, 255, 255]]) { a, _ in a }]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "view", "style": ["background_color": [255, 0, 0, 255]]],
+            look(["border_radius": 24.0]),
+            ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 200], ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 120, "h": 120],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 120, "h": 300], ["op": "content", "id": 2, "w": 120, "h": 300],
+            ["op": "props", "id": 2, "set": ["scrollZoom": "2"]],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), child = try XCTUnwrap(p.views[3]), scroll = try XCTUnwrap(node.scroll)
+        /// The scroller as its layers draw it, 120 points square at 1x: the pixel at a point. The child covers the
+        /// whole box, over its blue ground.
+        func shot() throws -> (Int, Int) -> [UInt8] {
+            window.layoutIfNeeded()
+            node.layer.displayIfNeeded(); child.layer.displayIfNeeded()
+            let context = try XCTUnwrap(CGContext(data: nil, width: 120, height: 120, bitsPerComponent: 8, bytesPerRow: 480,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            // A bitmap's rows run top down and its context's y bottom up: the layer is drawn top down into it.
+            context.translateBy(x: 0, y: 120); context.scaleBy(x: 1, y: -1)
+            node.layer.render(in: context)
+            let bytes = Array(UnsafeBufferPointer(start: try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self), count: 120 * 480))
+            return { x, y in Array(bytes[(y * 480 + x * 4)..<(y * 480 + x * 4 + 4)]) }
+        }
+        var at = try shot()
+        XCTAssertFalse(node.clipsToBounds, "a box that scrolls both axes leaves the clip to its scroll view")
+        XCTAssertEqual(scroll.layer.cornerRadius, 24)
+        XCTAssertEqual(scroll.layer.maskedCorners, all)
+        XCTAssertEqual(scroll.layer.cornerCurve, .circular)
+        XCTAssertTrue(scroll.clipsToBounds)
+        XCTAssertNil(scroll.layer.mask, "with no border the layer's radius is the padding edge")
+        XCTAssertEqual(at(60, 60), red, "the child fills the scroller")
+        XCTAssertEqual(at(3, 3), clear, "and stops at the curve")
+        XCTAssertEqual(scroll.zoomScale, 2)
+
+        // An 8 point border: the padding edge's corner has radius 16 round the box's centre, (24, 24). (10, 10) is
+        // 19.8 from it, inside the box's curve and outside the padding edge's; (14, 14) is 14.1 from it, inside both.
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0, "border_color_top": [0, 255, 0, 128]])]))
+        /// Half green over the blue ground, with none of the child's red.
+        func borderOverGround(_ ink: [UInt8], _ message: String) {
+            XCTAssertEqual(ink[0], 0, message)
+            XCTAssertEqual(Double(ink[1]), 128, accuracy: 2, message)
+            XCTAssertEqual(Double(ink[2]), 127, accuracy: 2, message)
+        }
+        for offset: CGFloat in [0, 40] {
+            scroll.contentOffset.y = offset
+            at = try shot()
+            XCTAssertEqual(scroll.contentOffset.y, offset)
+            XCTAssertEqual(scroll.layer.mask?.position, scroll.bounds.origin, "the mask is over the box, scrolled by \(offset)")
+            XCTAssertNil(scroll.layer.mask?.animationKeys(), "and is there at once")
+            XCTAssertEqual(scroll.layer.cornerRadius, 0, "no radius of a layer the size of the border box is the padding edge")
+            XCTAssertEqual(at(60, 60), red)
+            XCTAssertEqual(at(14, 14), red, "the child reaches the padding edge's curve, scrolled by \(offset)")
+            borderOverGround(at(10, 10), "and stops there, so a translucent border shows the ground in its corner, scrolled by \(offset)")
+            borderOverGround(at(60, 4), "and along its side, scrolled by \(offset)")
+            XCTAssertEqual(at(3, 3), clear)
+        }
+        scroll.contentOffset.y = 0
+        let edge = try XCTUnwrap(scroll.layer.mask)
+        node.layoutResize = CGSize(width: 0, height: 20); node.applyTransform(); node.applySurface()
+        XCTAssertFalse(scroll.layer.mask === edge, "a layout transition's surface masks the scroll view at its own size")
+        for offset: CGFloat in [0, 40] {
+            scroll.contentOffset.y = offset
+            scroll.layoutIfNeeded()
+            XCTAssertTrue(node.hitTest(CGPoint(x: 60, y: 116), with: nil) === child, "expanded surface admits hits past original padding edge, offset \(offset)")
+        }
+        node.layoutResize = CGSize(width: 0, height: -40); node.applyTransform(); node.applySurface()
+        for offset: CGFloat in [0, 40] {
+            scroll.contentOffset.y = offset
+            scroll.layoutIfNeeded()
+            XCTAssertTrue(node.hitTest(CGPoint(x: 60, y: 76), with: nil) === scroll, "contracted surface rejects hits outside shrunk padding edge, offset \(offset)")
+            XCTAssertNil(node.hitTest(CGPoint(x: 60, y: 90), with: nil), "and past the shown box, offset \(offset)")
+            XCTAssertTrue(node.hitTest(CGPoint(x: 60, y: 40), with: nil) === child, "contracted surface admits hits inside shrunk padding edge, offset \(offset)")
+        }
+        scroll.contentOffset.y = 0
+        scroll.layoutIfNeeded()
+        node.layoutResize = .zero; node.applyTransform(); node.applySurface()
+        XCTAssertTrue(scroll.layer.mask === edge, "and the padding edge is back when it ends")
+        borderOverGround(try shot()(10, 10), "after a layout transition")
+
+        // Removing border-radius while keeping a border keeps the rectangular padding-edge mask.
+        p.apply(wireBatch([look(["border_width": 8.0, "border_color_top": [0, 255, 0, 128]])]))
+        at = try shot()
+        XCTAssertNotNil(scroll.layer.mask, "a square bordered scroller still clips to its padding edge")
+        borderOverGround(at(4, 60), "translucent border keeps showing ground after radius removal")
+        XCTAssertEqual(at(10, 60), red, "child shows inside square padding edge")
+        XCTAssertTrue(node.hitTest(CGPoint(x: 4, y: 60), with: nil) === scroll, "under square border is scroll view's")
+        XCTAssertTrue(node.hitTest(CGPoint(x: 10, y: 60), with: nil) === child, "inside square padding edge hits child")
+
+        // Borders of two widths make the padding edge's corner an ellipse, 8 by 20 round (24, 24).
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 4.0, "border_width_left": 16.0, "border_color_top": [0, 0, 0, 0]])]))
+        at = try shot()
+        XCTAssertEqual(at(18, 6), blue, "outside the ellipse, inside the padding box and the box's curve")
+        XCTAssertEqual(at(22, 12), red, "inside it")
+        // The top and bottom borders differ: the edge is the node's, top down.
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 2.0, "border_width_top": 20.0, "border_color_top": [0, 0, 0, 0]])]))
+        at = try shot()
+        XCTAssertEqual(at(60, 12), blue, "under the top border")
+        XCTAssertEqual(at(60, 24), red)
+        XCTAssertEqual(at(60, 108), red, "to the bottom border, which is thin")
+        XCTAssertEqual(at(60, 119), blue)
+        // A border wider than the radius leaves the padding edge square.
+        p.apply(wireBatch([look(["border_radius": 6.0, "border_width": 8.0, "border_color_top": [0, 0, 0, 0]])]))
+        at = try shot()
+        XCTAssertEqual(at(9, 9), red)
+        XCTAssertEqual(at(6, 6), blue)
+
+        p.apply(wireBatch([look(["border_radius": 8.0, "corner_shape": ["apple", "apple", "apple", "apple"]])]))
+        _ = try shot()
+        XCTAssertNil(scroll.layer.mask, "the border gone, the layer's radius again")
+        XCTAssertEqual(scroll.layer.cornerRadius, 8, "a new radius")
+        XCTAssertEqual(scroll.layer.cornerCurve, .continuous)
+        XCTAssertEqual(scroll.zoomScale, 2, "the zoom is kept")
+
+        // One hidden axis (`clipsItself`) with a border still clips scrolled content to its padding edge.
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0, "border_color_top": [0, 255, 0, 128]], x: "hidden")]))
+        at = try shot()
+        XCTAssertTrue(node.clipsToBounds)
+        XCTAssertNotNil(scroll.layer.mask, "self-clipping border box still clips scrolled content to its padding edge")
+        borderOverGround(at(4, 60), "hidden/auto border keeps child out from under border")
+        XCTAssertTrue(node.hitTest(CGPoint(x: 4, y: 60), with: nil) === scroll)
+        XCTAssertEqual(scroll.zoomScale, 1, "a scroller that scrolls one axis has no zoom")
+
+        p.apply(wireBatch([look(["border_radius_top_left": 24.0, "border_radius_top_right": 24.0])]))
+        _ = try shot()
+        XCTAssertEqual(scroll.layer.cornerRadius, 24)
+        XCTAssertEqual(scroll.layer.maskedCorners, [.layerMinXMinYCorner, .layerMaxXMinYCorner], "only the corners that have it")
+        XCTAssertEqual(scroll.layer.cornerCurve, .circular)
+
+        p.apply(wireBatch([look(["border_radius": 24.0]), ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 30, "h": 120]]))
+        _ = try shot()
+        XCTAssertEqual(scroll.layer.cornerRadius, 15, "reduced with the box")
+        XCTAssertEqual(scroll.layer.maskedCorners, all)
+        p.apply(wireBatch([["op": "frame", "id": 2, "x": 0, "y": 0, "w": 120, "h": 120]]))
+        _ = try shot()
+        XCTAssertEqual(scroll.layer.cornerRadius, 24)
+
+        node.setReach(UIEdgeInsets(top: 20, left: 0, bottom: 0, right: 0))
+        XCTAssertEqual(scroll.layer.cornerRadius, 0, "a scroll view drawn past the box has its corners elsewhere")
+        node.setReach(.zero)
+        XCTAssertEqual(scroll.layer.cornerRadius, 24)
+
+        p.apply(wireBatch([look(["border_radius_top_left": 18.0, "border_radius_top_right": 4.0])]))
+        at = try shot()
+        XCTAssertEqual(scroll.layer.cornerRadius, 0, "corners that differ need a path")
+        XCTAssertNotNil(scroll.layer.mask, "differing corners mask the scroll view")
+        XCTAssertEqual(at(2, 2), clear, "top-left radius 18 clips outside its curve")
+        XCTAssertEqual(at(117, 2), red, "top-right radius 4 stays inside its curve")
+        XCTAssertEqual(at(2, 117), red, "bottom-left radius 0 stays square")
+        // `scroll.bounds.origin` may be non-zero after the zoom + resize above; test in both node and scroll bounds coordinates.
+        let origin = scroll.bounds.origin
+        XCTAssertTrue(scroll.hitTest(CGPoint(x: origin.x + 2, y: origin.y + 2), with: nil) === scroll, "clipped corner is the scroll view's, not the child's")
+        XCTAssertTrue(scroll.hitTest(CGPoint(x: origin.x + 60, y: origin.y + 60), with: nil) === child)
+
+        // Differing corners with a translucent border clip to the padding edge while scrolled.
+        p.apply(wireBatch([look(["border_radius_top_left": 28.0, "border_radius_top_right": 8.0,
+                                 "border_width": 6.0, "border_color_top": [0, 255, 0, 128]])]))
+        for offset: CGFloat in [0, 40] {
+            scroll.contentOffset.y = offset
+            at = try shot()
+            borderOverGround(at(10, 10), "top-left 28 with 6 border clips child at (10, 10), offset \(offset)")
+            XCTAssertEqual(at(112, 8), red, "top-right 8 with 6 border leaves radius 2 inner curve, offset \(offset)")
+            XCTAssertEqual(at(8, 112), red, "bottom-left 0 with 6 border stays square inside border, offset \(offset)")
+            XCTAssertTrue(node.hitTest(CGPoint(x: 10, y: 10), with: nil) === scroll, "under border is scroll view's, offset \(offset)")
+            XCTAssertTrue(node.hitTest(CGPoint(x: 60, y: 60), with: nil) === child, "inside padding edge hits child, offset \(offset)")
+        }
+        scroll.contentOffset.y = 0
+
+        // Elliptical corners: 50% on a 120×60 box is a 60×30 ellipse; (10, 10) lies outside ((50/60)^2 + (20/30)^2 = 1.14 > 1), (20, 14) inside.
+        p.apply(wireBatch([look(["border_radius": ["pct": 50.0]]), ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 120, "h": 60]]))
+        at = try shot()
+        XCTAssertEqual(scroll.layer.cornerRadius, 0, "elliptical corners use a path")
+        XCTAssertNotNil(scroll.layer.mask)
+        XCTAssertEqual(at(10, 10), clear, "outside the 60×30 ellipse")
+        XCTAssertEqual(at(20, 14), red, "inside the 60×30 ellipse")
+        p.apply(wireBatch([["op": "frame", "id": 2, "x": 0, "y": 0, "w": 120, "h": 120]]))
+
+        // Non-Apple corner-shape: bevel (superellipse K = 0) of radius 24 cuts x + y < 24; (10, 10) is outside a bevel (10+10=20<24) though inside a circle.
+        p.apply(wireBatch([look(["border_radius": 24.0, "corner_shape": [0.0, 0.0, 0.0, 0.0]])]))
+        at = try shot()
+        XCTAssertEqual(scroll.layer.cornerRadius, 0, "non-Apple corner-shape uses a path")
+        XCTAssertNotNil(scroll.layer.mask)
+        XCTAssertEqual(at(10, 10), clear, "outside the bevel diagonal")
+        XCTAssertEqual(at(15, 15), red, "inside the bevel diagonal")
+
+        // A default material popover with a non-Apple corner-shape drops glass and uses the bevel padding-edge mask.
+        p.apply(wireBatch([
+            ["op": "props", "id": 2, "set": ["defaultSurface": "true", "popover": "auto", "defaultSurfaceRadius": "16"]],
+            look(["border_radius": 24.0, "corner_shape": [0.0, 0.0, 0.0, 0.0]]),
+        ]))
+        node.isHidden = false // as open: a closed popover shows nothing
+        at = try shot()
+        XCTAssertNil(node.materialView, "non-Apple corner-shape declines the default glass surface")
+        XCTAssertNotNil(scroll.layer.mask, "and clips the scroller with the bevel path")
+        XCTAssertEqual(at(10, 10), clear, "default surface bevel clips outside its diagonal")
+        XCTAssertEqual(at(15, 15), red, "default surface bevel keeps inside its diagonal")
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["defaultSurface": "false"]]]))
+
+        p.apply(wireBatch([look(["border_radius": 24.0], x: "hidden")]))
+        _ = try shot()
+        XCTAssertTrue(node.clipsToBounds, "one axis hidden: the box's own layer clips")
+        XCTAssertEqual(node.layer.cornerRadius, 24)
+        XCTAssertEqual(try XCTUnwrap(node.scroll).layer.cornerRadius, 0, "and its scroll view needs no corner")
+        XCTAssertNil(try XCTUnwrap(node.scroll).layer.mask)
+    }
+
+    /// The padding edge's mask cuts UIKit's scroll indicators too, which lie at the scroll view's edge, over the
+    /// border (expo/exact#1442). They keep inside the edge by the border's widths, on both axes, over whatever
+    /// insets they had, and go back when the border goes; D14's writer, which writes the insets whole, adds the
+    /// widths. So under a transparent border each indicator's ink shows, inside the padding edge.
+    func testAScrollersIndicatorsKeepInsideItsPaddingEdge() throws {
+        // Below the screen's top band, whose depth UIKit would add to the vertical indicator's insets.
+        let p = Presenter(), window = UIWindow(frame: CGRect(x: 0, y: 200, width: 200, height: 200))
+        defer { window.isHidden = true }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        func look(_ rows: [String: Any]) -> [String: Any] {
+            ["op": "style", "id": 2, "style": rows.merging(["overflow_x": "auto", "overflow_y": "auto", "border_color_top": [0, 0, 0, 0],
+                                                             "background_color": [0, 0, 255, 255]]) { a, _ in a }]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "view", "style": ["background_color": [255, 0, 0, 255]]],
+            look(["border_radius": 24.0]),
+            ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 200], ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 120, "h": 120],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 400, "h": 400], ["op": "content", "id": 2, "w": 400, "h": 400],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), child = try XCTUnwrap(p.views[3]), scroll = try XCTUnwrap(node.scroll)
+        // Insets it already has, as a keyboard or a page band gives them.
+        let had = (vertical: UIEdgeInsets(top: 5, left: 0, bottom: 7, right: 0), horizontal: UIEdgeInsets(top: 0, left: 3, bottom: 0, right: 9))
+        scroll.verticalScrollIndicatorInsets = had.vertical
+        scroll.horizontalScrollIndicatorInsets = had.horizontal
+        func insets(_ border: UIEdgeInsets, _ message: String) {
+            window.layoutIfNeeded()
+            XCTAssertEqual(scroll.verticalScrollIndicatorInsets, had.vertical.adding(border), message)
+            XCTAssertEqual(scroll.horizontalScrollIndicatorInsets, had.horizontal.adding(border), message)
+        }
+        /// UIKit's two indicators, shown, as rects of the node: the taller one is the vertical.
+        func indicators() throws -> (vertical: CGRect, horizontal: CGRect) {
+            scroll.flashScrollIndicators()
+            window.layoutIfNeeded()
+            let bars = scroll.subviews.filter { String(describing: type(of: $0)) == "_UIScrollViewScrollIndicator" }
+            XCTAssertEqual(bars.count, 2, "\(scroll.subviews)")
+            for bar in bars { bar.layer.removeAllAnimations(); bar.alpha = 1 }
+            let rects = bars.map { node.convert($0.bounds, from: $0) }
+            return (try XCTUnwrap(rects.first { $0.height > $0.width }), try XCTUnwrap(rects.first { $0.width > $0.height }))
+        }
+        /// The node as its layers draw it, 120 points square at 1x: the pixel at a point.
+        func shot() throws -> (CGPoint) -> [UInt8] {
+            node.layer.displayIfNeeded(); child.layer.displayIfNeeded()
+            let context = try XCTUnwrap(CGContext(data: nil, width: 120, height: 120, bitsPerComponent: 8, bytesPerRow: 480,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            // A bitmap's rows run top down and its context's y bottom up: the layer is drawn top down into it.
+            context.translateBy(x: 0, y: 120); context.scaleBy(x: 1, y: -1)
+            node.layer.render(in: context)
+            let bytes = Array(UnsafeBufferPointer(start: try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self), count: 120 * 480))
+            return { at in Array(bytes[(Int(at.y) * 480 + Int(at.x) * 4)..<(Int(at.y) * 480 + Int(at.x) * 4 + 4)]) }
+        }
+        let red: [UInt8] = [255, 0, 0, 255], blue: [UInt8] = [0, 0, 255, 255]
+        insets(.zero, "no border: as they were")
+        // Mid-range on both axes, where each indicator is clear of the corners' curves.
+        scroll.contentOffset = CGPoint(x: 140, y: 140)
+        var bars = try indicators()
+        XCTAssertGreaterThan(bars.vertical.maxX, 112, "with no border the vertical indicator is at the box's edge")
+        XCTAssertGreaterThan(bars.horizontal.maxY, 112, "and the horizontal one at its foot")
+
+        // An 8 point transparent border: the padding box is 104 points square from (8, 8).
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0])]))
+        insets(UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8), "the border's widths more, on both")
+        let edge = try XCTUnwrap((scroll.layer.mask as? CAShapeLayer)?.path), padding = CGRect(x: 8, y: 8, width: 104, height: 104)
+        for offset in [CGPoint.zero, CGPoint(x: 140, y: 140), CGPoint(x: 280, y: 280)] {
+            scroll.contentOffset = offset
+            bars = try indicators()
+            XCTAssertTrue(padding.contains(bars.vertical), "the vertical indicator is inside the padding box at \(offset): \(bars.vertical)")
+            XCTAssertTrue(padding.contains(bars.horizontal), "the horizontal indicator is inside the padding box at \(offset): \(bars.horizontal)")
+        }
+        scroll.contentOffset = CGPoint(x: 140, y: 140)
+        bars = try indicators()
+        let at = try shot()
+        for (name, bar) in [("vertical", bars.vertical), ("horizontal", bars.horizontal)] {
+            for corner in [CGPoint(x: bar.minX, y: bar.minY), CGPoint(x: bar.maxX, y: bar.minY), CGPoint(x: bar.maxX, y: bar.maxY), CGPoint(x: bar.minX, y: bar.maxY)] {
+                XCTAssertTrue(edge.contains(corner), "the \(name) indicator is inside the padding edge's mask: \(bar)")
+            }
+            let ink = at(CGPoint(x: bar.midX, y: bar.midY))
+            XCTAssertNotEqual(ink, red, "the \(name) indicator's ink shows over the child at \(bar)")
+            XCTAssertNotEqual(ink, blue, "and is not cut to the ground")
+        }
+        XCTAssertEqual(at(CGPoint(x: 60, y: 60)), red, "the child shows where no indicator is")
+        XCTAssertEqual(at(CGPoint(x: 116, y: 60)), blue, "and the transparent border shows the ground, with no indicator in it")
+        XCTAssertEqual(at(CGPoint(x: 60, y: 116)), blue)
+
+        // A keyboard's term moves by its difference, over the border's.
+        let keyboard = KeyboardInset()
+        keyboard.apply(30, to: scroll)
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.bottom, had.vertical.bottom + 8 + 30)
+        keyboard.apply(0, to: scroll)
+        insets(UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8), "the keyboard gone")
+
+        // Borders of other widths, and a layout transition, which masks at the same edge.
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 4.0, "border_width_left": 16.0])]))
+        insets(UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 4), "the new widths")
+        node.layoutResize = CGSize(width: 0, height: 20); node.applyTransform(); node.applySurface()
+        insets(UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 4), "kept through a layout transition")
+        let surfaceMask = try XCTUnwrap(scroll.layer.mask)
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 2.0, "border_width_top": 12.0, "border_width_right": 6.0])]))
+        insets(UIEdgeInsets(top: 12, left: 2, bottom: 2, right: 6), "new widths while the surface owns the mask")
+        XCTAssertTrue(scroll.layer.mask === surfaceMask)
+        p.apply(wireBatch([look(["border_radius": 24.0])]))
+        insets(.zero, "the border removed while the surface owns the mask")
+        var during = ScrollInsetsIOS.Rows()
+        during.verticalIndicator = [5, 0, 7, 0]; during.horizontalIndicator = [0, 9, 0, 3]
+        ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: during)
+        let bare = (vertical: scroll.verticalScrollIndicatorInsets, horizontal: scroll.horizontalScrollIndicatorInsets)
+        /// What D14's writer writes under a padding mask: each inset at least the mask's depth on its edge.
+        func floored(_ written: UIEdgeInsets) -> UIEdgeInsets {
+            let mask = scroll.paddingInset
+            return UIEdgeInsets(top: max(written.top, mask.top), left: max(written.left, mask.left),
+                                bottom: max(written.bottom, mask.bottom), right: max(written.right, mask.right))
+        }
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 4.0, "border_width_left": 16.0])]))
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets, floored(bare.vertical), "the mask's change writes the insets again, its depth a floor")
+        XCTAssertEqual(scroll.horizontalScrollIndicatorInsets, floored(bare.horizontal))
+        ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: during)
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets, floored(bare.vertical), "once, however often it writes")
+        XCTAssertTrue(scroll.layer.mask === surfaceMask)
+        node.layoutResize = .zero; node.applyTransform(); node.applySurface()
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets, floored(bare.vertical), "and after the surface")
+        XCTAssertEqual(scroll.horizontalScrollIndicatorInsets, floored(bare.horizontal))
+
+        // D14's writer writes the insets whole: the same rows, with the border and without.
+        p.apply(wireBatch([look(["border_radius": 24.0])]))
+        insets(.zero, "the border gone: as they were")
+        XCTAssertNil(scroll.layer.mask)
+        var rows = ScrollInsetsIOS.Rows()
+        rows.verticalIndicator = [5, 0, 7, 0]; rows.horizontalIndicator = [0, 9, 0, 3]
+        ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: rows)
+        let written = (vertical: scroll.verticalScrollIndicatorInsets, horizontal: scroll.horizontalScrollIndicatorInsets)
+        p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0])]))
+        ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: rows)
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets, floored(written.vertical), "the border's widths are the writer's floor")
+        XCTAssertEqual(scroll.horizontalScrollIndicatorInsets, floored(written.horizontal))
+        ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: rows)
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets, floored(written.vertical), "once, however often it writes")
+        p.apply(wireBatch([look(["border_radius": 24.0])]))
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets, written.vertical, "and the border gone leaves what it wrote")
+        XCTAssertEqual(scroll.horizontalScrollIndicatorInsets, written.horizontal)
+        bars = try indicators()
+        XCTAssertGreaterThan(bars.vertical.maxX, 112, "the indicators are back at the box's edge")
+        XCTAssertGreaterThan(bars.horizontal.maxY, 112)
     }
 }
 #endif

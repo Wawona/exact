@@ -7,6 +7,7 @@
 //! handed, a stale time that asks the source again (D7), and the targets
 //! with no store.
 
+use crate::source::{boxed, Source};
 use exact_runner::{CallOrigin, Dispatch, Outcome, Reply, Response, Runner, Work};
 use serde_json::{json, Value as Json};
 #[cfg(unix)]
@@ -86,13 +87,13 @@ const EXPIRES: f64 = 1_790_000_060_000.0;
 /// A runner over the app on `target`, `bound` implementations bound under
 /// the agent and played by the native slot: `listPurchases` answers one
 /// subscription that goes stale at [`EXPIRES`].
-fn boot(name: &str, target: &str, bound: &[&str]) -> (App, Runner<Grants>, Calls) {
+fn boot(name: &str, target: &str, bound: &[&str]) -> (App, Runner<Source>, Calls) {
     let app = App::new(name);
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = Runner::boot(
         plan,
-        Grants,
+        boxed(Grants),
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",
@@ -124,7 +125,7 @@ fn boot(name: &str, target: &str, bound: &[&str]) -> (App, Runner<Grants>, Calls
     (app, r, calls)
 }
 
-fn pump(r: &mut Runner<Grants>, parked: &mut Vec<(u64, u64)>) {
+fn pump(r: &mut Runner<Source>, parked: &mut Vec<(u64, u64)>) {
     for _ in 0..8 {
         let outs = r.take_requests();
         let released = r.release_work();
@@ -148,7 +149,7 @@ fn pump(r: &mut Runner<Grants>, parked: &mut Vec<(u64, u64)>) {
     }
 }
 
-fn run(r: &mut Runner<Grants>, ticket: u64, dispatch: Dispatch) {
+fn run(r: &mut Runner<Source>, ticket: u64, dispatch: Dispatch) {
     let outcome = match dispatch {
         Dispatch::Run(Work::Now(work)) => work(),
         Dispatch::Run(Work::Later(work)) => {
@@ -168,11 +169,11 @@ fn called(calls: &Calls, key: &str, name: &str) -> Vec<Json> {
         .collect()
 }
 
-fn logs(r: &Runner<Grants>) -> String {
+fn logs(r: &Runner<Source>) -> String {
     exact_runner::agent::handle(r, r#"{"op":"logs"}"#)
 }
 
-fn tap(r: &mut Runner<Grants>, parked: &mut Vec<(u64, u64)>, ticket: u64, choice: &str) {
+fn tap(r: &mut Runner<Source>, parked: &mut Vec<(u64, u64)>, ticket: u64, choice: &str) {
     let line = json!({ "op": "tap", "ticket": ticket, "choice": choice }).to_string();
     let (said, _) = exact_runner::agent::answer(r, &line).expect("a module's ticket");
     assert!(!said.contains("\"error\""), "{said}");
@@ -279,6 +280,67 @@ fn a_stale_time_asks_again() {
     );
 }
 
+#[test]
+fn a_stale_time_follows_the_date_told_again() {
+    let (_app, mut r, calls) = boot("stale-date", "ios", &["purchases"]);
+    let mut parked = Vec::new();
+    pump(&mut r, &mut parked);
+    let reads = || called(&calls, "source", "listPurchases").len();
+    let first = reads();
+    assert!(first >= 1, "{}", logs(&r));
+
+    r.set_time(1_790_000_030_000.0, 60.0).unwrap();
+    r.advance(29_999.0).unwrap();
+    pump(&mut r, &mut parked);
+    assert_eq!(reads(), first, "not before its time: {}", logs(&r));
+    r.advance(30_000.0).unwrap();
+    assert!(r.polls_asking());
+    pump(&mut r, &mut parked);
+    assert_eq!(reads(), first + 1, "{}", logs(&r));
+    assert!(!r.polls_asking());
+    r.advance(61_000.0).unwrap();
+    pump(&mut r, &mut parked);
+    assert_eq!(reads(), first + 1, "asked once: {}", logs(&r));
+}
+
+#[test]
+fn a_stale_time_reschedules_the_live_clock_when_the_date_changes() {
+    let (_app, mut r, calls) = boot("stale-live-date", "ios", &["purchases"]);
+    let time = std::rc::Rc::new(std::cell::Cell::new(0.0));
+    let sample = time.clone();
+    r.set_live_clock(Some(Box::new(move || sample.get())));
+    let mut parked = Vec::new();
+    pump(&mut r, &mut parked);
+    let reads = || called(&calls, "source", "listPurchases").len();
+    let first = reads();
+    assert!(first >= 1, "{}", logs(&r));
+    assert_eq!(r.timer_due_ms(), Some(60_000.0));
+
+    r.set_time(1_790_000_000_000.0, 60.0).unwrap();
+    assert_eq!(r.timer_due_ms(), Some(60_000.0), "only the offset changed");
+    r.set_time(1_789_999_970_000.0, 60.0).unwrap();
+    assert_eq!(r.timer_due_ms(), Some(90_000.0));
+    time.set(60_000.0);
+    r.advance(time.get()).unwrap();
+    pump(&mut r, &mut parked);
+    assert_eq!(reads(), first, "not before its time: {}", logs(&r));
+
+    r.set_time(1_790_000_010_000.0, 60.0).unwrap();
+    assert_eq!(r.timer_due_ms(), Some(50_000.0), "already overdue");
+    r.advance(time.get()).unwrap();
+    assert!(r.polls_asking());
+    assert_eq!(r.timer_due_ms(), None, "the ask is in flight");
+    pump(&mut r, &mut parked);
+    assert_eq!(reads(), first + 1, "{}", logs(&r));
+    assert_eq!(r.timer_due_ms(), None, "the reply's time is already past");
+    r.set_time(1_789_999_970_000.0, 60.0).unwrap();
+    assert_eq!(r.timer_due_ms(), None, "the completed ask stays completed");
+    time.set(90_000.0);
+    r.advance(time.get()).unwrap();
+    pump(&mut r, &mut parked);
+    assert_eq!(reads(), first + 1, "asked once: {}", logs(&r));
+}
+
 /// A target with no store: the status reads its default, the list is
 /// empty, and a purchase fails `NotSupportedError` before any sheet (D20).
 #[test]
@@ -297,4 +359,27 @@ fn the_web_has_no_store() {
     );
     assert!(!format!("{:?}", r.resource("bought")).contains("plus.yearly"));
     assert!(logs(&r).contains("NotSupportedError"), "{}", logs(&r));
+}
+
+/// `keep` takes a module source its declaration marks `"kept": true`, and
+/// refuses any other a native module answers (LLP 1069.008.000 D7).
+#[test]
+fn keep_takes_a_kept_module_source_and_refuses_another() {
+    let app = App::new("keep");
+    let path = app.0.join("app.contract");
+    let marked = |line: &str| APP.replace(line, &format!("{line} keep"));
+    std::fs::write(&path, marked("listPurchases() as shape PurchaseDetails[]")).unwrap();
+    let (plan, _) = contract::compile_path_all(&path, false).unwrap_or_else(|e| panic!("{e:?}"));
+    let owned = plan.resources.iter().find(|r| plan.str(r.name) == "owned");
+    assert!(owned.is_some_and(|r| r.keep));
+    std::fs::write(&path, marked("purchasesStatus() as shape PurchasesStatus")).unwrap();
+    let Err(errors) = contract::compile_path_all(&path, false) else {
+        panic!("`keep` on purchasesStatus compiled");
+    };
+    assert!(
+        errors.iter().any(|e| e.id == "lower-resource-keep"
+            && e.message
+                .contains("`purchasesStatus` is read from a native module")),
+        "{errors:?}"
+    );
 }

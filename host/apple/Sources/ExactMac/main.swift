@@ -7,12 +7,22 @@
 // frames and exits — what `scripts/metrics.mjs` reads. EXACT_AGENT=1 is the
 // agent API (LLP 1012, `Agent.swift`): the driver owns the clock and drives
 // the app over stdio; `scripts/smoke.mjs` is a script of its operations.
+// EXACT_AGENT=live (`--live`) is the same carrier on an ordinary launch: the
+// wall clock and normal scheduling, input and reads but no clock.
 import AppKit
 import ExactKit
 import ExactComposition
 import ExactLaunchParts
 
+// The session's clock starts with `main` (`ExactEnv.t0`).
+let mainAt = Date().timeIntervalSince1970
+_ = ExactEnv.t0
+AgentLink.install()
+
 ProcessRelaunch.waitIfRequested()
+// The app's preloads leave before AppKit starts (LLP 1162.000 D4).
+ExactLaunch.beginPreloads()
+ExactEnv.stamp("preloads")
 
 // The process's own start (exec), from the kernel: what happened before
 // `main` — dyld, the Swift runtime, the static library's initializers.
@@ -24,16 +34,24 @@ func processStart() -> Double? {
     let t = info.kp_proc.p_starttime
     return Double(t.tv_sec) + Double(t.tv_usec) / 1e6
 }
-let mainAt = Date().timeIntervalSince1970
 let execToMainMs = processStart().map { (mainAt - $0) * 1000 }
 
 let smoke = ExactEnv.smoke
 let agentMode = ExactEnv.agentMode
-let agentReadable = agentMode || ExactEnv.environment["EXACT_AGENT"] == "live"
 setvbuf(stdout, nil, _IOLBF, 0)
-if agentReadable { Agent.prepareStdio() }
-// Nothing restores this app: a session boots its plan, and the window below is
-// not restorable. AppKit still saves the application's own state some fifteen
+if ExactEnv.agentCarried { AgentLink.prepareStdio() }
+let requestedRTL = ExactEnv.appMetadata["ExactLayoutDirection"] as? String == "rtl"
+var directionArguments = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+let directionLaunchOverride = directionArguments["AppleTextDirection"] != nil || directionArguments["NSForceRightToLeftWritingDirection"] != nil
+// AppKit reads these Xcode pseudolanguage switches once, before its first
+// window. Registered defaults do not reach it; the argument domain does
+// (LLP 1060.000 §2). Preserve a launch argument naming either switch.
+if requestedRTL && !directionLaunchOverride {
+    directionArguments["AppleTextDirection"] = true
+    directionArguments["NSForceRightToLeftWritingDirection"] = true
+    UserDefaults.standard.setVolatileDomain(directionArguments, forName: UserDefaults.argumentDomain)
+}
+// Even without restorable windows, AppKit saves the application's own state some fifteen
 // seconds after launch, and to do that it asks the window server for the order
 // of its windows and waits for the reply on the main thread: 20 to 34 ms while
 // a scroll keeps the server busy, a dropped frame. Encoding nothing in an
@@ -42,17 +60,29 @@ if agentReadable { Agent.prepareStdio() }
 // default, is undocumented, which shipped code does not read (LLP 1035.003 §3).
 let app = NSApplication.shared
 ExactEnv.stamp("NSApplication.shared")
+func directionName(_ direction: NSUserInterfaceLayoutDirection) -> String { direction == .rightToLeft ? "rtl" : "ltr" }
+func checkLayoutDirection(_ window: NSWindow) {
+    guard requestedRTL else { return }
+    let application = app.userInterfaceLayoutDirection, titlebar = window.windowTitlebarLayoutDirection
+    guard application != .rightToLeft || titlebar != .rightToLeft else { return }
+    #if DEBUG
+    fputs("exact: ERROR host.macos.layoutDirection=rtl did not mirror the whole window: NSApplication=\(directionName(application)), windowTitlebar=\(directionName(titlebar)), launch override=\(directionLaunchOverride)\n", stderr)
+    #endif
+}
+// The manifest's fixed `userInterfaceStyle`, before any window or view reads an appearance.
+app.appearance = ExactEnv.fixedAppearance
 // Under a script (LLP 1012) the app is an accessory — no Dock tile, no
 // activation, so a running smoke never takes the focus from whoever is
 // typing; its window is made key for a `type` when one comes (`AgentMac`).
 // A menu-bar app (`LSUIElement`) stays one: no Dock tile (LLP 1133.025 D4).
-app.setActivationPolicy(agentMode || LaunchKind.accessory ? .accessory : .regular)
+app.setActivationPolicy(ExactEnv.agentCarried || LaunchKind.accessory ? .accessory : .regular)
 ExactEnv.stamp("setActivationPolicy")
 // EXACT_AGENT_ACTIVATE=1 (set only by scripts/measure-controls.mjs, never by
 // default): this one run is activated and its window made key, as AppKit
 // draws a control's accent only in a key window; the app in front before it
 // is put back when it quits (LLP 1121 stage 9 F2).
-let agentActivates = agentMode && ExactEnv.environment["EXACT_AGENT_ACTIVATE"] == "1"
+let agentActivates = ExactEnv.agentActivates
+let keepsFrontmostApp = ExactEnv.agentCarried && !agentActivates
 let frontBefore = agentActivates ? NSWorkspace.shared.frontmostApplication : nil
 /// The app in front before an activated agent run, in front again: at every
 /// exit (the agent's own `exit` at the end of its input, AppKit's quit, an
@@ -77,29 +107,32 @@ let appReadyMs = ExactEnv.wall()
 
 /// The one session and its view; the session's clock is the agent's under a script.
 let exact = ExactComposition.app
+ExactEnv.stamp("composition")
 final class Adapter: ExactSessionDelegate {
     /// The capabilities: `setScheme` is the app's appearance — `light`,
     /// `dark`, or `system`, as the web's `color-scheme`, where following the
     /// user's preference is the absence of an override rather than a third
-    /// appearance; `openURL` is a link the reader followed
-    /// (`TextSelectionMac`); anything else is named and refused.
+    /// appearance (the manifest's fixed `userInterfaceStyle`, when it has
+    /// one); `openURL` is a link the reader followed (`TextSelectionMac`);
+    /// anything else is named and refused.
     func exactSession(_ session: ExactSession, command name: String, args: [Any]) {
+        guard session.acceptsRouting, windows.contains(where: { $0.session === session }) else { return }
         switch name {
         case "setScheme":
             switch args.first as? String {
             case "dark": app.appearance = NSAppearance(named: .darkAqua)
             case "light": app.appearance = NSAppearance(named: .aqua)
-            default: app.appearance = nil
+            default: app.appearance = ExactEnv.fixedAppearance
             }
-        case "openURL": open(args.first as? String ?? "", from: session) { session.answerOpenURL(args, opened: $0) }
+        case "openURL": open(args.first as? String ?? "", from: session, answer: session.openURLAnswer(args))
         // `window.close()` (studio diary R17): the window this session
         // shows, without asking its `beforeunload` again.
         case "close": windows.first { $0.session === session }?.close()
         // A quit the app holds (LLP 1069.010): its window leaves full screen
         // and fades before the quit, `ExactWindowCommands`.
-        case "exitFullscreen", "setWindowOpacity":
-            guard let window = windows.first(where: { $0.session === session })?.window else { return }
-            if agentMode { session.log("\(name)\(args.isEmpty ? "" : " \(args[0])")") }
+        case "exitFullscreen", "setWindowOpacity", "setBounds", "setWindowAlwaysOnTop", "setWindowIgnoreMouseEvents", "setAspectRatio":
+            guard let window = windows.first(where: { $0.session === session })?.window else { return session.log("\(name) refused: no session window") }
+            if agentMode { session.log(([name] + args.map { String(describing: $0) }).joined(separator: " ")) }
             _ = ExactWindowCommands.perform(name, args, on: window, log: session.log)
         // Bare `focus()`, as the web's `window.focus()` (LLP 1133.025 §8): the
         // session's window shown if hidden, brought forward, and the app asks
@@ -107,6 +140,12 @@ final class Adapter: ExactSessionDelegate {
         case "focus":
             if agentMode { session.log("focus window") }
             windows.first { $0.session === session }?.front()
+        // `hideWindow()` (LLP 1133.025 D4): what the person's close does to a
+        // window the app keeps, the app still running; refused where it ends.
+        case "hideWindow":
+            guard let window = windows.first(where: { $0.session === session }) else { return }
+            if agentMode { session.log("hideWindow") }
+            ExactWindowCommands.hide(window.window, keeps: window.keepsWindow, log: session.log)
         case "relaunch":
             guard !delegate.relaunching, delegate.quitting?.holding != true else { return }
             delegate.relaunching = true
@@ -149,7 +188,7 @@ final class Adapter: ExactSessionDelegate {
         if let url, session.openDeclaredScheme(url, open: { url, done in done(NSWorkspace.shared.open(url)) },
                                                registered: registered, answer: answer) { return }
         guard let url, ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") else {
-            FileHandle.standardError.write(Data("exact: refused to open \(target)\n".utf8))
+            FileHandle.standardError.write(Data("exact: refused to open \(ExactEnv.refusedOpenName(target))\n".utf8))
             return answer(false)
         }
         answer(NSWorkspace.shared.open(url))
@@ -196,28 +235,17 @@ func footprint() -> UInt64 {
     return kr == KERN_SUCCESS ? info.phys_footprint : 0
 }
 
-/// Under a script the window is the size asked for, as headless Chrome's
-/// `--window-size` is, whatever the screen: AppKit would shorten an 860-point
-/// window to fit a 720-point display, and a node the script reads at y 630
-/// would then be below the viewport's edge, where no tap reaches it.
-final class ExactWindow: NSWindow {
-    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
-        agentMode ? frameRect : super.constrainFrameRect(frameRect, to: screen)
-    }
-    /// A navigation is timed from its input: a mouse-up or key press.
-    override func sendEvent(_ event: NSEvent) {
-        super.sendEvent(event)
-        if [.leftMouseUp, .keyDown].contains(event.type) { ExactLaunch.shared.input(at: event.timestamp) }
-    }
-}
-
 /// One window: its own session and view (LLP 1031 D1). The first is the
 /// app's; under `launch_handler`'s `navigate-new` every further document,
 /// and every File ▸ New Window, gets one of these (LLP 1069.010 D4) — a ⌘N
 /// window shows no document until one lands in it — and the windows share one
 /// `tabbingIdentifier`, so AppKit's window tabs come with them.
-final class DocumentWindow: NSObject, NSWindowDelegate {
+final class DocumentWindow: NSObject, NSWindowDelegate, NSWindowRestoration {
+    /// The agent's label: the window's name (`main`, or a link's `target`),
+    /// or `window-<n>` for one that has none (LLP 1030.004 D3).
     let label: String
+    /// Opened at a route by its name: the route alone (LLP 1030.004 D2).
+    let rooted: Bool
     let session: ExactSession
     let view: ExactView
     let window: NSWindow
@@ -238,9 +266,18 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
     let footprintBefore = footprint()
     private var stamped = false
 
-    init(label: String, first: Bool) {
+    init(label: String, first: Bool, rooted: Bool = false, panel: Bool = false) {
         self.label = label
+        self.rooted = rooted
         session = exact.makeSession(delegate: adapter, label: label)
+        session.openWindow = { location, target, resume in openTarget(location, target, resume: resume) }
+        session.openPanel = { [weak session] location, target in
+            if let existing = windows.first(where: { $0.label == target && !$0.closing }), !(existing.window is RoutePanel) {
+                session?.log("panel refused: window \(target) is already open as an ordinary window")
+                return
+            }
+            openTarget(location, target, panel: true)
+        }
         // Each document's window is its session's own; the process is several
         // sessions', so none owns it (LLP 1075.003.000.001 §2.1.1).
         session.hatchesOwnWindow = true
@@ -251,19 +288,28 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
         }
         view = ExactView(session: session)
         if first { ExactEnv.stamp("Presenter (NSScrollView)") }
-        window = ExactWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        // Below the normal level, which alone would make it float across Spaces, out of ⌘`'s cycle.
-        if Agent.windowsBehind { window.level = .agentBehind; window.collectionBehavior.formUnion([.managed, .participatesInCycle]) }
+        let rect = NSRect(origin: .zero, size: size)
+        if panel {
+            window = RoutePanel(contentRect: rect, behind: AgentLink.windowsBehind)
+        } else {
+            window = ExactDocumentWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            if AgentLink.windowsBehind { window.level = .agentBehind; window.collectionBehavior.formUnion([.managed, .participatesInCycle]) }
+        }
         super.init()
         // AppKit's own opening animation, and window tabs only where documents
         // have windows of their own (LLP 1115.000 D7.9).
-        ExactDocuments.furnish(window)
-        // Nothing restores this window — a session boots its plan and the frame has
-        // its own autosave below — so AppKit's restoration has nothing to keep for it.
-        // Left on, a scroll view invalidates restorable state as it scrolls and AppKit
-        // flushes it every so often on the main thread, waiting on the window server
-        // as it does: 19 and 25 ms, measured, at the same second of two scrolls.
+        if !panel { ExactDocuments.furnish(window) }
+        else if ExactEnv.agentMode { window.animationBehavior = .none }
+        checkLayoutDirection(window)
+        // Unused restoration makes AppKit wait on the window server during scrolls.
         window.isRestorable = false
+        window.identifier = NSUserInterfaceItemIdentifier(first ? "Exact.MainWindow" : UUID().uuidString)
+        window.restorationClass = DocumentWindow.self
+        session.windowStateDidChange = { [weak self] in
+            guard let self else { return }
+            window.isRestorable = !session.windowState.isEmpty
+            window.invalidateRestorableState()
+        }
         // An embedder's window is released by its owner; this one is held by
         // `windows` until it closes.
         window.isReleasedWhenClosed = false
@@ -305,25 +351,33 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
         // where Chrome's overlay goes too; it comes back once the window is
         // windowed again, as the toolbar's height would otherwise change
         // under AppKit's exit animation.
-        let overlay = windowControlsOverlay && toolbarAttached && !view.hasWindowToolbar
+        let overlay = !(window is RoutePanel) && windowControlsOverlay && toolbarAttached && !view.hasWindowToolbar
             && !enteringFullScreen && !window.styleMask.contains(.fullScreen)
         if overlay, window.toolbar == nil { window.toolbar = overlayToolbar }
         if !overlay, window.toolbar === overlayToolbar { window.toolbar = nil }
         view.controlsOverlay = overlay
         let cover = view.viewportFit == "cover" || overlay
         sidebar?.viewportFitChanged()
+        // The window's root route says whether its content is full size (LLP 1123 D16), over the choice below
+        let full = { (choice: Bool) in
+            let wanted = self.view.fullSizeContent ?? choice
+            if wanted != self.window.styleMask.contains(.fullSizeContentView) {
+                if wanted { self.window.styleMask.insert(.fullSizeContentView) } else { self.window.styleMask.remove(.fullSizeContentView) }
+            }
+        }
         if cover {
-            if !window.styleMask.contains(.fullSizeContentView) { window.styleMask.insert(.fullSizeContentView) }
+            full(true)
             window.titlebarAppearsTransparent = !view.hasWindowToolbar
             window.titleVisibility = view.hasWindowToolbar ? .visible : .hidden
-            window.backgroundColor = session.pageBackground
+            // A translucent page draws no canvas: the window's own shows through it.
+            let page = session.pageBackground
+            if !(window is RoutePanel) { window.backgroundColor = page.alphaComponent > 0 ? page : .windowBackgroundColor }
             if #available(macOS 11.0, *) { window.titlebarSeparatorStyle = view.hasWindowToolbar ? .automatic : .none }
         } else {
             // A sidebar runs the window's full height, under the title bar
             // (LLP 1115.002 D3): the content is full size for it, and the
             // page starts under the bar in its own pane.
-            if sidebar != nil, !window.styleMask.contains(.fullSizeContentView) { window.styleMask.insert(.fullSizeContentView) }
-            if sidebar == nil, window.styleMask.contains(.fullSizeContentView) { window.styleMask.remove(.fullSizeContentView) }
+            full(sidebar != nil)
             window.titlebarAppearsTransparent = false
             window.titleVisibility = .visible
             if #available(macOS 11.0, *) { window.titlebarSeparatorStyle = .automatic }
@@ -368,7 +422,7 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
     }
 
     /// The window's content while the app's root tab bar is its sidebar.
-    private var sidebar: ExactSidebarController?
+    private var sidebar: (any WindowSplitting)?
 
     /// The window's content: the view; or, for an app whose root tab bar is
     /// the window's sidebar (LLP 1115.002 D3), a split view of that sidebar
@@ -395,7 +449,7 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
         if let sidebar, wanted, sidebar.hasSidebar == rail { return }
         let was = window.frame, under = window.contentLayoutRect.height
         if let old = sidebar {
-            old.release()
+            old.dismantle()
             sidebar = nil
             window.contentViewController = nil
         }
@@ -407,8 +461,14 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
             // columns need, a script's too: Q6's "always, with a minimum
             // window width" has no narrower form to fall back to, and a
             // detail squeezed to what a 420-point window leaves shows nothing.
-            let split = ExactSidebarController(view: view, autosaveName: sidebarName, minimumPageWidth: minimum, sidebar: rail,
-                                               minimumDetailWidth: windowDimension("minWidth", fallback: 320))
+            // The navigation family composes it; a view wants it only where the family is linked.
+            guard let split = NavigationLink.makeWindowSplit?(view, WindowSplitOptions(autosaveName: sidebarName, minimumPageWidth: minimum, sidebar: rail,
+                                                                                          minimumDetailWidth: windowDimension("minWidth", fallback: 320))) else {
+                window.contentView = view
+                coverChrome()
+                attachToolbar()
+                return
+            }
             sidebar = split
             // Full-size content, then the split view: the order AppKit
             // places a source list's first row by.
@@ -434,13 +494,14 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
 
     /// In front — never activated under a script (LLP 1012), so a running
     /// smoke never takes the focus from whoever is typing, and shown behind
-    /// the other apps' windows on the agent's clock (`Agent.windowsBehind`).
+    /// the other apps' windows on the agent's clock (`AgentLink.windowsBehind`).
     /// Bare `focus()` (LLP 1133.005 D10): the app unhidden, the window
     /// deminiaturized and ordered front, and activation asked for, which
     /// macOS 14's cooperative activation may refuse; nothing more then.
     func front() {
-        if Agent.windowsBehind { window.orderFront(nil); return } // in front of its own windows, in its level
-        if agentMode && !agentActivates { window.orderFrontRegardless(); return }
+        if AgentLink.windowsBehind { window.orderFront(nil); return } // in front of its own windows, in its level
+        // A covered canvas stops rendering (LLP 1009 D4). Keep live frames visible while the person types elsewhere.
+        if window is RoutePanel || keepsFrontmostApp { window.orderFrontRegardless(); return }
         if app.isHidden { app.unhide(nil) }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
@@ -456,25 +517,35 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
     /// What the agent's `state` says of this window (LLP 1069.010).
     var observed: [String: Any] {
         var row: [String: Any] = [
-            "session": label, "title": window.title, "document": document ?? NSNull(),
+            "session": label, "name": name, "location": session.location ?? NSNull(), "rooted": rooted, "title": window.title, "document": document ?? NSNull(),
             "edited": window.isDocumentEdited, "representedURL": window.representedURL?.path ?? NSNull(),
             "key": window.isKeyWindow, "visible": window.isVisible, "tabs":window.tabbedWindows?.count ?? 1,
             "fullScreen": window.styleMask.contains(.fullScreen), "opacity": Double(window.alphaValue),
-            "footprintBefore": footprintBefore,
+            "floating": AgentLink.windowsBehind ? window.requestedFloating : window.level == .floating,
+            "clickThrough": window.ignoresMouseEvents, "footprintBefore": footprintBefore,
         ]
+        row.merge(ExactWindowPlacement.observed(window)) { _, value in value }
         // The first window's is from the process's start (what `metrics`
         // reports); a later one's from when it was asked for.
         if let drawn = session.firstDrawMs { row["firstPixelMs"] = ((drawn - (label == "main" ? 0 : openedMs)) * 10).rounded() / 10 }
         return row
     }
 
+    /// Whether a close puts this window away rather than closing it: it is
+    /// `main`, and the app keeps running without it or its status item is
+    /// placed (LLP 1133.025 D4, LLP 1030.004 D3).
+    var keepsWindow: Bool { ExactDocuments.keepsWindow(main: label == "main", placesStatusItems: session.placesStatusItems) }
+
+    /// The window's name, as the page's `name` reads it: empty for one
+    /// opened without a name (LLP 1030.004 D2).
+    var name: String { label.isUnnamedWindowLabel ? "" : label }
+
     /// The red button, File ▸ Close Window and ⌘W ask the app first
-    /// (`beforeunload`, studio diary R17); a window it keeps stays. The one
-    /// window of an app that keeps running is hidden instead (LLP 1069.010 D8).
+    /// (`beforeunload`, studio diary R17); a window it keeps stays. The
+    /// `main` window of an app that keeps running is hidden instead (LLP
+    /// 1069.010 D8).
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // A one-window app whose status item is placed keeps running (LLP 1133.025 D4).
-        let keeps = ExactDocuments.keepsRunning() || (ExactDocuments.launchMode != "navigate-new" && session.placesStatusItems)
-        if !closing, ExactDocuments.hidesOnClose(window, only: windows.count == 1, keepsRunning: keeps) { return false }
+        if !closing, ExactDocuments.hidesOnClose(window, only: true, keepsRunning: keepsWindow) { return false }
         return closing || session.beforeUnload()
     }
 
@@ -486,28 +557,81 @@ final class DocumentWindow: NSObject, NSWindowDelegate {
     func windowDidChangeOcclusionState(_ notification: Notification) {
         session.occlusionChanged()
     }
-    /// A closed window takes its session with it (LLP 1031 D2): its runner,
-    /// its views, its label on the carrier.
+    func window(_ window: NSWindow, willEncodeRestorableState coder: NSCoder) {
+        coder.encode(session.windowState, forKey: "ExactWindowState")
+        coder.encode(window is RoutePanel, forKey: "ExactWindowPanel")
+        coder.encode(name, forKey: "ExactWindowName")
+        coder.encode(session.location, forKey: "ExactWindowLocation")
+    }
+
+    static func restoreWindow(withIdentifier identifier: NSUserInterfaceItemIdentifier, state: NSCoder,
+                              completionHandler: @escaping (NSWindow?, Error?) -> Void) {
+        let archive = state.decodeObject(of: [NSDictionary.self, NSString.self], forKey: "ExactWindowState") as? [String: String] ?? [:]
+        if firstWindow.window.identifier == identifier {
+            firstWindow.session.restoreWindowState(archive)
+            completionHandler(firstWindow.window, nil)
+            return
+        }
+        let name = state.decodeObject(of: NSString.self, forKey: "ExactWindowName") as String?
+        let location = state.decodeObject(of: NSString.self, forKey: "ExactWindowLocation") as String?
+        let restored = openWindow(named: name?.isEmpty == false ? name : nil, at: location, panel: state.containsValue(forKey: "ExactWindowPanel") && state.decodeBool(forKey: "ExactWindowPanel"), restoring: (identifier, archive))
+        completionHandler(restored.window, nil)
+    }
+
+    /// Bounded drain when a window closes while the app keeps running (5 s max).
+    private var closeHold: QuitHold?
+
+    func cancelCloseHold() {
+        closeHold?.cancel()
+        closeHold = nil
+    }
+
+    /// Closing a window takes its session out of command routing immediately
+    /// while keeping it available to drain queued writes and join any app quit
+    /// that starts before it finishes (LLP 1031 D2, LLP 1097 D10, LLP 1146 D2).
     func windowWillClose(_ notification: Notification) {
-        Agent.route(label, nil)
+        // Keep `self` strongly retained in `closedForQuit` across AppKit's
+        // notification so `NSWindow` is never deallocated inside it.
+        windows.removeAll { $0 === self }
+        if !closedForQuit.contains(where: { $0 === self }) { closedForQuit.append(self) }
+        AgentLink.route(label, nil)
+        if rooted, let location = session.location { lastLocation[label] = location }
         PageFacts.closed(window)
-        // After AppKit has finished closing the window this holds.
-        DispatchQueue.main.async { [self] in
-            windows.removeAll { $0 === self }
-            if DevMenu.session === session {
-                if let next = windows.last { DevMenu.select(session: next.session) }
-                else { DevMenu.session = nil }
+        session.beginQuitDrain()
+        if DevMenu.session === session {
+            if let next = windows.last { DevMenu.select(session: next.session) }
+            else { DevMenu.session = nil }
+        }
+        // A window closed while a quit is decided/held, or the last window of
+        // an app that quits with it: leave it in `closedForQuit` for
+        // `applicationShouldTerminate` and `applicationWillTerminate`.
+        if delegate.quitDecided || delegate.quitting?.holding == true
+            || (windows.isEmpty && delegate.applicationShouldTerminateAfterLastWindowClosed(app)) {
+            // AppKit counts ordinary windows when deciding whether to quit.
+            if window is RoutePanel, windows.isEmpty, !delegate.quitDecided, delegate.quitting?.holding != true {
+                DispatchQueue.main.async {
+                    if windows.isEmpty, !delegate.quitDecided, delegate.quitting?.holding != true { app.terminate(nil) }
+                }
             }
-            // A window closed while the quit is held, or the last window of
-            // an app that quits with it: the session stays for the quit, which
-            // asks its module for its quit work, waits for it and destroys the
-            // session after the hold (`applicationWillTerminate`).
-            if delegate.quitting?.holding == true
-                || windows.isEmpty && delegate.applicationShouldTerminateAfterLastWindowClosed(app) {
-                closedForQuit.append(self)
-                return
-            }
+            return
+        }
+        // The app keeps running (another window stays open, or `navigate-new`):
+        // drain queued writes within 5 s, then destroy the session unless a
+        // quit took ownership meanwhile.
+        let finishClose = { [self] in
+            closeHold = nil
+            guard !delegate.quitDecided, delegate.quitting?.holding != true else { return }
+            closedForQuit.removeAll { $0 === self }
             session.destroy()
+        }
+        let hold = QuitHold(bound: 5, pending: { [self] in
+            guard !delegate.quitDecided, delegate.quitting?.holding != true else { return false }
+            return session.pumpQuitDrain()
+        }, end: finishClose)
+        if hold.hold() {
+            closeHold = hold
+        } else {
+            DispatchQueue.main.async(execute: finishClose)
         }
     }
 }
@@ -523,18 +647,25 @@ var windows = [firstWindow]
 /// Windows closed whose sessions wait for the quit (`windowWillClose`).
 var closedForQuit: [DocumentWindow] = []
 var windowCount = 1
+/// Where each rooted window that closed last stood, by name: Settings…
+/// reopens there (LLP 1030.004 D5).
+var lastLocation: [String: String] = [:]
 let session = firstWindow.session
 let view = firstWindow.view
 let window = firstWindow.window
 window.center()
+/// A drive's named display (`--display`), which the frame the person left the app at does not move it from.
+let agentScreen = AgentDisplay.named
 /// The frame the window was left at (its autosave). AppKit keeps the content
 /// rect when `.fullSizeContentView` or a toolbar goes in, so a frame restored
-/// only before the window's chrome lost the titlebar's height at every launch
-/// (#113). It is restored before boot, so the plan boots near its size, and
+/// only before the window's chrome lost the titlebar's height at every launch.
+/// It is restored before boot, so the plan boots near its size, and
 /// again once the window has its final style (`finishLaunching`), which is
-/// when the name goes on: setting it saves the current frame. Every app's
-/// is kept, declared size or not, as AppKit apps keep theirs (LLP 1115 D8).
-let frameName = scripted ? nil : (ExactEnv.appMetadata["CFBundleIdentifier"] as? String).map { $0 + ".main" }
+/// when the name goes on: under it AppKit saves the frame each time it
+/// changes, and the changes its chrome makes before then are not the
+/// person's. Every app's is kept, declared size or not, as AppKit apps keep
+/// theirs (LLP 1115 D8).
+let frameName = scripted || agentScreen != nil ? nil : (ExactEnv.appMetadata["CFBundleIdentifier"] as? String).map { $0 + ".main" }
 /// Where a sidebar's width, and whether the person hid it, are kept (LLP
 /// 1115.002 D3): AppKit's autosave, as the frame's is, and not a script's.
 let sidebarName = scripted ? nil : (ExactEnv.appMetadata["CFBundleIdentifier"] as? String).map { $0 + ".sidebar" }
@@ -542,26 +673,46 @@ if let frameName { window.setFrameUsingName(frameName) }
 // Agent-driven apps run side by side (every session's smoke launches one):
 // centred, each would cover the last and starve its Metal layer of drawables.
 // Spread them by pid so no window is fully hidden.
-if agentMode {
+let agentSpread: NSPoint = {
+    guard agentMode else { return .zero }
     let k = CGFloat(Int(getpid()) % 6)
-    window.setFrameOrigin(NSPoint(x: window.frame.origin.x - 120 + 48 * k, y: window.frame.origin.y + 60 - 24 * k))
-}
+    return NSPoint(x: -120 + 48 * k, y: 60 - 24 * k)
+}()
+if agentScreen != nil { AgentDisplay.place(window, offset: agentSpread) }
+else if agentMode { window.setFrameOrigin(NSPoint(x: window.frame.origin.x + agentSpread.x, y: window.frame.origin.y + agentSpread.y)) }
 ExactEnv.stamp("center")
 
 /// The window documents go to without a new one: the key window's, else
 /// the newest.
-func frontWindow() -> DocumentWindow? {
-    windows.first { $0.window.isKeyWindow } ?? windows.first { $0.window.isMainWindow } ?? windows.last
+func frontWindow(documentsOnly: Bool = false) -> DocumentWindow? {
+    let candidates = documentsOnly ? windows.filter { !($0.window is RoutePanel) } : windows
+    return candidates.first { $0.window.isKeyWindow } ?? candidates.first { $0.window.isMainWindow } ?? candidates.last
 }
 
 /// A window of its own (LLP 1069.010 D4): a new session, booted at the
 /// window's size from the plan the first one runs, then shown beside the
-/// window in front — or as a tab of it when its tab bar is showing.
+/// window in front — or as a tab of it when its tab bar is showing. A
+/// window opened by a link's `target` boots at the link's `location`
+/// (LLP 1030.004): one with a name is rooted there, except `main`, which
+/// is the whole app, and keeps its frame under that name; `_blank` and
+/// File ▸ New Window have none.
 @discardableResult
-func openWindow(asTab: Bool = false) -> DocumentWindow {
-    windowCount += 1
+func openWindow(asTab: Bool = false, named: String? = nil, at location: String? = nil, panel: Bool = false,
+                restoring: (NSUserInterfaceItemIdentifier, [String: String])? = nil) -> DocumentWindow {
     let beside = frontWindow()
-    let w = DocumentWindow(label: "window-\(windowCount)", first: false)
+    let label = named ?? { windowCount += 1; return "window-\(windowCount)" }()
+    let w = DocumentWindow(label: label, first: false, rooted: named != nil && named != "main", panel: panel)
+    if let (identifier, archive) = restoring {
+        w.window.identifier = identifier
+        w.session.restoreWindowState(archive)
+    }
+    w.session.launchWindow(name: w.name, at: location, rooted: w.rooted)
+    if named == "settings" && !panel {
+        // Apple's Settings window: no minimize, no zoom, never a tab (LLP 1030.004 D5).
+        w.window.styleMask.remove(.miniaturizable)
+        w.window.standardWindowButton(.zoomButton)?.isEnabled = false
+        w.window.tabbingMode = .disallowed
+    }
     let size = w.window.contentLayoutRect.size
     if let path = ExactEnv.environment["EXACT_PLAN"], !ExactDevelopmentPlan(path).hasModule,
        let bytes = FileManager.default.contents(atPath: path) {
@@ -572,18 +723,46 @@ func openWindow(asTab: Bool = false) -> DocumentWindow {
     w.attach()
     w.coverChrome()
     windows.append(w)
-    Agent.route(w.label, w.session)
-    if let beside {
-        if asTab || beside.window.tabGroup?.isTabBarVisible == true {
+    if DevMenu.session == nil { DevMenu.select(session: w.session) }
+    AgentLink.route(w.label, w.session)
+    if restoring != nil { return w } // AppKit positions and orders restored windows.
+    // A named window is where the person left it, as `main` is (not on a drive's named display).
+    let frame = scripted || agentScreen != nil || named == nil ? nil : (ExactEnv.appMetadata["CFBundleIdentifier"] as? String).map { $0 + "." + label }
+    if let frame, w.window.setFrameUsingName(frame) {
+        w.window.setFrameAutosaveName(frame)
+    } else if let beside {
+        if !panel && !(beside.window is RoutePanel) && (asTab || beside.window.tabGroup?.isTabBarVisible == true) {
             beside.window.addTabbedWindow(w.window, ordered: .above)
         } else {
             w.window.setFrameTopLeftPoint(beside.window.cascadeTopLeft(from: NSPoint(x: beside.window.frame.minX, y: beside.window.frame.maxY)))
         }
+    } else if agentScreen != nil {
+        AgentDisplay.place(w.window)
     } else {
         w.window.center()
     }
+    if let frame { w.window.setFrameAutosaveName(frame) }
     w.front()
     return w
+}
+
+/// A link to one of the app's paths whose `target` is `_blank` or a name
+/// (LLP 1030.004 D1): `_blank` opens a window each time; the window of that
+/// name comes forward, navigated to `location` when it shows another (a
+/// rooted window's root replaced, after its `beforeunload`); none open, one
+/// of that name opens there. `resume` (Settings…, D5) brings the window
+/// forward as it stands, or opens it where it last stood.
+func openTarget(_ location: String, _ target: String, resume: Bool = false, panel: Bool = false) {
+    guard target != "_blank" else { openWindow(at: location); return }
+    guard let open = windows.first(where: { $0.label == target && !$0.closing }) else {
+        openWindow(named: target, at: resume ? lastLocation[target] ?? location : location, panel: panel)
+        return
+    }
+    if !resume, !open.session.shows(location) {
+        if !open.rooted { open.session.navigate(location, followed: true) }
+        else if open.session.beforeUnload() { open.session.reroot(location) }
+    }
+    open.front()
 }
 
 /// Every route in ends here (LLP 1033 D3; the router `ExactDocuments.route`
@@ -591,22 +770,21 @@ func openWindow(asTab: Bool = false) -> DocumentWindow {
 /// document lands (LLP 1069.010 D4).
 func route(_ paths: [String]) {
     guard !paths.isEmpty else { return }
-    let front = frontWindow()
     switch ExactDocuments.launchMode {
     case "navigate-new":
         for path in paths {
             // The window in front takes the document when it shows none yet;
             // otherwise the document has a window of its own.
-            let target = frontWindow().flatMap { $0.document == nil ? $0 : nil } ?? openWindow()
+            let target = frontWindow(documentsOnly: true).flatMap { $0.document == nil ? $0 : nil } ?? openWindow()
             if target.deliver([path]) { target.front() }
         }
     case "focus-existing":
-        guard let front else { return }
+        let front = frontWindow(documentsOnly: true) ?? openWindow()
         if front.document == nil { front.deliver(paths) }
         front.front()
     default:
-        guard let front, front.deliver(paths) else { return }
-        front.front()
+        let front = frontWindow(documentsOnly: true) ?? openWindow()
+        if front.deliver(paths) { front.front() }
     }
 }
 ExactDocuments.route = { route($0) }
@@ -615,8 +793,14 @@ ExactDocuments.route = { route($0) }
 ExactDocuments.shown = { session, url in
     windows.first { $0.session === session }?.document = url.standardizedFileURL.path
 }
-Agent.hostState = {
-    ["documents": [
+AgentLink.hostState = {
+    ["layoutDirection": [
+        "requested": requestedRTL ? "rtl" : "auto", "launchOverride": directionLaunchOverride,
+        "application": directionName(app.userInterfaceLayoutDirection),
+        "windows": windows.map { ["session": $0.label, "titlebar": directionName($0.window.windowTitlebarLayoutDirection)] },
+        "mirrored": app.userInterfaceLayoutDirection == .rightToLeft && !windows.isEmpty
+            && windows.allSatisfy { $0.window.windowTitlebarLayoutDirection == .rightToLeft },
+    ] as [String: Any], "documents": [
         "launchMode": ExactDocuments.launchMode,
         "windows": windows.map(\.observed),
         "recent": ExactDocuments.recent,
@@ -626,14 +810,13 @@ Agent.hostState = {
 }
 
 final class Delegate: NSObject, NSApplicationDelegate {
-    /// What AppKit saves of the application is decoded securely; nothing of
-    /// it restores a window (`isRestorable` is off on every window here).
+    /// AppKit decodes the window's property-list archive with secure coding.
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
     func applicationWillFinishLaunching(_ notification: Notification) {
         LaunchKind.install()
-        exact.installNotificationClicks { session in windows.first { $0.session === session }?.front() }
-        exact.installWakes()
-        exact.installReach()
+        ExactComposition.installNotificationClicks(on: exact, boot: nil, activate: { session in windows.first { $0.session === session }?.front() })
+        ExactComposition.installWakes(on: exact)
+        ExactComposition.installReach(on: exact)
     }
     /// The Dock menu, one menu: the manifest's shortcuts, then the app's (LLP
     /// 1133.023 D3), then the front window's session's `-exact-menu="dock"`
@@ -646,14 +829,21 @@ final class Delegate: NSObject, NSApplicationDelegate {
         for item in buttons.items { buttons.removeItem(item); shortcuts.addItem(item) }
         return shortcuts
     }
-    /// A Spotlight result of the app's index opened (LLP 1133.023 D4).
+    /// A Spotlight result of the app's index opened (LLP 1133.023 D4), or a
+    /// universal link (LLP 1038 D8): before boot, the launch location.
     func application(_ application: NSApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void) -> Bool {
-        guard let location = ExactContentIndex.location(of: userActivity) else { return false }
+        if userActivity.activityType == NSUserActivityTypeBrowsingWeb, let url = userActivity.webpageURL {
+            let target = frontWindow() ?? openWindow()
+            if target.session.openURL(url) { target.front() }
+            return true
+        }
+        guard let location = ExactComposition.location(of: userActivity) else { return false }
         (frontWindow() ?? openWindow()).front()
-        ExactContentIndex.open(location)
+        exact.open(location: location)
         return true
     }
     override init() {
+        ExactEnv.stamp("delegate init")
         ExactLaunch.shared.delegateInit()
         ExactLaunch.shared.runLaunchParts(ExactLaunchParts.all)
         super.init()
@@ -667,6 +857,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // A window a status item reaches, or that a launch with no window
         // made, is hidden, not gone (LLP 1133.025 D4, D6).
+        if windows.contains(where: { $0.window is RoutePanel && $0.window.isVisible && !$0.closing }) { return false }
         if windows.contains(where: { !$0.closing && ($0.session.placesStatusItems || PageFacts.isUnshown($0.window)) }) { return false }
         return ExactDocuments.endsWithoutWindows(hiding: windows.contains { !$0.closing })
     }
@@ -676,10 +867,18 @@ final class Delegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Hidden by `keepRunning`, by a close while a status item is placed,
         // or by a launch with no window (LLP 1133.025 D4, D6).
-        if !flag, ExactDocuments.launchMode != "navigate-new",
-           let hidden = windows.first(where: { !$0.window.isVisible && !$0.window.isMiniaturized }) {
-            hidden.front()
-            return false
+        // `main` first, as it was; closed (an app that does not keep
+        // running, another window still open), booted again at the start
+        // location (LLP 1030.004 D3).
+        if !flag, ExactDocuments.launchMode != "navigate-new" {
+            let away = { (w: DocumentWindow) in !w.window.isVisible && !w.window.isMiniaturized }
+            if let main = windows.first(where: { $0.label == "main" && !$0.closing }) {
+                if away(main) { main.front(); return false }
+            } else if !windows.isEmpty {
+                openWindow(named: "main")
+                return false
+            }
+            if let hidden = windows.first(where: away) { hidden.front(); return false }
         }
         guard !flag, windows.isEmpty, ExactDocuments.launchMode == "navigate-new" else { return true }
         openWindow()
@@ -704,16 +903,25 @@ final class Delegate: NSObject, NSApplicationDelegate {
             w.front()
             return .terminateCancel
         }
-        // The open windows' sessions, and the last window's if its closing started the quit.
-        let sessions = (windows + closedForQuit).map(\.session)
-        for session in sessions { session.willQuit() }
-        let hold = QuitHold(bound: 5, pending: { sessions.contains { $0.quitWorkPending || $0.mustFinish } },
+        quitDecided = true
+        // Every open window's session and every closed window still draining.
+        let all = windows + closedForQuit
+        for w in all { w.cancelCloseHold() }
+        for w in windows { AgentLink.route(w.label, nil) }
+        var seen = Set<ObjectIdentifier>()
+        let sessions = all.map(\.session).filter { $0.state != .destroyed && seen.insert(ObjectIdentifier($0)).inserted }
+        for session in sessions {
+            session.willQuit()
+            session.beginQuitDrain()
+        }
+        let hold = QuitHold(bound: 5, pending: { ExactSession.pumpQuitDrain(sessions, includeModuleQuit: true) },
                             end: { NSApp.reply(toApplicationShouldTerminate: true) })
         guard hold.hold() else { return .terminateNow }
         quitting = hold
         return .terminateLater
     }
     var quitting: QuitHold?
+    var quitDecided = false
     var relaunching = false
     /// The quit is decided, however it came (⌘Q, the app menu, an Apple
     /// Event, SIGTERM, the last window closing): every session still live goes now,
@@ -721,7 +929,10 @@ final class Delegate: NSObject, NSApplicationDelegate {
     /// process ends ("destroyed with the session", LLP 1067.000 D3). The
     /// last window's session, closed, is left for this (`windowWillClose`);
     /// `destroy()` runs once in any case. The hold, if any, has ended.
+    /// Each open window's frame is saved before its session is destroyed
+    /// (`endFrameAutosave`).
     func applicationWillTerminate(_ notification: Notification) {
+        for open in windows { open.window.endFrameAutosave() }
         for session in exact.sessions { session.destroy() }
         if relaunching {
             do { try ProcessRelaunch.start() }
@@ -733,8 +944,11 @@ final class Delegate: NSObject, NSApplicationDelegate {
         // The session already exists and AppKit boots it inside this
         // callback, so launch is measured to this point.
         ExactLaunch.shared.didFinishLaunching(hidden: NSApp.isHidden)
+        // A login item launches hidden: nobody has opened it until it is shown.
+        if !NSApp.isHidden { ExactLaunch.shared.opened() }
         finishLaunching()
     }
+    func applicationDidUnhide(_ notification: Notification) { ExactLaunch.shared.opened() }
     /// Launch Services brought something: a development link, or documents —
     /// a Finder double-click, an Open With, `open -a`, a second `mdview`
     /// while this one runs, or File ▸ Open Recent. A document arriving now is
@@ -768,10 +982,13 @@ final class Delegate: NSObject, NSApplicationDelegate {
 }
 
 let delegate = Delegate()
+// Before the delegate is set: the methods of the host events this build takes, an app-wide one going to the
+// front window's session (LLP 1133.001.000 D2).
+ExactComposition.installHostEvents(on: exact, applicationDelegate: Delegate.self, sceneDelegate: nil, session: { frontWindow()?.session })
 app.delegate = delegate
 
-// A supervisor's SIGTERM follows the same cancellable quit as the menu
-// (#269). The signal handler does no AppKit work; the retained source runs
+// A supervisor's SIGTERM follows the same cancellable quit as the menu.
+// The signal handler does no AppKit work; the retained source runs
 // on the main queue. A caught signal, unlike SIG_IGN, resets to the default
 // when an executed helper starts, so the helper can still be terminated.
 signal(SIGTERM) { _ in }
@@ -807,17 +1024,7 @@ func finishLaunching() {
             exact.connect(planPath)
         } else {
             devPlanPath = planPath
-            let candidate = ExactDevelopmentPlan(planPath)
-            var last = candidate.hasModule ? [] : candidate.revision
-            let t = DispatchSource.makeTimerSource(queue: .main)
-            t.schedule(deadline: .now() + 0.1, repeating: 0.1)
-            t.setEventHandler {
-                let revision = candidate.revision
-                guard revision != last else { return }
-                if candidate.apply(to: exact) || !exact.generationPending { last = revision }
-            }
-            t.resume()
-            planWatch = t
+            planWatch = ExactDevelopmentPlan(planPath).watch(exact)
         }
     }
     DevMenu.install(session: session, planPath: devPlanPath ?? ExactEnv.environment["EXACT_PLAN"], frameHealthContainer: window.contentView?.superview)
@@ -856,6 +1063,10 @@ func finishLaunching() {
         window.setFrameUsingName(frameName)
         window.setFrameAutosaveName(frameName)
     }
+    // Placed again at its final size, and over the frames AppKit restored.
+    if agentScreen != nil {
+        for w in windows where w === firstWindow || !AgentDisplay.holds(w.window) { AgentDisplay.place(w.window, offset: w === firstWindow ? agentSpread : .zero) }
+    }
     // Becoming key can synchronously announce readiness. Initialize the guard
     // before ordering the window, not afterward (two stdin readers otherwise).
     if !launchDocuments.isEmpty {
@@ -883,15 +1094,19 @@ func finishLaunching() {
     // A launch with no window (LLP 1133.025 D6): made, not shown; its first
     // pixel is the first commit and its status items.
     let withoutWindow = LaunchKind.withoutWindow
-    if withoutWindow { launchWithoutWindow() } else { window.makeKeyAndOrderFront(nil) }
+    if withoutWindow {
+        launchWithoutWindow()
+    } else if keepsFrontmostApp {
+        firstWindow.front()
+    } else {
+        window.makeKeyAndOrderFront(nil)
+    }
     if let url = launchDevelopmentURL {
         launchDevelopmentURL = nil
         DispatchQueue.main.async { ExactDevelopmentLink.open(url) }
     }
     ExactEnv.stamp("makeKeyAndOrderFront")
-    // Under a script on the platform's timing: in front regardless, so the window is
-    // seen (a covered window's canvases render nothing, LLP 1009 D4) — but never activated.
-    if withoutWindow || Agent.windowsBehind {} else if agentMode && !agentActivates { window.orderFrontRegardless() } else { app.activate(ignoringOtherApps: true) }
+    if !withoutWindow && !keepsFrontmostApp { app.activate(ignoringOtherApps: true) }
     ExactEnv.stamp("activate")
 
     /// Agent mode: the driver owns the process from here — one JSON line in,
@@ -899,7 +1114,7 @@ func finishLaunching() {
     /// ordered front; an accessory app's window is not key until something
     /// asks, and a `type` asks (`AgentMac`).
 
-    if agentReadable {
+    if ExactEnv.agentCarried {
         DispatchQueue.main.async { agentReady() }
     }
     if smoke {
@@ -938,9 +1153,10 @@ func launchWithoutWindow() {
 /// which clears the session's error, but the driver asked for this one.
 nonisolated(unsafe) var planRefusal: String?
 func agentReady() {
-    guard agentReadable, !readySent else { return }
+    guard ExactEnv.agentCarried, !readySent else { return }
     readySent = true
-    Agent.reply(["ready": true, "boot": session.bootMs, "views": session.viewCount, "error": planRefusal ?? session.bootError ?? NSNull()])
-    Agent.startStdio(sessions: [("main", session)])
+    AgentLink.reply(["ready": true, "boot": session.bootMs, "views": session.viewCount, "error": planRefusal ?? session.bootError ?? session.nativeArtifactFailure ?? NSNull()])
+    AgentLink.startStdio(sessions: [("main", session)])
 }
+ExactEnv.stamp("run")
 app.run()

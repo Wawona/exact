@@ -5,17 +5,28 @@
 //
 // @ref LLP 1027 D3 (the executor) / D10 (what the module can use)
 #include <hermes/hermes.h>
+#ifdef EXACT_JS_OOM
+#include <hermes/Public/JSOutOfMemoryError.h>
+#endif
 #include <jsi/jsi.h>
 #include <ibex2_jsi.h>
 #include <jsi/instrumentation.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unicode/uloc.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 using namespace facebook;
 
@@ -56,7 +67,9 @@ static std::shared_ptr<jsi::Buffer> kept_bytecode(const uint8_t *data, size_t le
 }
 
 // (ctx, op, a, b, out) -> 0 with `out` null (undefined) or a malloc'd string.
-typedef int (*HostFn)(void *ctx, uint32_t op, const char *a, const char *b, char **out);
+// Strings cross with their lengths: a JavaScript string may hold U+0000.
+typedef int (*HostFn)(void *ctx, uint32_t op, const char *a, size_t a_len, const char *b,
+                      size_t b_len, char **out, size_t *out_len);
 // (ctx, op, a, bytes, len, out): the host door for byte input (LLP 1069.005:
 // a digest's data, a key's handle and a message to sign). Same result rules.
 typedef int (*BytesFn)(void *ctx, uint32_t op, const char *a, const uint8_t *bytes, size_t len,
@@ -67,14 +80,30 @@ struct CapturedString {
   std::u16string value;
 };
 
+struct FreeDeleter {
+  void operator()(char *p) const noexcept { std::free(p); }
+};
+
+struct CachedFn {
+  const char *name;
+  size_t len;
+  std::unique_ptr<jsi::Function> fn;
+};
+
+typedef void (*ReserveFn)(void *ctx, size_t len);
+typedef void (*ChunkFn)(void *ctx, bool ascii, const void *data, size_t num);
+
 struct State {
   std::unique_ptr<facebook::hermes::HermesRuntime> rt;
-  std::vector<std::string> log;
+  // Each console line with the method that wrote it (`log`, `warn`, …), or
+  // empty for the runtime's own (console.js).
+  std::vector<std::pair<std::string, std::string>> log;
   HostFn host;
   BytesFn bytes;
   void *ctx;
   // Destroy the adapter (and its JSI roots) before the runtime.
   std::unique_ptr<ibex2::jsi_adapter::Adapter> adapter;
+  std::unique_ptr<jsi::Function> storage_promise;
   const void *grants;
   size_t capture_limit;
   size_t capture_bytes = 0;
@@ -89,8 +118,122 @@ struct State {
   // allocation then and what it held, all of it live.
   int64_t collected_at = 0;
   int64_t live = 0;
+  std::atomic<bool> oom{false};
   std::vector<std::pair<uint64_t, jsi::WeakObject>> keys{};
+  // The prelude's report of what the module's evaluation threw (js/src/errors.js), taken at hardening.
+  std::unique_ptr<jsi::Function> evaluation_threw{};
+  // Reused empty string argument and hardened prelude entrypoints; destroyed before `rt`.
+  std::unique_ptr<jsi::String> empty_str{};
+  std::vector<CachedFn> cached_fns{};
 };
+
+jsi::Function *find_cached_fn(State *state, const char *name, size_t name_len) {
+  for (auto &entry : state->cached_fns) {
+    if (entry.len == name_len && std::memcmp(entry.name, name, name_len) == 0) {
+      return entry.fn.get();
+    }
+  }
+  return nullptr;
+}
+
+// Convert a valid UTF-8 slice to a Hermes JS string, using NEON to fast-path
+// pure ASCII (`createFromAscii`) and to widen ASCII runs inside large UTF-8
+// payloads into UTF-16 (`createFromUtf16`) without Hermes' scalar UTF-8 loop.
+jsi::String make_js_string(jsi::Runtime &rt, const uint8_t *p, size_t len) {
+  if (len < 256) {
+    return jsi::String::createFromUtf8(rt, p, len);
+  }
+  size_t i = 0;
+#if defined(__aarch64__)
+  while (i + 32 <= len) {
+    uint8x16_t a = vld1q_u8(p + i);
+    uint8x16_t b = vld1q_u8(p + i + 16);
+    if (vmaxvq_u8(vorrq_u8(a, b)) >= 0x80) break;
+    i += 32;
+  }
+  while (i + 16 <= len) {
+    uint8x16_t v = vld1q_u8(p + i);
+    if (vmaxvq_u8(v) >= 0x80) break;
+    i += 16;
+  }
+#else
+  while (i + 8 <= len) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    if ((w & 0x8080808080808080ULL) != 0) break;
+    i += 8;
+  }
+#endif
+  while (i < len && p[i] < 0x80) i++;
+  if (i == len) {
+    return jsi::String::createFromAscii(rt, reinterpret_cast<const char *>(p), len);
+  }
+  std::unique_ptr<char16_t[]> buf(new (std::nothrow) char16_t[len]);
+  if (!buf) {
+    return jsi::String::createFromUtf8(rt, p, len);
+  }
+  char16_t *dst = buf.get();
+  size_t k = 0;
+#if defined(__aarch64__)
+  while (k + 16 <= i) {
+    uint8x16_t v = vld1q_u8(p + k);
+    vst1q_u16(reinterpret_cast<uint16_t *>(dst + k), vmovl_u8(vget_low_u8(v)));
+    vst1q_u16(reinterpret_cast<uint16_t *>(dst + k + 8), vmovl_u8(vget_high_u8(v)));
+    k += 16;
+  }
+#endif
+  while (k < i) {
+    dst[k] = p[k];
+    k++;
+  }
+  size_t out = i;
+  while (i < len) {
+#if defined(__aarch64__)
+    if (p[i] < 0x80 && i + 16 <= len) {
+      while (i + 16 <= len) {
+        uint8x16_t v = vld1q_u8(p + i);
+        if (vmaxvq_u8(v) >= 0x80) break;
+        vst1q_u16(reinterpret_cast<uint16_t *>(dst + out), vmovl_u8(vget_low_u8(v)));
+        vst1q_u16(reinterpret_cast<uint16_t *>(dst + out + 8), vmovl_u8(vget_high_u8(v)));
+        out += 16;
+        i += 16;
+      }
+      if (i == len) break;
+    }
+#endif
+    uint8_t b0 = p[i];
+    if (b0 < 0x80) {
+      dst[out++] = b0;
+      i += 1;
+    } else if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < len && (p[i + 1] & 0xC0) == 0x80) {
+      dst[out++] = static_cast<char16_t>(((b0 & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu));
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < len && (p[i + 1] & 0xC0) == 0x80 &&
+               (p[i + 2] & 0xC0) == 0x80) {
+      uint32_t cp =
+          ((b0 & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu);
+      if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        return jsi::String::createFromUtf8(rt, p, len);
+      }
+      dst[out++] = static_cast<char16_t>(cp);
+      i += 3;
+    } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < len && (p[i + 1] & 0xC0) == 0x80 &&
+               (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80) {
+      uint32_t cp = ((b0 & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) |
+                    ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+      if (cp < 0x10000u || cp > 0x10FFFFu) {
+        return jsi::String::createFromUtf8(rt, p, len);
+      }
+      cp -= 0x10000u;
+      dst[out++] = static_cast<char16_t>(0xD800u + (cp >> 10));
+      dst[out++] = static_cast<char16_t>(0xDC00u + (cp & 0x3FFu));
+      i += 4;
+    } else {
+      return jsi::String::createFromUtf8(rt, p, len);
+    }
+  }
+  return jsi::String::createFromUtf16(rt, dst, out);
+}
 
 // Sweep on the executor's thread: GC finalizers may run on Hermes' collector.
 void release_keys(State *state) {
@@ -187,37 +330,21 @@ char *dup(const std::string &s) {
   return p;
 }
 
-std::string render(jsi::Runtime &rt, const jsi::Value &v) {
-  if (v.isObject()) {
-    jsi::Function stringify =
-        rt.global().getPropertyAsObject(rt, "JSON").getPropertyAsFunction(rt, "stringify");
-    jsi::Value text = stringify.call(rt, v);
-    if (text.isString()) return text.getString(rt).utf8(rt);
-  }
-  return v.toString(rt).utf8(rt);
-}
-
 void install_console(State *state) {
   jsi::Runtime &rt = *state->rt;
-  jsi::Object console(rt);
-  for (const char *level : {"log", "info", "warn", "error", "debug"}) {
-    console.setProperty(
-        rt, level,
-        jsi::Function::createFromHostFunction(
-            rt, jsi::PropNameID::forAscii(rt, level), 1,
-            [state](jsi::Runtime &rt, const jsi::Value &, const jsi::Value *args,
-                    size_t count) -> jsi::Value {
-              std::string line;
-              for (size_t i = 0; i < count; i++) {
-                if (i) line += ' ';
-                line += render(rt, args[i]);
-              }
-              if (state->log.size() >= kLogLines) state->log.erase(state->log.begin());
-              state->log.push_back(std::move(line));
-              return jsi::Value::undefined();
-            }));
-  }
-  rt.global().setProperty(rt, "console", console);
+  rt.global().setProperty(rt, "__exact_log",
+      jsi::Function::createFromHostFunction(
+          rt, jsi::PropNameID::forAscii(rt, "__exact_log"), 2,
+          [state](jsi::Runtime &rt, const jsi::Value &, const jsi::Value *args,
+                  size_t count) -> jsi::Value {
+            if (count != 2 || !args[0].isString() || !args[1].isString())
+              throw jsi::JSError(rt, "console requires a formatted string and its method");
+            auto line = args[0].getString(rt).utf8(rt);
+            auto method = args[1].getString(rt).utf8(rt);
+            if (state->log.size() >= kLogLines) state->log.erase(state->log.begin());
+            state->log.emplace_back(std::move(method), std::move(line));
+            return jsi::Value::undefined();
+          }));
 }
 
 // `__exact_host(op, a, b)`: the one door into Rust — the prelude takes it
@@ -236,13 +363,13 @@ void install_host(State *state) {
             std::string a = args[1].getString(rt).utf8(rt);
             std::string b = args[2].getString(rt).utf8(rt);
             char *out = nullptr;
+            size_t out_len = 0;
             int status = state->host(state->ctx, static_cast<uint32_t>(args[0].getNumber()),
-                                     a.c_str(), b.c_str(), &out);
-            std::string text = out ? std::string(out) : std::string();
-            if (out) std::free(out);
-            if (status != 0) throw jsi::JSError(rt, text);
+                                     a.data(), a.size(), b.data(), b.size(), &out, &out_len);
+            std::unique_ptr<char, FreeDeleter> owned(out);
+            if (status != 0) throw jsi::JSError(rt, out ? std::string(out, out_len) : std::string());
             if (!out) return jsi::Value::undefined();
-            return jsi::String::createFromUtf8(rt, text);
+            return make_js_string(rt, reinterpret_cast<const uint8_t *>(out), out_len);
           }));
 }
 
@@ -274,11 +401,11 @@ void install_bytes(State *state) {
             char *out = nullptr;
             int status = state->bytes(state->ctx, static_cast<uint32_t>(args[0].getNumber()),
                                       a.c_str(), buffer.data(rt), buffer.size(rt), &out);
-            std::string text = out ? std::string(out) : std::string();
-            if (out) std::free(out);
-            if (status != 0) throw jsi::JSError(rt, text);
+            std::unique_ptr<char, FreeDeleter> owned(out);
+            if (status != 0) throw jsi::JSError(rt, out ? std::string(out) : std::string());
             if (!out) return jsi::Value::undefined();
-            return jsi::String::createFromUtf8(rt, text);
+            return make_js_string(
+                rt, reinterpret_cast<const uint8_t *>(out), std::strlen(out));
           }));
 }
 
@@ -287,11 +414,21 @@ int fail(char **out, const std::string &message, int code) {
   return code;
 }
 
+// Status 4 is terminal: the owner drops all roots and the runtime. No
+// cleanup call may execute JavaScript or collect after this status.
+int out_of_memory(State *state, char **out) {
+  state->oom = true;
+  if (out && *out) { std::free(*out); *out = nullptr; }
+  return fail(out, "held more than the " + std::to_string(state->capture_limit / (1 << 20)) +
+                  " MiB a data module's heap may hold", 4);
+}
+
 }  // namespace
 
 extern "C" {
 
 void *exact_js_create(uint32_t max_heap_bytes, HostFn host, BytesFn bytes, void *ctx,
+                      const uint8_t *console, size_t console_len,
                       const void *queue, const Ibex2Bindings *bindings,
                       const void *grants,
                       const ibex2::jsi_adapter::CompiledScript *scripts,
@@ -305,9 +442,12 @@ void *exact_js_create(uint32_t max_heap_bytes, HostFn host, BytesFn bytes, void 
                       .build();
     auto rt = facebook::hermes::makeHermesRuntimeNoThrow(config);
     if (!rt) return nullptr;
-    auto state = std::make_unique<State>(State{std::move(rt), {}, host, bytes, ctx, nullptr,
-                                               grants, max_heap_bytes, 0, {}});
+    auto state = std::unique_ptr<State>(new State{std::move(rt), {}, host, bytes, ctx, nullptr,
+                                               nullptr, grants, max_heap_bytes, 0, {}});
+    state->empty_str = std::make_unique<jsi::String>(
+        jsi::String::createFromAscii(*state->rt, "", 0));
     install_console(state.get());
+    state->rt->evaluateJavaScript(kept_bytecode(console, console_len), "console.hbc");
     install_host(state.get());
     install_bytes(state.get());
     install_capture(state.get());
@@ -315,13 +455,13 @@ void *exact_js_create(uint32_t max_heap_bytes, HostFn host, BytesFn bytes, void 
     ibex2::jsi_adapter::InstallOptions options;
     options.abort_hooks = "__exact_ibex2_abort_hooks";
     options.headers_hooks = "__exact_ibex2_headers_hooks";
+    options.events_hooks = "__exact_ibex2_events_hooks";
     options.defer_intrinsic_snapshot = true;
     constexpr auto groups = ibex2::jsi_adapter::GROUP_PURE |
                             ibex2::jsi_adapter::GROUP_CRYPTO |
+                            ibex2::jsi_adapter::GROUP_EVENTS |
                             ibex2::jsi_adapter::GROUP_ABORT
-// Android defines __linux__ too, but its Hermes bundle has no Intl (Unicode is
-// ICU's, Intl absent) and ibex2 builds no Intl shims there.
-#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
+#if defined(EXACT_JS_INTL)
                             | ibex2::jsi_adapter::GROUP_INTL
 #endif
                             ;
@@ -334,11 +474,38 @@ void *exact_js_create(uint32_t max_heap_bytes, HostFn host, BytesFn bytes, void 
 
 int exact_js_load(void *h, const uint8_t *data, size_t len, char **out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
   try {
     state->rt->evaluateJavaScript(kept_bytecode(data, len), "app.hbc");
     return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
   } catch (const jsi::JSError &e) {
-    return fail(out, e.getMessage(), 1);
+    // Reported as a page reports it, an `error` event, while the thrown value exists (LLP 1175 D2).
+    if (state->evaluation_threw) {
+      try {
+        state->evaluation_threw->call(*state->rt, e.value());
+      } catch (const jsi::JSIException &) {
+      }
+    }
+    std::string msg = e.getMessage();
+    const std::string stack = e.getStack();
+    size_t pos = 0, kept = 0;
+    while (pos < stack.size() && kept < 6) {
+      size_t end = stack.find('\n', pos);
+      if (end == std::string::npos) end = stack.size();
+      std::string line = stack.substr(pos, end - pos);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      pos = end < stack.size() ? end + 1 : end;
+      if (line.empty()) continue;
+      if (kept == 0 && (line == msg || msg.find(line) != std::string::npos)) continue;
+      msg += "\n";
+      msg += line;
+      kept++;
+    }
+    return fail(out, msg, 1);
   } catch (const std::exception &e) {
     return fail(out, e.what(), 2);
   }
@@ -347,6 +514,7 @@ int exact_js_load(void *h, const uint8_t *data, size_t len, char **out) {
 // Trusted initialization only: no application code or microtasks run here.
 int exact_js_install_storage(void *h, const uint8_t *sqlite, size_t sqlite_len, char **out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
   auto &rt = *state->rt;
   try {
     auto factory = rt.evaluateJavaScript(kept_bytecode(sqlite, sqlite_len), "storage-sqlite.hbc")
@@ -362,6 +530,10 @@ int exact_js_install_storage(void *h, const uint8_t *sqlite, size_t sqlite_len, 
         return fail(out, "storage initialization could not remove its temporary global", 1);
     }
     return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
   } catch (const jsi::JSError &e) {
     return fail(out, e.getMessage(), 1);
   } catch (const std::exception &e) {
@@ -373,7 +545,23 @@ int exact_js_install_storage(void *h, const uint8_t *sqlite, size_t sqlite_len, 
 // not. Application bytecode is evaluated only after this succeeds.
 int exact_js_harden(void *h, const uint8_t *harden, size_t harden_len, char **out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
   try {
+    auto &rt = *state->rt;
+    // Keep the queue's Promise identity private to the native waiter.
+    state->storage_promise = std::make_unique<jsi::Function>(
+        rt.global().getPropertyAsFunction(rt, "__exact_storage_promise"));
+    auto reflect = rt.global().getPropertyAsObject(rt, "Reflect");
+    if (!reflect.getPropertyAsFunction(rt, "deleteProperty")
+             .call(rt, rt.global(), jsi::String::createFromUtf8(rt, "__exact_storage_promise")).getBool())
+      return fail(out, "storage initialization could not remove its promise getter", 1);
+    if (rt.global().hasProperty(rt, "__exact_evaluation_threw")) {
+      state->evaluation_threw = std::make_unique<jsi::Function>(
+          rt.global().getPropertyAsFunction(rt, "__exact_evaluation_threw"));
+      if (!reflect.getPropertyAsFunction(rt, "deleteProperty")
+               .call(rt, rt.global(), jsi::String::createFromUtf8(rt, "__exact_evaluation_threw")).getBool())
+        return fail(out, "the prelude's evaluation report could not be removed", 1);
+    }
     state->adapter->capture_intrinsics();
     // Hermes' young generation is one heap segment that keeps every page it
     // has touched, so its footprint is the furthest point allocation reaches
@@ -388,8 +576,67 @@ int exact_js_harden(void *h, const uint8_t *harden, size_t harden_len, char **ou
     state->rt->instrumentation().collectGarbage("bootstrap");
     ibex2::jsi_adapter::CompiledScript script{"harden", harden, harden_len};
     state->adapter->harden(script);
+    // Hardening locks every own property on globalThis as non-writable and
+    // non-configurable, so the prelude's entrypoints are immutable from here on.
+    static constexpr const char *kCachedNames[] = {
+        "__exact_call",
+        "__exact_settle",
+        "__exact_fulfill",
+        "__exact_turn",
+        "__exact_overlay",
+        "__exact_message",
+        "__exact_forget",
+        "__exact_let_go",
+        "__exact_background",
+        "__exact_ready",
+        "__exact_more",
+        "__exact_timer",
+        "__exact_yielded",
+        "__exact_draw",
+        "__exact_retire",
+        "__exact_foreign_steps",
+        "__exact_calls_open",
+        "__exact_call_id",
+    };
+    state->cached_fns.clear();
+    state->cached_fns.reserve(sizeof(kCachedNames) / sizeof(kCachedNames[0]));
+    auto global = rt.global();
+    for (const char *name : kCachedNames) {
+      if (global.hasProperty(rt, name)) {
+        jsi::Value v = global.getProperty(rt, name);
+        if (v.isObject() && v.getObject(rt).isFunction(rt)) {
+          state->cached_fns.push_back(
+              {name, std::strlen(name),
+               std::make_unique<jsi::Function>(v.getObject(rt).getFunction(rt))});
+        }
+      }
+    }
     collect_garbage(state, "hardened");
     return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
+  } catch (const jsi::JSError &e) {
+    return fail(out, e.getMessage(), 1);
+  } catch (const std::exception &e) {
+    return fail(out, e.what(), 2);
+  }
+}
+
+// Read the head's native identity before any settlement can retire it.
+int exact_js_storage_image_task(void *h, uint64_t *id, char **out) {
+  auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
+  auto &rt = *state->rt;
+  try {
+    auto promise = state->storage_promise->call(rt);
+    *id = state->adapter->image_task_id(rt, promise);
+    return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
   } catch (const jsi::JSError &e) {
     return fail(out, e.getMessage(), 1);
   } catch (const std::exception &e) {
@@ -400,9 +647,14 @@ int exact_js_harden(void *h, const uint8_t *harden, size_t harden_len, char **ou
 // Settle one native storage promise; the caller decides when to checkpoint.
 int exact_js_deliver_storage_one(void *h, bool *delivered, char **out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
   try {
     *delivered = state->adapter && state->adapter->deliver_one();
     return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
   } catch (const jsi::JSError &e) {
     return fail(out, e.getMessage(), 1);
   } catch (const std::exception &e) {
@@ -414,6 +666,7 @@ int exact_js_deliver_storage_one(void *h, bool *delivered, char **out) {
 // `toString`, `undefined` as the empty string (`out` set, status 0).
 int exact_js_string(void *h, const char *name, char **out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
   jsi::Runtime &rt = *state->rt;
   try {
     jsi::Value exact = rt.global().getProperty(rt, "exact");
@@ -421,6 +674,10 @@ int exact_js_string(void *h, const char *name, char **out) {
     jsi::Value v = exact.getObject(rt).getProperty(rt, name);
     if (v.isUndefined() || v.isNull()) return fail(out, "", 0);
     return fail(out, v.toString(rt).utf8(rt), 0);
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
   } catch (const jsi::JSError &e) {
     return fail(out, e.getMessage(), 1);
   } catch (const std::exception &e) {
@@ -428,48 +685,80 @@ int exact_js_string(void *h, const char *name, char **out) {
   }
 }
 
-// `globalThis[name](a, b, c)` — one of the prelude's three seam functions —
-// with three strings; the result must be a string.
-int exact_js_call(void *h, const char *name, const char *a, const char *b, const char *c,
-                  char **out) {
+// `globalThis[name](a, b, c)` with three UTF-8 strings, including any embedded NULs.
+// On success (status 0), streams the returned string directly into the caller's
+// buffer via `reserve_out` and `write_chunk`, then releases JSI roots before GC.
+int exact_js_call(void *h, const char *name, size_t name_len,
+                  const uint8_t *a, size_t a_len,
+                  const uint8_t *b, size_t b_len,
+                  const uint8_t *c, size_t c_len,
+                  void *out_ctx, ReserveFn reserve_out, ChunkFn write_chunk,
+                  char **err_out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, err_out);
   clear_captures(state);
   jsi::Runtime &rt = *state->rt;
   try {
-    jsi::Function fn = rt.global().getPropertyAsFunction(rt, name);
-    jsi::Value result = fn.call(rt, jsi::String::createFromUtf8(rt, a),
-                                jsi::String::createFromUtf8(rt, b),
-                                jsi::String::createFromUtf8(rt, c));
-    if (result.isUndefined()) { clear_captures(state); return fail(out, "", 0); }
-    if (!result.isString()) {
-      clear_captures(state);
-      return fail(out, result.isObject() && result.getObject(rt).hasProperty(rt, "then")
-                           ? "returned a promise"
-                           : "did not return a string",
-                  3);
+    bool returned_undefined = false;
+    {
+      auto make_arg = [&](const uint8_t *p, size_t len) -> jsi::Value {
+        if (len == 0 && state->empty_str) return jsi::Value(rt, *state->empty_str);
+        return make_js_string(rt, p, len);
+      };
+      jsi::Value result = [&]() -> jsi::Value {
+        if (jsi::Function *cached = find_cached_fn(state, name, name_len)) {
+          return cached->call(rt, make_arg(a, a_len), make_arg(b, b_len), make_arg(c, c_len));
+        }
+        std::string key(name, name_len);
+        jsi::Function fn = rt.global().getPropertyAsFunction(rt, key.c_str());
+        return fn.call(rt, make_arg(a, a_len), make_arg(b, b_len), make_arg(c, c_len));
+      }();
+      if (result.isUndefined()) {
+        returned_undefined = true;
+      } else if (!result.isString()) {
+        clear_captures(state);
+        return fail(err_out, result.isObject() && result.getObject(rt).hasProperty(rt, "then")
+                             ? "returned a promise"
+                             : "did not return a string",
+                    3);
+      } else {
+        jsi::String str = result.getString(rt);
+        size_t len = rt.length(str);
+        if (len > 0) {
+          reserve_out(out_ctx, len);
+          rt.getStringData(str, out_ctx, write_chunk);
+        }
+      }
     }
-    int status = fail(out, result.getString(rt).utf8(rt), 0);
+    if (returned_undefined) {
+      clear_captures(state);
+      return 0;
+    }
     // A captured string (64 Ki characters or more) whose answer outlived a
     // collection may be old generation now, promoted while its answer was
     // pending, and once sent it is garbage that no later collection frees
     // while the module is idle (euxy's QR path: 376 KB). The prelude owes a
-    // full collection for it, asked for once no answer awaits a reply:
-    // asked at each reply, one collection would mark the answers still
-    // pending, whose replies would ask again. A string made and sent with no
-    // collection between, as a frame's answer is, waits for collect_if_due.
+    // full collection for it on the reply and re-stamps pending answers'
+    // epochs afterward so replies alternating with new answers do not cascade.
+    // A string made and sent with no collection between, as a frame's answer
+    // is, waits for collect_if_due.
     if (state->collect_owed) {
       state->collect_owed = false;
       collect_garbage(state, "owed after a large reply");
     } else {
       collect_if_due(state);
     }
-    return status;
+    return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, err_out);
+#endif
   } catch (const jsi::JSError &e) {
     clear_captures(state);
-    return fail(out, e.getMessage(), 1);
+    return fail(err_out, e.getMessage(), 1);
   } catch (const std::exception &e) {
     clear_captures(state);
-    return fail(out, e.what(), 2);
+    return fail(err_out, e.what(), 2);
   }
 }
 
@@ -494,15 +783,21 @@ void exact_js_clear_captures(void *h) { clear_captures(static_cast<State *>(h));
 // check, which bytecode compiled with -emit-async-break-check has in every
 // loop and function. The caller keeps the runtime alive through this call.
 void exact_js_interrupt(void *h) {
-  static_cast<State *>(h)->rt->asyncTriggerTimeout();
+  auto *state = static_cast<State *>(h);
+  if (!state->oom) state->rt->asyncTriggerTimeout();
 }
 
 // Run every queued microtask: the continuations of resolved fetches.
 int exact_js_drain(void *h, char **out) {
   auto *state = static_cast<State *>(h);
+  if (state->oom) return out_of_memory(state, out);
   try {
     state->rt->drainMicrotasks();
     return 0;
+#ifdef EXACT_JS_OOM
+  } catch (const ::hermes::vm::JSOutOfMemoryError &) {
+    return out_of_memory(state, out);
+#endif
   } catch (const jsi::JSError &e) {
     return fail(out, e.getMessage(), 1);
   } catch (const std::exception &e) {
@@ -510,17 +805,26 @@ int exact_js_drain(void *h, char **out) {
   }
 }
 
-// The console lines since the last take, newline-separated.
-void exact_js_take_log(void *h, char **out) {
+// Borrow each record and its method for the synchronous callback, keeping
+// NULs and line endings.
+void exact_js_take_log(void *h, void *ctx,
+                       void (*record)(void *, const uint8_t *, size_t, const uint8_t *, size_t)) {
   auto *state = static_cast<State *>(h);
-  std::string joined;
-  for (size_t i = 0; i < state->log.size(); i++) {
-    if (i) joined += '\n';
-    joined += state->log[i];
+  for (const auto &[method, line] : state->log) {
+    record(ctx, reinterpret_cast<const uint8_t *>(method.data()), method.size(),
+           reinterpret_cast<const uint8_t *>(line.data()), line.size());
   }
   state->log.clear();
-  *out = dup(joined);
 }
+
+bool exact_js_out_of_memory(void *h) { return static_cast<State *>(h)->oom; }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+void exact_js_pin_locale() {
+  UErrorCode status = U_ZERO_ERROR;
+  uloc_setDefault("en_US", &status);
+}
+#endif
 
 void exact_js_free(char *p) { std::free(p); }
 

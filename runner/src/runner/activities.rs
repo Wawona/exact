@@ -5,6 +5,7 @@ use exact_kernel::CommitReceipt;
 use exact_plan::{Plan, TypeKind, TypesId, Value};
 use serde_json::{json, Value as Json};
 
+#[derive(Clone, PartialEq)]
 pub(super) struct Activities {
     snapshot: Json,
     demanded: bool,
@@ -15,7 +16,7 @@ pub(super) struct Activities {
 impl Default for Activities {
     fn default() -> Self {
         Self {
-            snapshot: json!({"activities":[],"frequentPushesEnabled":false,"linked":false}),
+            snapshot: json!({"activities":[],"frequentPushesEnabled":false,"linked":false,"pushToStartToken":null,"pushToStartActivities":[]}),
             demanded: false,
             started: false,
             loading: false,
@@ -59,11 +60,10 @@ fn decode(plan: &Plan, ty: TypesId, v: &Json) -> Option<Value> {
 impl<D: DataSource> Runner<D> {
     /// Enable sends only when the host can load the ActivityKit arm.
     pub fn link_activities(&mut self) -> Result<Option<CommitReceipt>, RunnerError> {
-        self.activities.linked = true;
-        let mut snapshot = self.activities.snapshot.clone();
-        snapshot["linked"] = Json::Bool(true);
-        self.activities.snapshot = snapshot;
-        self.recommit_activities()
+        let mut next = self.activities.clone();
+        next.linked = true;
+        next.snapshot["linked"] = Json::Bool(true);
+        self.replace_activities(next)
     }
 
     /// A failed load is recorded by the host; the next demand may retry it.
@@ -78,13 +78,13 @@ impl<D: DataSource> Runner<D> {
     }
 
     pub(super) fn activities_answer(&mut self, i: usize) -> Result<Value, DataError> {
-        let row = &self.plan.resources[i];
+        let row = self.resource_row(i);
         if row.args.len != 0 {
             return Err(DataError::BadArguments(
                 "exactActivities takes no arguments".into(),
             ));
         }
-        let value = decode(&self.plan, row.ty, &self.activities.snapshot).ok_or_else(|| DataError::BadArguments("exactActivities answers {linked: bool, activities: Activity[], frequentPushesEnabled: bool}; Activity has id, kind, state (JSON string), activityState, token (option<string>)".into()))?;
+        let value = decode(&self.plan, row.ty, &self.activities.snapshot).ok_or_else(|| DataError::BadArguments("exactActivities answers {linked: bool, activities: Activity[], frequentPushesEnabled: bool, pushToStartToken: option<string>, pushToStartActivities: PushStartActivity[]}; Activity has id, kind, state (JSON string), activityState, token (option<string>), promoted (bool)".into()))?;
         if self.activities.linked && !self.activities.started && !self.activities.loading {
             self.activities.demanded = true;
             self.activities.loading = true;
@@ -93,30 +93,53 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Enumerated activities, token rotation and state changes, in one commit.
+    /// A refused commit keeps the previous snapshot, and a refused load is a
+    /// failed one: the next demand may retry it.
     pub fn set_activities(&mut self, json: &str) -> Result<Option<CommitReceipt>, RunnerError> {
         let mut snapshot: Json = serde_json::from_str(json).map_err(|e| RunnerError::Data {
             resource: "exactActivities".into(),
             error: DataError::BadArguments(e.to_string()),
         })?;
-        self.activities.started = true;
-        self.activities.loading = false;
         snapshot["linked"] = Json::Bool(self.activities.linked);
-        if snapshot == self.activities.snapshot {
-            return Ok(None);
+        if snapshot.get("pushToStartToken").is_none() {
+            snapshot["pushToStartToken"] = Json::Null;
         }
-        self.activities.snapshot = snapshot;
-        self.recommit_activities()
+        if snapshot.get("pushToStartActivities").is_none() {
+            snapshot["pushToStartActivities"] = Json::Array(vec![]);
+        }
+        // Only Android's notifications are promoted (LLP 1126 D13).
+        for activity in snapshot["activities"].as_array_mut().into_iter().flatten() {
+            if activity.get("promoted").is_none() {
+                activity["promoted"] = Json::Bool(false);
+            }
+        }
+        let mut next = self.activities.clone();
+        next.snapshot = snapshot;
+        next.started = true;
+        next.loading = false;
+        let result = self.replace_activities(next);
+        if result.is_err() {
+            self.activities.loading = false;
+        }
+        result
     }
 
-    fn recommit_activities(&mut self) -> Result<Option<CommitReceipt>, RunnerError> {
-        let readers = self
-            .plan
-            .resources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| (self.plan.str(r.source) == "exactActivities").then_some(i))
-            .collect();
-        self.recommit(readers, "activities")
+    fn replace_activities(
+        &mut self,
+        next: Activities,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        self.replace_fact(
+            |r| &mut r.activities,
+            next,
+            "exactActivities",
+            |r, previous, mut readers| {
+                // Loading state alone changes no answer.
+                if r.activities.snapshot == previous.snapshot {
+                    readers.clear();
+                }
+                r.recommit(readers, "activities")
+            },
+        )
     }
 
     pub(super) fn activity_send(source: &str) -> bool {
@@ -156,7 +179,7 @@ impl<D: DataSource> Runner<D> {
                 ));
             }
             let mut text = String::new();
-            crate::agent::typed_json(&self.plan, ty, value, &mut text);
+            crate::json::typed_json(&self.plan, ty, value, &mut text);
             values.push(
                 serde_json::from_str::<Json>(&text)
                     .map_err(|e| DataError::BadArguments(e.to_string()))?,
@@ -218,6 +241,12 @@ shape Activity
 shape Activities
   activities: Activity[]
   frequentPushesEnabled: bool
+  pushToStartToken: option<string>
+  pushToStartActivities: PushStartActivity[]
+shape PushStartActivity
+  kind: string
+  generation: string
+  shape: string
 component App
   resource activities = exactActivities() as shape Activities
   mutation started as shape ID
@@ -250,14 +279,52 @@ component App
             r.resource("activities"),
             Some(&Value::record(vec![
                 Value::list(vec![]),
-                Value::Bool(false)
+                Value::Bool(false),
+                Value::Option(None),
+                Value::list(vec![])
             ]))
         );
         for action in ["start", "update", "end"] {
+            let requests = r.mutation_requests();
             let error = r.act(action, vec![]).unwrap_err();
             assert!(format!("{error:?}").contains("is not linked into this artifact"));
+            assert_eq!(r.mutation_requests(), requests + 1);
             assert!(r.take_requests().is_empty());
         }
+    }
+    #[test]
+    fn promoted_is_androids_word_and_false_where_a_host_says_nothing() {
+        let source = SOURCE.replacen(
+            "  token: option<string>\nshape Activities",
+            "  token: option<string>\n  promoted: bool\nshape Activities",
+            1,
+        );
+        let mut r = Runner::boot(
+            contract::compile(&source).unwrap(),
+            NoData,
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        r.link_activities().unwrap();
+        let promoted = |r: &Runner<NoData>| {
+            let mut state = String::new();
+            crate::json::typed_json(
+                r.plan(),
+                r.plan().resources[0].ty,
+                r.resource("activities").unwrap(),
+                &mut state,
+            );
+            serde_json::from_str::<Json>(&state).unwrap()["activities"][0]["promoted"].clone()
+        };
+        // Apple's arm lists no `promoted`.
+        let apple = r#"{"activities":[{"id":"a","kind":"train","state":"{}","activityState":"active","token":null}],"frequentPushesEnabled":false}"#;
+        r.set_activities(apple).unwrap();
+        assert_eq!(promoted(&r), json!(false));
+        let android = r#"{"activities":[{"id":"a","kind":"train","state":"{}","activityState":"active","token":null,"promoted":true}],"frequentPushesEnabled":false}"#;
+        r.set_activities(android).unwrap();
+        assert_eq!(promoted(&r), json!(true));
     }
     #[test]
     fn typed_sends_land_ids_and_rotating_tokens_reanswer_the_source() {
@@ -300,12 +367,16 @@ component App
                 .unwrap()
                 .is_some());
         }
-        for token in [Json::Null, json!("aabb"), json!("ccdd")] {
-            let snapshot = json!({"activities":[{"id":"a","kind":"train","state":"{\"count\":102}","activityState":"active","token":token}],"frequentPushesEnabled":true}).to_string();
+        for (token, start_token) in [
+            (Json::Null, Json::Null),
+            (json!("aabb"), json!("start-a")),
+            (json!("ccdd"), json!("start-b")),
+        ] {
+            let snapshot = json!({"activities":[{"id":"a","kind":"train","state":"{\"count\":102}","activityState":"active","token":token}],"frequentPushesEnabled":true,"pushToStartToken":start_token,"pushToStartActivities":[{"kind":"train","generation":"generation-a","shape":"shape-a"}]}).to_string();
             assert!(r.set_activities(&snapshot).unwrap().is_some());
             assert!(r.set_activities(&snapshot).unwrap().is_none());
             let mut state = String::new();
-            crate::agent::typed_json(
+            crate::json::typed_json(
                 r.plan(),
                 r.plan().resources[0].ty,
                 r.resource("activities").unwrap(),
@@ -315,8 +386,65 @@ component App
                 serde_json::from_str::<Json>(&state).unwrap()["activities"][0]["token"],
                 token
             );
+            assert_eq!(
+                serde_json::from_str::<Json>(&state).unwrap()["pushToStartToken"],
+                start_token
+            );
+            assert_eq!(
+                serde_json::from_str::<Json>(&state).unwrap()["pushToStartActivities"][0]
+                    ["generation"],
+                "generation-a"
+            );
             assert!(!r.take_activities_demand());
         }
+    }
+    #[test]
+    fn refused_activity_facts_are_restored_and_can_be_retried() {
+        let plan = contract::compile(
+            r#"shape Activities
+  frequentPushesEnabled: bool
+  linked: bool
+component App
+  state allowed = false
+  resource activities = exactActivities() as shape Activities
+  derive spare = 1 / (activities.frequentPushesEnabled && !allowed ? 0 : 1)
+  action allow
+    allowed = true
+  view
+    text `${spare}`
+"#,
+        )
+        .unwrap();
+        let mut r = Runner::boot(
+            plan,
+            NoData,
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        r.link_activities().unwrap();
+        let previous = r.activities.snapshot.clone();
+        let snapshot = r#"{"activities":[],"frequentPushesEnabled":true}"#;
+        for _ in 0..2 {
+            assert!(matches!(
+                r.set_activities(snapshot),
+                Err(RunnerError::NonFiniteValue { name }) if name == "spare"
+            ));
+            assert_eq!(r.activities.snapshot, previous);
+            assert_eq!(
+                r.resource("activities"),
+                Some(&Value::record(vec![Value::Bool(false), Value::Bool(true)]))
+            );
+        }
+        assert!(r.set_activities(&previous.to_string()).unwrap().is_none());
+        r.act("allow", vec![]).unwrap();
+        assert!(r.set_activities(snapshot).unwrap().is_some());
+        assert_eq!(
+            r.resource("activities"),
+            Some(&Value::record(vec![Value::Bool(true), Value::Bool(true)]))
+        );
+        assert!(r.set_activities(snapshot).unwrap().is_none());
     }
     #[test]
     fn a_failed_demand_retries_and_a_successful_publication_stops_loading() {
@@ -334,6 +462,38 @@ component App
         r.activities_answer(0).unwrap();
         assert!(r.activities.started);
         assert!(!r.take_activities_demand());
+    }
+    #[test]
+    fn a_refused_first_load_is_demanded_again() {
+        let plan = contract::compile(
+            r#"shape Activities
+  frequentPushesEnabled: bool
+  linked: bool
+component App
+  resource activities = exactActivities() as shape Activities
+  derive spare = 1 / (activities.frequentPushesEnabled ? 0 : 1)
+  view
+    text `${spare}`
+"#,
+        )
+        .unwrap();
+        let mut r = Runner::boot(
+            plan,
+            NoData,
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        r.link_activities().unwrap();
+        assert!(r.take_activities_demand());
+        assert!(matches!(
+            r.set_activities(r#"{"activities":[],"frequentPushesEnabled":true}"#),
+            Err(RunnerError::NonFiniteValue { name }) if name == "spare"
+        ));
+        assert!(!r.activities.started);
+        r.activities_answer(0).unwrap();
+        assert!(r.take_activities_demand());
     }
     #[test]
     fn result_shapes_and_dismissal_policies_are_checked_before_a_send() {
@@ -380,6 +540,14 @@ component App
             ("token: option<string>", "token: string"),
             ("activityState: string", "activityState: number"),
             ("activities: Activity[]", "activities: string[]"),
+            (
+                "pushToStartToken: option<string>",
+                "pushToStartToken: string",
+            ),
+            (
+                "pushToStartActivities: PushStartActivity[]",
+                "pushToStartActivities: string[]",
+            ),
         ] {
             let error = contract::bake(contract::compile(&SOURCE.replace(from, to)).unwrap(), ())
                 .unwrap_err();
@@ -398,5 +566,33 @@ component App
         .unwrap_err()
         .to_string()
         .contains("bake-activities-field"));
+
+        // As with `Activity`, a reader names only the fields it needs.
+        let declared =
+            "shape PushStartActivity\n  kind: string\n  generation: string\n  shape: string";
+        for subset in [
+            "shape PushStartActivity\n  kind: string\n  generation: string",
+            "shape PushStartActivity\n  shape: string",
+        ] {
+            contract::bake(
+                contract::compile(&SOURCE.replace(declared, subset)).unwrap(),
+                (),
+            )
+            .unwrap();
+        }
+        for malformed in [
+            "shape PushStartActivity\n  kind: string\n  generation: string\n  shape: string\n  extra: string",
+            "shape PushStartActivity\n  kind: string\n  generation: number\n  shape: string",
+        ] {
+            let error = contract::bake(
+                contract::compile(&SOURCE.replace(declared, malformed)).unwrap(),
+                (),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("bake-activities-field"),
+                "{error}"
+            );
+        }
     }
 }

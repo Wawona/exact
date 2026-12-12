@@ -1,7 +1,7 @@
 import { test, expect } from 'bun:test';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { open } from '../../scripts/agent.mjs';
+import { open, runTests } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
 
 // Uses the already-built exact-web-js compiler. The fixture and peer are
@@ -9,16 +9,21 @@ import { webCompiler } from './module.mjs';
 test('JS target socket mutations, mapper replies and answers echo ordered frames and obey commits and resource lifetime', async () => {
   if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
   const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/socket-test-'));
-  const received = [], connections = new Set(), acks = [], unowned = [], asked = [];
+  const received = [], connections = new Set(), acks = [], unowned = [], asked = [], cancelledHttp = new Set();
   let counted = 0, ackedClosed = false;
   const peer = Bun.serve({ hostname: '127.0.0.1', port: 0,
     fetch(req, server) {
-      if (new URL(req.url).pathname === '/count') { counted++; return new Response('counted', { headers: { 'access-control-allow-origin': '*' } }); }
-      if (new URL(req.url).pathname === '/body') return req.text().then(body => new Response('body:' + body, { headers: { 'access-control-allow-origin': '*' } }));
-      if (new URL(req.url).pathname === '/events') return new Response(new ReadableStream({
-        start(controller) { controller.enqueue(new TextEncoder().encode('data: initial\n\n')); },
-      }), { headers: { 'content-type': 'text/event-stream', 'access-control-allow-origin': '*' } });
-      return server.upgrade(req, { data: { path: new URL(req.url).pathname } }) ? undefined : new Response('websocket only');
+      const path = new URL(req.url).pathname;
+      if (path === '/count') { counted++; return new Response('counted', { headers: { 'access-control-allow-origin': '*' } }); }
+      if (path === '/body') return req.text().then(body => new Response('body:' + body, { headers: { 'access-control-allow-origin': '*' } }));
+      if (['/events', '/drop-events', '/drop-bytes'].includes(path)) {
+        const bytes = path === '/drop-bytes';
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode(bytes ? 'initial' : 'data: initial\n\n')); },
+          cancel() { cancelledHttp.add(path); },
+        }), { headers: { 'content-type': bytes ? 'application/octet-stream' : 'text/event-stream', 'access-control-allow-origin': '*' } });
+      }
+      return server.upgrade(req, { data: { path } }) ? undefined : new Response('websocket only');
     },
     websocket: {
       open(ws) { if (!['/acked', '/mutation', '/answers'].includes(ws.data.path)) connections.add(ws); },
@@ -54,9 +59,13 @@ test('JS target socket mutations, mapper replies and answers echo ordered frames
   resource answers = answers() as shape string else empty()
   resource asked = ask(q) as shape string else empty()
   resource gate = gate(q) as shape string else empty()
+  resource drop = droppable(q) as shape string else empty()
+  resource events = httpStream(q, "events") as shape string else empty()
+  resource bytes = httpStream(q, "bytes") as shape string else empty()
   mutation sent as shape string queue
   mutation second as shape string
   mutation watched as shape string
+  mutation held as shape string
   action write(mode: string)
     send sent = write(mode)
   action rollback
@@ -70,16 +79,34 @@ test('JS target socket mutations, mapper replies and answers echo ordered frames
     send sent = write("second")
   action watch
     send watched = watched()
+  action hold
+    send held = write("hold-fetch")
   action askFor(what: string)
     q = what
   action rollbackAsync
     send sent = write("async-rollback")
     send second = refuse()
+  task swap when q == "swap 10"
+    after(30, askNext)
+  action askNext
+    q = "now 11"
+  action refreshFeed
+    refresh feed
+  action refreshOther
+    refresh other
   view
     column
       text feed testId="feed"
       text other testId="other"
       text denied testId="denied"
+      button press=refreshFeed testId="refresh-feed"
+        text "refresh feed"
+      button press=refreshOther testId="refresh-other"
+        text "refresh other"
+      button press=write("caught-overflow-close") testId="caught-overflow-close"
+        text "caught overflow close"
+      button press=write("low-water") testId="low-water"
+        text "low water"
       button press=write("cancel") testId="cancel"
         text "cancel"
       button press=write("burst") testId="burst"
@@ -130,26 +157,74 @@ test('JS target socket mutations, mapper replies and answers echo ordered frames
         text "ask probe"
       button press=askFor("throw 6") testId="ask-throw"
         text "ask throws"
+      button press=askFor("awaited 7") testId="ask-awaited"
+        text "ask, send after an await"
+      button press=askFor("timer 8") testId="ask-timer"
+        text "ask, send from a timer"
+      button press=askFor("swap 10") testId="ask-swap"
+        text "ask, send from a timer, then asked again"
+      button press=askFor("held 9") testId="ask-held"
+        text "ask, held"
+      button press=write("release") testId="release"
+        text "release"
+      button press=write("awaited") testId="awaited"
+        text "send after an await"
+      button press=write("leak") testId="leak"
+        text "leak"
+      button press=write("leaked") testId="leaked"
+        text "leaked"
+      button press=write("send-await-fetch") testId="send-await-fetch"
+        text "send, await, fetch"
+      button press=hold testId="hold"
+        text "send, wait, fetch"
       button press=rollbackAsync testId="rollback-async"
         text "rollback a promise"
+      button press=askFor("drop") testId="open-drop"
+        text "open drop socket"
+      button press=write("release-drop") testId="release-drop"
+        text "release the paused mapper"
+      button press=write("drop-calls") testId="drop-calls"
+        text "read the mapper calls"
 `);
   writeFileSync(resolve(dir, 'app.ts'), `export const appId = 'test.socket';
 export const grants = ${JSON.stringify(`net.websocket ${url}\nnet.fetch http://127.0.0.1:${peer.port}`)};
-const sockets = new Map(), controllers = new Map(), waiters = new Map(); let previous: any, answers: any;
+const sockets = new Map(), controllers = new Map(), waiters = new Map(); let previous: any, answers: any, leaked = '', holds = 0;
+const dropCalls: string[] = [];
 export function answer(name: string, args: any): any {
+  if (name === 'httpStream') {
+    if (args[0] !== 'drop') return '';
+    return fetch(${JSON.stringify(`http://127.0.0.1:${peer.port}/drop-`)} + args[1], { exactStream(event: any) {
+      return event.type === 'error' ? event.kind : typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data);
+    }});
+  }
+  if (name === 'droppable') {
+    if (args[0] !== 'drop') return '';
+    return fetch(${JSON.stringify(`${url}/drop`)}, { exactStream(event: any) {
+      if (event.type === 'error') { dropCalls.push(event.type + ':' + event.kind); return event.kind; }
+      if (event.type === 'open') return 'open';
+      dropCalls.push(event.data);
+      if (event.data === 'pause') return new Promise(resolve => waiters.set('drop', resolve));
+      return event.data;
+    }});
+  }
   if (name === 'answers') return fetch(${JSON.stringify(`${url}/answers`)}, { exactStream(event: any, socket?: any) {
     if (event.type === 'open') { answers = socket; return 'open'; }
     if (event.type === 'message') { const [, n, got] = event.data.split(' '); waiters.get(n)?.(got); }
     return event.type;
   }});
   // A resource's answer sends its request from its source and awaits the
-  // reply; on this page a continuation cannot send.
+  // reply; a \`.then\` callback, which no async function ties to it, cannot send.
   if (name === 'ask') {
     const [what, n] = String(args[0]).split(' ');
     if (!answers || !what) return '';
     if (what === 'many') { try { for (let i = 0; i < 257; i++) answers.send('many'); } catch (e: any) { return e.message; } }
     if (what === 'probe') { const before = answers.bufferedAmount; answers.send('abc'); return before + ':' + answers.bufferedAmount; }
     if (what === 'throw') { answers.send('request ' + n); throw new Error('the answer threw'); }
+    // An async function's later turn is the answer's: it sends its thanks after the reply it awaited. So is its timer.
+    if (what === 'awaited') return (async () => { answers.send('request ' + n); const got = await new Promise(resolve => waiters.set(n, resolve)); answers.send('thanks ' + n); return 'thanked ' + got; })();
+    if (what === 'timer' || what === 'swap') return new Promise(resolve => setTimeout(() => { answers.send('tick ' + n); resolve('ticked ' + n); }, 20));
+    // Let go while it waits (the next ask), then resumed (the release button): its send is refused.
+    if (what === 'held') return (async () => { await new Promise(resolve => waiters.set('held', resolve)); try { answers.send('thanks ' + n); leaked = 'sent'; } catch (e: any) { leaked = e.name + ': ' + e.message; } return 'held'; })();
     answers.send('request ' + n);
     return new Promise(resolve => waiters.set(n, resolve)).then(got => {
       if (what !== 'later') return 'got ' + got;
@@ -195,6 +270,7 @@ export function answer(name: string, args: any): any {
       }
       if (event.type === 'close') return event.code + ':' + event.reason + ':' + event.wasClean;
       if (event.type === 'error') return event.kind + ':' + event.message;
+      if (event.type === 'bufferedamountlow') { socket.send('low:' + event.bufferedAmount); return 'low:' + event.bufferedAmount; }
       log += (typeof event.data === 'string' ? event.data : [...new Uint8Array(event.data)].join(',')) + '|';
       return log;
     }});
@@ -202,7 +278,20 @@ export function answer(name: string, args: any): any {
   if (name === 'denied') return fetch('ws://localhost:' + ${peer.port}, { exactStream: (e: any) => e.kind });
   if (name === 'refuse') throw Object.assign(new Error('deliberate commit refusal'), { refuse: true });
   const mode = args[0], s = mode === 'stale' ? previous : sockets.get(1), t = sockets.get(2);
+  if (mode === 'release-drop') { waiters.get('drop')?.('released'); return 'released'; }
+  if (mode === 'drop-calls') return dropCalls.join(',');
   const counter = ${JSON.stringify(`http://127.0.0.1:${peer.port}/count`)};
+  if (mode === 'caught-overflow-close') {
+    let caught = '';
+    for (let i = 0; i < 257; i++) { try { s.send('ov' + i); } catch (e: any) { caught = e.name; break; } }
+    s.close(1000, 'full');
+    return caught;
+  }
+  if (mode === 'low-water') {
+    s.send('x'.repeat(200000));
+    s.notifyWhenLow(0);
+    return 'armed';
+  }
   if (mode === 'probe') { const before = t.bufferedAmount; t.send('abc'); return before + ':' + t.bufferedAmount; }
   if (mode === 'read') return 'read:' + t.bufferedAmount;
   if (mode === 'big') { t.send('x'.repeat(900000)); return 'big'; }
@@ -225,6 +314,19 @@ export function answer(name: string, args: any): any {
   if (mode === 'overflow') { for (let i = 0; i < 257; i++) s.send('too many'); return 'bad'; }
   // A waiting mutation's continuation has no turn this page can tie to it.
   if (mode === 'async-rollback') { t.send(mode); return Promise.resolve('x'); }
+  // A mutation in flight sends after an \`await\`; one that answered now has no later turn.
+  if (mode === 'awaited') return (async () => { await Promise.resolve(); t.send('awaited'); return 'awaited:' + t.bufferedAmount; })();
+  if (mode === 'leak') { (async () => { await Promise.resolve(); try { t.send('leak'); leaked = 'sent'; } catch (e: any) { leaked = e.name + ': ' + e.message; } })(); return 'leak'; }
+  if (mode === 'leaked') return leaked;
+  // An answer in flight fetches in a later turn though its source sent, and sends again after.
+  if (mode === 'send-await-fetch') { t.send('before'); return (async () => { await Promise.resolve(); const r = await fetch(counter); t.send('after ' + r.status); return 'fetched ' + await r.text(); })(); }
+  if (mode === 'release') { for (const [k, go] of waiters) if (k === 'held' || k.startsWith('hold')) go('x'); return 'released'; }
+  // Sends, waits to be released, then fetches: one a newer send let go meanwhile fetches nothing.
+  if (mode === 'hold-fetch') {
+    const k = 'hold' + ++holds;
+    t.send(k);
+    return (async () => { await new Promise(go => waiters.set(k, go)); try { return k + ' fetched ' + (await fetch(counter)).status; } catch (e: any) { leaked = k + ': ' + e.message; throw e; } })();
+  }
   if (mode === 'later') return Promise.resolve().then(() => { try { s.send('later'); return 'sent later'; } catch (e: any) { return 'later: ' + e.message; } });
   s.send(mode);
   if (mode === 'throw') throw new Error('source failed');
@@ -268,17 +370,36 @@ export function answer(name: string, args: any): any {
     expect(ackLogs).toContain('mapper acked failed: ');
     expect(ackLogs).toContain('; socket frames were refused');
     // A resource's answer sends its request from its source and resolves
-    // with the reply; a continuation refuses; D7's bounds hold per answer;
+    // with the reply; a `.then` callback refuses; its later turns (after an
+    // `await` in an async function, in its timer) send; D7's bounds hold per answer;
     // and a refused commit takes back what its answer sent, and says so.
     await until(s => s.resources.answers === 'open');
     await browser.tap('ask');
     expect((await until(s => s.resources.asked === 'got 1')).resources.asked).toBe('got 1');
     await browser.tap('ask-later');
     const later = await until(s => s.resources.asked.startsWith('later: '));
-    expect(later.resources.asked).toBe("later: socket.send is only available in a mutation's or a resource's synchronous source, or its socket's own mapper");
+    expect(later.resources.asked).toBe("later: socket.send is only available in an answer's own turns (its source, its code after an \`await\` in an async function, its timer), or its socket's own mapper");
+    await browser.tap('ask-awaited');
+    expect((await until(s => s.resources.asked === 'thanked 7')).resources.asked).toBe('thanked 7');
+    await until(() => asked.includes('thanks 7'));
+    await browser.tap('ask-timer');
+    await browser.clock('+20');
+    expect((await until(s => s.resources.asked === 'ticked 8')).resources.asked).toBe('ticked 8');
+    await until(() => asked.includes('tick 8'));
+    // One jump of the clock covers the answer's timer and, 10 ms later, the task that asks again and so lets
+    // it go: what the timer sent goes all the same, ahead of the next ask's request.
+    await browser.tap('ask-swap');
+    await browser.clock('+40');
+    expect((await until(s => s.resources.asked === 'got 11')).resources.asked).toBe('got 11');
+    // An answer let go while it waited sends nothing more: resumed, its send throws.
+    await browser.tap('ask-held');
+    await browser.tap('ask');
+    await until(s => s.resources.asked === 'got 1' && asked.filter(x => x === 'request 1').length === 2);
+    await browser.tap('release');
+    await browser.tap('leaked');
+    await until(s => JSON.stringify(s.slots.sent).includes('InvalidStateError: socket.send: the answer has given its value or was let go'));
     await browser.tap('ask-many');
-    expect((await until(s => s.resources.asked !== later.resources.asked)).resources.asked).toBe('socket answer exceeds 256 operations');
-    await browser.tap('ask-refuse');
+    expect((await until(s => s.resources.asked !== 'got 1')).resources.asked).toBe('socket answer exceeds 256 operations');
     await browser.tap('ask-probe');
     expect((await until(s => s.resources.asked === '0:3')).resources.asked).toBe('0:3');
     await until(() => asked.includes('abc'));
@@ -286,7 +407,11 @@ export function answer(name: string, args: any): any {
     await browser.tap('ask-throw');
     await until(s => s.failed?.asked?.includes('the answer threw'));
     await until(() => asked.includes('request 6'));
-    expect(asked).toEqual(['request 1', 'request 2', ...Array(256).fill('many'), 'abc', 'request 6']);
+    // A refused commit discards accepted data frames and latches the socket closed with terminal error (#3003).
+    await browser.tap('ask-refuse');
+    const answersFailed = await until(s => s.resources.answers === 'error' && !s.streams.some(x => x.name === 'answers'));
+    expect(answersFailed.resources.answers).toBe('error');
+    expect(asked).toEqual(['request 1', 'request 2', 'request 7', 'thanks 7', 'tick 8', 'tick 10', 'request 11', 'request 1', ...Array(256).fill('many'), 'abc', 'request 6']);
     const answerLogs = (await browser.logs()).lines.join('\n');
     expect(answerLogs).toMatch(/answer asked failed: .*deliberate commit refusal; socket frames were refused/);
     // A socket no resource owns (a mutation's stream) takes none of its
@@ -301,7 +426,7 @@ export function answer(name: string, args: any): any {
     await browser.tap('cancel');
     const cancelled = await until(s => !s.streams.some(x => ['cancelSocket', 'cancelEvents'].includes(x.name)));
     expect([cancelled.resources.cancelSocket, cancelled.resources.cancelEvents]).toEqual(['error:Aborted', 'error:Aborted']);
-    expect(cancelled.streams.filter(s => s.readyState === 1).map(s => s.name)).toEqual(['feed', 'other', 'answers']);
+    expect(cancelled.streams.filter(s => s.readyState === 1).map(s => s.name)).toEqual(['feed', 'other']);
     const oracle = JSON.parse(await browser.carrier.evaluate(`new Promise((resolve, reject) => {
       const ws = new WebSocket(${JSON.stringify(url)}), messages = [];
       ws.binaryType = 'arraybuffer';
@@ -320,7 +445,7 @@ export function answer(name: string, args: any): any {
     received.length = 0;
     // A mutation that answers with a promise is an answer: what its source sent goes once its commit stands.
     oracle.messages.unshift('async');
-    for (const mode of ['throw', 'async', 'shape', 'overflow', 'rollback']) await browser.tap(mode);
+    await browser.tap('async');
     await browser.tap('burst');
     const echoed = await until(s => s.resources.feed === 'async|subscribe|Ack|Ping|8,9|');
     expect(received).toEqual(oracle.messages);
@@ -336,21 +461,51 @@ export function answer(name: string, args: any): any {
     await browser.tap('stale');
     await browser.tap('close');
     const closed = await until(s => s.resources.feed === '4001:finished:true');
-    expect(closed.streams.map(s => s.name)).toEqual(['other', 'answers']);
+    expect(closed.streams.map(s => s.name)).toEqual(['other']);
     expect(received).toEqual(oracle.messages);
+    // Discarding accepted data frames (throw, shape error, uncaught overflow,
+    // refused commit) never transmits them and latches the socket closed with
+    // terminal error (#3003).
+    for (const mode of ['throw', 'shape', 'overflow', 'rollback']) {
+      await browser.tap('refresh-feed');
+      await until(s => s.resources.feed === 'open' && s.streams.some(x => x.name === 'feed' && x.readyState === 1));
+      const countBefore = received.length;
+      await browser.tap(mode);
+      await until(s => s.resources.feed.startsWith('Refused:') && !s.streams.some(x => x.name === 'feed'));
+      expect(received.length).toBe(countBefore);
+    }
     const logs = (await browser.logs()).lines.join('\n');
     expect(logs).toContain('deliberate commit refusal');
     expect(logs).toContain('socket send:');
     expect(logs).toContain('socket close: 4001 finished');
     expect(logs).toContain('socket mutation exceeds 256');
     expect(logs).toContain('the socket is not open');
-    // A refused commit takes back what a promise-answering mutation's source sent, and says so.
+    // Caught QuotaExceededError keeps the 256 accepted frames and still allows close(1000) (#3003).
+    await browser.tap('refresh-feed');
+    await until(s => s.resources.feed === 'open' && s.streams.some(x => x.name === 'feed' && x.readyState === 1));
+    const beforeCaught = received.length;
+    await browser.tap('caught-overflow-close');
+    await until(s => s.resources.feed === '1000:full:true' && !s.streams.some(x => x.name === 'feed'));
+    expect(received.slice(beforeCaught)).toEqual(Array.from({ length: 256 }, (_, i) => 'ov' + i));
+    // notifyWhenLow delivers bufferedamountlow once drained, with send capability (#3003).
+    await browser.tap('refresh-feed');
+    await until(s => s.resources.feed === 'open' && s.streams.some(x => x.name === 'feed' && x.readyState === 1));
+    await browser.tap('low-water');
+    await until(s => s.resources.feed === 'low:0|' && received.includes('low:0'));
+    await browser.tap('close');
+    await until(s => s.resources.feed === '4001:finished:true');
+    // A refused commit takes back what a promise-answering mutation's source sent,
+    // logs why, and latches the socket closed with terminal error (#3003).
     const sentBefore = received.length;
     await browser.tap('rollback-async');
+    await until(s => s.resources.other.startsWith('Refused:') && !s.streams.some(x => x.name === 'other'));
     await browser.tap('later');
-    await until(s => JSON.stringify(s.slots.sent).includes("later: socket.send is only available in a mutation's or a resource's synchronous source, or its socket's own mapper"));
+    await until(s => JSON.stringify(s.slots.sent).includes("later: socket.send is only available in an answer's own turns (its source, its code after an \`await\` in an async function, its timer), or its socket's own mapper"));
     expect(received.length).toBe(sentBefore);
     expect((await browser.logs()).lines.join('\n')).toMatch(/answer sent failed: .*deliberate commit refusal; socket frames were refused/);
+    // Reopen `other` to test healthy send/buffer/fetch-conflict flows.
+    await browser.tap('refresh-other');
+    await until(s => s.resources.other === 'open' && s.streams.some(x => x.name === 'other' && x.readyState === 1));
     // bufferedAmount counts what the mutation has staged.
     await browser.tap('probe');
     await until(s => JSON.stringify(s.slots.sent).includes('0:3') && s.resources.other === 'abc|');
@@ -366,19 +521,84 @@ export function answer(name: string, args: any): any {
     }
     expect(read).toBe('read:0');
     // A mutation cannot both send and fetch, in either order: no frame, no request.
+    // `fetchsend` throws before staging a frame (socket stays open); `sendfetch`
+    // discards a staged frame so it latches the socket closed (#3003).
     const before = received.length;
-    await browser.tap('sendfetch');
     await browser.tap('fetchsend');
+    await browser.tap('sendfetch');
+    await until(s => s.resources.other.startsWith('Refused:') && !s.streams.some(x => x.name === 'other'));
     await browser.clock('settle');
     await new Promise(r => setTimeout(r, 300));
     expect(received.length).toBe(before);
     expect(counted).toBe(0);
     const refused = (await browser.logs()).lines.join('\n');
     expect(refused.match(/a mutation cannot both send on a socket and fetch/g)?.length).toBe(2);
+    // Reopen `other` for the remaining healthy tests.
+    await browser.tap('refresh-other');
+    await until(s => s.resources.other === 'open' && s.streams.some(x => x.name === 'other' && x.readyState === 1));
     // A mutation's fetch sends the request as it was when fetch was called.
     await browser.tap('captured');
     await until(s => JSON.stringify(s.slots.sent).includes('body:was=original'));
     expect(counted).toBe(0);
+    // A mutation in flight sends after an `await` (LLP 1016.000 D7, the amendment of 2026-11-10 on later
+    // turns), counted in bufferedAmount.
+    await browser.tap('awaited');
+    await until(s => JSON.stringify(s.slots.sent).includes('awaited:7') && received.includes('awaited'));
+    // One that answered now has no later turn: its leaked continuation is refused, and nothing is sent.
+    const quiet = received.length;
+    await browser.tap('leak');
+    await browser.clock('settle');
+    await browser.tap('leaked');
+    await until(s => JSON.stringify(s.slots.sent).includes('InvalidStateError: socket.send: the answer has given its value or was let go'));
+    expect(received.length).toBe(quiet);
+    // A mutation whose source sent fetches in a later turn, and sends once more after it (LLP 1016.000 D7, amended
+    // 2026-11-12): both frames and the one request go, in order.
+    await browser.tap('send-await-fetch');
+    await until(s => JSON.stringify(s.slots.sent).includes('fetched counted') && received.includes('after 200'));
+    expect([counted, received.slice(-2)]).toEqual([1, ['before', 'after 200']]);
+    // Two sends of one mutation: the newer lets the older go. Released, the older's fetch is refused and makes no
+    // request; the newer's goes.
+    await browser.tap('hold');
+    await browser.tap('hold');
+    await until(() => received.includes('hold2'));
+    await browser.tap('release');
+    await until(s => JSON.stringify(s.slots.held).includes('hold2 fetched 200'));
+    await browser.tap('leaked');
+    await until(s => JSON.stringify(s.slots.sent).includes('hold1: the answer was let go before this fetch'));
+    expect(counted).toBe(2);
+
+    await browser.tap('open-drop');
+    await until(s => s.resources.drop === 'open' && s.resources.events === 'initial' && s.resources.bytes === 'initial');
+    const socket = [...connections].find(ws => ws.data.path === '/drop');
+    await browser.op({ op: 'perf', streams: true, start: true });
+    socket.send('pause');
+    socket.send('queued');
+    const deadline = performance.now() + 15000;
+    while ((await browser.op({ op: 'perf', streams: true })).streamTiming.streams.find(s => s.name === 'drop')?.messages !== 2) {
+      if (performance.now() >= deadline) throw new Error('the two frames did not reach the stream');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const drop = { op: 'prefer', faults: { dropStream: url + '/drop' } };
+    expect(await browser.op(drop)).toMatchObject({ dropped: true });
+    const dropped = await until(s => s.resources.drop === 'Network' && !connections.has(socket));
+    expect(dropped.streams.map(s => s.name)).toContain('other');
+    expect(dropped.streams.map(s => s.name)).not.toContain('drop');
+    await browser.tap('release-drop');
+    await browser.tap('drop-calls');
+    await until(s => JSON.stringify(s.slots.sent).includes('"pause,error:Network"'));
+    expect((await browser.state()).resources.drop).toBe('Network');
+    const httpDrop = { op: 'prefer', faults: { dropStream: `http://127.0.0.1:${peer.port}/drop-` } };
+    expect(await browser.op(httpDrop)).toMatchObject({ dropped: true });
+    const ended = await until(s => s.resources.events === 'Network' && s.resources.bytes === 'Network'
+      && cancelledHttp.has('/drop-events') && cancelledHttp.has('/drop-bytes'));
+    expect(ended.streams.map(s => s.name)).not.toContain('events');
+    expect(ended.streams.map(s => s.name)).not.toContain('bytes');
+
+    const file = resolve(dir, 'missing.test.contract');
+    writeFileSync(file, 'test "missing stream"\n  drop stream "ws://unmatched.test/"\n');
+    const missing = await runTests({ host: 'web', app: dir, file, url: server.url.href, webDist: resolve(dir, 'dist') });
+    expect(missing.failed).toBe(1);
+    expect(missing.results[0].failures.join('\n')).toContain('line 2: drop stream "ws://unmatched.test/" matched no open stream');
   } finally {
     await browser?.close(); server?.stop(true); peer.stop(true); rmSync(dir, { recursive: true, force: true });
   }

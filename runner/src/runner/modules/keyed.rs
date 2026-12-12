@@ -27,6 +27,19 @@ use crate::HoldAnswer;
 use serde_json::json;
 
 impl<D: DataSource> Runner<D> {
+    /// The declaration's qualified name, as `prefer` and the journal name it.
+    pub(in crate::runner::modules) fn key(&self, row: &ModulesRow) -> String {
+        let owner = self.substitute(row)["owner"]
+            .as_str()
+            .map(|s| format!("#{s}"))
+            .unwrap_or_default();
+        format!(
+            "{}.{}{owner}",
+            self.plan.str(row.extension),
+            self.plan.str(row.declared)
+        )
+    }
+
     /// `sub` without the permissions declared for other targets.
     pub(super) fn this_target(&self, sub: &mut Json) {
         let target = self.host_target();
@@ -35,6 +48,11 @@ impl<D: DataSource> Runner<D> {
         if sub["permission"].is_object() && !here(&sub["permission"]) {
             if let Some(map) = sub.as_object_mut() {
                 map.remove("permission");
+            }
+        }
+        if sub["list"]["show"].is_object() && !here(&sub["list"]["show"]) {
+            if let Some(list) = sub["list"].as_object_mut() {
+                list.remove("show");
             }
         }
         // A sheet shown on some targets alone (LLP 1133.015 D17: Apple's

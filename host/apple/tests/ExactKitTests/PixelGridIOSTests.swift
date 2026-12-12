@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactCollections
 
 /// Boxes drawn on the device's pixel grid (`PixelGridIOS.swift`): each edge
 /// at its absolute position rounded to a device pixel, a half up, as
@@ -29,40 +30,40 @@ final class PixelGridIOSTests: XCTestCase {
             node.updateTraitsIfNeeded(); scroll.updateTraitsIfNeeded()
             p.regridAll()
             scroll.contentOffset.y = 100
-            p.collections.keepStart(1, at: 100.4)
+            p.listHost.keepStart(1, at: 100.4)
             XCTAssertEqual(scroll.contentOffset.y, PixelGrid.round(100.4, scale: scale), accuracy: 1e-6)
             scroll.contentOffset.y = 100
-            p.collections.shift(1, by: 0.4, extent: 1000, from: nil)
+            p.listHost.shift(1, by: 0.4, extent: 1000, from: nil)
             XCTAssertEqual(scroll.contentOffset.y, PixelGrid.round(100.4, scale: scale), accuracy: 1e-6, "relative anchor correction")
             let reached = CollectionHost.reachable(CGPoint(x: 0, y: 200.4), in: scroll)
             XCTAssertEqual(reached.y, PixelGrid.round(200.4, scale: scale), accuracy: 1e-6)
-            p.collections.correct(1, top: 200.4, extent: 1000, smooth: true)
-            XCTAssertTrue(p.collections.animating.contains(1))
+            p.listHost.correct(1, top: 200.4, extent: 1000, smooth: true)
+            XCTAssertTrue(p.listHost.animating.contains(1))
             var frames = 0
             let deadline = Date(timeIntervalSinceNow: 2)
-            while p.collections.animating.contains(1), Date() < deadline {
+            while p.listHost.animating.contains(1), Date() < deadline {
                 RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
                 XCTAssertEqual(scroll.contentOffset.y * scale, (scroll.contentOffset.y * scale).rounded(), accuracy: 1e-6,
                                "each animated correction frame is on the display's grid")
                 frames += 1
             }
             XCTAssertGreaterThan(frames, 0)
-            XCTAssertFalse(p.collections.animating.contains(1))
+            XCTAssertFalse(p.listHost.animating.contains(1))
             XCTAssertEqual(scroll.contentOffset.y, PixelGrid.round(200.4, scale: scale), accuracy: 1e-6)
             scroll.contentInset.bottom = 0.3
-            p.collections.shift(1, by: 10000, extent: 1000, from: nil)
+            p.listHost.shift(1, by: 10000, extent: 1000, from: nil)
             XCTAssertEqual(scroll.contentOffset.y, 900, accuracy: 1e-6, "relative anchor at a fractional range end")
             scroll.contentOffset.y = 100
-            p.collections.correct(1, top: 10000, extent: 1000)
+            p.listHost.correct(1, top: 10000, extent: 1000)
             XCTAssertEqual(scroll.contentOffset.y, 900, accuracy: 1e-6, "fractional range ends snap inward")
             scroll.contentInset.bottom = scale == 2 ? 0.4 : 0.6
-            node.followedScroll = (top: 900, end: true, start: false)
+            node.followedScroll = (top: 900, end: true, start: false, port: node.scrollPortInsets(scroll).top)
             node.restoreScrollPosition()
             let bound = (900 + scroll.contentInset.bottom) * scale
             XCTAssertEqual(scroll.contentOffset.y, bound.rounded(.down) / scale, accuracy: 1e-6, "followed fractional end")
             scroll.contentInset.bottom = 0
             scroll.contentOffset.y = 100
-            node.followedScroll = (top: 100.4, end: false, start: false)
+            node.followedScroll = (top: 100.4, end: false, start: false, port: node.scrollPortInsets(scroll).top)
             node.restoreScrollPosition()
             XCTAssertEqual(scroll.contentOffset.y, PixelGrid.round(100.4, scale: scale), accuracy: 1e-6)
             let format = UIGraphicsImageRendererFormat(); format.scale = scale; format.opaque = false; format.preferredRange = .standard
@@ -151,6 +152,29 @@ final class PixelGridIOSTests: XCTestCase {
         XCTAssertEqual(p.drawn.height * 3, 2, accuracy: 1e-9)
         XCTAssertEqual(p.origin.pixelX, 31)
         XCTAssertEqual(PixelGrid.round(-10.25, scale: 2), -10, "a half rounds up, below zero too")
+    }
+
+    func testASeparatorWhoseEdgesRoundToOnePixelHasNoThicknessAndKeepsItsLength() {
+        // At 3x, 3.5 pt is device pixel 10.5, which rounds to 11. A hairline
+        // separator, 1/3 pt thick, ends at 11.48 once its edge is taken to
+        // layout units, which rounds to 11 too: it has no thickness, as in
+        // WebKit, and keeps its 10-point length, vertical or horizontal. A box
+        // that starts where it ends starts where it is drawn to end, at pixel
+        // 11; one 2/3 pt thick ends at 12.52, so 13, two pixels.
+        for down in [false, true] {
+            let line = { (start: CGFloat, thickness: CGFloat) -> CGRect in
+                down ? CGRect(x: 0, y: start, width: 10, height: thickness) : CGRect(x: start, y: 0, width: thickness, height: 10)
+            }
+            let thickness = { (p: GridPlace) -> CGFloat in (down ? p.drawn.height : p.drawn.width) * 3 }
+            let axis = down ? "horizontal" : "vertical"
+            let hairline = PixelGrid.place(line(3.5, 1.0 / 3), in: .zero, scale: 3)
+            XCTAssertEqual((down ? hairline.drawn.minY : hairline.drawn.minX) * 3, 11, accuracy: 1e-9, axis)
+            XCTAssertEqual(thickness(hairline), 0, accuracy: 1e-9, axis)
+            XCTAssertEqual((down ? hairline.drawn.width : hairline.drawn.height) * 3, 30, accuracy: 1e-9, axis)
+            let next = PixelGrid.place(line(3.5 + 1.0 / 3, 10), in: .zero, scale: 3)
+            XCTAssertEqual(down ? next.drawn.minY : next.drawn.minX, down ? hairline.drawn.maxY : hairline.drawn.maxX, accuracy: 1e-9, axis)
+            XCTAssertEqual(thickness(PixelGrid.place(line(3.5, 2.0 / 3), in: .zero, scale: 3)), 2, accuracy: 1e-9, axis)
+        }
     }
 
     func testEdgesThatMeetInLayoutMeetDrawnAcrossParents() {

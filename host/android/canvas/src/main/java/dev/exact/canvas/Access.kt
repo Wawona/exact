@@ -19,9 +19,9 @@ import android.widget.FrameLayout
  * What the reader answers accessibility services with (LLP 1115.001 D13). What the reader shows is painted: the
  * page in one view, each bar and each surface of the top layer in a [Pane]. None of it says anything to TalkBack by
  * itself, so the view that holds it answers through an [AccessibilityNodeProvider] whose virtual nodes are exact2's
- * own statement of the tree ([Native.access], `host/linux/src/presenter/access.rs`): for each node its identity,
- * what it stands under, what it is, its state, its box, its range, its place in a set, and its name, value and
- * description, in the order a person reads.
+ * own statement of the tree ([Native.access], `host/painted/src/presenter/access.rs`): for each node its identity,
+ * what it stands under, what it is, its state, its box, its range, its place in a set and in a table, and its name,
+ * value, description and test id, in the order a person reads.
  *
  * One [Access] answers for one view. The page's is the reader's root ([Root]), which holds the page's view, the
  * bars over it and the text fields under it: its nodes are the top app bar's, then the page's, then the navigation
@@ -35,8 +35,10 @@ import android.widget.FrameLayout
  *
  * **What reports itself is not reported twice.** A hosted text field is a real `EditText` ([Fields]): where
  * exact2's tree has it, this adds the field's own view as the child (no virtual node), and the field says it stands
- * there and is labelled by its accessible name ([Stand], [FieldText]). The page's view, the bars' panes and the
- * layers that hold them say nothing: they are not important for accessibility.
+ * there and is labelled by its accessible name ([Stand], [FieldText]). A media element's controller (Media3's
+ * `PlayerView`, LLP 1042.001 D11) stands at its node in the same way, named by its author's label over Media3's own
+ * words. The page's view, the bars' panes and the layers that hold them say nothing: they are not important for
+ * accessibility.
  *
  * **Nothing is asked while no service is on.** [Owner] calls [Native.access] only while the system says an
  * accessibility service is enabled ([ExactActivity]), and exact2 builds the tree only when asked.
@@ -57,9 +59,18 @@ internal class Access(private val host: View) {
         val id: Int, val parent: Int, val view: Int, val role: Int, val flags: Int,
         val x: Int, val y: Int, val w: Int, val h: Int,
         val min: Float, val max: Float, val now: Float, val at: Int, val of: Int,
-        val name: String, val value: String, val hint: String,
+        /** Where a table's row or cell stands, from 1, and what it covers; a table's rows and columns in [rows] and
+         * [columns]. 0: none. */
+        val row: Int, val rows: Int, val column: Int, val columns: Int,
+        val name: String, val value: String, val hint: String, val testId: String,
+        val targets: List<Pair<Int, String>>,
     ) {
         val children = ArrayList<Int>(0)
+        var actions = emptyList<AccessibilityAction>()
+        fun performCustom(action: Int): Boolean {
+            val index = actions.indexOfFirst { it.id == action }
+            return index >= 0 && Exact.accessAct(id, 0, 0f, targets[index].first)
+        }
         fun has(flag: Int) = flags and flag != 0
     }
 
@@ -91,10 +102,12 @@ internal class Access(private val host: View) {
             val count = w[at++]
             repeat(count) {
                 val i = at
-                at += 14
+                at += 18
                 nodes.add(Node(
                     w[i], w[i + 1], w[i + 2], w[i + 3], w[i + 4], w[i + 5], w[i + 6], w[i + 7], w[i + 8],
-                    float(i + 9), float(i + 10), float(i + 11), w[i + 12], w[i + 13], string(), string(), string(),
+                    float(i + 9), float(i + 10), float(i + 11), w[i + 12], w[i + 13],
+                    w[i + 14], w[i + 15], w[i + 16], w[i + 17], string(), string(), string(), string(),
+                    List(w[at++]) { w[at++] to string() },
                 ))
             }
         }
@@ -104,12 +117,23 @@ internal class Access(private val host: View) {
     }
 
     /** Where a hosted field stands in the tree: under node [parent] of [host]'s (0: the view itself), named [name]. */
-    class Stand(val host: View, val parent: Int, val name: String) {
+    class Stand(val host: View, val node: Node) {
         /** The field's own node, made to say so: its parent is the node it stands under, and its accessible name is
          * its hint, which TalkBack reads as an edit box's label. */
         fun place(info: AccessibilityNodeInfo) {
-            if (parent == 0) info.setParent(host) else info.setParent(host, parent)
-            if (name.isNotEmpty()) info.hintText = name
+            if (node.parent == 0) info.setParent(host) else info.setParent(host, node.parent)
+            node.actions.forEach(info::addAction)
+            if (node.name.isNotEmpty()) info.hintText = node.name
+            applyId(info, host, node.testId)
+        }
+
+        /** A media controller's own node: its parent is the node it stands under, and the author's label, where
+         * there is one, is its description, over Media3's "Show player controls" (LLP 1115: the author's word wins). */
+        fun media(info: AccessibilityNodeInfo) {
+            if (node.parent == 0) info.setParent(host) else info.setParent(host, node.parent)
+            node.actions.forEach(info::addAction)
+            if (node.name.isNotEmpty()) info.contentDescription = node.name
+            applyId(info, host, node.testId)
         }
     }
 
@@ -120,12 +144,21 @@ internal class Access(private val host: View) {
     /** The node that holds accessibility focus, and the one a finger explores. */
     private var focused = NONE
     private var hovered = NONE
+    /** The node whose service's drag began on this view ([drag]), until the view no longer offers its Cancel: it says
+     * what Android says of the drag ([heard]). */
+    private var dragging = NONE
+    /** Whether [dragging] offers the view's Cancel: not once a finger went down in the window ([touched]). */
+    private var cancellable = false
     private var pane = 0
     /** The reader's text fields, where this view's nodes may be one ([Root]). */
     var fields: Fields? = null
     /** Real views that report themselves and stand after the nodes (the page's hosted elements). */
     var others: () -> List<View> = { emptyList() }
+    /** A media node's controller, by the node's view id, where the reader hosts one ([Natives.controller]). */
+    var controller: (Int) -> View? = { null }
     private var placed = ArrayList<FieldText>()
+    /** Controllers told where they stand, and what each was told. */
+    private val standing = HashMap<View, Stand>()
     private val at = IntArray(2)
     private val box = Rect()
     /** `x_log_access=1` (exact2's EXACT_LOG_ACCESS): each statement, each node a service focuses or acts on and each
@@ -150,12 +183,30 @@ internal class Access(private val host: View) {
             (if (n.value.isEmpty()) "" else " value \"${n.value}\"") + (if (state.isEmpty()) "" else " [${state.joinToString(", ")}]")
     }
 
+    // Android reserves action ids for its own commands. Keep a separate negative id for each
+    // live target and carry its full 32-bit view id back to the presenter.
+    private var lastAction = 0
+
     /** exact2's statement of this view's tree. */
     fun told(t: Told) {
         val before = nodes
         val now = HashMap<Int, Node>(t.nodes.size * 2)
         val roots = ArrayList<Int>()
-        for (n in t.nodes) now[n.id] = n
+        for (n in t.nodes) {
+            if (n.targets.isNotEmpty()) {
+                val old = before[n.id]?.takeIf { it.view == n.view }
+                val assigned = old?.targets?.mapIndexed { i, (target, _) -> target to old.actions[i].id }?.toMap().orEmpty()
+                val used = assigned.values.toMutableSet()
+                n.actions = n.targets.map { (target, name) ->
+                    val action = assigned[target] ?: run {
+                        do { lastAction = if (lastAction == Int.MIN_VALUE) -1 else lastAction - 1 } while (!used.add(lastAction))
+                        lastAction
+                    }
+                    AccessibilityAction(action, name)
+                }
+            }
+            now[n.id] = n
+        }
         for (n in t.nodes) (if (n.parent == 0) null else now[n.parent])?.children?.add(n.id) ?: roots.add(n.id)
         nodes = now; top = roots
         stand()
@@ -170,17 +221,25 @@ internal class Access(private val host: View) {
         if (!manager.isEnabled) return
         // Told whole: one change, of everything. The changes it still lists are live regions that speak.
         if (t.whole) changed(HOST, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE)
+        // Nodes that already emitted a text or subtree change in this statement: a live region whose own text
+        // changed is listed twice (TEXT and LIVE), and one content change from the region is what TalkBack reads.
+        val read = HashSet<Int>()
         var i = 0
         while (i < t.changes.size) {
             val id = t.changes[i]; val what = t.changes[i + 1]
             val source = if (id == 0) HOST else id
             val was = before[id]; val n = now[id]
-            if (what and SUBTREE != 0) changed(source, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE)
+            if (what and SUBTREE != 0) { if (changed(source, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE)) read.add(source) }
             else if (what and (TEXT_CHANGED or STATE) != 0) {
                 var types = 0
                 if (what and TEXT_CHANGED != 0) types = types or AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT or AccessibilityEvent.CONTENT_CHANGE_TYPE_CONTENT_DESCRIPTION
                 if (what and STATE != 0 && Build.VERSION.SDK_INT >= 30) types = types or AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION
-                changed(source, types)
+                if (changed(source, types) && what and TEXT_CHANGED != 0) read.add(source)
+            }
+            if (what and TEST_ID != 0) {
+                val view = n?.let(::real)
+                if (view != null) invalidate(id, view)
+                else if (what and (SUBTREE or TEXT_CHANGED or STATE) == 0) changed(source, AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED)
             }
             if (what and STATE != 0 && n != null && was != null && n.has(SELECTED) && !was.has(SELECTED)) send(id, AccessibilityEvent.TYPE_VIEW_SELECTED)
             if (what and SCROLLED != 0 && n != null) {
@@ -191,7 +250,7 @@ internal class Access(private val host: View) {
                 }
             }
             // A live region speaks: a content change from the region itself is what TalkBack reads it by.
-            if (what and LIVE != 0) changed(source, if (was != null && n != null && was.name != n.name) AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT else AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE)
+            if (what and LIVE != 0 && source !in read) changed(source, if (was != null && n != null && was.name != n.name) AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT else AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE)
             i += 4
         }
     }
@@ -207,14 +266,39 @@ internal class Access(private val host: View) {
     /** Each hosted field the tree has is told where it stands; one it no longer has reports itself as it did. */
     private fun stand() {
         val now = ArrayList<FieldText>()
-        for (n in nodes.values) if (n.role == FIELD) fields?.text(n.view)?.let { it.stand = Stand(host, n.parent, n.name); now.add(it) }
+        for (n in nodes.values) if (n.role == FIELD) fields?.text(n.view)?.let { it.stand = Stand(host, n); now.add(it) }
         for (f in placed) if (f !in now) f.stand = null
         placed = now
+        val held = HashSet<View>()
+        for (n in nodes.values) if (n.role == MEDIA) real(n)?.let { held.add(it) }
+        for (v in standing.keys.toList()) if (v !in held) { standing.remove(v); v.accessibilityDelegate = null }
+    }
+
+    /** The real view that stands for [n], if any: a hosted field's, or a media node's controller, which is told where
+     * it stands as it is found (a controller comes with `controls`, between statements). */
+    private fun real(n: Node): View? = when (n.role) {
+        FIELD -> fields?.text(n.view)
+        MEDIA -> controller(n.view)?.also { view ->
+            val stand = Stand(host, n)
+            val was = standing[view]
+            standing[view] = stand
+            if (was == null) {
+                view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                    override fun onInitializeAccessibilityNodeInfo(v: View, info: AccessibilityNodeInfo) {
+                        super.onInitializeAccessibilityNodeInfo(v, info)
+                        standing[v]?.media(info)
+                    }
+                    override fun performAccessibilityAction(v: View, action: Int, args: Bundle?): Boolean =
+                        standing[v]?.node?.performCustom(action) == true || super.performAccessibilityAction(v, action, args)
+                }
+            }
+        }
+        else -> null
     }
 
     val provider = object : AccessibilityNodeProvider() {
         override fun createAccessibilityNodeInfo(id: Int): AccessibilityNodeInfo? =
-            if (id == HOST) whole() else nodes[id]?.takeIf { it.role != FIELD }?.let { node(it) }
+            if (id == HOST) whole() else nodes[id]?.takeIf { real(it) == null }?.let { node(it) }
 
         override fun performAction(id: Int, action: Int, args: Bundle?): Boolean {
             if (id == HOST) return host.performAccessibilityAction(action, args)
@@ -230,6 +314,9 @@ internal class Access(private val host: View) {
                 AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> unfocus(id)
                 AccessibilityNodeInfo.ACTION_CLICK -> n.has(CLICK) && Exact.accessAct(id, PRESS, 0f)
                 AccessibilityNodeInfo.ACTION_LONG_CLICK -> n.has(LONG_CLICK) && Exact.accessAct(id, HOLD, 0f)
+                // While the window has yet to hear a drag's end, no drag begins ([Root.dragging]): refused here, not later.
+                android.R.id.accessibilityActionDragStart -> drags(n) && (host as? Root)?.dragging != true && Exact.accessAct(id, DRAG_START, 0f)
+                android.R.id.accessibilityActionDragCancel -> id == dragging && cancellable && cancel(id)
                 AccessibilityNodeInfo.ACTION_EXPAND -> n.has(EXPANDABLE) && !n.has(EXPANDED) && n.has(CLICK) && Exact.accessAct(id, PRESS, 0f)
                 AccessibilityNodeInfo.ACTION_COLLAPSE -> n.has(EXPANDED) && n.has(CLICK) && Exact.accessAct(id, PRESS, 0f)
                 AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, android.R.id.accessibilityActionScrollDown, android.R.id.accessibilityActionScrollRight ->
@@ -238,9 +325,9 @@ internal class Access(private val host: View) {
                     n.has(BACKWARD) && Exact.accessAct(id, BACK, 0f)
                 android.R.id.accessibilityActionSetProgress -> {
                     val to = args?.takeIf { it.containsKey(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE) } ?: return false
-                    n.role == SLIDER && Exact.accessAct(id, SET, to.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE))
+                    n.has(SETTABLE) && Exact.accessAct(id, SET, to.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE))
                 }
-                else -> false
+                else -> n.performCustom(action)
             }
         }
 
@@ -260,15 +347,17 @@ internal class Access(private val host: View) {
     private fun under(info: AccessibilityNodeInfo, ids: List<Int>) {
         for (id in ids) {
             val n = nodes[id] ?: continue
-            // A hosted field is its own view, which says it stands here ([Stand]).
-            if (n.role == FIELD) fields?.text(n.view)?.let { info.addChild(it) } else info.addChild(host, id)
+            // A hosted field or a controller is its own view, which says it stands here ([Stand]).
+            val real = real(n)
+            if (real != null) info.addChild(real) else if (n.role != FIELD) info.addChild(host, id)
         }
     }
 
-    /** A one-cell item at [row], [column] of its collection, and a collection [rows] by [columns]. */
-    private fun item(row: Int, column: Int, selected: Boolean) =
-        if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.CollectionItemInfo(row, 1, column, 1, false, selected)
-        else Legacy.item(row, column, selected)
+    /** An item at [row], [column] of its collection, covering [rows] by [columns], and a collection [rows] by
+     * [columns]. */
+    private fun item(row: Int, column: Int, selected: Boolean, rows: Int = 1, columns: Int = 1, heading: Boolean = false) =
+        if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.CollectionItemInfo(row, rows, column, columns, heading, selected)
+        else Legacy.item(row, rows, column, columns, heading, selected)
     private fun collection(rows: Int, columns: Int, selection: Int) =
         if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.CollectionInfo(rows, columns, false, selection)
         else Legacy.collection(rows, columns, selection)
@@ -277,6 +366,7 @@ internal class Access(private val host: View) {
         val info = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo(host, n.id) else Legacy.node(host, n.id)
         info.packageName = host.context.packageName
         info.className = kind(n)
+        applyId(info, host, n.testId)
         if (n.parent == 0 || n.parent !in nodes) info.setParent(host) else info.setParent(host, n.parent)
         host.getLocationOnScreen(at)
         box.set(at[0] + n.x, at[1] + n.y, at[0] + n.x + n.w, at[1] + n.y + n.h)
@@ -289,16 +379,19 @@ internal class Access(private val host: View) {
         info.isVisibleToUser = true
         info.isImportantForAccessibility = true
         info.isEnabled = !n.has(DISABLED)
+        if (n.has(FOCUSABLE)) info.isFocusable = true
         info.isAccessibilityFocused = focused == n.id
         info.addAction(if (focused == n.id) AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS else AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
         // Its words: what it says is its text, and what only names it is its description.
         when (n.role) {
-            IMAGE, SLIDER, PROGRESS, SCROLLER, TABLIST, GROUP, DROPDOWN -> if (n.name.isNotEmpty()) info.contentDescription = n.name
+            IMAGE, SLIDER, SPIN_BUTTON, PROGRESS, SCROLLER, TABLIST, GROUP, DROPDOWN, MEDIA -> if (n.name.isNotEmpty()) info.contentDescription = n.name
             UP -> info.contentDescription = n.name.ifEmpty { up(host.context) }
             EDIT -> { info.text = n.value; info.hintText = n.name; info.isEditable = true }
             else -> info.text = n.name
         }
-        if (n.role != EDIT && n.value.isNotEmpty()) { if (Build.VERSION.SDK_INT >= 30) info.stateDescription = n.value else Legacy.state(info, n.value) }
+        // A spin button's value is its number, as ARIA has it: TalkBack would read a float range's as "3.0".
+        val state = if (n.role == SPIN_BUTTON && n.value.isEmpty() && n.has(RANGE)) java.text.NumberFormat.getInstance().format(n.now.toDouble()) else n.value
+        if (n.role != EDIT && state.isNotEmpty()) { if (Build.VERSION.SDK_INT >= 30) info.stateDescription = state else Legacy.state(info, state) }
         if (n.hint.isNotEmpty()) info.tooltipText = n.hint
         when (n.role) {
             HEADING -> info.isHeading = true
@@ -309,17 +402,31 @@ internal class Access(private val host: View) {
                 if (n.of > 0) info.collectionItemInfo = item(0, n.at - 1, n.has(SELECTED))
             }
             TABLIST -> if (n.of > 0) info.collectionInfo = collection(1, n.of, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE)
-            SLIDER, PROGRESS -> if (n.has(RANGE)) info.rangeInfo = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.RangeInfo(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, n.min, n.max, n.now) else Legacy.range(n.min, n.max, n.now)
+            SLIDER, SPIN_BUTTON, PROGRESS -> if (n.has(RANGE)) info.rangeInfo = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.RangeInfo(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, n.min, n.max, n.now) else Legacy.range(n.min, n.max, n.now)
+            // An open select's menu, as a Spinner's popup list has it: all its options counted, one of them selected.
+            LIST_BOX -> {
+                info.isScrollable = n.has(FORWARD) || n.has(BACKWARD)
+                info.collectionInfo = collection(n.children.maxOfOrNull { nodes[it]?.of ?: 0 } ?: 0, 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE)
+            }
             SCROLLER -> {
                 info.isScrollable = n.has(FORWARD) || n.has(BACKWARD)
                 // A list's rows say their place and how many they are: the scroller is that list.
                 val rows = n.children.maxOfOrNull { nodes[it]?.of ?: 0 } ?: 0
                 if (rows > 0) info.collectionInfo = collection(if (n.has(SIDEWAYS)) 1 else rows, if (n.has(SIDEWAYS)) rows else 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
             }
+            // A table, as Chrome tells TalkBack an HTML table: its rows and columns, each cell its place and spans,
+            // a header cell a heading (LLP 1153 D7.3). A row is no item; its cells are.
+            TABLE -> if (n.rows > 0 && n.columns > 0) info.collectionInfo = collection(n.rows, n.columns, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
+            CELL, COLUMN_HEADER, ROW_HEADER -> {
+                info.isHeading = n.role != CELL
+                if (n.row > 0 && n.column > 0) info.collectionItemInfo = item(n.row - 1, n.column - 1, false, n.rows, n.columns, n.role != CELL)
+            }
+            // A description list or static list counts its items below.
+            DESCRIPTION_LIST, LIST -> if (n.of > 0) info.collectionInfo = collection(n.of, 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
         }
-        if (n.role != TAB && n.of > 0 && n.at > 0) {
+        if (n.role != TAB && n.role != CELL && n.role != COLUMN_HEADER && n.role != ROW_HEADER && n.of > 0 && n.at > 0) {
             val sideways = nodes[n.parent]?.has(SIDEWAYS) == true
-            info.collectionItemInfo = item(if (sideways) 0 else n.at - 1, if (sideways) n.at - 1 else 0, false)
+            info.collectionItemInfo = item(if (sideways) 0 else n.at - 1, if (sideways) n.at - 1 else 0, n.role == OPTION && n.has(SELECTED))
         }
         if (n.has(CHECKABLE)) {
             info.isCheckable = true
@@ -330,20 +437,26 @@ internal class Access(private val host: View) {
         if (n.has(POLITE)) info.liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         if (n.has(ASSERTIVE)) info.liveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         // What a double tap does. A tab that is selected takes none, as Material's does not.
+        n.actions.forEach(info::addAction)
         if (n.has(CLICK) && !(n.role == TAB && n.has(SELECTED))) { info.isClickable = true; info.addAction(AccessibilityAction.ACTION_CLICK) }
         if (n.has(LONG_CLICK)) { info.isLongClickable = true; info.addAction(AccessibilityAction.ACTION_LONG_CLICK) }
+        // Start stays: Android refuses a second drag while one is under way, and a Cancel that no longer reaches a drag
+        // leaves a way to begin one. The drag's Cancel stays on the node that asked, whatever the node carries now.
+        if (drags(n)) info.addAction(AccessibilityAction.ACTION_DRAG_START)
+        if (n.id == dragging && cancellable && cancels()) info.addAction(AccessibilityAction.ACTION_DRAG_CANCEL)
         if (n.has(EXPANDABLE) && n.has(CLICK)) info.addAction(if (n.has(EXPANDED)) AccessibilityAction.ACTION_COLLAPSE else AccessibilityAction.ACTION_EXPAND)
-        if (n.role == SCROLLER || n.role == SLIDER) {
+        // A range steps forward and back, as a SeekBar does; only a native one is set to a value (a drawn one steps by its author's keys).
+        if (n.role == SCROLLER || n.role == LIST_BOX || n.has(RANGE)) {
             val sideways = n.has(SIDEWAYS)
             if (n.has(FORWARD)) {
                 info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD)
-                if (n.role == SCROLLER) info.addAction(if (sideways) AccessibilityAction.ACTION_SCROLL_RIGHT else AccessibilityAction.ACTION_SCROLL_DOWN)
+                if (!n.has(RANGE)) info.addAction(if (sideways) AccessibilityAction.ACTION_SCROLL_RIGHT else AccessibilityAction.ACTION_SCROLL_DOWN)
             }
             if (n.has(BACKWARD)) {
                 info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
-                if (n.role == SCROLLER) info.addAction(if (sideways) AccessibilityAction.ACTION_SCROLL_LEFT else AccessibilityAction.ACTION_SCROLL_UP)
+                if (!n.has(RANGE)) info.addAction(if (sideways) AccessibilityAction.ACTION_SCROLL_LEFT else AccessibilityAction.ACTION_SCROLL_UP)
             }
-            if (n.role == SLIDER) info.addAction(AccessibilityAction.ACTION_SET_PROGRESS)
+            if (n.has(SETTABLE)) info.addAction(AccessibilityAction.ACTION_SET_PROGRESS)
         }
         under(info, n.children)
         return info
@@ -359,13 +472,29 @@ internal class Access(private val host: View) {
     fun ax(out: org.json.JSONArray, limit: Int): Int {
         val density = Device.scale(host.context)
         var more = 0
+        // What a controller holds, as Android reports it: each shown view a service would reach, under the nearest
+        // one above it that it reaches.
+        fun inside(view: View, parent: Int, n: Node) {
+            val group = view as? android.view.ViewGroup ?: return
+            for (k in 0 until group.childCount) {
+                val child = group.getChildAt(k)
+                if (!child.isShown) continue
+                if (!child.isImportantForAccessibility) { inside(child, parent, n); continue }
+                if (out.length() >= limit) { more++; continue }
+                val i = out.length()
+                out.put(element(i, parent, n, child.createAccessibilityNodeInfo(), density))
+                inside(child, i, n)
+            }
+        }
         fun walk(ids: List<Int>, parent: Int?) {
             for (id in ids) {
                 val n = nodes[id] ?: continue
-                val info = (if (n.role == FIELD) fields?.text(n.view)?.createAccessibilityNodeInfo() else provider.createAccessibilityNodeInfo(id)) ?: continue
+                val real = real(n)
+                val info = (if (real != null) real.createAccessibilityNodeInfo() else if (n.role == FIELD) null else provider.createAccessibilityNodeInfo(id)) ?: continue
                 if (out.length() >= limit) { more++; continue }
                 val i = out.length()
                 out.put(element(i, parent, n, info, density))
+                if (real != null && n.role == MEDIA) inside(real, i, n)
                 walk(n.children, i)
             }
         }
@@ -388,6 +517,7 @@ internal class Access(private val host: View) {
                 "CheckBox" -> "checkbox"; "Switch" -> "switch"; "RadioButton" -> "radio"
                 "SeekBar" -> "slider"; "ProgressBar" -> "progressbar"; "EditText" -> "textbox"
                 "ImageView" -> "image"; "Spinner" -> "combobox"; "TextView" -> "StaticText"
+                "ListView" -> "listbox"; "CheckedTextView" -> "option"
                 else -> if (info.collectionInfo?.selectionMode == AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE) "tablist" else "group"
             }
         }
@@ -407,12 +537,14 @@ internal class Access(private val host: View) {
         said?.let { native.put("role", it) }
         if (info.isHeading) native.put("heading", true)
         info.rangeInfo?.let { native.put("range", org.json.JSONArray(listOf(it.min, it.max, it.current))) }
+        info.collectionInfo?.let { native.put("collection", org.json.JSONArray(listOf(it.rowCount, it.columnCount))) }
+        info.collectionItemInfo?.let { native.put("item", org.json.JSONArray(listOf(it.rowIndex, it.rowSpan, it.columnIndex, it.columnSpan))) }
         if (info.liveRegion != View.ACCESSIBILITY_LIVE_REGION_NONE) native.put("live", if (info.liveRegion == View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE) "assertive" else "polite")
         native.put("actions", org.json.JSONArray(info.actionList.mapNotNull { a ->
             when (a.id) {
                 AccessibilityNodeInfo.ACTION_CLICK -> "click"; AccessibilityNodeInfo.ACTION_LONG_CLICK -> "longClick"
                 AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> "scrollForward"; AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> "scrollBackward"
-                android.R.id.accessibilityActionSetProgress -> "setProgress"
+                android.R.id.accessibilityActionSetProgress -> "setProgress"; android.R.id.accessibilityActionDragStart -> "dragStart"
                 AccessibilityNodeInfo.ACTION_EXPAND -> "expand"; AccessibilityNodeInfo.ACTION_COLLAPSE -> "collapse"
                 else -> null
             }
@@ -473,25 +605,111 @@ internal class Access(private val host: View) {
             for (k in ids.indices.reversed()) {
                 val n = nodes[ids[k]] ?: continue
                 if (!inside(n)) continue
-                if (n.role == FIELD) return NONE
+                if (real(n) != null) return NONE
                 val inner = find(n.children)
                 if (inner != NONE) return inner
-                if (n.name.isNotEmpty() || n.has(CLICK) || n.role == UP || n.has(RANGE)) return n.id
+                if (n.name.isNotEmpty() || n.has(CLICK) || n.role == UP || n.has(RANGE) || n.has(FOCUSABLE)) return n.id
             }
             return NONE
         }
         return find(top)
     }
 
-    private fun changed(id: Int, types: Int) = send(id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) { it.contentChangeTypes = types }
+    private fun changed(id: Int, types: Int): Boolean = send(id, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) { it.contentChangeTypes = types }
 
-    /** An event from node [id], or from the view itself. */
-    private fun send(id: Int, type: Int, fill: ((AccessibilityEvent) -> Unit)? = null) {
-        if (!manager.isEnabled) return
-        val parent = host.parent ?: return
+    /**
+     * A service's drag of the node standing for exact2's node [view], begun on this tree's own view: Android then
+     * offers Cancel on that view and handles it, says from it that the drag started and, where nothing took the drop,
+     * that it was cancelled, and lets the view's mark go at the drag's end (`View.startDragAndDrop`,
+     * `ViewRootImpl.handleDragEvent`). The node offers the view's Cancel beside its Start while the view has it,
+     * and says what the view would ([heard]). Whether the drag began.
+     */
+    fun drag(view: Int, clip: android.content.ClipData, flags: Int, lift: DragOut.Lift): Boolean {
+        // A service that went before the request came begins nothing: with no service on, Android would drag the
+        // window's last touch.
+        if (!manager.isEnabled) return false
+        val n = nodes.values.firstOrNull { it.view == view && drags(it) && real(it) == null } ?: return false
+        if (!host.startDragAndDrop(clip, DragOut.blank, lift, flags)) return false
+        DragOut.began(lift)
+        dragging = n.id
+        cancellable = true
+        changed(n.id, AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED)
+        return true
+    }
+
+    /**
+     * An event this tree's view sends of itself ([Root], [Pane]). While a service's drag begun here ([drag]) lasts, the
+     * drag's start and cancel Android says from the view are said by the node that asked instead, the one a service is
+     * on, where it was sent; the event goes on with whatever else it says. Once the view no longer offers Cancel, the
+     * drag is over and the node offers its Start again. Whether nothing of the event is left to send.
+     */
+    fun heard(e: AccessibilityEvent): Boolean {
+        val id = dragging
+        if (id == NONE || e.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return false
+        val drag = AccessibilityEvent.CONTENT_CHANGE_TYPE_DRAG_STARTED or AccessibilityEvent.CONTENT_CHANGE_TYPE_DRAG_CANCELLED
+        val said = e.contentChangeTypes and drag
+        // Said by the node only while the provider shows it: a native view standing at it now says its own.
+        val shown = nodes[id]?.let { real(it) == null } == true
+        val moved = said != 0 && shown && changed(id, said)
+        if (!cancels()) {
+            dragging = NONE
+            changed(id, AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED)
+        }
+        if (!moved) return false
+        e.contentChangeTypes = e.contentChangeTypes and drag.inv()
+        return e.contentChangeTypes == 0
+    }
+
+    /** A finger went down in the window, where a hosted view may then begin a drag of its own that shares the
+     * window's hold once this tree's service drag is over: the node's Cancel goes now, and the drag goes on. */
+    fun touched() {
+        if (dragging == NONE || !cancellable) return
+        cancellable = false
+        changed(dragging, AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED)
+    }
+
+    /**
+     * The view's Cancel, taken from node [id]. Where it reaches no drag, the node's Cancel goes: the window may have
+     * heard another drag's end after this drag began, which takes the window's hold on it and leaves the view's mark
+     * (`ViewRootImpl.handleDragEvent` clears the mark of the view it heard begin first).
+     */
+    private fun cancel(id: Int): Boolean {
+        if (host.performAccessibilityAction(android.R.id.accessibilityActionDragCancel, null)) return true
+        cancellable = false
+        changed(id, AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED)
+        return false
+    }
+
+    /** Whether this tree's view offers Cancel: Android's own mark that a service's drag begun on it is under way, read
+     * from the view's node as a service reads it. */
+    private fun cancels(): Boolean {
+        val info = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo(host) else Legacy.node(host)
+        host.onInitializeAccessibilityNodeInfo(info)
+        return info.actionList.any { it.id == android.R.id.accessibilityActionDragCancel }
+    }
+
+    /** Whether a service may drag [n]: it drags, on API 32 and later, where Android has the drag's actions. */
+    private fun drags(n: Node) = n.has(DRAG) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2
+
+    /** Evict a self-reporting hosted view's cached [AccessibilityNodeInfo] when its `testId` changes. */
+    private fun invalidate(id: Int, view: View): Boolean {
+        if (!manager.isEnabled) return false
+        val parent = view.parent ?: return false
+        val e = if (Build.VERSION.SDK_INT >= 30) AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        else Legacy.event(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        view.onInitializeAccessibilityEvent(e)
+        e.contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED
+        if (log) say("event ${AccessibilityEvent.eventTypeToString(e.eventType)} from ${named(id)}")
+        return parent.requestSendAccessibilityEvent(view, e)
+    }
+
+    /** An event from node [id], or from the view itself: whether its window took it. */
+    private fun send(id: Int, type: Int, fill: ((AccessibilityEvent) -> Unit)? = null): Boolean {
+        if (!manager.isEnabled) return false
+        val parent = host.parent ?: return false
         val e = if (Build.VERSION.SDK_INT >= 30) AccessibilityEvent(type) else Legacy.event(type)
         if (id == HOST) host.onInitializeAccessibilityEvent(e) else {
-            val n = nodes[id] ?: return
+            val n = nodes[id] ?: return false
             e.setSource(host, id)
             e.packageName = host.context.packageName
             e.className = kind(n)
@@ -502,7 +720,7 @@ internal class Access(private val host: View) {
         fill?.invoke(e)
         if (log && type != AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED && type != AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED)
             say("event ${AccessibilityEvent.eventTypeToString(type)}${if (e.contentChangeTypes != 0) " change ${e.contentChangeTypes}" else ""} from ${if (id == HOST) "the view" else named(id)}")
-        parent.requestSendAccessibilityEvent(host, e)
+        return parent.requestSendAccessibilityEvent(host, e)
     }
 
     companion object {
@@ -531,6 +749,21 @@ internal class Access(private val host: View) {
         const val DROPDOWN = 16
         const val TOGGLE = 17
         const val UP = 18
+        const val TABLE = 19
+        const val ROW = 20
+        const val CELL = 21
+        const val COLUMN_HEADER = 22
+        const val ROW_HEADER = 23
+        const val CAPTION = 24
+        const val DESCRIPTION_LIST = 25
+        const val TERM = 26
+        const val DEFINITION = 27
+        const val LIST_BOX = 28
+        const val OPTION = 29
+        const val SPIN_BUTTON = 30
+        const val MEDIA = 31
+        const val LIST = 32
+        const val LIST_ITEM = 33
 
         /** A node's flags (`presenter::access::flag`). */
         const val CLICK = 1
@@ -547,6 +780,9 @@ internal class Access(private val host: View) {
         const val POLITE = 1 shl 11
         const val ASSERTIVE = 1 shl 12
         const val RANGE = 1 shl 13
+        const val SETTABLE = 1 shl 14
+        const val DRAG = 1 shl 16
+        const val FOCUSABLE = 1 shl 17
 
         /** What changed of a node (`presenter::access::change`). */
         private const val SUBTREE = 1
@@ -554,6 +790,7 @@ internal class Access(private val host: View) {
         private const val STATE = 1 shl 2
         private const val SCROLLED = 1 shl 3
         private const val LIVE = 1 shl 4
+        private const val TEST_ID = 1 shl 5
 
         /** What a service asks of a node (`presenter::access::act`). */
         private const val PRESS = 1
@@ -561,6 +798,30 @@ internal class Access(private val host: View) {
         private const val ON = 3
         private const val BACK = 4
         private const val SET = 5
+        private const val DRAG_START = 6
+
+        private val probe = View.AccessibilityDelegate()
+
+        // Native View emits package:id/name (AccessibilityNodeInfo.setViewIdResourceName), matched by UI Automator By.res(pkg, id) and Maestro id:; probe FLAG_REPORT_VIEW_IDS via Delegate.
+        private fun applyId(info: AccessibilityNodeInfo, host: View, testId: String) {
+            if (testId.isEmpty() || !host.isAttachedToWindow) return
+            val content = host.rootView.findViewById<View>(android.R.id.content)
+            val view = content ?: host
+            val probed = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo(view) else Legacy.node(view)
+            val saved = view.id
+            if (content == null) view.id = android.R.id.accessibilityActionShowOnScreen
+            try {
+                probe.onInitializeAccessibilityNodeInfo(view, probed)
+                if (probed.viewIdResourceName != null) {
+                    val pkg = host.context.packageName
+                    check(pkg.isNotEmpty()) { "accessibility host context has no package name" }
+                    info.viewIdResourceName = "$pkg:id/$testId"
+                }
+            } finally {
+                if (content == null) view.id = saved
+                if (Build.VERSION.SDK_INT < 34) @Suppress("DEPRECATION") probed.recycle()
+            }
+        }
 
         /** The class TalkBack knows a role by. A heading, a link and a tab are said by the node, not by a class. */
         fun kind(n: Node): String = when (n.role) {
@@ -570,14 +831,20 @@ internal class Access(private val host: View) {
             SWITCH -> "android.widget.Switch"
             RADIO -> "android.widget.RadioButton"
             SLIDER -> "android.widget.SeekBar"
+            // Android has no spin button. A SeekBar is what TalkBack steps by swiping up and down; it reads a
+            // NumberPicker that has no children of its own as a progress bar, which it does not step.
+            SPIN_BUTTON -> "android.widget.SeekBar"
             IMAGE -> "android.widget.ImageView"
             SCROLLER -> if (n.has(SIDEWAYS)) "android.widget.HorizontalScrollView" else "android.widget.ScrollView"
             PROGRESS -> "android.widget.ProgressBar"
             EDIT -> "android.widget.EditText"
             DROPDOWN -> "android.widget.Spinner"
+            LIST_BOX -> "android.widget.ListView"
+            OPTION -> "android.widget.CheckedTextView"
             TOGGLE -> "android.widget.ToggleButton"
             UP -> "android.widget.ImageButton"
-            TAB -> "android.view.View"
+            // A video without a controller, as a hand-built app's TextureView is: its author's label alone.
+            TAB, MEDIA -> "android.view.View"
             else -> "android.view.ViewGroup"
         }
 
@@ -595,11 +862,36 @@ internal class Access(private val host: View) {
  * accessibility services for all of them ([Access]) while one is on. With none on it is a plain frame.
  */
 internal class Root(context: Context) : FrameLayout(context) {
+    init {
+        // The presenter supplies physical coordinates. An explicit direction survives locale changes;
+        // hosted EditTexts take their own computed direction from Fields.
+        layoutDirection = LAYOUT_DIRECTION_LTR
+    }
+
     val access = Access(this)
     /** Whether an accessibility service is on ([ExactActivity]). */
     var accessible = false
 
+    // The page paints an edge box's background past its frame, under the system bars (LLP 1115.001 D3.7).
+    init { clipChildren = false }
+
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? = if (accessible) access.provider else null
+
+    override fun sendAccessibilityEventUnchecked(event: AccessibilityEvent) {
+        if (!access.heard(event)) super.sendAccessibilityEventUnchecked(event)
+    }
+
+    /** Drags into the window ([DragIn], LLP 1094.001 D5). */
+    val drags = DragIn(this)
+
+    /**
+     * Whether the window has heard a drag start and not yet its end. Exact begins no drag while this holds
+     * ([DragOut.start], [Requests]): the window keeps one drag's hold, and an earlier drag's end handled after a later
+     * drag began would take the later one's (`ViewRootImpl.handleDragEvent`).
+     */
+    val dragging: Boolean get() = drags.dragging
+
+    override fun onDragEvent(event: android.view.DragEvent): Boolean = drags.heard(event)
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean = (accessible && access.hover(event)) || super.dispatchHoverEvent(event)
 }

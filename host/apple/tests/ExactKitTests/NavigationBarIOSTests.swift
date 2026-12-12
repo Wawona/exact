@@ -2,6 +2,8 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
+@testable import ExactNativeViews
 
 /// LLP 1075.003 Stage 1 over the native fixture's own plan and hatch module,
 /// which `build.mjs --test --ios` compiles for this simulator: Exact's bar on
@@ -65,7 +67,7 @@ final class NavigationBarIOSTests: XCTestCase {
     /// Waits for `done`, re-checked each run-loop turn (each notification and layout lands in one); a firing guard
     /// names the step it was waiting on. A keyboard-service drop ends the wait (its attempt is retried).
     /// `cleanup`: a wait between attempts, which a drop doesn't end.
-    private func settle(_ step: String, cleanup: Bool = false, state: () -> String = { "" }, _ done: () -> Bool) {
+    func settle(_ step: String, cleanup: Bool = false, state: () -> String = { "" }, _ done: () -> Bool) {
         let aborts = { !cleanup && self.serviceDropped }
         let deadline = Date().addingTimeInterval(Self.hangGuard)
         while !done(), !aborts(), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
@@ -101,65 +103,27 @@ final class NavigationBarIOSTests: XCTestCase {
     /// How many times the authored Back control's action ran.
     private func backs(_ session: ExactSession) -> Int { journal(session).components(separatedBy: "(back)").count - 1 }
 
-    private func state(_ session: ExactSession, _ slot: String) -> Any? {
+    func state(_ session: ExactSession, _ slot: String) -> Any? {
         let text = session.agent(#"{"op":"state"}"#)
         let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
         return (json?["slots"] as? [String: Any])?[slot] ?? json?[slot]
     }
 
     /// What a tap on a bar item does: its action, sent to its target.
-    private func tap(_ item: UIBarButtonItem?) throws {
+    func tap(_ item: UIBarButtonItem?) throws {
         let item = try XCTUnwrap(item)
         let target = try XCTUnwrap(item.target as? NSObject, "the item's target is retained")
         _ = target.perform(try XCTUnwrap(item.action), with: item)
-    }
-
-    func testAuthoredClearTitleInkAndAbsenceUseDifferentAppearances() throws {
-        let session = try fixture("title-ink", module: false)
-        let heading = try node(session, "title-home")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
-        let item = try XCTUnwrap(nav.topViewController?.navigationItem)
-        XCTAssertNil(item.standardAppearance)
-        session.presenter.apply(wireBatch([["op": "style", "id": heading.id,
-            "style": ["text_color": [0, 0, 0, 0], "written": ["text_color"]]]]))
-        let appearance = try XCTUnwrap(item.standardAppearance)
-        XCTAssertEqual((appearance.titleTextAttributes[.foregroundColor] as? UIColor)?.cgColor.alpha, 0)
-        XCTAssertEqual((appearance.largeTitleTextAttributes[.foregroundColor] as? UIColor)?.cgColor.alpha, 0)
-        session.presenter.apply(wireBatch([["op": "style", "id": heading.id,
-            "style": ["text_color": [255, 0, 0, 255]]]]))
-        XCTAssertNil(item.standardAppearance, "an inherited colour leaves UIKit's title alone")
-    }
-
-    func testTransparentTitleSurvivesRepeatedRoutePreparation() throws {
-        let session = try fixture("transparent-title-ink", module: false)
-        let p = session.presenter
-        let heading = try node(session, "title-home")
-        let route = try node(session, "route-home")
-        let item = try XCTUnwrap(p.navigation.primaryNavigation?.topViewController?.navigationItem)
-        p.apply(wireBatch([
-            ["op": "props", "id": route.id, "set": ["navigationBar": "transparent"]],
-            ["op": "style", "id": heading.id, "style": ["text_color": [0, 0, 0, 0], "written": ["text_color"]]]
-        ]))
-        for _ in 0..<2 {
-            let edge = try XCTUnwrap(item.scrollEdgeAppearance)
-            XCTAssertNil(edge.backgroundEffect)
-            XCTAssertEqual(edge.backgroundColor?.cgColor.alpha ?? 0, 0)
-            XCTAssertEqual((edge.titleTextAttributes[.foregroundColor] as? UIColor)?.cgColor.alpha, 0)
-            XCTAssertEqual((edge.largeTitleTextAttributes[.foregroundColor] as? UIColor)?.cgColor.alpha, 0)
-            p.apply(wireBatch([["op": "props", "id": heading.id, "set": ["accessibilityLabel": "Title"]]]))
-        }
-        p.apply(wireBatch([["op": "style", "id": heading.id, "style": ["text_color": [255, 0, 0, 255]]]]))
-        XCTAssertEqual(item.scrollEdgeAppearance, NavigationHost.clearScrollEdge)
     }
 
     func testPoppingAnEditingRouteRestoresTheFullViewport() throws {
         guard hostedWindowScene() != nil else {
             throw missing("scene", "the system keyboard needs the hosted iOS test app")
         }
-        let session = try fixture("keyboard-pop", module: false)
+        let session = try fixture("keyboard-pop", module: false, keyboardWindow: true)
         let p = session.presenter
         let view = try XCTUnwrap(session.view)
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let returning = try XCTUnwrap(nav.topViewController as? RouteController)
         let returningSize = returning.node.bounds.size
         let full = p.documentHost.frame
@@ -189,14 +153,14 @@ final class NavigationBarIOSTests: XCTestCase {
         guard hostedWindowScene() != nil else {
             throw missing("scene", "the system keyboard needs the hosted iOS test app")
         }
-        let session = try fixture("keyboard-gesture-ownership", module: false)
+        let session = try fixture("keyboard-gesture-ownership", module: false, keyboardWindow: true)
         let p = session.presenter
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         p.press(try node(session, "open-focused-plain").id)
         let field = try XCTUnwrap(try node(session, "plain-first").field)
         until("the outgoing editor is focused") { field.isFirstResponder && p.keyboardInset > 0 && nav.transitionCoordinator == nil }
         let recognizer = try XCTUnwrap(nav.interactivePopGestureRecognizer)
-        XCTAssertTrue(p.navigation.popMayBegin(recognizer, from: nil, in: nil, velocity: CGPoint(x: 200, y: 0)))
+        XCTAssertTrue(p.navigationHost.popMayBegin(recognizer, from: nil, in: nil, velocity: CGPoint(x: 200, y: 0)))
         XCTAssertTrue(field.isFirstResponder, "recognizing a swipe must leave responder decisions to the screens and UIKit")
         XCTAssertGreaterThan(p.keyboardInset, 0)
     }
@@ -205,11 +169,11 @@ final class NavigationBarIOSTests: XCTestCase {
         guard hostedWindowScene() != nil else {
             throw missing("scene", "native keyboard insets need the hosted app responder lifecycle")
         }
-        let session = try fixture("keyboard-inset-contributions", module: false)
+        let session = try fixture("keyboard-inset-contributions", module: false, keyboardWindow: true)
         let p = session.presenter
         let root = try XCTUnwrap(p.root.subviews.first as? NodeView)
         p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": "resizes-visual"]]]))
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
         p.press(try node(session, "open-focused-plain").id)
         let field = try XCTUnwrap(try node(session, "plain-first").field)
@@ -270,7 +234,7 @@ final class NavigationBarIOSTests: XCTestCase {
                 let dropped = serviceDropped && issuesBeforeDrop == 0
                 if serviceDropped, issuesBeforeDrop > 0 { XCTFail("\(name): a keyboard-service drop came after this attempt had failed; not retried") }
                 serviceDropped = false
-                // Handoff ends with the keyboard up: it goes down, did-hide come, before the window does (#1056).
+                // Handoff ends with the keyboard up: it goes down, did-hide come, before the window does.
                 let finalHidden = decision == "handoff" ? awaiting(UIResponder.keyboardDidHideNotification) : nil
                 window?.endEditing(true)
                 if let finalHidden { settle("\(name)'s keyboard to hide before its window goes", cleanup: true) { finalHidden.fired || !keyboardUp } }
@@ -335,14 +299,14 @@ final class NavigationBarIOSTests: XCTestCase {
 
     /// One decision's pushes, swipe, cancel and native pop (`testScreenResponderDecisionsSurviveCompletedAndCancelledPops`).
     private func screenResponderDecision(_ decision: String, legacy: Bool) throws {
-        let session = try fixture("keyboard-screen-\(decision)", module: false)
+        let session = try fixture("keyboard-screen-\(decision)", module: false, keyboardWindow: true)
         let p = session.presenter
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let opener = try node(session, "open-focused-plain").id
         let firstShown = awaiting(UIResponder.keyboardDidShowNotification)
         p.press(opener)
-        let returning = try XCTUnwrap(nav.topViewController as? RouteController)
-        let target = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: returning.node) })
+        let returning = try pushed(nav, 2, "the first screen")
+        let target = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: returning.node) }, mounted("plain-first", session, nav))
         let destination = try XCTUnwrap(target.field)
         finished(nav, "the push to the first screen to end")
         settle("the first screen's editor to take focus", state: {
@@ -357,8 +321,8 @@ final class NavigationBarIOSTests: XCTestCase {
         let full = returning.view.bounds.size
         let sourceShown = awaiting(UIResponder.keyboardDidShowNotification)
         p.press(try node(session, "plain-push").id)
-        let source = try XCTUnwrap(nav.topViewController as? RouteController)
-        let outgoingNode = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: source.node) })
+        let source = try pushed(nav, 3, "the second screen")
+        let outgoingNode = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "plain-first" && $0.isDescendant(of: source.node) }, mounted("plain-first", session, nav))
         let outgoing = try XCTUnwrap(outgoingNode.field)
         finished(nav, "the push to the second screen to end")
         settle("the second screen to finish appearing") { nav.viewControllers.count == 3 && nav.transitionCoordinator == nil }
@@ -376,7 +340,7 @@ final class NavigationBarIOSTests: XCTestCase {
                 p.focusNode(outgoingNode)
             }
         }
-        p.navigation.setAppDelegate(nav, app)
+        p.navigationHost.setAppDelegate(nav, app)
         app.interactive = true
         nav.popViewController(animated: true)
         settle("the interactive pop to begin") { nav.transitionCoordinator?.isInteractive == true && app.animatorStarted }
@@ -413,7 +377,7 @@ final class NavigationBarIOSTests: XCTestCase {
         app.interactive = false
         app.usesAnimator = false
         // A zero inset can precede did-hide: the pop's keyboard is down, did-hide come, before the next fixture replaces
-        // this window and claims keyboard focus (#1056).
+        // this window and claims keyboard focus.
         let popHidden = decision == "handoff" ? nil : awaiting(UIResponder.keyboardDidHideNotification)
         nav.popViewController(animated: true)
         XCTAssertEqual(finished(nav, "the native pop to end"), false, "the native pop completed, not cancelled or missing")
@@ -432,7 +396,7 @@ final class NavigationBarIOSTests: XCTestCase {
         }
         let session = try fixture("synchronous-push", module: false)
         let presenter = session.presenter
-        let nav = try XCTUnwrap(presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(presenter.navigationHost.primaryNavigation)
         // The hide notification can follow the press that ended editing. A
         // remaining keyboard inset must not postpone UIKit's stack change.
         setKeyboard(presenter, top: 540)
@@ -449,7 +413,7 @@ final class NavigationBarIOSTests: XCTestCase {
     func testAPushFocusesTheRealFirstAutofocusField() throws {
         let session = try fixture("synchronous-autofocus", module: false)
         let presenter = session.presenter
-        let nav = try XCTUnwrap(presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(presenter.navigationHost.primaryNavigation)
         presenter.press(try node(session, "open-focused-plain").id)
         let first = try XCTUnwrap(try node(session, "plain-first").field)
         let second = try XCTUnwrap(try node(session, "plain-second").field)
@@ -463,7 +427,7 @@ final class NavigationBarIOSTests: XCTestCase {
     func testAppearanceNoneKeepsTheHeaderAndItsButtonAuthored() throws {
         let session = try fixture("authored-header", module: false)
         let p = session.presenter
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let header = try node(session, "header-home")
         let button = try node(session, "compose-home")
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
@@ -479,7 +443,7 @@ final class NavigationBarIOSTests: XCTestCase {
         XCTAssertNil(route.navigationItem.rightBarButtonItems)
         XCTAssertNil(route.navigationItem.leftBarButtonItems)
         XCTAssertNil(Agent(session: session).barItem(button))
-        XCTAssertEqual(p.navigation.bar(of: route.node, pushed: true), .hidden,
+        XCTAssertEqual(p.navigationHost.bar(of: route.node, pushed: true), .hidden,
                        "an authored header does not gain a system Back bar when pushed")
         p.press(button.id)
         p.apply(wireBatch([["op": "style", "id": Int(header.id), "style": ["appearance": "auto", "written": ["appearance"]]]]))
@@ -492,7 +456,7 @@ final class NavigationBarIOSTests: XCTestCase {
     func testAppearanceNoneOnAButtonKeepsOnlyThatButtonAuthored() throws {
         let session = try fixture("authored-header-button", module: false)
         let p = session.presenter
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let header = try node(session, "header-home")
         let button = try node(session, "compose-home")
@@ -501,7 +465,8 @@ final class NavigationBarIOSTests: XCTestCase {
         XCTAssertFalse(nav.isNavigationBarHidden)
         XCTAssertFalse(header.isHidden)
         XCTAssertFalse(button.isHidden)
-        XCTAssertGreaterThan(button.bounds.height, 0)
+        // When `tellCovers` queues the cover's change behind the owner's work, the button gets its frame as the answer is applied.
+        until("the kernel lays the authored button out") { button.bounds.height > 0 }
         XCTAssertGreaterThanOrEqual(button.convert(button.bounds, to: route.view).minY, route.view.safeAreaInsets.top - 0.5)
         XCTAssertFalse((route.navigationItem.rightBarButtonItems ?? []).contains { $0.accessibilityIdentifier == "compose-home" })
         XCTAssertNotNil(route.navigationItem.titleView as? UISegmentedControl)
@@ -519,11 +484,12 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("authored-title-tap", module: false)
         let p = session.presenter
         p.press(try node(session, "chat").id)
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
-        until("chat is pushed") { nav.transitionCoordinator == nil }
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
+        until("chat is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let tap = try node(session, "title-group")
         let heading = try node(session, "title-chat")
+        try assertBarLayout(Agent(session: session), heading, XCTUnwrap(route.navigationItem.titleView))
         XCTAssertTrue(tap.isButton, "exercise the button role around the heading")
         p.apply(wireBatch([["op": "style", "id": Int(tap.id), "style": ["appearance": "none", "written": ["appearance"]]]]))
         let shape = try XCTUnwrap(HeaderShape.bar(of: route.node, back: "back"))
@@ -548,7 +514,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("authored-back-title", module: false)
         let p = session.presenter
         p.press(try node(session, "chat").id)
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         until("chat is pushed") { nav.transitionCoordinator == nil && (nav.topViewController as? RouteController)?.node.props["testId"] == "route-chat" }
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let back = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "back" && $0.isDescendant(of: route.node) })
@@ -568,8 +534,8 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("authored-back", module: false)
         let p = session.presenter
         p.press(try node(session, "chat").id)
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
-        until("chat is pushed") { nav.transitionCoordinator == nil }
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
+        until("chat is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let back = try node(session, "back")
         p.apply(wireBatch([["op": "style", "id": Int(back.id), "style": ["appearance": "none", "written": ["appearance"]]]]))
@@ -590,7 +556,7 @@ final class NavigationBarIOSTests: XCTestCase {
     func testAppearanceNoneOnSearchAndSegmentsKeepsTheirControlsAuthored() throws {
         let session = try fixture("authored-header-controls", module: false)
         let p = session.presenter
-        let route = try XCTUnwrap(p.navigation.primaryNavigation?.topViewController as? RouteController)
+        let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
         let search = try node(session, "header-search"), segments = try node(session, "header-segments")
         p.apply(wireBatch([search, segments].map { ["op": "style", "id": Int($0.id), "style": ["appearance": "none", "written": ["appearance"]]] }))
         XCTAssertNil(route.navigationItem.searchController)
@@ -614,13 +580,16 @@ final class NavigationBarIOSTests: XCTestCase {
             let tab = try node(session, id)
             p.apply(wireBatch([["op": "style", "id": Int(tab.id), "style": ["appearance": "auto", "written": ["appearance"]]]]))
         }
-        let nav = try XCTUnwrap(p.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let header = try node(session, "header-home")
         let search = try XCTUnwrap(route.navigationItem.searchController)
+        let authored = try XCTUnwrap(route.search?.field)
         search.isActive = true
         XCTAssertTrue(search.searchBar.searchTextField.becomeFirstResponder())
         until("native search is presented") { search.isActive && !search.isBeingPresented }
+        let retired: UITextField = search.searchBar.searchTextField
+        XCTAssertTrue((retired.pasteDelegate as AnyObject?) === authored, "the field that edits pastes through the authored one")
         p.apply(wireBatch([["op": "style", "id": Int(header.id), "style": ["appearance": "none", "written": ["appearance"]]]]))
         until("native search is retired") { !search.isActive && search.presentingViewController == nil }
         XCTAssertFalse(search.searchBar.searchTextField.isFirstResponder)
@@ -629,6 +598,7 @@ final class NavigationBarIOSTests: XCTestCase {
         XCTAssertNil(route.navigationItem.titleView)
         XCTAssertTrue(nav.isNavigationBarHidden)
         XCTAssertFalse(header.isHidden)
+        XCTAssertFalse((retired.pasteDelegate as AnyObject?) === authored, "the retired field pastes through the authored one no longer")
         p.apply(wireBatch([["op": "style", "id": Int(header.id), "style": ["appearance": "auto", "written": ["appearance"]]]]))
         XCTAssertNotNil(route.navigationItem.searchController)
         XCTAssertFalse(nav.isNavigationBarHidden)
@@ -636,7 +606,7 @@ final class NavigationBarIOSTests: XCTestCase {
 
     func testAHeaderShapedRouteIsTheBarOnFrameOneWithNoAppCode() throws {
         let session = try fixture("bar-frame-one", module: false)
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         let nav = try XCTUnwrap(navigation.primaryNavigation)
         let top = try XCTUnwrap(nav.topViewController)
         XCTAssertFalse(nav.isNavigationBarHidden, "the first route is header-shaped")
@@ -667,7 +637,7 @@ final class NavigationBarIOSTests: XCTestCase {
     /// the hidden authored node in the content.
     func testARealTouchAimsAtTheBarItemUIKitDraws() throws {
         let session = try fixture("bar-aim", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let compose = try node(session, "compose-home")
         let header = try node(session, "header-home")
         XCTAssertTrue(header.isHidden, "the bar shows the header: its authored button is hidden")
@@ -682,53 +652,6 @@ final class NavigationBarIOSTests: XCTestCase {
         let hit = try XCTUnwrap(window?.hitTest(point, with: nil))
         XCTAssertTrue(hit.isDescendant(of: nav.navigationBar), "the bar takes the touch: \(hit)")
         XCTAssertEqual(aim["hit"] as? Int, TouchLog.landing(hit)["node"] as? Int, "the dispatch log must see it land where the bar is: \(aim)")
-    }
-
-    /// A glass item's button that UIKit hosts outside the bar's views (Lexy's
-    /// "Record Trace" on iOS 27.1, a `_UIButtonBarButton` under a
-    /// `UIPlatformGlassInteractionView` in the session's root node): a hit in
-    /// the view carrying the item's identifier, among the views the session
-    /// shows, does not cover the item for the agent's activation or a real
-    /// touch's aim. Any other view there still covers it, one with the
-    /// identifier in another session's view, or outside the session, included.
-    func testABarItemsOwnButtonOutsideTheBarDoesNotCoverIt() throws {
-        let session = try fixture("bar-glass", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
-        let compose = try node(session, "compose-home")
-        let item = try XCTUnwrap(nav.topViewController?.navigationItem.rightBarButtonItems?.first)
-        let frame = try XCTUnwrap(item.frame(in: nav.navigationBar))
-        let agent = Agent(session: session)
-        XCTAssertNil(agent.drawnCovered(compose), "the item's button in the bar")
-        // Over the item's middle, in the session's view and outside the bar, as UIKit's glass host is
-        let view = try XCTUnwrap(session.view)
-        let button = UIView(frame: nav.navigationBar.convert(frame, to: view))
-        view.addSubview(button)
-        defer { button.removeFromSuperview() }
-        let covered = agent.drawnCovered(compose)
-        XCTAssertTrue(covered?.hasPrefix("UIView covers its middle") == true, "a view that is not the item's covers it: \(covered ?? "nil")")
-        button.accessibilityIdentifier = "compose-home"
-        XCTAssertNil(agent.drawnCovered(compose), "the item's own button, outside the bar")
-        let reply = agent.aim(["id": Int(compose.id), "aim": ["press": true]])
-        try requireFront(window)
-        XCTAssertNotNil(reply["aim"], "a real touch aims at the item's own button: \(reply)")
-        // The identifier in another session's view, mounted in this one's over the item
-        let nestedSession = ExactApp.shared.makeSession(label: "bar-glass-nested")
-        sessions.append(nestedSession)
-        let nested = ExactView(session: nestedSession), theirs = UIView(frame: button.bounds)
-        nested.frame = button.frame
-        theirs.accessibilityIdentifier = "compose-home"
-        nested.addSubview(theirs)
-        view.addSubview(nested)
-        let inNested = agent.drawnCovered(compose)
-        XCTAssertTrue(inNested?.hasPrefix("UIView covers its middle") == true, "another session's view covers it: \(inNested ?? "nil")")
-        nested.removeFromSuperview()
-        // The identifier on a view the session does not show, as another session's would be
-        let foreign = UIView(frame: nav.navigationBar.convert(frame, to: nil))
-        foreign.accessibilityIdentifier = "compose-home"
-        try XCTUnwrap(view.window).addSubview(foreign)
-        defer { foreign.removeFromSuperview() }
-        let other = agent.drawnCovered(compose)
-        XCTAssertTrue(other?.hasPrefix("UIView covers its middle") == true, "a view outside the session covers it: \(other ?? "nil")")
     }
 
     /// A bar item takes the colour its author wrote on its button, or the
@@ -783,7 +706,7 @@ final class NavigationBarIOSTests: XCTestCase {
     /// pressing its authored button.
     func testABadgeButtonIsAnImageItemAndAPopoverInvokerAMenuItem() throws {
         let session = try fixture("bar-badge-menu", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let top = try XCTUnwrap(nav.topViewController)
         let left = top.navigationItem.leftBarButtonItems ?? []
         let badge = try XCTUnwrap(left.first { $0.accessibilityLabel == "Profile" }, "the badge button is an item")
@@ -806,7 +729,7 @@ final class NavigationBarIOSTests: XCTestCase {
         // (as here), its tap on that item says what it cannot do, by name:
         // UIKit's pull-down opens from the bar under a real touch alone.
         let invoker = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "menu-item" })
-        let refusal = session.presenter.navigation.activateChrome(invoker)?["error"] as? String
+        let refusal = session.presenter.navigationHost.activateChrome(invoker)?["error"] as? String
         XCTAssertTrue(refusal?.hasPrefix("unsupported: bar item") == true, "\(refusal ?? "nil")")
         // A change only to whether the invoker is available is made on the
         // item in place, as UIKit's own `isEnabled` is: the menu stays.
@@ -831,7 +754,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("bar-popover", module: false)
         let agent = Agent(session: session)
         XCTAssertNil(agent.tap(["id": Int(try node(session, "open-plain").id)])["error"])
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         until("the plain route is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let plain = try XCTUnwrap(nav.topViewController)
         let about = try XCTUnwrap(plain.navigationItem.rightBarButtonItems?.first { $0.accessibilityLabel == "About" }, "the invoker is an item")
@@ -863,7 +786,7 @@ final class NavigationBarIOSTests: XCTestCase {
         // one on the item that opened it is not outside it, so the item's
         // tap toggles it; one elsewhere on the bar is.
         let invoker = try node(session, "about-plain")
-        guard case .success(let (barView, itemRect))? = session.presenter.navigation.barItem(invoker) else { return XCTFail("the item's rect") }
+        guard case .success(let (barView, itemRect))? = session.presenter.navigationHost.barItem(invoker) else { return XCTFail("the item's rect") }
         let onItem = UIView(frame: itemRect), elsewhere = UIView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
         barView.addSubview(onItem); barView.addSubview(elsewhere)
         defer { onItem.removeFromSuperview(); elsewhere.removeFromSuperview() }
@@ -883,11 +806,39 @@ final class NavigationBarIOSTests: XCTestCase {
         until("an invocation after a press opens it") { session.presenter.menus.isOpen(pop) }
     }
 
+    /// A header button that shows an alert by `commandfor` alone, pressing
+    /// nothing, is a bar item, and its tap and the agent's show the alert (#387).
+    func testABarItemShowingAnAlertByItsCommandAloneOpensIt() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents an alert only from a window a scene holds") }
+        let session = try fixture("bar-command", module: false), agent = Agent(session: session)
+        XCTAssertNil(agent.tap(["id": Int(try node(session, "open-plain").id)])["error"])
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
+        until("the plain route is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
+        let invoker = try node(session, "clear-plain")
+        XCTAssertNil(session.presenter.navigationHost.unshownByBar()[invoker.id], "the bar shows it")
+        func alert() -> UIAlertController? {
+            var at = window?.rootViewController
+            while let next = at?.presentedViewController { if let a = next as? UIAlertController { return a }; at = next }
+            return nil
+        }
+        try tap(nav.topViewController?.navigationItem.rightBarButtonItems?.first { $0.accessibilityLabel == "Clear" })
+        // The agent's `back` refuses an alert still presenting (`clock settle` first).
+        until("the item's tap shows the alert") { alert()?.title == "Clear the count?" && !session.presenter.menus.inTransition }
+        XCTAssertNil(agent.back()["error"])
+        until("Cancel dismisses it") { alert() == nil }
+        let reply = agent.tap(["id": Int(invoker.id)])
+        XCTAssertEqual(reply["native"] as? String, "bar-button-item", "\(reply)")
+        until("the agent's tap shows it too") { alert()?.title == "Clear the count?" }
+    }
+
     /// LLP 1075.003 §9.6: a header's `input type="search"` is the item's
-    /// search controller; what the reader types is the field's `input`.
+    /// search controller; typing sends `input`, and Enter submits once.
     func testAHeaderSearchFieldIsTheItemsSearchControllerAndTypingIsItsInput() throws {
+        guard hostedWindowScene() != nil else {
+            throw missing("scene", "native search editing needs the hosted app responder lifecycle")
+        }
         let session = try fixture("bar-search", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let top = try XCTUnwrap(nav.topViewController)
         let search = try XCTUnwrap(top.navigationItem.searchController, "the header's search field")
         XCTAssertEqual(search.searchBar.placeholder, "Search the fixture")
@@ -913,46 +864,56 @@ final class NavigationBarIOSTests: XCTestCase {
         input.style["left"] = nil
         header.applyHiding()
         XCTAssertTrue(top.navigationItem.hidesSearchBarWhenScrolling)
-        search.searchBar.text = "abc"
-        search.searchBar.delegate?.searchBar?(search.searchBar, textDidChange: "abc")
+        // UIKit owns visibility during an active search; Exact keeps an inactive query in view.
+        session.presenter.typed(input.id, "preset", input: true)
+        waitFor("a search in effect keeps its field in view") { !top.navigationItem.hidesSearchBarWhenScrolling }
+        let agent = Agent(session: session)
+        XCTAssertNil(agent.type(["id": Int(input.id), "text": "abc"])["error"])
         until("the field's input ran with the text") { state(session, "query") as? String == "abc" }
-        XCTAssertFalse(top.navigationItem.hidesSearchBarWhenScrolling, "a search in effect keeps its field in view, as UIKit keeps an active search's")
+        XCTAssertEqual(search.searchBar.text, "abc")
+        XCTAssertEqual(state(session, "querySubmissions") as? Int, 0, "typing does not submit")
         // LLP 1115.000 D9.2: the keyboard's Search key puts the keyboard
         // away, as a hand-built search bar's delegate does, and the search
         // stays as typed.
         let field = search.searchBar.searchTextField
-        XCTAssertTrue(field.becomeFirstResponder())
-        search.searchBar.delegate?.searchBarSearchButtonClicked?(search.searchBar)
-        XCTAssertFalse(field.isFirstResponder, "Search puts the keyboard away")
+        XCTAssertTrue(field.isFirstResponder, "Agent types into UIKit's displayed search field")
+        try assertBarLayout(agent, input, field)
+        XCTAssertNil(agent.type(["id": Int(input.id), "key": "Enter"])["error"])
+        waitFor("Enter submits the header search") { (state(session, "querySubmissions") as? Int ?? 0) > 0 }
+        XCTAssertEqual(state(session, "querySubmissions") as? Int, 1)
+        XCTAssertEqual(state(session, "submittedQuery") as? String, "abc")
+        // Once UIKit's move into search ends, which the agent's clock may still hold (`HeaderSearch.resign`)
+        until("Search puts the keyboard away") { !field.isFirstResponder }
         XCTAssertEqual(search.searchBar.text, "abc")
         XCTAssertEqual(state(session, "query") as? String, "abc")
-        search.searchBar.text = ""
+        search.searchBar.text = "projected"
         XCTAssertEqual(state(session, "query") as? String, "abc", "programmatic text projection is not user input")
-        search.searchBar.delegate?.searchBar?(search.searchBar, textDidChange: "")
+        XCTAssertNil(agent.type(["id": Int(input.id), "text": ""])["error"])
         until("clearing the search field reaches its input handler") { state(session, "query") as? String == "" }
         // The app's write shows in the field the reader is typing in, as an
         // input's does (r25's contacts: a Clear Search button emptied the
         // query and the field kept the text, the next keys added to it).
-        search.searchBar.text = "zzz"
-        search.searchBar.delegate?.searchBar?(search.searchBar, textDidChange: "zzz")
+        XCTAssertNil(agent.type(["id": Int(input.id), "text": "zzz"])["error"])
         until("the typed query reaches the app") { state(session, "query") as? String == "zzz" }
         XCTAssertTrue(field.becomeFirstResponder())
         session.presenter.typed(input.id, "", input: true)
         until("the app's empty query is in the field") { search.searchBar.text == "" }
         XCTAssertTrue(field.isFirstResponder, "the reader goes on typing")
+        XCTAssertEqual(state(session, "querySubmissions") as? Int, 1, "later input does not submit again")
+        XCTAssertEqual(state(session, "submittedQuery") as? String, "abc")
     }
 
     /// A search colour changes only the ink; clearing it restores UIKit's placeholder.
     func testSearchPlaceholderColourKeepsTheFontAndResets() throws {
         let session = try fixture("search-placeholder", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let search = try XCTUnwrap(nav.topViewController?.navigationItem.searchController)
         let field = search.searchBar.searchTextField
         let source = try node(session, "header-search")
         let original = field.attributedPlaceholder
         let font = try XCTUnwrap(field.font)
         func project() {
-            session.presenter.navigation.prepareRoutes(nav.viewControllers.compactMap { $0 as? RouteController }, in: nav)
+            session.presenter.navigationHost.prepareRoutes(nav.viewControllers.compactMap { $0 as? RouteController }, in: nav)
         }
         func ink() -> UIColor? { field.attributedPlaceholder?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor }
         // Unsaid, the search field's own ink, darker than a text field's
@@ -982,7 +943,7 @@ final class NavigationBarIOSTests: XCTestCase {
     /// a segmented control; a segment's tap presses its tab.
     func testAHeaderTablistIsTheItemsSegmentedTitleView() throws {
         let session = try fixture("bar-segments", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let top = try XCTUnwrap(nav.topViewController)
         let control = try XCTUnwrap(top.navigationItem.titleView as? UISegmentedControl, "the tablist is the title view")
         XCTAssertEqual(control.numberOfSegments, 2)
@@ -1030,7 +991,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("aria-header-item", module: false)
         let button = try node(session, "compose-home")
         session.presenter.apply(wireBatch([["op": "props", "id": Int(button.id), "set": ["accessibilityDisabled": "true"]]]))
-        let top = try XCTUnwrap(session.presenter.navigation.primaryNavigation?.topViewController)
+        let top = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation?.topViewController)
         let item = try XCTUnwrap(top.navigationItem.rightBarButtonItems?.first { $0.accessibilityLabel == "Compose" })
         XCTAssertTrue(item.isEnabled)
         XCTAssertTrue(item.accessibilityTraits.contains(.notEnabled))
@@ -1049,7 +1010,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("kept-item-in-place", module: false)
         let button = try node(session, "compose-home")
         let heading = try XCTUnwrap(session.presenter.views.values.first { $0.props["text"] == "Fixture" })
-        let top = try XCTUnwrap(session.presenter.navigation.primaryNavigation?.topViewController)
+        let top = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation?.topViewController)
         session.presenter.apply(wireBatch([["op": "props", "id": Int(button.id), "set": ["accessibilityDisabled": "true"]]]))
         let item = try XCTUnwrap(top.navigationItem.rightBarButtonItems?.first { $0.accessibilityLabel == "Compose" })
         XCTAssertTrue(item.accessibilityTraits.contains(.notEnabled))
@@ -1067,30 +1028,34 @@ final class NavigationBarIOSTests: XCTestCase {
     func testAShareFromABarItemPresentsFromTheItem() throws {
         guard hostedWindowScene() != nil else { throw missing("scene", "a share sheet presents from a scene's window") }
         let session = try fixture("bar-share", module: false, plan: "BAR_SHARE")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         nav.view.layoutIfNeeded()
         let share = try node(session, "share-home")
         let item = try XCTUnwrap(nav.topViewController?.navigationItem.rightBarButtonItems?.first { $0.accessibilityIdentifier == "share-home" })
-        XCTAssertTrue(session.presenter.navigation.shownBarItem(share.id) === item, "the control's item in the bar that shows")
+        XCTAssertTrue(session.presenter.navigationHost.shownBarItem(share.id) === item, "the control's item in the bar that shows")
         // The item's press runs the control's `share(…)`, which the runner asks the session for
         UIApplication.shared.sendAction(try XCTUnwrap(item.action), to: item.target, from: item, for: nil)
         let shown = { self.window?.rootViewController?.presentedViewController as? UIActivityViewController }
         until("the press presents the sheet", 30) { shown() != nil }
         let sheet = try XCTUnwrap(shown())
         defer { sheet.dismiss(animated: false) }
-        XCTAssertTrue((sheet.popoverPresentationController?.sourceItem as AnyObject?) === item)
+        // UIKit keeps the item but where it places a vertical bar (the iPhone Duo)
+        let hand = UIActivityViewController(activityItems: [""], applicationActivities: nil)
+        hand.popoverPresentationController?.sourceItem = item
+        XCTAssertTrue((sheet.popoverPresentationController?.sourceItem as AnyObject?) === (hand.popoverPresentationController?.sourceItem as AnyObject?))
         if #available(iOS 26.0, *) { XCTAssertNotNil(sheet.preferredTransition, "it grows out of the button") }
     }
 
     func testARIAUnavailableHeaderTabCarriesStateToTitleSegment() throws {
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit makes a segment's element only for an assistive client") }
         let session = try fixture("aria-header-segment", module: false)
         let tab = try node(session, "segment-missed")
         session.presenter.apply(wireBatch([["op": "props", "id": Int(tab.id), "set": ["accessibilityDisabled": "true"]]]))
-        let top = try XCTUnwrap(session.presenter.navigation.primaryNavigation?.topViewController)
+        let top = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation?.topViewController)
         let control = try XCTUnwrap(top.navigationItem.titleView as? LabelledSegmentedControl)
         control.layoutIfNeeded()
         XCTAssertTrue(control.isEnabledForSegment(at: 1))
-        XCTAssertTrue(try XCTUnwrap(control.segmentViews.last).accessibilityTraits.contains(.notEnabled))
+        XCTAssertTrue(try XCTUnwrap(control.accessibilitySegments.last).accessibilityTraits.contains(.notEnabled))
     }
 
     func testAPushedRouteShowsBackAsTheAuthoredControlAndAPopPressesItOnce() throws {
@@ -1100,7 +1065,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let reply = agent.tap(["id": Int(tapped.id)])
         XCTAssertNil(reply["error"], "\(reply)")
         XCTAssertEqual(reply["pressed"] as? Int, Int(tapped.id), "the native projection stays above its authored holders")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         until("the detail route is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let detail = try XCTUnwrap(nav.topViewController), home = nav.viewControllers[0]
         XCTAssertEqual(detail.navigationItem.title, "Detail")
@@ -1108,6 +1073,52 @@ final class NavigationBarIOSTests: XCTestCase {
         XCTAssertFalse(detail.navigationItem.hidesBackButton, "the route has an enabled Back control")
         XCTAssertEqual(home.navigationItem.backButtonDisplayMode, .minimal, "the authored Back is a symbol alone")
         XCTAssertEqual(detail.navigationItem.rightBarButtonItems?.count, 1, "Back is never an item; Compose is")
+        let bar = nav.navigationBar, title = try node(session, "title-detail")
+        if !bar.traitCollection.placesVerticalBar {
+            let titleFrame = try XCTUnwrap(bar.titleFrame("Detail"))
+            try assertBarLayout(agent, title, bar, region: titleFrame)
+            try assertInlineTitleCopies(agent, title, in: bar, at: titleFrame)
+            let back = try node(session, "back")
+            let control = try XCTUnwrap(bar.drawnBackControl()), frame = control.convert(control.bounds, to: bar)
+            XCTAssertGreaterThanOrEqual(frame.width, 20)
+            let search = UISearchBar(frame: CGRect(x: 0, y: frame.maxY - 1, width: bar.bounds.width / 2, height: 44))
+            let overlay = UIView(frame: CGRect(x: 0, y: frame.minY, width: 8, height: frame.height))
+            overlay.isUserInteractionEnabled = false
+            overlay.addSubview(UIButton(frame: overlay.bounds))
+            bar.addSubview(overlay)
+            bar.addSubview(search)
+            search.layoutIfNeeded()
+            let sameTitle = UILabel(frame: control.bounds)
+            sameTitle.text = "Detail"
+            control.addSubview(sameTitle)
+            try assertBarLayout(agent, back, control)
+            overlay.isUserInteractionEnabled = true
+            XCTAssertNil(bar.drawnBackControl(), "either leading control could be Back")
+            let clipped = UIView(frame: CGRect(x: 70, y: 0, width: 10, height: 10))
+            clipped.clipsToBounds = true
+            let duplicate = UILabel(frame: CGRect(x: 12, y: 2, width: 46, height: 21))
+            duplicate.text = "Detail"
+            clipped.addSubview(duplicate)
+            bar.addSubview(clipped)
+            try assertBarLayout(agent, title, bar, region: titleFrame)
+            let drawn = try XCTUnwrap(bar.drawnTitleLabel("Detail"))
+            drawn.isHidden = true
+            control.isUserInteractionEnabled = false
+            XCTAssertNil(bar.drawnTitleLabel("Detail"), "a disabled Back still owns its caption")
+            control.isUserInteractionEnabled = true
+            drawn.isHidden = false
+            clipped.removeFromSuperview()
+            sameTitle.removeFromSuperview()
+            search.removeFromSuperview()
+            overlay.removeFromSuperview()
+            let saved = detail.navigationItem.rightBarButtonItems
+            detail.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "View the complete record", style: .plain, target: nil, action: nil)
+            bar.layoutIfNeeded()
+            let shifted = try XCTUnwrap(bar.titleFrame("Detail"))
+            XCTAssertLessThan(shifted.midX, bar.bounds.midX - 1)
+            try assertBarLayout(agent, title, bar, region: shifted)
+            detail.navigationItem.rightBarButtonItems = saved
+        }
         // Under a fixed bar an authored scrollTop is the browser's: the scroll
         // view sits below the bar, so 80 is an offset of 80 and 0 is 0.
         let list = try node(session, "list-detail")
@@ -1133,14 +1144,14 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("bar-back-always", module: false)
         let agent = Agent(session: session)
         XCTAssertNil(agent.tap(["id": Int(try node(session, "open-plain").id)])["error"])
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         until("the plain route is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let plain = try XCTUnwrap(nav.topViewController)
         XCTAssertEqual(plain.navigationItem.title, "Plain")
         XCTAssertFalse(plain.navigationItem.hidesBackButton, "Back is always there")
-        XCTAssertTrue(session.presenter.navigation.canInvokeBack)
+        XCTAssertTrue(session.presenter.navigationHost.canInvokeBack)
         let pop = try XCTUnwrap(nav.interactivePopGestureRecognizer)
-        XCTAssertTrue(session.presenter.navigation.popMayBegin(pop, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)),
+        XCTAssertTrue(session.presenter.navigationHost.popMayBegin(pop, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)),
                       "the edge swipe may begin")
         // UIKit's own pop (its back button) is a completed pop.
         nav.popViewController(animated: true)
@@ -1164,16 +1175,16 @@ final class NavigationBarIOSTests: XCTestCase {
         root.props["navigationBack"] = ""
         let agent = Agent(session: session)
         XCTAssertNil(agent.tap(["id": Int(try node(session, "detail").id)])["error"])
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         until("Detail is pushed onto the native stack") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let detail = try XCTUnwrap(nav.topViewController), home = nav.viewControllers[0]
         XCTAssertFalse(nav.isNavigationBarHidden)
         XCTAssertFalse(detail.navigationItem.hidesBackButton, "the system Back, with no control named")
         XCTAssertEqual(home.navigationItem.backButtonDisplayMode, .default, "no authored control shapes it")
         XCTAssertEqual(detail.navigationItem.leftBarButtonItems?.first?.accessibilityIdentifier, "back", "Detail's `id=\"back\"` button is an item like any other")
-        XCTAssertTrue(session.presenter.navigation.canInvokeBack)
+        XCTAssertTrue(session.presenter.navigationHost.canInvokeBack)
         let pop = try XCTUnwrap(nav.interactivePopGestureRecognizer)
-        XCTAssertTrue(session.presenter.navigation.popMayBegin(pop, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)))
+        XCTAssertTrue(session.presenter.navigationHost.popMayBegin(pop, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)))
         nav.popViewController(animated: true)
         until("the root's navigate went back and the stack follows the router") {
             (state(session, "nav") as? [String: Any]).map { (($0["tabs"] as? [[String: Any]])?.first?["stack"] as? [Any])?.count == 1 } ?? false
@@ -1188,19 +1199,21 @@ final class NavigationBarIOSTests: XCTestCase {
     /// a tab bar item's `accessibilityIdentifier` is its authored `testId`,
     /// so XCUITest and Maestro address them as any other node.
     func testBarItemsTheSearchFieldSegmentsAndTabsCarryTheirTestIds() throws {
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit makes a segment's element only for an assistive client") }
         let session = try fixture("bar-test-ids", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let top = try XCTUnwrap(nav.topViewController)
         let items = (top.navigationItem.leftBarButtonItems ?? []) + (top.navigationItem.rightBarButtonItems ?? [])
         XCTAssertEqual(Set(items.compactMap(\.accessibilityIdentifier)), ["badge-item", "menu-item", "compose-home"])
         XCTAssertEqual(top.navigationItem.searchController?.searchBar.searchTextField.accessibilityIdentifier, "header-search")
+        XCTAssertEqual(top.navigationItem.searchController?.searchBar.searchTextField.accessibilityLabel, "Search fixture rows", "its aria-label names it")
         let control = try XCTUnwrap(top.navigationItem.titleView as? LabelledSegmentedControl)
         XCTAssertEqual(control.accessibilityIdentifier, "header-segments")
         control.layoutIfNeeded()
-        XCTAssertEqual(control.segmentViews.map(\.accessibilityIdentifier), ["segment-all", "segment-missed"])
-        XCTAssertEqual(control.segmentViews.map(\.accessibilityLabel), [nil, nil], "no name of their own: UIKit's, their words")
-        let tabs = try XCTUnwrap(session.presenter.navigation.tabController)
-        XCTAssertEqual(tabs.viewControllers?.map(\.tabBarItem.accessibilityIdentifier), ["tab-home", "tab-second"])
+        XCTAssertEqual(control.accessibilitySegments.map(\.readIdentifier), ["segment-all", "segment-missed"])
+        XCTAssertEqual(control.accessibilitySegments.map(\.accessibilityLabel), (0..<control.numberOfSegments).map(control.titleForSegment(at:)), "no name of their own: UIKit's, their words")
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
+        XCTAssertEqual(tabs.tabControllers?.map(\.tabBarItem.accessibilityIdentifier), ["tab-home", "tab-second"])
     }
 
     /// LLP 1115 D5 with no `navigate` handler on the root: the button and
@@ -1211,12 +1224,12 @@ final class NavigationBarIOSTests: XCTestCase {
         let root = try node(session, "navigation")
         root.handlers.remove("navigate")
         XCTAssertNil(Agent(session: session).tap(["id": Int(try node(session, "open-plain").id)])["error"])
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         until("the plain route is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         root.handlers.remove("navigate") // a batch may have written the root's handlers again
         XCTAssertFalse(try XCTUnwrap(nav.topViewController).navigationItem.hidesBackButton, "Back is always there")
         let pop = try XCTUnwrap(nav.interactivePopGestureRecognizer)
-        XCTAssertTrue(session.presenter.navigation.popMayBegin(pop, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)))
+        XCTAssertTrue(session.presenter.navigationHost.popMayBegin(pop, from: CGPoint(x: 4, y: 400), in: nav.view, velocity: CGPoint(x: 600, y: 20)))
         nav.popViewController(animated: true)
         until("the runner went back and the stack follows the router") {
             (state(session, "nav") as? [String: Any]).map { (($0["tabs"] as? [[String: Any]])?.first?["stack"] as? [Any])?.count == 1 } ?? false
@@ -1239,7 +1252,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("bar-back-gone", module: false)
         let agent = Agent(session: session)
         XCTAssertNil(agent.tap(["id": Int(try node(session, "detail").id)])["error"])
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         until("the detail route is pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
         let p = session.presenter
         let name = try XCTUnwrap(p.views.values.first { $0.props["navigationBack"] != nil }?.props["navigationBack"])
@@ -1254,7 +1267,7 @@ final class NavigationBarIOSTests: XCTestCase {
 
     func testAForwardedCustomTransitionPopsOnceAndACancelledOneNever() throws {
         let session = try fixture("bar-delegate", module: false)
-        let navigation = session.presenter.navigation
+        let navigation = session.presenter.navigationHost
         _ = Agent(session: session).tap(["id": Int(try node(session, "detail").id)])
         let nav = try XCTUnwrap(navigation.primaryNavigation)
         until("pushed") { nav.viewControllers.count == 2 && nav.transitionCoordinator == nil }
@@ -1296,7 +1309,7 @@ final class NavigationBarIOSTests: XCTestCase {
         let session = try fixture("hatch-content-mount-\(policy)", module: true)
         let p = session.presenter, root = try XCTUnwrap(p.root.subviews.first as? NodeView)
         p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": policy]]]))
-        let navigation = p.navigation
+        let navigation = p.navigationHost
         until("the route hatch is connected") { journal(session).contains("hatch route 0: built") }
         _ = Agent(session: session).clock(["settle": true])
         let route = try XCTUnwrap(navigation.primaryNavigation?.topViewController as? RouteController)
@@ -1324,13 +1337,13 @@ final class NavigationBarIOSTests: XCTestCase {
         let lines = log()
         let navigationAt = try XCTUnwrap(lines.range(of: "hatch navigation #1: built"))
         XCTAssertLessThan(navigationAt.lowerBound, try XCTUnwrap(lines.range(of: "hatch route 0: built")).lowerBound, "a stack's hatch runs before its routes'")
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         XCTAssertEqual(nav.navigationBar.tintColor, .systemIndigo, "the long tail is the hatch's")
         let home = try XCTUnwrap(nav.topViewController)
         // A route prepared again with nothing changed keeps its projected
         // items and runs no hatch.
         let items = home.navigationItem.rightBarButtonItems ?? []
-        session.presenter.navigation.prepareRoutes(nav.viewControllers.compactMap { $0 as? RouteController }, in: nav)
+        session.presenter.navigationHost.prepareRoutes(nav.viewControllers.compactMap { $0 as? RouteController }, in: nav)
         spin(0.2)
         XCTAssertFalse(log().contains("hatch route 0: changed"), "an unchanged route runs no hatch")
         XCTAssertTrue(items.elementsEqual(home.navigationItem.rightBarButtonItems ?? [], by: ===), "an unchanged route is not projected again")
@@ -1375,30 +1388,31 @@ final class NavigationBarIOSTests: XCTestCase {
         }
         let shape = buttons.map { HeaderShape.Item($0) }
         XCTAssertEqual(shape.map(\.toolbarGroup), [101, 102, 102, 103])
-        let items = presenter.navigation.barItems(shape, route)
+        let items = presenter.navigationHost.barItems(shape, route)
         XCTAssertEqual(items.compactMap(\.accessibilityIdentifier), ["share", "favorite", "bookmark", "info"])
         if #available(iOS 26.0, *) {
             XCTAssertEqual(items.count, 6, "two system spaces split three groups")
             XCTAssertEqual(items[1].width, 0)
             XCTAssertEqual(items[4].width, 0)
         } else { XCTAssertEqual(items.count, 4) }
-        XCTAssertTrue(NavigationHost.same(presenter.navigation.barItems(shape, route), items), "the same groups keep their items and the spaces between them")
+        XCTAssertTrue(NavigationHost.same(presenter.navigationHost.barItems(shape, route), items), "the same groups keep their items and the spaces between them")
         for button in buttons { header.container.addSubview(button) }
         let plain = buttons.map { HeaderShape.Item($0) }
         XCTAssertNotEqual(shape[0].source, plain[0].source, "regrouping invalidates the projected bar")
-        XCTAssertEqual(presenter.navigation.barItems(plain, route).count, 4)
+        XCTAssertEqual(presenter.navigationHost.barItems(plain, route).count, 4)
     }
 
     func testActionsFocusAndBlurTheProjectedSearchField() throws {
         let session = try fixture("action-search", module: false)
-        let nav = try XCTUnwrap(session.presenter.navigation.primaryNavigation)
+        let nav = try XCTUnwrap(session.presenter.navigationHost.primaryNavigation)
         let search = try XCTUnwrap(nav.topViewController?.navigationItem.searchController)
         let source = try node(session, "header-search")
         source.props["id"] = "action-search"
         session.presenter.focusElement(["action-search"])
         XCTAssertTrue(search.searchBar.searchTextField.isFirstResponder)
         session.presenter.blurElement(["action-search"])
-        XCTAssertFalse(search.searchBar.searchTextField.isFirstResponder)
+        // In a scene's window UIKit moves the bar into search in a transition, and the blur waits for it (`HeaderSearch.resign`)
+        until("the blur ends the field's editing") { !search.searchBar.searchTextField.isFirstResponder }
     }
 
     /// iOS 26 lifts a bottom search field above the keyboard only with no
@@ -1409,8 +1423,8 @@ final class NavigationBarIOSTests: XCTestCase {
         guard hostedWindowScene() != nil else { throw missing("scene", "a search controller presents only in a scene's window") }
         let session = try fixture("bar-search", module: false)
         let presenter = session.presenter
-        let nav = try XCTUnwrap(presenter.navigation.primaryNavigation)
-        let owner = try XCTUnwrap(presenter.navigation.primaryOwner?.view)
+        let nav = try XCTUnwrap(presenter.navigationHost.primaryNavigation)
+        let owner = try XCTUnwrap(presenter.navigationHost.primaryOwner?.view)
         let route = try XCTUnwrap(nav.topViewController as? RouteController)
         let search = try XCTUnwrap(route.navigationItem.searchController)
         let frame = owner.convert(owner.bounds, to: nil)

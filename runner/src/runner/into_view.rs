@@ -1,41 +1,7 @@
 //! `scrollIntoView` (LLP 1070.000): the command an action states, and the
 //! agent's `tap … into`, both run here, never by a host.
-use super::text_axes::AxesBefore;
 use super::*;
-use crate::instance::collection::{Align, IntoView, IntoViewStatus};
-
-impl IntoView {
-    /// The command's arguments as the compiler orders them: the list's id,
-    /// the key, then `block`, `inline`, `behavior`, `row` and `offset`, each `none`
-    /// where the author left the default.
-    pub(super) fn from_command(args: &[Value]) -> Result<IntoView, String> {
-        let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
-        let align = |v: Option<&Value>, default| match text(v) {
-            None => Ok(default),
-            Some(name) => Align::parse(&name).ok_or(format!("no alignment {name}")),
-        };
-        let list = text(args.first()).ok_or("the list is named by its id")?;
-        let key = args.get(1).cloned().ok_or("a key")?;
-        let offset = match args.get(6) {
-            None | Some(Value::Option(None) | Value::Unit) => None,
-            Some(Value::Number(n)) if n.is_finite() => Some(*n),
-            _ => return Err("offset must be a finite number of CSS pixels".into()),
-        };
-        Ok(IntoView {
-            list,
-            key,
-            offset,
-            block: align(args.get(2), Align::Start)?,
-            inline: align(args.get(3), Align::Nearest)?,
-            row: args
-                .get(5)
-                .filter(|v| !matches!(v, Value::Option(None) | Value::Unit))
-                .cloned(),
-            view: None,
-            smooth: text(args.get(4)).as_deref() == Some("smooth"),
-        })
-    }
-}
+use crate::list_api::{Align, IntoView, IntoViewStatus};
 
 impl<D: DataSource> Runner<D> {
     /// Materialize a logical row for a host's keyboard focus traversal, using
@@ -55,11 +21,13 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         };
         let mut found = false;
-        let receipt = self.update_tree(false, |tree, u| {
+        let checkpoint = self.checkpoint();
+        let result = self.update_tree(false, |tree, u| {
             found = (lists.reveal_index)(tree, u, view, index)?;
             Ok(())
-        })?;
-        Ok(found.then_some(receipt))
+        });
+        self.conclude(checkpoint, &result, false);
+        result.map(|receipt| found.then_some(receipt))
     }
 
     /// Bring a virtualized list's row into view by key, as the agent's `tap
@@ -74,7 +42,10 @@ impl<D: DataSource> Runner<D> {
             self.record_into_view(&request, Some(IntoViewStatus::Refused(why)));
             return Ok(CommitReceipt::default());
         };
-        self.update_into_views(&[request], false)
+        let checkpoint = self.checkpoint();
+        let result = self.update_into_views(&[request], false);
+        self.conclude(checkpoint, &result, false);
+        result
     }
 
     /// A refusal is journaled and kept for `state` (a request that started
@@ -87,7 +58,7 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn record_refusal(&mut self, list: &str, why: String) {
         self.log(format!("scrollIntoView {list} refused: {why}"));
         let mut entry = String::from("{\"list\":");
-        crate::agent::quote(list, &mut entry);
+        crate::json::quote(list, &mut entry);
         entry.push_str(",\"status\":");
         IntoViewStatus::Refused(why).json(&mut entry);
         entry.push('}');
@@ -107,7 +78,7 @@ impl<D: DataSource> Runner<D> {
         inline: &str,
     ) -> Result<CommitReceipt, RunnerError> {
         let bad = |name: &str| {
-            RunnerError::Instance(crate::instance::InstanceError::Collection(format!(
+            RunnerError::Instance(crate::instance::InstanceError::collection(format!(
                 "no alignment {name}: start, center, end or nearest"
             )))
         };
@@ -164,18 +135,21 @@ impl<D: DataSource> Runner<D> {
         requests: &[IntoView],
         settled: bool,
     ) -> Result<CommitReceipt, RunnerError> {
-        let result = self.update_into_views_inner(requests, settled);
+        let (ops, surfaces, settled) = self.prepare_into_views(settled)?;
+        let result = self.update_into_views_inner(ops, surfaces, requests, settled);
         if result.is_err() {
             self.poison();
         }
         result
     }
 
-    fn update_into_views_inner(
+    /// Run the initial render and any transactional owned reconciliation before
+    /// starting the kernel document commit, so a refusal rolls back cleanly
+    /// without poisoning the runner.
+    fn prepare_into_views(
         &mut self,
-        requests: &[IntoView],
         settled: bool,
-    ) -> Result<CommitReceipt, RunnerError> {
+    ) -> Result<(Vec<exact_kernel::Op>, Vec<crate::SurfaceUpdate>, bool), RunnerError> {
         let (mut ops, mut surfaces, _) =
             self.update_ops(
                 settled,
@@ -187,12 +161,45 @@ impl<D: DataSource> Runner<D> {
                     }
                 },
             )?;
+        let mut settled = settled;
+        if settled && self.transactional_render() {
+            for _ in 0..super::owned::RENDERS {
+                let owners = self.tree.as_ref().expect("booted").owners();
+                let changed = self.reconcile_owned(&owners)?;
+                if !changed {
+                    self.reconcile_tasks(&owners)?;
+                }
+                drop(owners);
+                if !changed {
+                    return Ok((ops, surfaces, settled));
+                }
+                let (next, next_surfaces, _) = self.update_ops(true, |tree, u| tree.update(u))?;
+                ops.extend(next);
+                surfaces.extend(next_surfaces);
+                settled = true;
+            }
+            self.poison();
+            return Err(RunnerError::Cycle);
+        }
+        Ok((ops, surfaces, settled))
+    }
+
+    fn update_into_views_inner(
+        &mut self,
+        mut ops: Vec<exact_kernel::Op>,
+        mut surfaces: Vec<crate::SurfaceUpdate>,
+        requests: &[IntoView],
+        settled: bool,
+    ) -> Result<CommitReceipt, RunnerError> {
+        let _roles = self.bind_roles();
         // The queued patches' colours stay kept until this commit marks them.
         let (mut prefix, _queued) = self.take_reorder_ops();
         if !prefix.is_empty() {
             prefix.append(&mut ops);
             ops = prefix;
         }
+        self.place_portals(&mut ops);
+        self.admit_drag_files(&mut ops);
         let change = self.router_change()?;
         // Each phase is prepared as `apply` prepares a commit: its `time` and
         // `progress` nodes take their text and value in it, and the font rows
@@ -226,8 +233,10 @@ impl<D: DataSource> Runner<D> {
                     };
                     Ok(())
                 })?;
+                self.place_portals(&mut phase);
+                self.admit_drag_files(&mut phase);
                 self.prepare_live_times(&mut phase);
-                axes = AxesBefore::join(axes, self.prepare_text_axes(&phase), &created);
+                axes = self.join_text_axes(axes, self.prepare_text_axes(&phase), &created);
                 created.extend(created_views(&phase));
                 self.kernel.continue_document_commit(&phase)?;
                 self.settle_into_view_phase(&mut effects);
@@ -244,17 +253,53 @@ impl<D: DataSource> Runner<D> {
                 total.derives_evaluated += work.derives_evaluated;
                 total.store_bytes_copied += work.store_bytes_copied;
                 total.rows_rebound += work.rows_rebound;
+                total.rows_built += work.rows_built;
             }
             statuses.push(status);
         }
+        // Reconcile owned resources, sends, and tasks for any rows materialized
+        // or unmounted during the seek phases above.
+        if self.transactional_render() {
+            let mut converged = false;
+            for _ in 0..super::owned::RENDERS {
+                let owners = self.tree.as_ref().expect("booted").owners();
+                let changed = self.reconcile_owned(&owners)?;
+                if !changed {
+                    self.reconcile_tasks(&owners)?;
+                }
+                drop(owners);
+                if !changed {
+                    converged = true;
+                    break;
+                }
+                let (mut phase, writes, _) = self.update_ops(true, |tree, u| tree.update(u))?;
+                self.place_portals(&mut phase);
+                self.admit_drag_files(&mut phase);
+                self.prepare_live_times(&mut phase);
+                axes = self.join_text_axes(axes, self.prepare_text_axes(&phase), &created);
+                created.extend(created_views(&phase));
+                self.kernel.continue_document_commit(&phase)?;
+                self.settle_into_view_phase(&mut effects);
+                notes.extend(std::mem::take(&mut self.notes));
+                surfaces.extend(writes);
+                ops.extend(phase);
+            }
+            if !converged {
+                return Err(RunnerError::Cycle);
+            }
+        }
         let mut cleanup = self.reconcile_reorder()?;
+        self.place_portals(&mut cleanup);
         if !cleanup.is_empty() {
+            self.admit_drag_files(&mut cleanup);
             self.prepare_live_times(&mut cleanup);
-            axes = AxesBefore::join(axes, self.prepare_text_axes(&cleanup), &created);
+            axes = self.join_text_axes(axes, self.prepare_text_axes(&cleanup), &created);
             self.kernel.continue_document_commit(&cleanup)?;
             ops.extend(cleanup);
         }
         let mut receipt = self.kernel.finish_document_commit()?;
+        self.mark_presses(&receipt.created);
+        self.update_resize_observations(&receipt);
         let live_unique = |keys: &mut Vec<exact_kernel::NodeKey>| {
             keys.retain(|key| self.kernel.node_by_key(*key).is_some());
             keys.sort_unstable_by_key(|key| (key.index, key.generation));

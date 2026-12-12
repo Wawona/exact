@@ -3,6 +3,7 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { brokenWordsIn, fixedSizesIn, fixedSymbolsIn, tellsIn } from './no-tells.mjs';
+import { fileURLToPath } from 'node:url';
 
 test("a theme's literals are its palette and a row naming an entry is no tell", () => {
   const source = 'theme\n  brand="#c8102e"\n  background = "light-dark(#fff, #000)"\n\ncomponent A\n  view\n    text "x" color="brand" background-color="#fff"\n';
@@ -28,7 +29,7 @@ test('a design token and an expression over tokens are no tells', () => {
 
 test("an app's design is read for its token names", async () => {
   const { designTokens } = await import('./no-tells.mjs');
-  const names = designTokens(new URL('../apps/theme-fixture/app.contract', import.meta.url).pathname);
+  const names = designTokens(fileURLToPath(new URL('../apps/theme-fixture/app.contract', import.meta.url)));
   for (const name of ['surface.page', 'text.primary', 'accent.soft', 'AccentColor']) assert.ok(names.has(name), name);
   assert.ok(!names.has('dark-style'));
 });
@@ -40,14 +41,16 @@ test('a relative colour keeps its channels to be an expression, and roles match 
 });
 
 test("a design's entries are read at the block's own indent, with or without a kind", async () => {
-  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { designTokens } = await import('./no-tells.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'no-tells-design-'));
-  writeFileSync(join(dir, 'app.json'), '{}');
-  writeFileSync(join(dir, 'app.tamber'), 'tamber t\n\ntheme\n    surface.card: color = #ffffff\n      when x=y: #000000\n    brand = #c8102e\n');
-  assert.deepEqual([...designTokens(join(dir, 'app.contract'))], ['surface.card', 'brand']);
+  try {
+    writeFileSync(join(dir, 'app.json'), '{}');
+    writeFileSync(join(dir, 'app.forma'), 'forma t\n\ntheme\n    surface.card: color = #ffffff\n      when x=y: #000000\n    brand = #c8102e\n');
+    assert.deepEqual([...designTokens(join(dir, 'app.contract'))], ['surface.card', 'brand']);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a channel may read alpha, and an origin may be an expression over tokens', () => {
@@ -122,4 +125,16 @@ test('a symbol sized in points beside text that scales is named; alone, in rem, 
     '      image "symbol:sf/cloud.sun.rain" width=28 height=28',
   ].join('\n');
   assert.deepEqual(fixedSymbolsIn(source).map((f) => [f.line, f.property, f.size, f.testId]), [[5, 'width', 28, 'trash'], [5, 'height', 28, 'trash']]);
+});
+
+test('declared theme or forma type tokens on font properties are not flagged as tells (LLP 1156.008.000 D11.7)', () => {
+  const source = [
+    'component A',
+    '  view',
+    '    column',
+    '      text "Title" font="type.headline"',
+    '      text "Raw" font-size="18px"',
+  ].join('\n');
+  const found = tellsIn(source, new Set(['type.headline']));
+  assert.deepEqual(found.map((t) => [t.line, t.property, t.kind]), [[5, 'font-size', 'type']]);
 });

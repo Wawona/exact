@@ -1,12 +1,179 @@
 import XCTest
 @testable import ExactKit
+@testable import ExactNavigation
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
 
+#if os(iOS)
+private final class DraggingElementScroll: ScrollView {
+    override var isDragging: Bool { true }
+}
+#endif
+
 final class ElementScrollTests: XCTestCase {
+    #if os(iOS)
+    /// A request to bring an element into view owns its scroller: a position Exact carries for it, still waiting for
+    /// the covers' answer, gives way to an instant reveal, and the answer's write leaves the reveal's offset
+    func testAnInstantRevealDropsAPositionExactCarries() throws {
+        let p = Presenter()
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["id": "target"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 400.0, "w": 100.0, "h": 50.0],
+        ]))
+        let window = UIWindow(frame: p.viewport.frame)
+        window.addSubview(p.viewport)
+        defer { withExtendedLifetime(window) {} }
+        let node = try XCTUnwrap(p.views[1])
+        let sv = try XCTUnwrap(node.scrollView)
+        sv.contentSize = CGSize(width: 200, height: 1000)
+        node.retainScrollPosition(from: sv)
+        p.navigationHost.coversReported += 1
+        p.scrollElementIntoView(["target", "start", "nearest", "instant"])
+        XCTAssertNil(node.pendingScrollTop, "the reveal drops the carried position")
+        let revealed = sv.contentOffset.y
+        XCTAssertGreaterThan(revealed, 300)
+        p.navigationHost.writeCarriedScrollsWhenAnswered(through: p.navigationHost.coversReported)
+        XCTAssertEqual(sv.contentOffset.y, revealed, accuracy: 0.5, "the answer's write leaves the reveal's offset")
+    }
+    #endif
+
+    func testBorderedElementJumpsMatchTheBrowserOnBothAxes() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let p = Presenter()
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": [
+                "overflow_x": "scroll", "overflow_y": "scroll",
+                "border_width_top": 8, "border_width_left": 8, "border_width_bottom": 12, "border_width_right": 12,
+                "scroll_padding_top": ["pct": 10], "scroll_padding_left": ["pct": 10],
+                "scroll_padding_bottom": 6, "scroll_padding_right": ["pct": 10]]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["id": "marker"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 300],
+            ["op": "frame", "id": 2, "x": 396, "y": 396, "w": 80, "h": 80],
+            ["op": "content", "id": 1, "w": 1200, "h": 1200],
+        ]))
+        #if os(macOS)
+        let window = NSWindow(contentRect: p.viewport.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = p.viewport
+        let sv = try XCTUnwrap(p.views[1]?.scroll)
+        sv.scrollerStyle = .overlay
+        sv.tile()
+        let offset = { sv.contentView.bounds.origin }
+        #else
+        let window = UIWindow(frame: p.viewport.frame)
+        window.addSubview(p.viewport)
+        let sv = try XCTUnwrap(p.views[1]?.scrollView)
+        let offset = { sv.contentOffset }
+        #endif
+        defer { withExtendedLifetime(window) {} }
+        p.scrollElementIntoView(["marker", "start", "start", "instant"])
+        XCTAssertEqual(offset(), CGPoint(x: 360, y: 360))
+        p.scrollElementIntoView(["marker", "end", "end", "instant"])
+        XCTAssertEqual(offset(), CGPoint(x: 216, y: 194))
+    }
+
+    /// CSS `overflow: hidden` on one axis still scrolls it from a script: a reveal and a `scrollLeft` write move it,
+    /// under a drag too, and the page hears the new offset, while a person's pan, the drag's own writes, VoiceOver's
+    /// scroll and a lift's coast do not.
+    func testAScriptScrollsAnAxisTheScrollerHides() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let p = Presenter()
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["scrolldragend"], "style": ["overflow_x": "hidden", "overflow_y": "auto", "scroll_behavior": "smooth"]],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "view", "props": ["id": "target"]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 200],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 600, "h": 150],
+            ["op": "frame", "id": 3, "x": 500, "y": 0, "w": 50, "h": 50],
+            ["op": "content", "id": 1, "w": 600, "h": 150],
+        ]))
+        #if os(iOS)
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { throw missing("scene", "UIKit animates a scroll only in a scene's window") }
+        let prior = DisplayPreferences.agent
+        DisplayPreferences.agent = (false, false)
+        defer { DisplayPreferences.agent = prior }
+        let window = UIWindow(windowScene: scene)
+        window.frame = p.viewport.frame
+        window.addSubview(p.viewport)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let node = try XCTUnwrap(p.views[1]), sv = try XCTUnwrap(node.scroll)
+        sv.layoutIfNeeded()
+        XCTAssertFalse(sv.scrollsX)
+        XCTAssertEqual(sv.contentSize, CGSize(width: 600, height: 200))
+        let content = try XCTUnwrap(sv.content)
+        XCTAssertEqual(content.frame.width, 200)
+        sv.scrollsX = true
+        sv.layoutIfNeeded()
+        XCTAssertEqual(content.frame.width, 600)
+        sv.scrollsX = false
+        sv.layoutIfNeeded()
+        XCTAssertEqual(content.frame.width, 200)
+        XCTAssertFalse(sv.showsHorizontalScrollIndicator)
+        XCTAssertFalse(sv.alwaysBounceHorizontal)
+        XCTAssertTrue(sv.alwaysBounceVertical)
+        let start = CGPoint(x: 100, y: 100)
+        XCTAssertFalse(sv.admitsPan(velocity: .zero, translation: CGPoint(x: -150, y: -60), start: start))
+        XCTAssertTrue(sv.admitsPan(velocity: CGPoint(x: -60, y: -150), translation: .zero, start: start))
+        XCTAssertTrue(sv.admitsPan(velocity: .zero, translation: .zero, start: start))
+        var reportedLeft: Double?
+        p.onScrolled = { id, left, _ in if id == 1 { reportedLeft = left } }
+        // Under a finger's drag, which holds UIKit's own writes off the hidden axis (UIKit makes no touches for a unit test)
+        let originalClass: AnyClass = try XCTUnwrap(object_setClass(sv, DraggingElementScroll.self))
+        defer { object_setClass(sv, originalClass) }
+        // A reveal UIKit would animate lands at once: the drag would hold the animation's frames
+        let reveal = ["target", "nearest", "nearest"]
+        XCTAssertEqual(IntoView.animates(reveal), !ExactEnv.agentFreezes)
+        p.scrollElementIntoView(reveal)
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 350, y: 0))
+        XCTAssertNil(p.elementScrolls.revealing(sv))
+        XCTAssertEqual(reportedLeft, 350)
+        XCTAssertFalse(sv.accessibilityScroll(.right))
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 350, y: 0))
+        let pulledTop = -sv.adjustedContentInset.top - 24
+        sv.contentOffset.y = pulledTop
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollLeft": "120"]]]))
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 120, y: pulledTop))
+        XCTAssertEqual(reportedLeft, 120)
+        sv.contentOffset.x = 200
+        XCTAssertEqual(sv.contentOffset.x, 120)
+
+        sv.contentSize.height = 500
+        var lift: (velocity: CGPoint, target: CGPoint?)?
+        p.onScrollDrag = { _, end in lift = end }
+        var target = CGPoint(x: 200, y: 90)
+        node.scrollViewWillEndDragging(sv, withVelocity: CGPoint(x: 1, y: 2), targetContentOffset: &target)
+        XCTAssertEqual(target, CGPoint(x: 120, y: 90))
+        XCTAssertEqual(lift?.velocity, CGPoint(x: 0, y: 2))
+        XCTAssertEqual(lift?.target, target)
+        #elseif os(macOS)
+        let window = NSWindow(contentRect: p.viewport.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = p.viewport
+        defer { withExtendedLifetime(window) {} }
+        let sv = try XCTUnwrap(p.views[1]?.scroll)
+        sv.scrollerStyle = .overlay
+        sv.tile()
+        p.scrollElementIntoView(["target", "nearest", "nearest", "instant"])
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 350, y: 0))
+        #endif
+    }
+
     func testPaddingAndMarginsAlignStartAndNearest() throws {
         #if os(macOS)
         _ = NSApplication.shared
@@ -205,10 +372,14 @@ final class ElementScrollTests: XCTestCase {
             p.onScrollend = { _ in ended += 1 }
 
             p.scrollElementIntoView(["target", "start", "nearest"])
-            XCTAssertNotNil(p.views[1]?.scrollEnd?.elementAnimation, "the ordinary reveal is in flight")
+            let reveal = p.views[1]?.scrollEnd?.elementAnimation
+            XCTAssertNotNil(reveal, "the ordinary reveal is in flight")
             p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollTop": "120"]]]))
 
-            XCTAssertNil(p.views[1]?.scrollEnd?.elementAnimation, "the authored offset invalidates the reveal token")
+            // A smooth write owns the scroller with a token of its own until it lands (81bf0161d, "A scroll the app
+            // asks for owns a followed scroller until it settles"); an auto one lands at once and holds none.
+            XCTAssertNotEqual(p.views[1]?.scrollEnd?.elementAnimation, reveal, "the authored offset invalidates the reveal token")
+            if behavior == "auto" { XCTAssertNil(p.views[1]?.scrollEnd?.elementAnimation) }
             if behavior == "auto" {
                 XCTAssertEqual(scroll.contentView.bounds.minY, 120, accuracy: 0.5, "an auto offset write lands immediately")
             }
@@ -556,22 +727,25 @@ final class ElementScrollTests: XCTestCase {
         host.view.addSubview(view)
         view.frame = host.view.bounds
         defer { window.isHidden = true }
+        // Boot a fixture before the first layout, which otherwise boots the test host's own app; the strip's ids are
+        // past the fixture's, so its ops make new views rather than reach the fixture's
+        XCTAssertNil(session.boot(plan: try fixturePlan("HEADLESS"), size: window.bounds.size).error)
         // The view finishes mounting (its navigation's `mounted`) at layout.
         view.layoutIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         let p = session.presenter
         p.apply(wireBatch([
-            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
-            ["op": "create", "id": 2, "kind": "view", "props": ["id": "chip-a"]],
-            ["op": "create", "id": 4, "kind": "view", "props": ["id": "chip-c"]],
-            ["op": "children", "id": 1, "ids": [2, 4]],
-            ["op": "roots", "ids": [1]],
-            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 60.0],
-            ["op": "frame", "id": 2, "x": 300.0, "y": 0.0, "w": 56.0, "h": 56.0],
+            ["op": "create", "id": 9_001, "kind": "view", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+            ["op": "create", "id": 9_002, "kind": "view", "props": ["id": "chip-a"]],
+            ["op": "create", "id": 9_004, "kind": "view", "props": ["id": "chip-c"]],
+            ["op": "children", "id": 9_001, "ids": [9_002, 9_004]],
+            ["op": "roots", "ids": [9_001]],
+            ["op": "frame", "id": 9_001, "x": 0.0, "y": 0.0, "w": 200.0, "h": 60.0],
+            ["op": "frame", "id": 9_002, "x": 300.0, "y": 0.0, "w": 56.0, "h": 56.0],
         ]))
-        let sv = try XCTUnwrap(p.views[1]?.scrollView)
+        let sv = try XCTUnwrap(p.views[9_001]?.scrollView)
         sv.contentSize = CGSize(width: 1000, height: 60)
-        let chip = try XCTUnwrap(p.views[4])
+        let chip = try XCTUnwrap(p.views[9_004])
         XCTAssertNotNil(chip.window, "the strip is in the window")
         p.scrollElementIntoView(["chip-c", "nearest", "start", "instant"])
         XCTAssertEqual(p.elementScrolls.names, ["chip-c"], "no size yet: held")
@@ -580,9 +754,9 @@ final class ElementScrollTests: XCTestCase {
         XCTAssertNotNil(p.session?.view?.window, "the session's view is in the window")
         XCTAssertTrue(p.canScrollIntoView(chip), "laid out")
         XCTAssertFalse(p.settlesElementScroll, "nothing is settling")
-        let calls = p.navigation.syncCalls
-        p.navigation.sync(wireBatch([]))
-        XCTAssertEqual(p.navigation.syncCalls, calls + 1)
+        let calls = p.navigationHost.syncCalls
+        p.navigationHost.sync(wireBatch([]))
+        XCTAssertEqual(p.navigationHost.syncCalls, calls + 1)
         XCTAssertEqual(sv.contentOffset.x, 800, accuracy: 0.5, "the settle carries it out")
         XCTAssertEqual(p.elementScrolls.names, [])
     }
@@ -608,6 +782,105 @@ final class ElementScrollTests: XCTestCase {
         p.reset()
         XCTAssertEqual(p.elementScrolls.names, [], "a new document holds none of the old one's")
     }
+
+    #if os(iOS)
+    /// Under the owner layout, `IntoView.elementPageInsets` aligns page reveals inside the kernel's
+    /// `ownerCleared` clearance + `implicitPortInsets` (excluding content-only `implicitRevealRoom`)
+    /// rather than reading retired `RouteGeometry.clearanceOff` / `insetsNoTop`.
+    func testOwnerLayoutElementPageInsetsAlignsInsideOwnerClearedAndRespectsIgnore() throws {
+        let env = ProcessInfo.processInfo.environment
+        let path = try XCTUnwrap(env["EXACT_FIXTURE_PLAN"], "build.mjs --test --ios compiles EXACT_FIXTURE_PLAN")
+        let plan = try Data(contentsOf: URL(fileURLWithPath: path))
+        let session = ExactApp.shared.makeSession(label: "element-scroll-owner-cleared", ownerLayout: true)
+        defer { session.destroy() }
+        let view = ExactView(session: session), host = UIViewController()
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        view.frame = host.view.bounds
+        defer { window.isHidden = true }
+        XCTAssertNil(session.boot(plan: plan, size: window.bounds.size).error)
+        view.layoutIfNeeded()
+        let deadline = Date().addingTimeInterval(5)
+        while session.presenter.owners.ownerCleared.isEmpty, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        let p = session.presenter
+        let route = try XCTUnwrap(p.navigation.routeSurfaces.values.compactMap { $0 as? RouteController }.first { $0.surface.window != nil })
+        let cleared = try XCTUnwrap(p.owners.ownerCleared[route.node.id], "kernel sent ownerCleared for shown route")
+        XCTAssertGreaterThan(cleared.top, 20, "route clears the top bar")
+
+        // Mount `contentViewport` as the route's page scroller with a tall target below the fold.
+        let origOverflowY = route.node.style["overflow_y"]
+        let origContent = route.node.content
+        route.node.style["overflow_y"] = "visible"
+        route.node.content = CGSize(width: route.node.bounds.width, height: 2400)
+        route.usesPageViewport = true
+        route.mount()
+        route.surface.layoutIfNeeded()
+        route.fitContentViewport(in: route.surface.bounds)
+        let sv = try XCTUnwrap(route.contentViewport)
+        XCTAssertGreaterThan(sv.contentSize.height, 2000, "contentViewport has tall scrollable content")
+        let target = NodeView(id: 99_901, kind: "view", presenter: p)
+        target.props["id"] = "owner-cleared-target"
+        target.frame = CGRect(x: 0, y: 800, width: 200, height: 40)
+        route.node.container.addSubview(target)
+        p.views[target.id] = target
+        defer {
+            target.removeFromSuperview()
+            p.views[target.id] = nil
+            route.node.style["overflow_y"] = origOverflowY
+            route.node.content = origContent
+            route.usesPageViewport = false
+            route.mount()
+        }
+
+        // Legacy `RouteGeometry.clearanceOff` says top is off (`-exact-safe-area-ignore` absent, legacy prop set),
+        // yet under `ownerLayout = true` `elementPageInsets` reads `owners.ownerCleared`, not legacy props!
+        route.node.props["navigationBar"] = "transparent"
+        let targetYInScroll = target.convert(target.bounds, to: sv).minY
+        sv.contentOffset = .zero
+        p.scrollElementIntoView(["owner-cleared-target", "start", "nearest", "instant"])
+        XCTAssertEqual(sv.contentOffset.y, targetYInScroll - cleared.top, accuracy: 1.0,
+                       "aligns target start below ownerCleared.top instead of reading legacy insetsNoTop")
+
+        // Adding content-only `implicitRevealRoom` extends scroll range without shrinking the alignment port.
+        sv.implicitRevealRoom = 120
+        sv.contentInset.bottom = 120
+        let bottomTarget = NodeView(id: 99_902, kind: "view", presenter: p)
+        bottomTarget.props["id"] = "owner-cleared-end"
+        bottomTarget.frame = CGRect(x: 0, y: 1200, width: 200, height: 40)
+        route.node.container.addSubview(bottomTarget)
+        p.views[bottomTarget.id] = bottomTarget
+        defer {
+            bottomTarget.removeFromSuperview()
+            p.views[bottomTarget.id] = nil
+        }
+        let endMaxY = bottomTarget.convert(bottomTarget.bounds, to: sv).maxY
+        p.scrollElementIntoView(["owner-cleared-end", "end", "nearest", "instant"])
+        XCTAssertEqual(sv.contentOffset.y, endMaxY - (sv.bounds.height - cleared.bottom), accuracy: 1.0,
+                       "end alignment uses ownerCleared.bottom and ignores content-only implicitRevealRoom")
+        sv.implicitRevealRoom = 0
+        sv.contentInset.bottom = 0
+
+        // When the kernel withdraws top clearance (`ownerCleared` top == 0, e.g. container top ignored),
+        // start alignment places the target flush at y = 0.
+        p.apply(wireBatch([["op": "ownerCleared", "id": Int(route.node.id), "cleared": [0.0, Double(cleared.right), Double(cleared.bottom), Double(cleared.left)]]]))
+        XCTAssertEqual(p.owners.ownerCleared[route.node.id]?.top ?? -1, 0, accuracy: 0.5)
+        route.usesPageViewport = true
+        route.mount()
+        route.surface.layoutIfNeeded()
+        route.fitContentViewport(in: route.surface.bounds)
+        let sv2 = try XCTUnwrap(route.contentViewport)
+        let targetY2 = target.convert(target.bounds, to: sv2).minY
+        sv2.contentOffset = .zero
+        p.scrollElementIntoView(["owner-cleared-target", "start", "nearest", "instant"])
+        XCTAssertEqual(sv2.contentOffset.y, targetY2, accuracy: 1.0,
+                       "zero ownerCleared.top aligns target flush at top of contentViewport")
+    }
+    #endif
     #endif
 }
 

@@ -14,7 +14,7 @@
 use super::*;
 
 /// The keys a platform's own words sit under (LLP 1133 D2).
-const PLATFORM_KEYS: [&str; 5] = ["apple", "android", "windows", "linux", "web"];
+pub(super) const PLATFORM_KEYS: [&str; 5] = ["apple", "android", "windows", "linux", "web"];
 
 /// The words no binder may be.
 pub(super) const RESERVED: [&str; 16] = [
@@ -57,7 +57,7 @@ pub(super) fn section_hint(word: &str) -> String {
     };
     let place = match section {
         "props" => " (any component but the first in the file declares them)",
-        "resource" | "mutation" | "task" | "sequence" => " (only the root component declares one)",
+        "sequence" => " (only the root component declares one)",
         _ => "",
     };
     format!(": did you mean `{section}`{place}?")
@@ -189,7 +189,7 @@ impl Parser {
 
     /// `persist` after a state's initializer (LLP 1116 D5): where it is
     /// written. A derive has nothing of its own to keep.
-    pub(super) fn persist_word(&mut self, w: &str, name: &str) -> R<Option<Span>> {
+    pub(super) fn persist_word(&mut self, w: &str, name: &str) -> R<Option<Persist>> {
         if !self.at_ident("persist") {
             return Ok(None);
         }
@@ -202,13 +202,33 @@ impl Parser {
                 ),
             );
         }
-        Ok(Some(self.next().span))
+        let span = self.next().span;
+        let window = self.at_ident("window");
+        if window {
+            self.next();
+        }
+        Ok(Some(Persist {
+            name: name.to_string(),
+            window,
+            span,
+        }))
     }
 
     /// A name a binder introduces, or one that refers to a binder's name: any
     /// word but the sixteen reserved ones.
     pub(super) fn ident(&mut self) -> R<(String, Span)> {
         match self.peek_kind().clone() {
+            TokenKind::Ident(w)
+                if w.starts_with("data-")
+                    && w.split('-')
+                        .skip(1)
+                        .any(|part| !part.starts_with(|c: char| c.is_ascii_alphabetic())) =>
+            {
+                self.err(
+                    "syntax-expected-name",
+                    "a binding name's hyphens must precede letters; data attributes admit digits and repeated or trailing hyphens",
+                )
+            }
             TokenKind::Ident(w) if !is_reserved(&w) => {
                 let t = self.next();
                 Ok((w, t.span))

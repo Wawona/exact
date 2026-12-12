@@ -10,20 +10,23 @@ import AppKit
 import AVFoundation
 
 extension ExactSession {
-    /// The page's canvas colour (the first root's background): what a
-    /// full-size-content window paints behind its titlebar.
+    /// The page's canvas colour as the view draws it: the first root's
+    /// background, or the window background when it has none. It is clear
+    /// when the root's background is translucent: the view then draws no
+    /// canvas, and the containing app's views show behind the page (LLP
+    /// 1031 D3). A full-size-content window paints it behind its titlebar.
     public var pageBackground: NSColor { presenter.pageBackground }
 }
 
 public final class ExactView: NSView {
     public let session: ExactSession
-    public override func selectAll(_ sender: Any?) { session.presenter.selection.selectAll() }
+    public override func selectAll(_ sender: Any?) { session.presenter.selection.selectAll(in: window) }
     /// The first root's `copy` with nothing focused (`RootEdits`), else the text selection's.
     @objc public func copy(_ sender: Any?) { if !rootEdits.perform(#selector(NodeView.copy(_:))) { session.presenter.selection.copy() } }
     /// Edit ▸ Cut, Copy and Paste with nothing focused, after the window in its responder chain.
     private lazy var rootEdits: RootEdits = { let edits = RootEdits(); edits.presenter = session.presenter; return edits }()
     /// Edit ▸ Speech over the selected text, as a browser speaks a page's
-    /// selection (#141); a field's `NSTextView` answers first while it has
+    /// selection; a field's `NSTextView` answers first while it has
     /// the focus. Spoken Content's voice and rate, as AppKit's own.
     @objc public func startSpeaking(_ sender: Any?) {
         let text = session.presenter.selection.selectedText()
@@ -35,7 +38,9 @@ public final class ExactView: NSView {
     }
     @objc public func stopSpeaking(_ sender: Any?) { Self.speech.stopSpeaking(at: .immediate) }
     private static let speech = AVSpeechSynthesizer()
+    private weak var hud: NSVisualEffectView?
     private var lastSize = CGSize.zero
+    private var lastScreen: CGSize?
     private var fitPending = false
     private var lastDisplayScale: CGFloat = 0
     private var shortcutMonitor: Any?
@@ -115,13 +120,18 @@ public final class ExactView: NSView {
     /// 1115.002 D4): the window's owner composes the same controller for it,
     /// with or without a sidebar, and a view in someone else's window keeps
     /// a stack that pushes.
-    public var wantsWindowSplit: Bool { session.presenter.navigation.split.wanted }
+    public var wantsWindowSplit: Bool { session.presenter.navigation.stackSplit.wanted }
     /// The owner hears when `wantsWindowSidebar` or `wantsWindowSplit`
     /// changes, after the batch that changed it.
     public var onWindowSidebar: (() -> Void)? {
         get { session.presenter.sidebar.onWanted }
-        set { session.presenter.sidebar.onWanted = newValue; session.presenter.navigation.split.onWanted = newValue }
+        set { session.presenter.sidebar.onWanted = newValue; session.presenter.navigation.stackSplit.onWanted = newValue }
     }
+    /// The view that spans the window's columns while the window's owner composes this view
+    /// beside a sidebar or a detail's pane. Viewport units, media queries and the width the
+    /// app reads are the window's there, not the page's column (LLP 1115.002 D8.2 item 7).
+    /// The owner's layout says when its width has changed (`fit`).
+    public weak var windowSpan: NSView?
     /// The window's owner put `window-controls-overlay`'s toolbar in the
     /// title bar (LLP 1039 D8): the title-bar area is beside the traffic
     /// lights in its band, and the display mode is that overlay.
@@ -137,13 +147,19 @@ public final class ExactView: NSView {
         // Under the agent its light is the app's before this view reads an
         // appearance, which a windowless view keeps: the control text is
         // primed from it before the first layout (LLP 1104 D4).
+        #if EXACT_AGENT
         _ = Agent.systemAppearance
+        #endif
         self.session = session
         super.init(frame: .zero)
         let viewport = session.presenter.viewport
         viewport.frame = bounds
         viewport.autoresizingMask = [.width, .height]
         addSubview(viewport)
+        let fixed = session.presenter.fixedOverlay.viewportHolder
+        fixed.frame = bounds
+        fixed.autoresizingMask = [.width, .height]
+        addSubview(fixed)
         session.view = self
         viewport.visibleSizeChanged = { [weak self] in self?.fit() }
         session.presenter.onViewportFit = { [weak self] in
@@ -161,7 +177,7 @@ public final class ExactView: NSView {
                 MainActor.assumeIsolated {
                     guard let self, note.object == nil || note.object as AnyObject? === self.window || note.object is NSApplication else { return }
                     self.session.tellPreferences()
-                    self.session.rasters.displayChanged()
+                    self.session.rasters?.displayChanged()
                     // The title bar leaves the window in full screen and comes back after it.
                     if note.name == NSWindow.didEnterFullScreenNotification || note.name == NSWindow.didExitFullScreenNotification { self.syncInsets() }
                 }
@@ -182,7 +198,7 @@ public final class ExactView: NSView {
         let editorOwner = (responder as? NSTextView)?.delegate as? NSView
         if responder?.isDescendant(of: self) == true || editorOwner?.isDescendant(of: self) == true { return true }
         // In the pane that holds this session's detail beside its list (LLP 1115.002 D4).
-        let split = self.session.presenter.navigation.split
+        let split = self.session.presenter.navigation.stackSplit
         if split.holdsFocus(responder) || split.holdsFocus(editorOwner) { return true }
         // This session's search field, which the window's toolbar hosts (LLP 1115.002 D2).
         if let node = self.session.presenter.keyTarget(first), node.pageField != nil { return true }
@@ -198,9 +214,17 @@ public final class ExactView: NSView {
     /// The trackpad's swipe back from a pushed route, or forward to where
     /// Back left (LLP 1115.000 D5.1, D5.5, `BackSwipe`): the page's scroll
     /// view passes a sideways gesture up here when it is pinned for it and
-    /// this says a swipe may be tracked.
+    /// this says a swipe may be tracked. Under the agent none is
+    /// (`BackSwipe.scroll`), so a scroller pulled at its edge keeps the pull.
     public override func wantsScrollEventsForSwipeTracking(on axis: NSEvent.GestureAxis) -> Bool {
-        axis == .horizontal && (session.presenter.navigation.canGoBack || session.presenter.navigation.canGoForward)
+        !ExactEnv.agentMode && axis == .horizontal
+            && (session.presenter.navigation.canGoBack || session.presenter.navigation.canGoForward)
+    }
+    /// Whether a pull of `delta` on `axis` would begin a swipe `BackSwipe` tracks: sideways, toward a side
+    /// history can go (a positive delta is Back's, `BackSwipe.way`). AppKit's question above has no direction.
+    func tracksSwipe(on axis: NSEvent.GestureAxis, delta: CGFloat) -> Bool {
+        guard !ExactEnv.agentMode, NSEvent.isSwipeTrackingFromScrollEventsEnabled, axis == .horizontal else { return false }
+        return delta > 0 ? session.presenter.navigation.canGoBack : session.presenter.navigation.canGoForward
     }
     public override func scrollWheel(with event: NSEvent) {
         if !session.presenter.backSwipe.scroll(event) { super.scrollWheel(with: event) }
@@ -210,8 +234,8 @@ public final class ExactView: NSView {
     }
 
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if session.presenter.menus.key(event) || session.presenter.dialogs.key(event) { return true }
         if ownsShortcutFocus(), session.presenter.shortcuts.perform(event) { return true }
+        if session.presenter.menus.key(event) || session.presenter.dialogs.key(event) { return true }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -228,6 +252,8 @@ public final class ExactView: NSView {
 
     /// The first root's `viewport-fit` prop (`"cover"` or nothing).
     public var viewportFit: String? { session.presenter.viewportFit }
+    /// What the window's root route says of full-size content (LLP 1123 D16), `nil` where it says nothing.
+    public var fullSizeContent: Bool? { session.presenter.rootFullSizeContent }
 
     public override func layout() {
         super.layout()
@@ -243,7 +269,7 @@ public final class ExactView: NSView {
     /// Boot at the first real size (an embedder's view), else resize; the
     /// insets follow. Owed while a restart holds the runtime, the last-told
     /// size untouched: ResetGate replays it after the batch.
-    private func fit() {
+    package func fit() {
         if session.runtime.holds("resize(width:height:)") { return }
         if Owner.shared.isServingMain {
             if !fitPending {
@@ -263,11 +289,11 @@ public final class ExactView: NSView {
         let size = session.presenter.viewportSize
         guard size.width > 0, size.height > 0 else { return }
         let scale = session.devicePixelScale
-        session.rasters.fit(size: size, scale: scale)
+        session.rasters?.fit(size: size, scale: scale)
         if scale != lastDisplayScale {
             lastDisplayScale = scale
-            session.apply(session.runtime.canvasDisplay(scale: scale, memory: ProcessInfo.processInfo.physicalMemory))
-            session.rasters.displayChanged()
+            if let surfaces = SurfacesLink.installed { session.apply(surfaces.display(session.runtime, scale: scale)) }
+            session.rasters?.displayChanged()
             session.controlTextChanged() // text line boxes round to the page's device pixels (LLP 1008 §3)
             session.tellDisplayScale() // a hairline is one device pixel of the page (LLP 1115.000 D10.3)
             session.presenter.regridAll() // every box on the new device pixels (`PixelGridMac.swift`)
@@ -280,14 +306,23 @@ public final class ExactView: NSView {
             // the standalone adapter booted it before the window showed.
             lastSize = size
             session.boot(size: size)
-            syncInsets()
-            return
+            guard session.booted else { return }
         }
-        if size != lastSize {
+        var change = Runtime.ViewChange()
+        // The span's width counts once it is laid out in this view's window
+        let span = windowSpan.flatMap { $0.window != nil && $0.window === window && $0.bounds.width > 0 ? $0.bounds.width / session.presenter.viewport.magnification : nil }
+        let screen = CGSize(width: span ?? size.width, height: size.height)
+        if screen != lastScreen {
+            lastScreen = screen
+            change.screen = .some(screen)
+        }
+        let resized = size != lastSize
+        if resized {
             lastSize = size
-            session.resize(size)
-            session.natives.scopesChanged()
+            change.size = size
         }
+        session.view(change)
+        if resized { session.natives.scopesChanged() }
         syncInsets()
     }
 
@@ -295,6 +330,7 @@ public final class ExactView: NSView {
         super.viewDidChangeBackingProperties()
         session.controlTextChanged()
         fit()
+        session.presenter.svg?.rescale(clock: session.clock)
     }
 
     /// The page zoom moved (ZoomMac.swift): the viewport is another size in
@@ -302,6 +338,7 @@ public final class ExactView: NSView {
     func zoomChanged() {
         fit()
         syncInsets()
+        session.presenter.svg?.rescale(clock: session.clock)
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -312,6 +349,21 @@ public final class ExactView: NSView {
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window is RoutePanel {
+            if hud == nil {
+                let effect = NSVisualEffectView(frame: bounds)
+                effect.material = .hudWindow
+                effect.blendingMode = .behindWindow
+                effect.state = .active
+                effect.autoresizingMask = [.width, .height]
+                addSubview(effect, positioned: .below, relativeTo: session.presenter.viewport)
+                hud = effect
+                session.presenter.navigation.resync()
+            }
+        } else {
+            if let hud { hud.removeFromSuperview(); session.presenter.navigation.resync() }
+        }
+        session.presenter.paintCanvas(session.presenter.canvasColor())
         ExactApp.shared.refreshDevPills() // in the window it joined, or another's (DevPill.swift)
         observeEnvironment()
         toolbarVisibilityObservation = nil
@@ -321,10 +373,10 @@ public final class ExactView: NSView {
             self.scheduleInsets()
         }
         session.natives.scopesChanged()
-        if window == nil { session.presenter.menus.reset(); session.presenter.dialogs.reset() }
+        if window == nil { session.presenter.menus.reset(); session.presenter.dialogs.reset(); FileDrag.left(session.presenter) }
         session.tellPreferences()
-        session.tellPage() // `hasFocus` is this window's (#114)
-        session.rasters.setPaused(window == nil)
+        session.tellPage() // `hasFocus` is this window's
+        session.rasters?.setPaused(window == nil)
         session.canvases.refreshLifecycle()
         if session.presenter.toolbar.window !== window { session.presenter.toolbar.detach() }
         else { session.presenter.toolbar.sync() }
@@ -355,7 +407,7 @@ public final class ExactView: NSView {
                 if event.type == .otherMouseUp, event.window === self.window,
                    self.bounds.contains(self.convert(event.locationInWindow, from: nil)) { self.session.presenter.historyButton(event) }
                 // A modifier pressed is a keydown on the web (`"Shift"`), and
-                // released a keyup (#140); to AppKit a flags change, which
+                // released a keyup; to AppKit a flags change, which
                 // goes on to it either way.
                 if event.type == .flagsChanged {
                     if self.ownsShortcutFocus(in: event.window) { _ = self.session.presenter.keyDown(event); self.session.presenter.keyUp(event) }
@@ -374,19 +426,26 @@ public final class ExactView: NSView {
                     self.session.presenter.menus.pointer(event)
                     // A click on the window behind a `closedby="any"` sheet is the sheet's.
                     if self.session.presenter.dialogs.pointer(event) { return nil }
+                    if event.type == .leftMouseDown, let window = event.window,
+                       let frame = window.contentView?.superview ?? window.contentView,
+                       let hit = TableRowCell.whatIsThere({ frame.hitTest(frame.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow) }),
+                       hit.isDescendant(of: self), TitleBarAreaMac.press(event, on: hit, titleGround: false) { return nil }
                     // A press in an editor: its `pointerdown` before NSWindow focuses it (LLP 1005).
                     // Prevented there, the window does not get the down: the focus stays where it is.
                     if self.session.presenter.pressEditorFirst(event) { return nil }
                     return event
                 }
-                if event.type == .keyDown { self.session.presenter.flushKeyViewLoop() }
+                let presenter = self.session.presenter
+                let deferredEditor = presenter.prepareKeyViewLoop(for: event, in: event.window)
                 let focused = self.ownsShortcutFocus(in: event.window)
                 let code=KeyCodes.mac[Int(event.keyCode)] ?? "Unidentified"
                 if focused, event.modifierFlags.intersection([.command,.control]).isEmpty,
                    self.session.canvases.pressedControlKey(code,down:event.type == .keyDown,timestamp:event.timestamp) {return nil}
                 // Shortcuts, then the `key` handlers (before a field editor can
                 // take the key), then the menus' and dialogs' defaults.
-                return self.session.presenter.routeKey(event, focused: focused) ? nil : event
+                guard !presenter.routeKey(event, focused: focused) else { return nil }
+                if let deferredEditor, event.window?.firstResponder !== deferredEditor { presenter.flushKeyViewLoop() }
+                return presenter.dialogs.appKitEvent(event)
             }
         }
         // Mounted and visible participate in frame demand (D3): an unmounted
@@ -415,7 +474,10 @@ public final class ExactView: NSView {
             session.presenter.insets = next
             session.insets(top: next.top, right: next.right, bottom: next.bottom, left: next.left)
         }
+        session.presenter.insetScrollersFromChrome()
+        if session.ownerLayout { session.presenter.ownerTerms.rewriteAll() }
         guard session.booted else { return }
+        session.presenter.blocks.publishSession()
         let regions = LayoutRegionsMac.insets(of: self).map(css)
         if !regionsTold || regions != session.presenter.regions {
             regionsTold = true
@@ -433,10 +495,11 @@ public final class ExactView: NSView {
     private var regionsTold = false, titlebarTold = false
 
     /// After a restart from a new plan: the new runner knows nothing of the
-    /// insets — hand them over again, and fit the root. AppKit has no fold
+    /// window offer and insets — hand them over again, and fit the root. AppKit has no fold
     /// (LLP 1078 D5): `continuous`, one segment, told once at every boot so
     /// the facts are never the bake's — or what an agent preferred.
     func rebooted() {
+        lastScreen = nil
         let i = session.presenter.insets
         if i.top != 0 || i.left != 0 || i.bottom != 0 || i.right != 0 { session.insets(top: i.top, right: i.right, bottom: i.bottom, left: i.left) }
         regionsTold = false; titlebarTold = false  // the next fit tells the new runner
@@ -454,14 +517,16 @@ public final class ExactView: NSView {
         // `light-dark()` pair puts no op on the wire when the scheme turns.
         session.presenter.toolbar.sync()
         // The app's `setScheme` arrives here, as the system's does; iOS's, through `tellPreferences` (LLP 1122 D4).
-        session.app.scheduleStatus()
+        session.app.buildFactsMoved()
     }
 }
 
 extension ExactView: NSMenuItemValidation {
-    /// Start Speaking with text selected, Stop Speaking while it speaks.
+    /// Start Speaking with text selected, Stop Speaking while it speaks,
+    /// Copy with text selected or a root that hears it (`RootEdits`).
     public func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(copy(_:)): rootEdits.hearer(#selector(NodeView.copy(_:))) != nil || !session.presenter.selection.selectedText().isEmpty
         case #selector(toggleFrameHealth(_:)): validateFrameHealthItem(item)
         case #selector(startSpeaking(_:)): !session.presenter.selection.selectedText().isEmpty
         case #selector(stopSpeaking(_:)): Self.speech.isSpeaking

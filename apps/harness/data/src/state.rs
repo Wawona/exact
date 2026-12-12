@@ -5,12 +5,12 @@
 
 use crate::keys::Keys;
 use crate::providers::Sources;
-use exact_runner::Native;
+use exact_runner::Changed;
 
 // The seam's records are the generated ones (LLP 1101.002 P9); the
 // helpers below are this crate's own.
-pub use crate::shapes::{Approval, Block, Entry, Line, ModelChoice, Run};
-use std::sync::atomic::AtomicBool;
+pub use crate::shapes::{Approval, Block, Line, LogEntry as Entry, ModelChoice, Run};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 impl Run {
@@ -40,9 +40,10 @@ impl Run {
         }
     }
 
-    /// The same style, other text.
-    pub fn same_style(&self, other: &Run) -> bool {
-        self.fg == other.fg
+    /// Whether `other` can join this run: the same style and the same link.
+    pub fn joins(&self, other: &Run) -> bool {
+        self.href == other.href
+            && self.fg == other.fg
             && self.bg == other.bg
             && self.bold == other.bold
             && self.italic == other.italic
@@ -60,13 +61,13 @@ impl Line {
         }
     }
 
-    /// Append a run, merging it into the last when the styles match.
+    /// Append a run, merging it into the last when it [joins](Run::joins) it.
     pub fn push(&mut self, run: Run) {
         if run.text.is_empty() {
             return;
         }
         if let Some(last) = self.runs.last_mut() {
-            if last.same_style(&run) {
+            if last.joins(&run) {
                 last.text.push_str(&run.text);
                 return;
             }
@@ -230,6 +231,13 @@ pub struct State {
     /// Which transcript this is: `/clear` starts a new one, and the screen
     /// keys its log by it, so an inline terminal clears too.
     pub epoch: f64,
+    /// An error entry was added since the last turn started; the screen
+    /// declares the failure as its head's `status` (LLP 1101.003 D8).
+    pub failed: bool,
+    /// The host's output cannot change once written (`exactViewport().update`
+    /// is `none`, a run from the command line): nobody can answer an
+    /// approval or press a key (LLP 1101.003 D8).
+    pub unattended: bool,
 }
 
 impl State {
@@ -369,8 +377,10 @@ impl State {
         })
     }
 
-    /// Add an error entry (settled).
+    /// Add an error entry (settled). The session has failed until the next
+    /// turn starts.
     pub fn error(&mut self, message: &str) -> String {
+        self.failed = true;
         self.push(Entry {
             kind: "error".into(),
             blocks: vec![Block::p(vec![Run::plain(message)])],
@@ -383,16 +393,18 @@ impl State {
 pub struct Shared {
     state: Mutex<State>,
     pub wake: Condvar,
-    pub native: Native,
+    changed: Mutex<Option<Changed>>,
+    pending: AtomicBool,
 }
 
 impl Shared {
     /// Shared state around `state`.
-    pub fn new(state: State, native: Native) -> Arc<Shared> {
+    pub fn new(state: State) -> Arc<Shared> {
         Arc::new(Shared {
             state: Mutex::new(state),
             wake: Condvar::new(),
-            native,
+            changed: Mutex::new(None),
+            pending: AtomicBool::new(false),
         })
     }
 
@@ -401,9 +413,32 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Record that `session()` is about to snapshot current state so pre-boot
+    /// changes already reflected in that snapshot do not trigger an extra wake.
+    pub fn mark_read(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+
+    /// Install the runner's topic announcer, flushing any change recorded
+    /// between the last read and installation.
+    pub fn set_changed(&self, changed: Changed) {
+        *self.changed.lock().unwrap_or_else(|e| e.into_inner()) = Some(changed.clone());
+        if self.pending.swap(false, Ordering::AcqRel) {
+            changed.topic("session");
+        }
+    }
+
     /// Tell the host the session changed.
     pub fn changed(&self) {
-        self.native.changed("session");
+        let changed = self
+            .changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match changed {
+            Some(changed) => changed.topic("session"),
+            None => self.pending.store(true, Ordering::Release),
+        }
     }
 
     /// Show a transient notice for three seconds.

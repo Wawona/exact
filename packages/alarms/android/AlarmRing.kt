@@ -11,6 +11,7 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.MediaPlayer
@@ -55,6 +56,12 @@ internal object AlarmRing {
 
     fun channelBlocked(c: Context): Boolean = notices(c).getNotificationChannel(RING)?.importance == NotificationManager.IMPORTANCE_NONE
 
+    /** Whether a ring's notification, which carries its Stop, can be shown: no sound starts or continues without it (D7). */
+    fun stoppable(c: Context): Boolean = notices(c).areNotificationsEnabled() && !channelBlocked(c)
+
+    /** Whether exact alarms are permitted (D7); also the prerequisite for `FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED` on API 34+. */
+    fun exact(c: Context): Boolean = Build.VERSION.SDK_INT < 31 || alarms(c).canScheduleExactAlarms()
+
     private fun fire(c: Context, r: AlarmRecord): PendingIntent = PendingIntent.getBroadcast(c, r.code,
         Intent(c, AlarmReceiver::class.java).setAction(FIRE).putExtra("tag", r.tag), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
@@ -66,24 +73,55 @@ internal object AlarmRing {
     fun action(c: Context, r: AlarmRecord, what: String): PendingIntent = PendingIntent.getBroadcast(c, r.code,
         Intent(c, AlarmReceiver::class.java).setAction(what).putExtra("tag", r.tag), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-    /** Sets `r` (a new one, or one that replaces the tag's), anchored now. */
-    fun set(c: Context, r: AlarmRecord) {
-        AlarmRecords.get(c, r.tag)?.let { end(c, it) }
+    /**
+     * Sets `r` (a new one, or one that replaces the tag's), anchored now. As on Apple (D2), the new alarm is set first and
+     * the old one ends only once it is held: refused at the system's limit, the tag keeps what it had (a held alarm, a
+     * paused countdown, a ring) and this is false. Revoked since (D7), the tag ends and this is false.
+     */
+    fun set(c: Context, r: AlarmRecord): Boolean {
+        if (!exact(c)) { cancel(c, r.tag); return false }
+        val old = AlarmRecords.get(c, r.tag)
+        // Ring teardown is queued: its notification must not share the replacement's code.
         r.code = AlarmRecords.nextCode(c)
-        arm(c, r)
+        if (!hold(c, r)) return false
+        old?.let { end(c, it) }
+        keep(c, r)
+        return true
     }
 
-    /** The system alarm at `r.at`, a fresh anchor, the record, and a countdown's notification. */
-    private fun arm(c: Context, r: AlarmRecord) {
-        // Revoked since (D7): the system holds no alarm for the app, and the record goes with it.
-        if (Build.VERSION.SDK_INT >= 31 && !alarms(c).canScheduleExactAlarms()) return AlarmRecords.remove(c, r.tag)
-        val at = r.at!!.toLong()
+    /**
+     * The system alarm at `r.at` and a fresh anchor, and nothing else; false when the system refuses it, as it does once the
+     * app holds its most alarms (500 an app), or without the exact-alarm permission.
+     */
+    private fun hold(c: Context, r: AlarmRecord): Boolean {
         r.anchorWall = System.currentTimeMillis()
         r.anchorElapsed = SystemClock.elapsedRealtime()
         r.anchorBoot = boot(c)
+        return try {
+            alarms(c).setAlarmClock(AlarmManager.AlarmClockInfo(r.at!!.toLong(), show(c, r)), fire(c, r))
+            true
+        } catch (e: IllegalStateException) {
+            false
+        } catch (e: SecurityException) {
+            // Revoked since the check, or a Samsung build's refusal at the limit ("Too many alarms (500)").
+            false
+        }
+    }
+
+    /** The record of a held alarm, and a countdown's notification. */
+    private fun keep(c: Context, r: AlarmRecord) {
         AlarmRecords.put(c, r)
-        alarms(c).setAlarmClock(AlarmManager.AlarmClockInfo(at, show(c, r)), fire(c, r))
         if (r.state == "countdown") countdown(c, r)
+    }
+
+    /**
+     * Sets a record's alarm again once its old one is gone (a boot, a wall-clock change, an early delivery); false, with no
+     * record, when the system holds none for it: revoked (D7), or refused at its limit, where a record kept would never ring.
+     */
+    private fun arm(c: Context, r: AlarmRecord): Boolean {
+        if (!exact(c) || !hold(c, r)) { AlarmRecords.remove(c, r.tag); return false }
+        keep(c, r)
+        return true
     }
 
     /** The ongoing notification while a countdown runs (D3): its title and a chronometer counting down to the end. */
@@ -118,24 +156,31 @@ internal object AlarmRing {
         AlarmRecords.put(c, r)
     }
 
-    fun resume(c: Context, r: AlarmRecord) {
-        r.at = System.currentTimeMillis() + (r.remaining ?: 0.0)
-        r.remaining = null
-        r.state = "countdown"
-        arm(c, r)
+    /**
+     * The countdown runs again; refused at the system's limit, or revoked since (D7), its record stays paused and this is
+     * false.
+     */
+    fun resume(c: Context, r: AlarmRecord): Boolean {
+        val running = AlarmRecord(r.tag, r.title, System.currentTimeMillis() + (r.remaining ?: 0.0), r.duration, r.snooze, null,
+            "countdown", r.code)
+        if (!exact(c) || !hold(c, running)) return false
+        keep(c, running)
+        return true
     }
 
     /** Stop: the ring, the notification and the record end. */
     fun stop(c: Context, tag: String) = cancel(c, tag)
 
-    /** Snooze, or Repeat for a countdown: a countdown of `snooze` from now. */
+    /**
+     * Snooze, or Repeat for a countdown: a countdown of `snooze` from now. Refused at the system's limit, it is a Stop: the
+     * ring would go on with a button that does nothing.
+     */
     fun snooze(c: Context, tag: String) {
         val r = AlarmRecords.get(c, tag) ?: return
         val snooze = r.snooze ?: return stop(c, tag)
-        end(c, r)
         r.at = System.currentTimeMillis() + snooze
         r.state = "countdown"
-        arm(c, r)
+        if (!set(c, r)) stop(c, tag)
     }
 
     /** Revocation, or a denial: every alarm the system holds ends; a paused countdown holds none and stays (D7). */
@@ -172,9 +217,15 @@ internal object AlarmRing {
 
     /**
      * A boot (or the package replaced): the system dropped every alarm, so each is set again from its record with a
-     * fresh anchor; one that fell due while the phone was off rings at once (D9).
+     * fresh anchor; one that fell due while the phone was off rings at once (D9). With no Stop to show or exact-alarm
+     * permission revoked, every held alarm ends instead, as at a status read while `denied` (D7).
      */
     fun restore(c: Context) {
+        if (!stoppable(c) || !exact(c)) {
+            dropHeld(c)
+            AlarmsModule.changed()
+            return
+        }
         val now = System.currentTimeMillis()
         for (r in AlarmRecords.all(c)) when (r.state) {
             "countdown", "scheduled" -> if (r.at!! <= now) ring(c, r) else arm(c, r)
@@ -195,8 +246,13 @@ internal object AlarmRing {
             arm(c, r)
             return
         }
-        // No ring that cannot be stopped (D7): with notifications off or the channel blocked there is no Stop.
-        if (!notices(c).areNotificationsEnabled() || channelBlocked(c)) {
+        // Revocation ends every held alarm (D7); without notifications or the alarm channel there is no Stop.
+        if (!exact(c)) {
+            dropHeld(c)
+            AlarmsModule.changed()
+            return
+        }
+        if (!stoppable(c)) {
             cancel(c, tag)
             AlarmsModule.changed()
             return
@@ -243,8 +299,10 @@ class AlarmSystemReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED -> AlarmRing.timeSet(c)
             // An epoch instant has no zone: nothing moves, the app reads again.
             Intent.ACTION_TIMEZONE_CHANGED -> AlarmsModule.changed()
+            // Sent at a grant, which follows a revocation that ended every alarm the system held and stopped the app,
+            // perhaps with no status read since: their records go, and granting again brings none back (D7).
             AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> {
-                if (c.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()) AlarmRing.restore(c) else AlarmRing.dropHeld(c)
+                AlarmRing.dropHeld(c)
                 AlarmsModule.changed()
             }
         }
@@ -267,18 +325,38 @@ class AlarmService : Service() {
     }
 
     private val ringing = LinkedHashMap<String, Int>()
+    /** Each ringing tag's pending stop at [LIMIT]. */
+    private val limits = HashMap<String, Runnable>()
     private var player: MediaPlayer? = null
     private var foregroundCode = 0
+    /** The latest start delivered. Stopping with it (`stopSelf(startId)`) ends the service only when no newer start is
+     * on its way, so an alarm started as the last ring ends is not taken down with the service. */
+    private var lastStart = 0
     private val main = Handler(Looper.getMainLooper())
+
+    /** Notifications or the alarm channel blocked while ringing takes the Stop away, so every ring ends (D7). Android
+     * sends both broadcasts to the app whose state changed. */
+    private val blocked = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: Intent) {
+            if (AlarmRing.stoppable(c)) return
+            AlarmRing.dropHeld(c)
+            AlarmsModule.changed()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         running = this
+        val filter = IntentFilter(NotificationManager.ACTION_APP_BLOCK_STATE_CHANGED)
+        filter.addAction(NotificationManager.ACTION_NOTIFICATION_CHANNEL_BLOCK_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(blocked, filter, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(blocked, filter)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStart = startId
         val tag = intent?.getStringExtra("tag")
         val r = tag?.let { AlarmRecords.get(this, it) }
         AlarmRing.channels(this)
@@ -288,7 +366,7 @@ class AlarmService : Service() {
             if (ringing.isEmpty()) {
                 foreground(Int.MAX_VALUE, Notification.Builder(this, AlarmRing.RING).setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build())
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelf(startId)
             }
             return START_NOT_STICKY
         }
@@ -303,7 +381,11 @@ class AlarmService : Service() {
         waking?.let { if (it.isHeld) it.release() }
         waking = null
         play()
-        main.postDelayed({ if (tag in ringing) AlarmRing.stop(this, tag).also { AlarmsModule.changed() } }, LIMIT)
+        // The ring's own limit, which goes when the ring ends ([end]): a tag rung again after a snooze or a repeat
+        // gets a limit of its own while another ring keeps the service alive.
+        val limit = Runnable { AlarmRing.stop(this, r.tag).also { AlarmsModule.changed() } }
+        limits[r.tag] = limit
+        main.postDelayed(limit, LIMIT)
         return START_NOT_STICKY
     }
 
@@ -343,10 +425,11 @@ class AlarmService : Service() {
     /** One tag's ring ends; the service ends with the last. */
     fun end(tag: String) {
         val code = ringing.remove(tag) ?: return
+        limits.remove(tag)?.let(main::removeCallbacks)
         getSystemService(NotificationManager::class.java).cancel(code)
         if (ringing.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(lastStart)
             return
         }
         if (code == foregroundCode) {
@@ -365,6 +448,7 @@ class AlarmService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterReceiver(blocked)
         player?.runCatching { stop(); release() }
         player = null
         main.removeCallbacksAndMessages(null)

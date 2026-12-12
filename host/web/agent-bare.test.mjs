@@ -1,9 +1,12 @@
+import { glueDeclarations, glueNode } from './tests/glue-fixture.mjs';
+import { fixture, declaration } from './glue-fixture.mjs';
 // @ref LLP 1104 D2 — the driver's shared layout names why the default is bare.
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { sourceMapReader, render, identifyLayoutNodes } from '../../scripts/agent-inspect.mjs';
-import { viewChildren } from './navigation.js';
+import { agentInput, textBaseline } from './agent-input.js';
+import { viewChildren } from './navigation/lists.js';
 
 test('the JS agent tree lists authored children but not a hatch part as a view', () => {
   const source = readFileSync(new URL('../web-js/agent.js', import.meta.url), 'utf8');
@@ -15,6 +18,82 @@ test('the JS agent tree lists authored children but not a hatch part as a view',
   expect(kids(node)).toEqual([authored]);
   node.getAttribute = () => null;
   expect(kids(node)).toEqual([authored, seal]);
+});
+
+for (const target of ['js', 'wasm']) test(`the ${target} frame tree URL keeps the src attribute's spelling`, () => {
+  const f = fixture(), guest = [{ tag: 'h1', depth: 0, text: 'Deck' }];
+  const frame = Object.assign(new f.HTMLIFrameElement(), {
+    tagName: 'IFRAME', localName: 'iframe', dataset: { testid: 'deck-frame' },
+    hasAttribute: () => false, matches: () => false,
+    exactNavigation: { last: { url: 'https://exact.invalid/guest-navigation', loading: false } },
+  });
+  f.views.set(7, frame);
+  f.iframeLoading = new Map([[frame, false]]);
+  f.guestOutline = () => guest;
+  let read;
+  if (target === 'wasm') {
+    vm.runInContext(declaration('tree'), f);
+    f.ask = () => ({ roots: [7], nodes: [{ id: 7, type: 'WebView' }] });
+    read = () => f.exact.agent({ op: 'tree' }).nodes[0];
+  } else {
+    const source = readFileSync(new URL('../web-js/agent.js', import.meta.url), 'utf8');
+    Object.assign(f, { id: () => 7, type: () => 'WebView', loaded: new Map() });
+    const record = glueNode(source, n => n.type === 'VariableDeclarator' && n.id.name === 'record' ? n : null);
+    read = vm.runInContext(`${glueDeclarations(source, ['PROPS', 'SEMANTIC_TAGS'])}
+const ${record}; () => record(views.get(7), 0);`, f);
+  }
+  const base = `https://exact.invalid/.exact/gen/${'a'.repeat(32)}/`;
+  for (const source of ['/deck/index.html', './deck/index.html', `${base}deck/index.html`]) {
+    frame.getAttribute = name => name === 'src' ? source : null;
+    frame.src = new URL(source, base).href;
+    if (target === 'js') f.loaded.set(frame, source);
+    expect(read()).toMatchObject({ type: 'WebView', url: source, loading: false, guest,
+      navigation: { url: 'https://exact.invalid/guest-navigation' } });
+  }
+});
+
+test('the wasm tree keeps navigation props and reports an authored projection opt-out', () => {
+  const f = fixture(), props = { semanticTag: 'header', testId: 'header' };
+  const header = { isConnected: true, dataset: { exactSaid: 'appearance' } };
+  f.views.set(2, header);
+  f.getComputedStyle = () => ({ appearance: 'none' });
+  f.ask = () => ({ roots: [1], nodes: [
+    { id: 1, props: { navigationKey: 'home', navigationBar: 'none' }, children: [2] },
+    { id: 2, parent: 1, props, children: [] },
+  ] });
+  vm.runInContext(declaration('tree'), f);
+  const nodes = f.exact.agent({ op: 'tree' }).nodes;
+  expect(nodes[0].props).toEqual({ navigationKey: 'home', navigationBar: 'none' });
+  expect(nodes[1].props).toEqual(props);
+  expect(nodes[1].style).toEqual({ appearance: { value: 'none', source: 'authored' } });
+  // A browser's default appearance is no opt-out.
+  delete header.dataset.exactSaid;
+  expect(f.exact.agent({ op: 'tree' }).nodes[1].style).toBeUndefined();
+});
+
+test('wasm state supplies only live password editors to the runner', () => {
+  const f = fixture();
+  f.views.set(2, Object.assign(new f.HTMLInputElement(), { type: 'password', value: 'draft' }));
+  f.views.set(3, Object.assign(new f.HTMLInputElement(), { type: 'password', value: '' }));
+  f.views.set(4, Object.assign(new f.HTMLInputElement(), { type: 'text', value: 'visible' }));
+  f.views.set(5, Object.assign(new f.HTMLTextAreaElement(), { type: 'password', value: 'area' }));
+  f.views.set(6, Object.assign(new f.HTMLInputElement(), { type: 'password', value: 'x\ud800y' }));
+  const requests = [];
+  f.ask = request => { requests.push(request); return { slots: {} }; };
+  expect(f.exact.agent({ op: 'state', passwords: ['forged'] })).toHaveProperty('slots');
+  expect(requests).toEqual([{ op: 'state', passwords: ['draft', 'x\ufffdy'] }]);
+});
+
+// A matched request may carry a secret anywhere, so a plain read shows each fixture's count alone (#3518).
+test('wasm state shows the request an answer fetch matched only to a revealed read', () => {
+  const f = fixture();
+  f.keyboardInset = () => 0;
+  const plain = [{ prefix: 'https://api.test/login', method: 'POST', times: 1 }];
+  const revealed = [{ ...plain[0], last: { headers: { 'x-api-key': 'kept' }, body: '{"password":"typed"}' } }];
+  f.exact.faults = { fetchesJson: reveal => (reveal ? revealed : plain) };
+  f.ask = () => ({ slots: {} });
+  expect(f.exact.agent({ op: 'state' }).fetches).toEqual(plain);
+  expect(f.exact.agent({ op: 'state', reveal: true }).fetches).toEqual(revealed);
 });
 
 test('layout joins a bare reason only to the matching plan site on every carrier', () => {
@@ -117,15 +196,15 @@ test('driver deadlines release their timer on success, rejection and timeout', a
 // Agent input/geometry stays outside the two-module first-paint graph. Its
 // first request waits once; readiness leaves subsequent reads synchronous.
 test('the wasm agent loads its input helpers once and keeps settled reads synchronous', async () => {
-  const source = readFileSync(new URL('./glue.js', import.meta.url), 'utf8');
-  const declaration = name => source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0];
-  let finish, loads = 0;
+  const source = readFileSync(new URL('./wasm/agent.js', import.meta.url), 'utf8');
+  const declaration = name => glueDeclarations(source, [name]);
+  const loads = [];
+  const input = Promise.withResolvers();
   const context = vm.createContext({
-    stageLoaded: () => true, agentMode: false, agentNow: request => ({ op: request.op }),
+    host: {}, stageLoaded: () => true, agentMode: true, gpuInPlay: () => false, agentNow: request => ({ op: request.op }),
     loadAfterPaint: (file, exported) => {
-      expect([file, exported]).toEqual(['./agent-input.js', 'agentInput']);
-      loads++;
-      return new Promise(resolve => { finish = resolve; });
+      loads.push([file, exported]);
+      return exported === 'agentInput' ? input.promise : Promise.reject(new Error(`unavailable module: ${file}`));
     },
   });
   vm.runInContext(`let guestOutline, guestTap, guestType, reveal, backButton, viewBox, layoutBoxes, scrollRange, agentInputLoading;
@@ -134,9 +213,10 @@ ${declaration('agent')}
 this.agent = agent; this.ready = agentInputReady;`, context);
   const ready = context.ready(), first = context.agent({ op: 'tree' });
   expect(typeof first.then).toBe('function');
-  finish({ viewBox: () => ({}) });
-  await ready;
+  input.resolve({ ...agentInput, watchGlides() {} });
+  await Promise.all([ready, first]);
+  expect(context.host.textBaseline).toBe(textBaseline);
   expect(await first).toEqual({ op: 'tree' });
   expect(context.agent({ op: 'layout' })).toEqual({ op: 'layout' });
-  expect(loads).toBe(1);
+  expect(loads).toEqual([['./agent-input.js', 'agentInput']]);
 });

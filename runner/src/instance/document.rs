@@ -8,11 +8,10 @@
 //! value a row refuses (or `none`) unset. Its children are the tree's, in the
 //! order the tree gives its kernel. What a kernel would have refused — a row
 //! outside its domain, a child its parent can't hold, a tree too deep — is
-//! refused here too, and so is what the fold doesn't cover (a virtualized
-//! list, a relative length): the render then renders again with a kernel.
+//! refused here too, and so is what the fold doesn't cover (a relative
+//! length, a design's modes): the render then writes it with a kernel.
 
-use super::collection::views::ListChild;
-use super::*;
+use super::{theme::ThemeIndex, *};
 use exact_kernel::id::IdMap;
 use exact_kernel::{NodeFacts, PropList, SortedMap, StyleId};
 use exact_plan::EventKind;
@@ -34,6 +33,8 @@ pub struct DocNode {
     pub style: Rc<StyleProps>,
     /// Its props.
     pub props: PropList,
+    /// Whether its plan site has host-known state looks (LLP 1121 D8).
+    pub has_looks: bool,
     /// Whether it is a root.
     pub is_root: bool,
     /// The plan node it realizes; `None` for a virtualized list's spacer or
@@ -49,6 +50,7 @@ pub struct DocTree {
     roots: Vec<ViewId>,
     /// The nodes each `id` prop names, in tree order.
     ids: std::collections::HashMap<String, Vec<ViewId>>,
+    references: exact_kernel::svg::refs::IdIndex<ViewId>,
     /// Its styles' wide colours, kept from the table's sweep.
     kept: exact_kernel::style::wide::Keep,
 }
@@ -84,6 +86,7 @@ impl DocTree {
 
     /// Every node, mutably, for the props the runner adds after the fold.
     pub(crate) fn nodes_mut(&mut self) -> &mut [DocNode] {
+        self.references.clear();
         &mut self.nodes
     }
 
@@ -105,6 +108,7 @@ impl DocTree {
             node_type: node.node_type,
             style: &node.style,
             props: &node.props,
+            has_looks: node.has_looks,
             is_root: node.is_root,
             inline_run,
             symbol_color: self.symbol_color(node),
@@ -115,8 +119,9 @@ impl DocTree {
     /// nearest node that sets `color` decides, said when its author wrote
     /// it, and where its author wrote none a start of the neutral sheet's
     /// that sets `color` (`says`'s) stops the walk: a route header's, a
-    /// neutral alert's and its children's but its buttons'. (A field's start
-    /// sets it too, and a field holds no image.)
+    /// neutral alert's and its children's but its buttons', a plain dialog's
+    /// and a default-surface popover's. (A field's start sets it too, and a
+    /// field holds no image.)
     fn symbol_color(&self, node: &DocNode) -> bool {
         use exact_kernel::style::metrics::{column, Column};
         use exact_kernel::PropId;
@@ -135,6 +140,18 @@ impl DocTree {
                 && n.props.str(PropId::SemanticTag) == Some("dialog")
                 && n.props.str(PropId::AccessibilityRole) == Some("alertdialog")
         };
+        // The neutral surface's starts (`alert_context` 13, 15 and 17): a
+        // plain dialog, and a popover that is no menu on the default surface.
+        let surface = |n: &DocNode| {
+            let role = n.props.str(PropId::AccessibilityRole);
+            neutral
+                && if n.props.str(PropId::Popover).is_some() {
+                    role != Some("menu") && n.props.bool(PropId::DefaultSurface) == Some(true)
+                } else {
+                    n.props.str(PropId::SemanticTag) == Some("dialog")
+                        && role != Some("alertdialog")
+                }
+        };
         let button = |n: &DocNode| {
             n.node_type == NodeType::Pressable && n.props.str(PropId::Href).is_none()
                 || exact_kernel::control::ControlKind::of(n.node_type, &n.props)
@@ -146,7 +163,8 @@ impl DocTree {
                 && n.props.str(PropId::SemanticTag) == Some("header")
                 && up.is_some_and(|p| p.props.get(PropId::NavigationKey).is_some())
                 || alert(n)
-                || up.is_some_and(&alert) && !button(n)
+                || up.is_some_and(alert) && !button(n)
+                || surface(n)
         };
         let mut at = Some(node);
         while let Some(n) = at {
@@ -189,20 +207,38 @@ impl DocTree {
     /// rule (`Kernel::resolve_id`): the one node with that `id`, or of
     /// several the nearest to `from`.
     pub fn resolve_id(&self, from: ViewId, id: &str) -> Option<ViewId> {
-        match self.ids.get(id)?.as_slice() {
-            [] => None,
-            [one] => Some(*one),
-            several => exact_kernel::svg::refs::nearest(
-                several,
-                self.node(from)?.id,
-                |node| self.node(node).and_then(|n| n.parent),
-                |parent, child| {
-                    self.node(parent)
-                        .and_then(|p| p.children.iter().position(|c| *c == child))
-                        .unwrap_or(usize::MAX)
-                },
-            ),
-        }
+        self.references.resolve(
+            id,
+            self.node(from).map(|n| n.id),
+            || self.ids.get(id).into_iter().flatten().copied(),
+            |node| self.node(node).and_then(|n| n.parent),
+            |node| {
+                self.node(node)
+                    .into_iter()
+                    .flat_map(|n| n.children.iter().copied())
+            },
+        )
+    }
+
+    /// [`Self::resolve_id`] among the nodes `keep` admits (`Kernel::resolve_id_among`).
+    pub fn resolve_id_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        let named = self.ids.get(id).into_iter().flatten().copied();
+        exact_kernel::svg::refs::IdIndex::default().resolve(
+            id,
+            self.node(from).map(|n| n.id),
+            || named.filter(|node| keep(*node)),
+            |node| self.node(node).and_then(|n| n.parent),
+            |node| {
+                self.node(node)
+                    .into_iter()
+                    .flat_map(|n| n.children.iter().copied())
+            },
+        )
     }
 }
 
@@ -212,12 +248,24 @@ impl Tree {
         &self,
         plan: &Plan,
         sites: &SiteIndex,
+        theme: &ThemeIndex,
         fonts: Rc<RefCell<bridge::RuntimeFonts>>,
+        viewport_width: f64,
+        defer_media: bool,
     ) -> Result<DocTree, DocTreeError> {
+        if self.portals.is_some() {
+            // The fold writes each node under its declared parent; only the
+            // kernel's render shows a mover under its destination
+            // (@ref LLP 1013.002 D7).
+            return Err(DocTreeError::Unsupported("a portal"));
+        }
         let mut build = Build {
             plan,
             sites,
+            theme,
             fonts,
+            viewport_width,
+            defer_media,
             doc: DocTree::default(),
             shared: vec![None; plan.nodes.len()],
         };
@@ -240,7 +288,10 @@ impl Tree {
 struct Build<'p> {
     plan: &'p Plan,
     sites: &'p SiteIndex,
+    theme: &'p ThemeIndex,
     fonts: Rc<RefCell<bridge::RuntimeFonts>>,
+    viewport_width: f64,
+    defer_media: bool,
     doc: DocTree,
     /// Each plan node's rows when every style binding it has reads nothing:
     /// one allocation for all its instances.
@@ -305,7 +356,7 @@ impl Build<'_> {
             )));
         }
         let (style, props) = self.fold(n)?;
-        let list = match n.collection() {
+        let list = match n.list() {
             Some(list) => Some(
                 list.document_children(self.plan)
                     .map_err(|e| DocTreeError::Refused(format!("{e:?}")))?,
@@ -316,7 +367,10 @@ impl Build<'_> {
             Some(list) => list
                 .iter()
                 .map(|child| match child {
-                    ListChild::Spacer(view, _) | ListChild::Row(view, ..) => *view,
+                    ListChild::Fixed(view, _)
+                    | ListChild::Spacer(view, _)
+                    | ListChild::SlackSpacer(view, _)
+                    | ListChild::Row(view, ..) => *view,
                 })
                 .collect(),
             None => roots_of(&n.children),
@@ -328,6 +382,11 @@ impl Build<'_> {
             children,
             style,
             props,
+            has_looks: self
+                .plan
+                .looks
+                .binary_search_by_key(&n.node.0, |look| look.node.0)
+                .is_ok(),
             is_root: parent.is_none(),
             site: Some(n.node),
         });
@@ -345,9 +404,49 @@ impl Build<'_> {
             )));
         }
         for child in list {
+            if let ListChild::Fixed(view, hidden) = child {
+                if let Some(root) = super::find::locate(&n.children, view, &mut Vec::new(), &mut 0)
+                {
+                    self.node(root, here, depth + 1)?;
+                    if hidden {
+                        let index = self
+                            .doc
+                            .index
+                            .get(&view)
+                            .copied()
+                            .expect("fixed root emitted");
+                        self.doc.nodes[index as usize].props.set(
+                            exact_kernel::PropId::Inert,
+                            exact_kernel::PropValue::Bool(true),
+                        );
+                        self.doc.nodes[index as usize].props.set(
+                            exact_kernel::PropId::AccessibilityElementsHidden,
+                            exact_kernel::PropValue::Bool(true),
+                        );
+                    }
+                }
+                continue;
+            }
             let (view, style, props, roots) = match child {
+                ListChild::Fixed(..) => unreachable!(),
                 ListChild::Spacer(view, style) => {
                     let mut props = PropList::new();
+                    props.set(
+                        exact_kernel::PropId::Dataset,
+                        exact_kernel::PropValue::Str(r#"{"exact-list-spacer":""}"#.into()),
+                    );
+                    props.set(
+                        exact_kernel::PropId::AccessibilityElementsHidden,
+                        exact_kernel::PropValue::Bool(true),
+                    );
+                    (view, style, props, None)
+                }
+                ListChild::SlackSpacer(view, style) => {
+                    let mut props = PropList::new();
+                    props.set(
+                        exact_kernel::PropId::Dataset,
+                        exact_kernel::PropValue::Str(exact_kernel::rows::LIST_SLACK_DATASET.into()),
+                    );
                     props.set(
                         exact_kernel::PropId::AccessibilityElementsHidden,
                         exact_kernel::PropValue::Bool(true),
@@ -363,6 +462,7 @@ impl Build<'_> {
                 children: roots.map(roots_of).unwrap_or_default(),
                 style: Rc::new(style),
                 props,
+                has_looks: false,
                 is_root: false,
                 site: None,
             });
@@ -390,7 +490,7 @@ impl Build<'_> {
     fn fold(&mut self, n: &NodeInst) -> Result<(Rc<StyleProps>, PropList), DocTreeError> {
         let plan = self.plan;
         let row = plan.node(n.node);
-        let deps = &self.sites.deps;
+        let deps = &self.sites.data.deps;
         let constant = row.bindings.iter().all(|b| {
             plan.binding(b).kind != BindingKind::Style || deps.bindings[b.0 as usize].is_constant()
         });
@@ -402,6 +502,16 @@ impl Build<'_> {
         for (i, b) in row.bindings.iter().enumerate() {
             let binding = plan.binding(b);
             let Some(value) = n.emitted(plan, self.sites, i) else {
+                if n.is_trapped(b) && binding.kind == BindingKind::Style && shared.is_none() {
+                    if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                        patch.clear(exact_kernel::StyleMask::of(style));
+                        if binding.written {
+                            patch.written.set(style);
+                        } else {
+                            patch.written.clear(style);
+                        }
+                    }
+                }
                 continue;
             };
             let value = &value;
@@ -409,10 +519,22 @@ impl Build<'_> {
                 BindingKind::Prop => match bridge::prop_value(binding.id, value) {
                     Ok((prop, value)) => {
                         let value = bridge::icon_source(plan, prop, value);
-                        props.set(
-                            prop,
-                            bridge::atom_face_paint(plan, prop, value, &mut Vec::new()),
-                        );
+                        let value = match prop {
+                            exact_kernel::PropId::DecorationStyles => {
+                                // A detached runner has no accepted paint to reuse.
+                                self.theme.decoration_styles(n.view, &value).map_or_else(
+                                    || {
+                                        crate::decorations::resolve_styles(
+                                            plan, n.tuple, &value, None,
+                                        )
+                                        .value
+                                    },
+                                    |styles| styles.value.clone(),
+                                )
+                            }
+                            _ => bridge::atom_face_paint(plan, prop, value, &mut Vec::new()),
+                        };
+                        props.set(prop, value);
                     }
                     // Cleared, with a journal line on a kernel's commit.
                     Err(
@@ -429,10 +551,13 @@ impl Build<'_> {
                 // kernel's `ClearStyle` does (`NodeInst::emit_bindings`).
                 BindingKind::Style if matches!(value, Value::Option(None)) => {}
                 BindingKind::Style if bridge::unsets(binding.id, value) => {
-                    if let (true, Some(style)) =
-                        (binding.written, StyleId::from_bit(binding.id as u32))
-                    {
-                        patch.written.set(style);
+                    if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                        patch.clear(exact_kernel::StyleMask::of(style));
+                        if binding.written {
+                            patch.written.set(style);
+                        } else {
+                            patch.written.clear(style);
+                        }
                     }
                 }
                 BindingKind::Style => {
@@ -448,6 +573,11 @@ impl Build<'_> {
                     } else {
                         bridge::set_binding_style(&mut patch, &binding, family_value, plan)
                     };
+                    if let Ok(style) = styled {
+                        if !binding.written {
+                            patch.written.clear(style);
+                        }
+                    }
                     match styled {
                         Ok(StyleId::Animation) => {
                             self.sites.keyframes.resolve(&mut patch.animation);
@@ -455,16 +585,29 @@ impl Build<'_> {
                         Ok(StyleId::ExitAnimation) => {
                             self.sites.keyframes.resolve(&mut patch.rare.exit_animation);
                         }
+                        Ok(StyleId::ViewTransitionNew) => {
+                            self.sites
+                                .keyframes
+                                .resolve(&mut patch.rare.view_transition_new);
+                        }
+                        Ok(StyleId::ViewTransitionOld) => {
+                            self.sites
+                                .keyframes
+                                .resolve(&mut patch.rare.view_transition_old);
+                        }
                         Ok(_) => {}
                         // A value its row refuses is unset, its declaration's
                         // intent kept, as on a kernel (`ClearStyle`).
                         Err(
                             bridge::BridgeError::Style(_) | bridge::BridgeError::StyleKind { .. },
                         ) => {
-                            if let (true, Some(style)) =
-                                (binding.written, StyleId::from_bit(binding.id as u32))
-                            {
-                                patch.written.set(style);
+                            if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                                patch.clear(exact_kernel::StyleMask::of(style));
+                                if binding.written {
+                                    patch.written.set(style);
+                                } else {
+                                    patch.written.clear(style);
+                                }
                             }
                         }
                         Err(e) => return Err(DocTreeError::Refused(format!("{e:?}"))),
@@ -474,6 +617,16 @@ impl Build<'_> {
         }
         if let Some(style) = shared {
             return Ok((style, props));
+        }
+        if !self.defer_media {
+            super::media::fold_into_doc(
+                plan,
+                n.node,
+                self.viewport_width,
+                self.sites,
+                &self.fonts,
+                &mut patch,
+            );
         }
         if !patch.relative.is_empty() {
             // The kernel resolves `rem` and `em` against inherited font
@@ -497,4 +650,19 @@ impl Build<'_> {
         }
         Ok((style, props))
     }
+}
+
+/// One child of a virtualized list's view, as a document written without a
+/// kernel holds it (LLP 1048.004): a spacer, or a mounted row's wrapper
+/// around its root.
+pub(in crate::instance) enum ListChild<'a> {
+    /// A spacer: its view and style (its props are fixed: hidden).
+    Spacer(ViewId, StyleProps),
+    /// A leading underflow slack spacer (`align-content="end"`).
+    SlackSpacer(ViewId, StyleProps),
+    /// An authored fixed root, emitted by the owning node's ordinary children.
+    Fixed(ViewId, bool),
+    /// A mounted row: its wrapper, the wrapper's style and props, and the
+    /// row's roots.
+    Row(ViewId, StyleProps, exact_kernel::PropList, &'a [Child]),
 }

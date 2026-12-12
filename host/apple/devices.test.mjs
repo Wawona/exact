@@ -2,13 +2,227 @@
 // A fake `xcrun` stands for `simctl io <udid> screenshot`: it copies a prepared display picture to the path it is given.
 import { test, expect } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { decodePng, encodePng } from '../../scripts/png.mjs';
-import { chooseSimulator, crashReports, crashSummary, crashWatch, forwardedEnv, installedAlready, simulator, withDisplay, withMaterials, phoneBridge, softwareKeyboard, replacedNote, keepInstalledRelease } from './devices.mjs';
+import { need, notApplicable } from '../../scripts/coverage.mjs';
+import { chooseSimulator, crashReports, crashSummary, crashWatch, developerDir, displayAsIs, forwardedEnv, phoneLaunch, installedAlready, simulator, simulatorAsync, forgetSimulator, simulatorTempDirectory, withDisplay, withMaterials, phoneBridge, phoneStartupFailure, softwareKeyboard, replacedNote, keepInstalledRelease } from './devices.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createConnection } from 'node:net';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+
+test('simulator launches resolve the installed app bundle without touching its website data', async () => {
+  const { simulatorAppContainer } = await import('./devices.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-simulator-data-'));
+  const webkit = resolve(dir, 'Library/WebKit/localStorage');
+  try {
+    mkdirSync(resolve(webkit, '..'), { recursive: true });
+    writeFileSync(webkit, 'saved');
+    const run = (cmd, args) => {
+      expect([cmd, ...args]).toEqual(['xcrun', 'simctl', 'get_app_container', 'sim', 'app.id', 'app']);
+      return { status: 0, stdout: dir + '\n' };
+    };
+    expect(simulatorAppContainer('sim', 'app.id', 'app', run)).toBe(dir);
+    expect(readFileSync(webkit, 'utf8')).toBe('saved');
+    expect(() => simulatorAppContainer('sim', 'app.id', 'app', () => ({ status: 1, stderr: 'not installed' }))).toThrow('not installed');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Mac signing uses the selected team and never chooses the first of several identities', async () => {
+  const { macIdentity } = await import('./devices.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-mac-identities-'));
+  const saved = { PATH: process.env.PATH, EXACT_IDENTITY: process.env.EXACT_IDENTITY, DEVELOPMENT_TEAM: process.env.DEVELOPMENT_TEAM, EXACT_MAC_PROFILE: process.env.EXACT_MAC_PROFILE };
+  const first = createHash('sha1').update('FIRST').digest('hex').toUpperCase(), selected = createHash('sha1').update('SELECTED').digest('hex').toUpperCase();
+  const identities = resolve(dir, 'identities');
+  const list = (ids) => writeFileSync(identities, ids.map((sha, i) => `${i + 1}) ${sha} "Apple Development: Developer ${i}"`).join('\n'));
+  const said = [], log = console.error;
+  try {
+    writeFileSync(resolve(dir, 'security'), `#!/bin/sh\ncase "$1" in\ncms) /bin/cat "$4" ;;\nfind-identity) /bin/cat '${identities}' ;;\nfind-certificate) /usr/bin/printf '%s\\n' '-----BEGIN CERTIFICATE-----' 'FIRST' '-----END CERTIFICATE-----' '-----BEGIN CERTIFICATE-----' 'SELECTED' '-----END CERTIFICATE-----' ;;\nesac\n`);
+    writeFileSync(resolve(dir, 'openssl'), `#!/bin/sh\nif [ "$1" = smime ]; then /bin/cat "$6"; exit; fi\ncase "$(/bin/cat)" in\n*FIRST*) /bin/cat '${dir}/first-cert' ;;\n*) /bin/cat '${dir}/selected-cert' ;;\nesac\n`);
+    const certificate = (name, team, sha1, expires) => writeFileSync(resolve(dir, name + '-cert'), `subject=OU = ${team}\nsha1 Fingerprint=${sha1}\nnotAfter=${expires}\n`);
+    certificate('first', 'FIRSTTEAM0', first, 'Nov 14 00:00:00 2098 GMT');
+    certificate('selected', 'CHOSENTEAM', selected, 'Nov 14 00:00:00 2099 GMT');
+    for (const tool of ['security', 'openssl']) chmodSync(resolve(dir, tool), 0o755);
+    process.env.PATH = `${dir}:${saved.PATH}`;
+    delete process.env.EXACT_IDENTITY;
+    delete process.env.EXACT_MAC_PROFILE;
+    process.env.DEVELOPMENT_TEAM = ' CHOSENTEAM ';
+    console.error = (line) => said.push(line);
+    list([first, selected]);
+    expect(macIdentity()).toBe(selected);
+    list([selected, first]);
+    expect(macIdentity()).toBe(selected);
+    process.env.DEVELOPMENT_TEAM = 'MISSING';
+    expect(() => macIdentity()).toThrow('no valid "Apple Development" identity for team MISSING');
+    const named = resolve(dir, 'named.provisionprofile');
+    writeFileSync(named, '<plist><dict><key>DeveloperCertificates</key><array><data>U0VMRUNURUQ=</data></array><key>Name</key><string>Named Mac</string><key>TeamIdentifier</key><array><string>CHOSENTEAM</string></array><key>Platform</key><array><string>OSX</string></array><key>ExpirationDate</key><date>2099-01-01T00:00:00Z</date><key>ProvisionedDevices</key><array><string>THIS-MAC</string></array><key>Entitlements</key><dict><key>com.apple.application-identifier</key><string>CHOSENTEAM.com.example.profile</string><key>com.apple.developer.aps-environment</key><string>development</string></dict></dict></plist>');
+    expect((await import('./devices.mjs')).decodeProfile(named, 'linux').team).toBe('CHOSENTEAM');
+    list([selected]);
+    process.env.EXACT_MAC_PROFILE = named;
+    const { macSigning, macProfile } = await import('./presence.mjs');
+    const signed = macSigning({ id: 'com.example.profile' }, { reach: { profileEntitlements: ['com.apple.developer.aps-environment'] } }, {
+      current: macIdentity(), log: () => {}, teamOf: sha => sha === selected ? 'CHOSENTEAM' : null,
+      identityFor: p => { expect(p.team).toBe('CHOSENTEAM'); return selected; },
+      find: (a, required, options) => macProfile(a, required, { ...options, installed: [], udid: 'THIS-MAC' }) });
+    expect(signed.sha1).toBe(selected);
+    expect(signed.provisioning.profile.team).toBe('CHOSENTEAM');
+    delete process.env.EXACT_MAC_PROFILE;
+    list([first, selected]);
+    process.env.EXACT_IDENTITY = '-';
+    expect(macIdentity()).toBe('-');
+    process.env.EXACT_IDENTITY = first;
+    expect(macIdentity()).toBe(first);
+    delete process.env.EXACT_IDENTITY;
+    delete process.env.DEVELOPMENT_TEAM;
+    expect(macIdentity()).toBeNull();
+    certificate('first', 'CHOSENTEAM', first, 'Nov 14 00:00:00 2098 GMT');
+    for (const order of [[first, selected], [selected, first]]) {
+      list(order);
+      said.length = 0;
+      const current = macIdentity();
+      expect(current).toBe(selected);
+      expect(macSigning({ id: 'com.example.secret' }, { inputs: { grantCeiling: 'secret.keep token' } }, { current }).sha1).toBe(selected);
+      expect(said).toEqual([]);
+      expect((await import('./devices.mjs')).identity('CHOSENTEAM')).toBe(selected);
+    }
+    certificate('first', 'FIRSTTEAM0', first, 'Nov 14 00:00:00 2098 GMT');
+    expect(() => macSigning({ id: 'com.example.secret' }, { inputs: { grantCeiling: 'secret.keep token' } }, {
+      current: macIdentity(), find: () => null, log: () => {} })).toThrow(/DEVELOPMENT_TEAM=<team.*EXACT_IDENTITY=<sha1>.*EXACT_IDENTITY=-.*login.keychain.*prompt/i);
+    list([selected]);
+    expect(macIdentity()).toBe(selected);
+    list([]);
+    expect(macIdentity()).toBeNull();
+  } finally {
+    console.error = log;
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('profiles authorize the newest common certificate, including embedded Mac widgets', async () => {
+  const { identity, decodeProfile } = await import('./devices.mjs');
+  const { macSigning, macProfileIdentity } = await import('./presence.mjs');
+  const team = 'TESTTEAM00', der = ['older certificate', 'newer certificate'];
+  const hashes = der.map(bytes => createHash('sha1').update(bytes).digest('hex').toUpperCase());
+  const read = (command, args, options) => ({ status: 0, stdout: command === 'security'
+    ? args[0] === 'find-identity' ? hashes.map((sha, i) => `${i + 1}) ${sha} "Apple Development: Test"`).join('\n')
+      : der.map(bytes => `-----BEGIN CERTIFICATE-----\n${bytes}\n-----END CERTIFICATE-----`).join('\n')
+    : `subject=OU = ${team}\nsha1 Fingerprint=${hashes[options.input.includes(der[0]) ? 0 : 1]}\nnotAfter=Nov 14 00:00:00 ${options.input.includes(der[0]) ? 2098 : 2099} GMT\n` });
+  const profile = (name, certificates) => decodeProfile('/' + name, 'linux', { read: () => ({ status: 0, stdout:
+    `<plist><dict><key>Name</key><string>${name}</string><key>TeamIdentifier</key><array><string>${team}</string></array>
+    <key>DeveloperCertificates</key><array>${certificates.map(bytes => `<data>\n${Buffer.from(bytes).toString('base64')}\n</data>`).join('')}</array></dict></plist>` }) });
+  const owner = profile('App', der), extension = profile('Widgets', [der[0]]);
+  const env = {}, find = (team, options) => identity(team, { ...options, read, env });
+  expect(identity(team, { read, env })).toBe(hashes[1]);
+  expect(identity(team, { read, env, profiles: [extension] })).toBe(hashes[0]);
+  expect(identity(team, { read, env, profiles: [owner, extension] })).toBe(hashes[0]);
+  const identityFor = (p, current, options) => macProfileIdentity(p, current, { ...options, find, teamOf: () => team });
+  const app = { id: 'com.example.profile', manifest: { widgets: [{ families: ['systemSmall'] }] } };
+  const widgets = { team, profiles: { app: owner, extension } };
+  const options = { current: hashes[1], widgets, identityFor, teamOf: () => team, log: () => {},
+    widgetProfiles: () => widgets.profiles, find: () => owner };
+  // Widget-only builds and builds with grant entitlements must agree on one authorized certificate.
+  for (const compat of [{}, { reach: { profileEntitlements: ['com.apple.developer.aps-environment'] } }]) {
+    expect(macSigning(app, compat, options).sha1).toBe(hashes[0]);
+  }
+  const olderOwner = profile('Older app', [der[0]]);
+  const grants = { reach: { profileEntitlements: ['com.apple.developer.aps-environment'] } };
+  expect(macSigning({ id: app.id }, grants, { ...options, widgets: null, find: () => olderOwner }).sha1).toBe(hashes[0]);
+  env.EXACT_IDENTITY = hashes[1];
+  expect(() => identity(team, { read, env, profiles: [extension] })).toThrow(/Widgets.*does not authorize.*EXACT_IDENTITY/);
+  expect(() => identity(team, { read, env, profiles: [olderOwner] })).toThrow(/Older app.*does not authorize.*EXACT_IDENTITY/);
+  expect(() => macSigning(app, {}, options)).toThrow(/Widgets.*does not authorize.*EXACT_IDENTITY/);
+  env.EXACT_IDENTITY = hashes[0];
+  expect(identity(team, { read, env, profiles: [owner, extension] })).toBe(hashes[0]);
+  delete env.EXACT_IDENTITY;
+  expect(() => identity(team, { read, env, profiles: [profile('Empty', [])] })).toThrow(/no valid.*authorized.*Empty/);
+  expect(() => identity(team, { read, env, profiles: [profile('New only', [der[1]]), extension] })).toThrow(/no valid.*authorized.*New only.*Widgets/);
+});
+
+test('phone startup failures distinguish reported locks from possible prompts and retain diagnostics', () => {
+  const locked = phoneStartupFailure('the app exited', ['app: FBSOpenApplicationErrorDomain: Locked']);
+  expect(locked).toContain('the iPhone is locked: unlock it and run again');
+  expect(locked).toContain('FBSOpenApplicationErrorDomain: Locked');
+  expect(phoneStartupFailure('launch failed', ['app: FBSOpenApplicationServiceErrorDomain', 'app: for reason: Locked'])).toContain('the iPhone is locked:');
+  for (const cause of ['No route to host', 'deadline expired before handshake (waiting for foreground)']) {
+    const prompt = phoneStartupFailure(cause, []);
+    expect(prompt).toContain(cause);
+    expect(prompt).toContain('local-network prompt may be waiting');
+    expect(prompt).toContain('on the phone');
+    expect(prompt).not.toContain('the iPhone is locked:');
+  }
+  const silent = phoneStartupFailure('the app never became ready', []);
+  expect(silent).toContain('the app printed nothing');
+  expect(silent).toContain('Unlock the phone');
+  const crash = phoneStartupFailure('launch failed', ['app: custom failure']);
+  expect(crash).toContain('custom failure');
+  expect(crash).not.toContain('local-network prompt may be waiting');
+});
+
+// `runnerKey` selects Xcode for the whole process (`useXcode`), and a stand-in tool goes on PATH: both are put back.
+async function keepingToolchain(body) {
+  const saved = { PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR };
+  try { return await body(); } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.DEVELOPER_DIR === undefined) delete process.env.DEVELOPER_DIR; else process.env.DEVELOPER_DIR = saved.DEVELOPER_DIR;
+  }
+}
+
+// The phone's runner is built from the iPhoneOS platform of the Xcode a drive uses.
+const XCODE = '/Applications/Xcode.app/Contents/Developer';
+const phoneSdk = () => spawnSync('xcrun', ['--sdk', 'iphoneos', '--show-sdk-path'], { encoding: 'utf8', env: { ...process.env, DEVELOPER_DIR: developerDir() } }).status === 0;
+const phoneRunnerTest = process.platform !== 'darwin' ? notApplicable('Darwin only')
+  : need('iPhoneOS SDK', !phoneSdk() && 'need Xcode with its iPhoneOS platform: `xcrun --sdk iphoneos --show-sdk-path` fails.');
+phoneRunnerTest("a phone's touch runner has the test bundle's architecture alone, from an XCTRunner with several or with one", () => keepingToolchain(async () => {
+  const { compiledTouchRunner, runnerKey, thinTo } = await import('./touches.mjs');
+  const { app } = compiledTouchRunner(runnerKey(true));
+  const architectures = file => spawnSync('lipo', ['-archs', resolve(app, file)], { encoding: 'utf8' }).stdout.trim();
+  expect(architectures('PlugIns/ExactTouches.xctest/ExactTouches')).toBe('arm64');
+  expect(architectures('XCTRunner')).toBe('arm64');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-thin-')), copy = resolve(dir, 'XCTRunner');
+  try {
+    writeFileSync(copy, readFileSync(resolve(app, 'XCTRunner')));
+    thinTo(copy, 'arm64');
+    expect(architectures(copy)).toBe('arm64');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}), 120000);
+
+notApplicable(process.platform !== 'darwin' ? 'Darwin only' : !existsSync(XCODE) && `no ${XCODE}, the one installation useXcode falls back to`)('a touch runner is built with Xcode when xcode-select names the Command Line Tools', () => keepingToolchain(async () => {
+  const { runnerKey } = await import('./touches.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-xcode-select-'));
+  try {
+    // `xcrun` stands in too: `runnerKey` asks it for the SDK's version where the SDK has no settings file.
+    for (const [tool, script] of [['xcode-select', 'echo "${DEVELOPER_DIR:-/Library/Developer/CommandLineTools}"'], ['xcrun', 'echo 27.2']]) {
+      writeFileSync(resolve(dir, tool), `#!/bin/sh\n${script}\n`);
+      chmodSync(resolve(dir, tool), 0o755);
+    }
+    process.env.PATH = `${dir}:${process.env.PATH}`;
+    delete process.env.DEVELOPER_DIR;
+    expect(runnerKey(true).platform).toBe(`${XCODE}/Platforms/iPhoneOS.platform/Developer`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}));
+
+test("a phone's touch runner that stays silent names the sheet the phone may show", async () => {
+  const { runnerStartFailure } = await import('./touches.mjs');
+  expect(runnerStartFailure('timeout', true, 'log')).toBe('the touch runner did not start (no hello in 30 s):\nlog\nThe phone may be showing Enable UI Automation: allow it there, then run again.');
+  expect(runnerStartFailure('timeout', false, 'log')).toBe('the touch runner did not start (no hello in 30 s):\nlog');
+  expect(runnerStartFailure({ code: 65, signal: null }, true, 'log')).toBe('the touch runner did not start (xcodebuild exited 65):\nlog');
+  expect(runnerStartFailure({ code: null, signal: 'SIGTERM' }, true, 'log')).toBe('the touch runner did not start (xcodebuild was ended by SIGTERM):\nlog');
+  expect(runnerStartFailure({ error: new Error('spawn xcodebuild EAGAIN') }, true, 'log')).toBe('the touch runner did not start (xcodebuild did not start: spawn xcodebuild EAGAIN):\nlog');
+});
+
+test("a touch runner's xcodebuild ends at its exit or at a failed spawn, not at a signal that could not be sent", async () => {
+  const { childEnd } = await import('./touches.mjs');
+  const started = Object.assign(new EventEmitter(), { pid: 7 }), end = childEnd(started);
+  started.emit('error', new Error('kill EPERM'));
+  expect(await Promise.race([end, 'pending'])).toBe('pending');
+  started.emit('exit', null, 'SIGKILL');
+  expect(await end).toEqual({ code: null, signal: 'SIGKILL' });
+  const unstarted = new EventEmitter(), failure = new Error('spawn xcodebuild EAGAIN'), failed = childEnd(unstarted);
+  unstarted.emit('error', failure);
+  expect(await failed).toEqual({ error: failure });
+});
 
 // Native startup retries do not change the per-launch authentication boundary.
 test('a refused phone token cannot admit a command carrier; the right token still can', async () => {
@@ -86,15 +300,47 @@ test('a simulator is chosen without booting it, and is the drive\'s own only whe
   }
 });
 
-test('of several booted simulators, the one with the app installed; of several so, the one this app last used', () => {
+test('a boot past its limit is left to bootstatus, which boots the device and waits for it', async () => {
+  // A fake `xcrun simctl`: one shut-down iPhone; `boot` outlasts the limit, and `bootstatus` succeeds, or fails when SIM_STATUS says so.
+  const bin = mkdtempSync(resolve(tmpdir(), 'devices-boot-bin-'));
+  const saved = { PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR, SIM_STATUS: process.env.SIM_STATUS }, calls = resolve(bin, 'calls');
+  const list = JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-0': [{ udid: 'U1', name: 'iPhone 17 Pro', state: 'Shutdown', deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro' }] } });
+  const said = () => readFileSync(calls, 'utf8').trim().split('\n');
+  try {
+    writeFileSync(resolve(bin, 'list.json'), list);
+    writeFileSync(resolve(bin, 'xcrun'), `#!/bin/sh\necho "$2 $4" >> '${calls}'\ncase "$2" in\n  list) cat '${resolve(bin, 'list.json')}' ;;\n  boot) exec sleep 5 ;;\n  bootstatus) [ "$SIM_STATUS" = fail ] && { echo 'device failed to boot' >&2; exit 1; } ;;\nesac\nexit 0\n`);
+    chmodSync(resolve(bin, 'xcrun'), 0o755);
+    process.env.PATH = `${bin}:${saved.PATH}`;
+    process.env.DEVELOPER_DIR ??= '/Applications/Xcode.app/Contents/Developer';
+    expect(simulator(undefined, { timeoutMs: 200 }).bootedHere).toBe(true);
+    expect(said().slice(-2)).toEqual(['boot ', 'bootstatus -b']);
+    let owned = false;
+    expect((await simulatorAsync(undefined, { timeoutMs: 200, onBooted() { owned = true; } })).bootedHere).toBe(true);
+    expect(owned).toBe(true);
+    expect(said().slice(-2)).toEqual(['boot ', 'bootstatus -b']);
+    // A wait that fails after a timed-out boot says so, shuts down the simulator this call booted, and is retried as a failed boot is
+    process.env.SIM_STATUS = 'fail';
+    forgetSimulator('U1', { retryBoot: true });
+    let failure;
+    try { simulator(undefined, { timeoutMs: 200, cached: true }); } catch (e) { failure = e; }
+    expect(failure?.message).toMatch(/simctl bootstatus: device failed to boot\s+\(after `simctl boot` timed out/);
+    expect(failure?.retrySimulator).toBe(true);
+    expect(said().slice(-1)).toEqual(['shutdown']);
+  } finally {
+    for (const k of ['PATH', 'DEVELOPER_DIR', 'SIM_STATUS']) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('of several booted simulators, the one with the app installed; of several so, the one this app last used', async () => {
   // A fake `xcrun simctl` with three booted iPhones; the app is installed on those HAS names.
   const bin = mkdtempSync(resolve(tmpdir(), 'devices-pick-bin-')), dir = resolve(bin, 'app'), used = resolve(dir, '.exact/simulator');
   const saved = { PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR, HAS: process.env.HAS };
   const phone = (udid) => ({ udid, name: `phone ${udid}`, state: 'Booted', deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro' });
-  const quiet = console.error;
+  const quiet = console.error, warn = console.warn, warnings = [];
   try {
     writeFileSync(resolve(bin, 'list.json'), JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-0': ['A', 'B', 'C'].map(phone) } }));
-    writeFileSync(resolve(bin, 'xcrun'), `#!/bin/sh\ncase "$2" in\n  list) cat '${resolve(bin, 'list.json')}' ;;\n  get_app_container) case " $HAS " in *" $3 "*) exit 0 ;; esac; exit 1 ;;\nesac\nexit 0\n`);
+    writeFileSync(resolve(bin, 'xcrun'), `#!/bin/sh\ncase "$2" in\n  list) cat '${resolve(bin, 'list.json')}' ;;\n  spawn) echo "$3 $4 $5 $6" >> '${resolve(bin, 'defaults')}' ; echo '    AccessibilityEnabled = 1;' ;;\n  get_app_container) case " $HAS " in *" $3 "*) exit 0 ;; esac; exit 1 ;;\nesac\nexit 0\n`);
     chmodSync(resolve(bin, 'xcrun'), 0o755);
     process.env.PATH = `${bin}:${saved.PATH}`;
     process.env.DEVELOPER_DIR ??= '/Applications/Xcode.app/Contents/Developer';
@@ -108,8 +354,18 @@ test('of several booted simulators, the one with the app installed; of several s
     // Named: used and remembered.
     expect(choose('C')).toBe('C');
     expect(last()).toBe('C');
+    expect(chooseSimulator('A', { dir, rememberChoice: false }).udid).toBe('A');
+    expect(last()).toBe('C');
     // Installed on one: that one, though another is remembered, and it is remembered instead.
     process.env.HAS = 'A';
+    const { checkSimulatorAccessibility } = await import('./touches.mjs');
+    console.warn = line => warnings.push(line);
+    await checkSimulatorAccessibility(dir, 'com.example.app');
+    await checkSimulatorAccessibility(dir, 'com.example.app');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('simctl spawn A defaults delete com.apple.Accessibility AccessibilityEnabled');
+    expect(readFileSync(resolve(bin, 'defaults'), 'utf8').trim()).toBe('A defaults read com.apple.Accessibility');
+    expect(last()).toBe('C');
     expect(choose()).toBe('A');
     expect(last()).toBe('A');
     // Installed on two: the one remembered; one remembered without the app decides nothing.
@@ -118,7 +374,7 @@ test('of several booted simulators, the one with the app installed; of several s
     writeFileSync(used, 'C\n');
     expect(() => choose()).toThrow(/several with com\.example\.app installed/);
   } finally {
-    console.error = quiet;
+    console.error = quiet; console.warn = warn;
     for (const k of ['PATH', 'DEVELOPER_DIR', 'HAS']) if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
     rmSync(bin, { recursive: true, force: true });
   }
@@ -213,7 +469,215 @@ test('a drive shows the software keyboard on a simulator it booted and puts the 
   }
 });
 
-test('a touch session records the accessibility keys it found and puts them back so, or unset after a session that left them on', async () => {
+test('an AX launch loads the runtime before launch and restores its setting, including after failure', async () => {
+  const { withAccessibilityRuntime } = await import('./touches.mjs');
+  // An unset key in each of `defaults`' wordings: macOS's, and iOS 27's for a key and for a whole domain.
+  const UNSET = ['does not exist', "Error: Could not find key 'ApplicationAccessibilityEnabled' in domain 'com.apple.Accessibility'.", "Error: Domain 'com.apple.Accessibility' not found."];
+  for (const [n, initial] of [undefined, undefined, undefined, '0', '1', 'NO'].entries()) {
+    for (const fails of [false, true]) {
+      let value = initial;
+      const calls = [];
+      const run = async (udid, args) => {
+        expect(udid).toBe('our-simulator');
+        calls.push(args);
+        const [verb, domain, key] = args;
+        expect(domain).toBe('com.apple.Accessibility');
+        if (verb === 'read') {
+          expect(key).toBeUndefined();
+          return { status: value == null ? 1 : 0, out: value == null ? '' : `    ApplicationAccessibilityEnabled = ${value};`, err: value == null ? UNSET[n % UNSET.length] : '' };
+        }
+        expect(key).toBe('ApplicationAccessibilityEnabled');
+        value = verb === 'delete' ? undefined : args.at(-1) === 'true' ? '1' : '0';
+        return { status: 0 };
+      };
+      const launch = async () => { expect(value).toBe('1'); if (fails) throw Error('launch failed'); return 'carrier'; };
+      if (fails) await expect(withAccessibilityRuntime('our-simulator', true, launch, { run })).rejects.toThrow('launch failed');
+      else expect(await withAccessibilityRuntime('our-simulator', true, launch, { run })).toBe('carrier');
+      expect(value).toBe(initial === 'NO' ? '0' : initial);
+      expect(calls.map(args => args[0])).toEqual(initial === '1' ? ['read'] : ['read', 'write', initial == null ? 'delete' : 'write']);
+      calls.length = 0;
+      expect(await withAccessibilityRuntime('our-simulator', false, async () => 'plain', { run })).toBe('plain');
+      expect(calls).toEqual([]);
+    }
+  }
+  await expect(withAccessibilityRuntime('our-simulator', true, () => { throw Error('must not launch'); }, { run: async () => ({ status: 1, err: 'simulator unavailable' }) })).rejects.toThrow('simulator unavailable');
+  // verify's launches try (LLP 1156.006.000 D15): a simulator that will not answer is launched without the runtime.
+  const said = [], error = console.error;
+  console.error = (line) => said.push(line);
+  try { expect(await withAccessibilityRuntime('our-simulator', 'try', async () => 'plain', { run: async () => ({ status: -1, err: 'no answer in 10 s' }) })).toBe('plain'); }
+  finally { console.error = error; }
+  expect(said).toEqual(["note: simulator accessibility: no answer in 10 s; launched without UIKit's accessibility runtime, so the accessibility tree is not read"]);
+});
+
+test('the first simulator launch warns only for defaults already on, with a command for each', async () => {
+  const { withAccessibilityRuntime } = await import('./touches.mjs');
+  const udid = 'warning-two-keys', said = [], reads = [], warn = console.warn;
+  console.warn = line => said.push(line);
+  try {
+    const run = async (_, args) => {
+      reads.push(args);
+      return { status: 0, out: '{\n    Nested = {\n        AccessibilityEnabled = 1;\n    };\n    AutomationEnabled = 1;\n    AccessibilityEnabled = 0;\n    ApplicationAccessibilityEnabled = 1;\n}' };
+    };
+    for (const ax of [false, true, false]) {
+      expect(await withAccessibilityRuntime(udid, ax, () => 'launched', { run })).toBe('launched');
+    }
+    expect(reads).toEqual([['read', 'com.apple.Accessibility'], ['read', 'com.apple.Accessibility']]);
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain('This Exact run did not enable them');
+    expect(said[0]).toContain('1.5 seconds to every app launch');
+    expect(said[0].split('\n').filter(line => line.includes('simctl')).map(line => line.trim())).toEqual(
+      ['AutomationEnabled', 'ApplicationAccessibilityEnabled'].map(key => `xcrun simctl spawn ${udid} defaults delete com.apple.Accessibility ${key}`));
+    const calls = [];
+    const clean = async (_, args) => { calls.push(args[0]); return { status: 0, out: '{}' }; };
+    for (const ax of [true, false]) await withAccessibilityRuntime('warning-own-ax', ax, () => {}, { run: clean });
+    expect(calls).toEqual(['read', 'write', 'delete']);
+    const retry = 'warning-read-failed';
+    expect(await withAccessibilityRuntime(retry, false, () => 'ok', { run: async () => ({ status: -1, err: 'timed out' }) })).toBe('ok');
+    const priorReads = reads.length;
+    await withAccessibilityRuntime(retry, false, () => {}, { run });
+    expect(reads).toHaveLength(priorReads + 1);
+    expect(said).toHaveLength(2);
+    await withAccessibilityRuntime(retry, true, () => {}, { run });
+    expect(said).toHaveLength(2);
+    const changed = 'warning-enabled-after-first-launch';
+    await withAccessibilityRuntime(changed, false, () => {}, { run: clean });
+    await withAccessibilityRuntime(changed, true, () => {}, { run });
+    expect(said).toHaveLength(3);
+  } finally { console.warn = warn; }
+});
+
+test('a drive excludes temporary keys held by live owners and reports those left by a dead owner', async () => {
+  const { foundAccessibility, markHostedAccessibility, restoreAccessibility, withAccessibilityRuntime } = await import('./touches.mjs');
+  const udid = `warning-recovery-${process.pid}`, directory = resolve(homedir(), '.cache/exact/simulator-accessibility');
+  const record = resolve(directory, `${udid}.json`);
+  const liveRecord = resolve(directory, `${udid}-live.json`);
+  const liveLock = resolve(simulatorTempDirectory(), `exact-touches-${udid}-live.lock`);
+  const run = async () => ({ status: 0, out: '{\n    AccessibilityEnabled = 1;\n    ApplicationAccessibilityEnabled = 1;\n    AutomationEnabled = 1;\n}' });
+  const said = [], warn = console.warn;
+  console.warn = line => said.push(line);
+  const release = markHostedAccessibility(udid + '-hosted');
+  try {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(record, JSON.stringify({ AccessibilityEnabled: '1' }));
+    writeFileSync(liveRecord, readFileSync(record));
+    writeFileSync(liveLock, JSON.stringify({ pid: process.pid, started: new Date().toISOString() }));
+    for (const id of [udid, udid + '-live', udid + '-hosted']) await withAccessibilityRuntime(id, false, () => {}, { run });
+    const hosted = udid + '-hosted';
+    const touchRecord = resolve(directory, hosted + '.json');
+    try {
+      const found = await foundAccessibility(hosted, touchRecord, () => ({ AutomationEnabled: '1', ApplicationAccessibilityEnabled: '1' }));
+      const calls = [];
+      const restore = async (_, args) => { calls.push(args.slice(0, 3).join(' ')); return { status: 0 }; };
+      expect(found.ApplicationAccessibilityEnabled).toBeUndefined();
+      await restoreAccessibility(hosted, found, restore);
+      expect(calls.some(call => call.includes('ApplicationAccessibilityEnabled'))).toBe(false);
+      release();
+      await restoreAccessibility(hosted, found, restore);
+      expect(calls).toContain('delete com.apple.Accessibility ApplicationAccessibilityEnabled');
+    } finally { rmSync(touchRecord, { force: true }); }
+    expect(said.map(text => text.split('\n').filter(line => line.includes('defaults delete')).map(line => line.split(' ').at(-1))))
+      .toEqual([['AutomationEnabled', 'AccessibilityEnabled', 'ApplicationAccessibilityEnabled'], ['AccessibilityEnabled'], ['AutomationEnabled', 'AccessibilityEnabled']]);
+    expect(said[1]).toContain('wait for the Exact touch session to end');
+  } finally {
+    release();
+    console.warn = warn;
+    for (const path of [record, liveRecord, liveLock, resolve(simulatorTempDirectory(), `exact-hosted-accessibility-${udid}-hosted.lock`)])
+      rmSync(path, { force: true });
+  }
+});
+
+test('AX setup, launch and restoration share the simulator launch lock with ordinary drives', async () => {
+  const { withAccessibilityRuntime } = await import('./touches.mjs');
+  const { simulatorDisplay } = await import('../../scripts/agent-launch.mjs');
+  const udid = `runtime-lock-${process.pid}`;
+  const unlocked = [];
+  const probe = async phase => {
+    try { await simulatorDisplay(udid, () => unlocked.push(phase), { timeout: 0 }); }
+    catch (error) { expect(error.message).toContain("display busy"); }
+  };
+  const run = async (_, args) => {
+    await probe(args[0]);
+    return { status: 0, out: '    ApplicationAccessibilityEnabled = 0;' };
+  };
+  for (const ax of [true, false]) {
+    await withAccessibilityRuntime(udid, ax, async () => { await probe(ax ? 'AX launch' : 'ordinary launch'); return 'carrier'; }, { run });
+  }
+  expect(unlocked).toEqual([]);
+});
+
+test('an AX restoration failure closes the launched carrier before releasing the app lock', async () => {
+  const { withAccessibilityRuntime } = await import('./touches.mjs');
+  const { exclusiveIOS } = await import('../../scripts/agent-launch.mjs');
+  const udid = `runtime-restore-${process.pid}`;
+  for (const closeFails of [false, true]) {
+    const directory = mkdtempSync(resolve(tmpdir(), 'devices-ax-close-'));
+    let closed = false;
+    const run = async (_, args) => args[0] === 'read' ? { status: 0, out: '    ApplicationAccessibilityEnabled = 0;' }
+      : args.at(-1) === 'true' ? { status: 0 } : { status: 1, err: 'restore failed' };
+    try {
+      const launch = () => withAccessibilityRuntime(udid, true, async () => ({
+        async close() {
+          await expect(exclusiveIOS(udid, 'app', () => { throw Error('lock was released'); }, { directory, timeout: 0 })).rejects.toThrow('iOS drive busy');
+          closed = true;
+          if (closeFails) throw Error('close failed');
+        },
+      }), { run });
+      const failed = exclusiveIOS(udid, 'app', launch, { directory });
+      await expect(failed).rejects.toThrow(closeFails ? /restore failed.*close failed/ : 'restore failed');
+      expect(closed).toBe(true);
+      const next = await exclusiveIOS(udid, 'app', async () => ({ close() {} }), { directory, timeout: 0 });
+      await next.close();
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  }
+});
+
+test('touch restoration cannot disable accessibility between an AX read and launch', async () => {
+  const { restoreAccessibility, withAccessibilityRuntime } = await import('./touches.mjs');
+  const { simulatorDisplay } = await import('../../scripts/agent-launch.mjs');
+  const udid = `touch-restore-lock-${process.pid}`;
+  let value = '1';
+  const reading = Promise.withResolvers(), finish = Promise.withResolvers();
+  const launch = withAccessibilityRuntime(udid, true, async () => { expect(value).toBe('1'); return 'carrier'; }, { run: async (_, args) => {
+    expect(args[0]).toBe('read');
+    const before = value;
+    reading.resolve();
+    await finish.promise;
+    return { status: 0, out: `    ApplicationAccessibilityEnabled = ${before};` };
+  } });
+  await reading.promise;
+  const restoration = restoreAccessibility(udid, { ApplicationAccessibilityEnabled: '0' }, async (_, args) => {
+    if (args[2] === 'ApplicationAccessibilityEnabled') value = '0';
+    return { status: 0 };
+  });
+  const settled = Promise.allSettled([restoration, launch]);
+  try {
+    await expect(simulatorDisplay(udid, () => {}, { timeout: 0 })).rejects.toThrow('display busy');
+  } finally { finish.resolve(); }
+  const results = await settled;
+  expect(results).toEqual([{ status: 'fulfilled', value: null }, { status: 'fulfilled', value: 'carrier' }]);
+  expect(value).toBe('0');
+});
+
+test('touch cleanup inside a launch reuses its lock, and delayed cleanup takes the lock again', async () => {
+  const { restoreAccessibility, withAccessibilityRuntime } = await import('./touches.mjs');
+  const { simulatorDisplay } = await import('../../scripts/agent-launch.mjs');
+  const udid = `touch-nested-lock-${process.pid}`;
+  const later = Promise.withResolvers();
+  let delayed;
+  const run = async () => {
+    await expect(simulatorDisplay(udid, () => {}, { timeout: 0 })).rejects.toThrow('display busy');
+    return { status: 0 };
+  };
+  await expect(withAccessibilityRuntime(udid, false, async () => {
+    delayed = later.promise.then(() => restoreAccessibility(udid, {}, run));
+    await restoreAccessibility(udid, {}, run);
+    throw Error('launch failed');
+  }, { run })).rejects.toThrow('launch failed');
+  later.resolve();
+  expect(await delayed).toBe(null);
+});
+
+test('a touch session records the accessibility keys it found and restores them, including pre-existing automation', async () => {
   const { foundAccessibility, restoreAccessibility } = await import('./touches.mjs');
   // What a session found is recorded, and a session after one killed before its end takes that record, not the keys
   // the killed one left on.
@@ -237,8 +701,8 @@ test('a touch session records the accessibility keys it found and puts them back
   // A simulator no session had used, and one whose person turned ApplicationAccessibilityEnabled on for `tree --ax`.
   expect(await put({})).toEqual({ calls: ['delete AccessibilityEnabled', 'delete ApplicationAccessibilityEnabled', 'delete AutomationEnabled'], failed: null });
   expect((await put({ ApplicationAccessibilityEnabled: '1', AccessibilityEnabled: '0' })).calls).toEqual(['delete AutomationEnabled', 'write AccessibilityEnabled -bool false', 'write ApplicationAccessibilityEnabled -bool true']);
-  // AutomationEnabled already on: an earlier session (or a killed drive) left all three, so all go.
-  expect((await put({ AutomationEnabled: '1', AccessibilityEnabled: '1', ApplicationAccessibilityEnabled: '1' })).calls).toEqual(['delete AccessibilityEnabled', 'delete ApplicationAccessibilityEnabled', 'delete AutomationEnabled']);
+  // Automation may have been enabled on purpose outside Exact.
+  expect((await put({ AutomationEnabled: '1', AccessibilityEnabled: '1', ApplicationAccessibilityEnabled: '1' })).calls).toEqual(['write AccessibilityEnabled -bool true', 'write ApplicationAccessibilityEnabled -bool true', 'write AutomationEnabled -bool true']);
   expect((await put({ ApplicationAccessibilityEnabled: '1' }, 1)).failed).toBe('ApplicationAccessibilityEnabled: no');
   // A delete that failed otherwise (the simulator gone, no answer) is a failure, so the record is kept for the next session.
   expect((await put({ ApplicationAccessibilityEnabled: '1' }, 0, { status: -1, err: 'no answer in 10 s' })).failed).toBe('AutomationEnabled: no answer in 10 s; AccessibilityEnabled: no answer in 10 s');
@@ -265,6 +729,23 @@ const shoot = async (dir, r, appTop, options) => {
   writeFileSync(shot, APP);
   return [await withDisplay(r, shot, 'UDID', appTop, options), rows(shot)];
 };
+
+test('an explicit simulator display capture uses screen and keyboard metadata during a held contact', async () => {
+  const display = paint([[8, 16, GREY]]), asked = [];
+  const keyboardOnScreen = { ...keyboard, captured: true };
+  await withFakeSimctl(display, async dir => {
+    const path = resolve(dir, 'screen.png');
+    const reply = await displayAsIs(async req => {
+      asked.push(req);
+      return { screen: { w: 4, h: 8 }, front: true, keyboard: keyboardOnScreen, ...marked };
+    }, path, 'UDID', { skipMotion: true });
+    expect(asked).toEqual([{ op: 'screenshot', window: 'display', skipMotion: true }, { op: 'screenshot', window: 'display', probe: true }]);
+    expect(reply).toMatchObject({ screenshot: path, w: 4, h: 8, scale: 2, captureSpace: 'screen', pixels: 'display', keyboard: keyboardOnScreen, ...marked });
+    expect(reply.statusBar).toBeUndefined();
+    expect(readFileSync(path)).toEqual(display);
+    expect(reads(dir)).toBe(1);
+  });
+});
 
 // drawHierarchy draws Liquid Glass roughly: a tab bar's glass left the rows under it legible (the euxy port).
 test('a window capture is the display\'s, the status bar too when asked', async () => {
@@ -557,6 +1038,9 @@ test('a page capture with no glass in it reads nothing of the display', async ()
 });
 // simctl and devicectl hand the app none of the drive's environment: EXACT_STORE=real must be passed by name.
 test('an iOS drive passes EXACT_STORE on to the app it launches, and nothing else of its environment', () => {
+  expect(phoneLaunch({}, { EXACT_AGENT: 'live', HOME: '/h' })).toEqual({ EXACT_AGENT: '1' });
+  expect(phoneLaunch({ EXACT_AGENT: 'live', EXACT_AGENT_CONNECT: 'endpoint' }, { EXACT_STORE: 'real' }))
+    .toEqual({ EXACT_AGENT: 'live', EXACT_AGENT_CONNECT: 'endpoint', EXACT_STORE: 'real' });
   expect(forwardedEnv({ EXACT_STORE: 'real', HOME: '/h' })).toEqual({ EXACT_STORE: 'real' });
   expect(forwardedEnv({ HOME: '/h' })).toEqual({});
 });
@@ -606,5 +1090,328 @@ cpSync(process.argv.at(-2), process.argv.at(-1), {recursive: true});
   } finally {
     for (const key of keys) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
     rmSync(dir, {recursive: true, force: true});
+  }
+});
+
+// Synthetic profile XML: no installed signing credentials or devices are read.
+function profileText({ mac = false, platforms = [mac ? 'OSX' : 'iOS'], devices = [], allDevices = false, debuggerKey, debug = true, push = 'production', pushKeys = { [mac ? 'com.apple.developer.aps-environment' : 'aps-environment']: push }, id = 'com.example.profile' } = {}) {
+  return `<?xml version="1.0"?><plist version="1.0"><dict>
+    <key>Name</key><string>Synthetic profile</string>
+    <key>TeamIdentifier</key><array><string>TESTTEAM00</string></array>
+    <key>Platform</key><array>${platforms.map(p => `<string>${p}</string>`).join('')}</array>
+    <key>ExpirationDate</key><date>2099-01-01T00:00:00Z</date>
+    ${devices.length ? `<key>ProvisionedDevices</key><array>${devices.map(d => `<string>${d}</string>`).join('')}</array>` : ''}
+    ${allDevices ? '<key>ProvisionsAllDevices</key><true/>' : ''}
+    <key>Entitlements</key><dict>
+      <key>${mac ? 'com.apple.application-identifier' : 'application-identifier'}</key><string>TESTTEAM00.${id}</string>
+      ${debuggerKey ? `<key>${debuggerKey}</key><${debug ? 'true' : 'false'}/>` : ''}
+      ${Object.entries(pushKeys).filter(([, value]) => value).map(([key, value]) => `<key>${key}</key><string>${value}</string>`).join('')}
+      <key>com.apple.security.application-groups</key><array><string>TESTTEAM00.*</string></array>
+      <key>keychain-access-groups</key><array><string>TESTTEAM00.*</string></array>
+    </dict>
+  </dict></plist>`;
+}
+async function fixtureProfile(options) {
+  const { decodeProfile } = await import('./devices.mjs');
+  const profiles = ['darwin', 'linux'].map(os => decodeProfile('/synthetic/profile', os, { read: (command, args) => {
+    expect([command, ...args]).toEqual(os === 'linux'
+      ? ['openssl', 'smime', '-verify', '-inform', 'DER', '-in', '/synthetic/profile', '-noverify']
+      : ['security', 'cms', '-D', '-i', '/synthetic/profile']);
+    return { status: 0, stdout: profileText(options) };
+  } }));
+  expect(profiles[1]).toEqual(profiles[0]);
+  return profiles[0];
+}
+
+for (const [name, debuggerKey, dev, method, push] of [
+  ['development', 'get-task-allow', true, 'development', 'development'],
+  ['Mac debugger entitlement', 'com.apple.security.get-task-allow', true, 'development', 'development'],
+  ['Ad Hoc', undefined, false, 'adhoc', 'production'],
+]) test(`mixed-platform profile decoding: ${name}`, async () => {
+  const { allows, coveringProfiles, profile } = await import('./devices.mjs');
+  const p = await fixtureProfile({ platforms: ['iOS', 'OSX'], devices: ['TEST-PHONE'], debuggerKey, push });
+  expect(p.dev).toBe(dev);
+  expect(p.method).toBe(method);
+  expect(p.aps).toBe(push);
+  expect(allows(p, ['aps-environment'])).toBe(true);
+  expect(coveringProfiles('TEST-PHONE', 'com.example.profile', [p])).toEqual(dev ? [p] : []);
+  if (dev) expect(profile('TEST-PHONE', 'com.example.profile', ['aps-environment'], { installed: [p], named: null, team: null })).toBe(p);
+});
+
+test('profile decoding keeps debugger entitlements when no platform is listed', async () => {
+  for (const debuggerKey of ['get-task-allow', 'com.apple.security.get-task-allow']) {
+    const p = await fixtureProfile({ platforms: [], devices: ['TEST-PHONE'], debuggerKey });
+    expect(p.dev).toBe(true);
+    expect(p.method).toBe('development');
+  }
+});
+
+for (const platforms of [['OSX'], ['iOS'], ['iOS', 'OSX']]) test(`profile decoding accepts either push key for ${platforms.join('/')}`, async () => {
+  const mac = platforms.length === 1 && platforms[0] === 'OSX';
+  const own = mac ? 'com.apple.developer.aps-environment' : 'aps-environment';
+  const other = mac ? 'aps-environment' : 'com.apple.developer.aps-environment';
+  for (const pushKeys of [{ [other]: 'development' }, { [own]: 'development', [other]: 'production' }]) {
+    const p = await fixtureProfile({ mac, platforms, pushKeys });
+    expect(p.aps).toBe('development');
+    for (const key of Object.keys(pushKeys)) expect(p.entitlements).toContain(key);
+  }
+});
+
+test('an Xcode-managed Mac development profile shape accepts both push spellings', async () => {
+  const { allows } = await import('./devices.mjs');
+  const p = await fixtureProfile({ mac: true, devices: Array.from({ length: 14 }, (_, i) => `TEST-MAC-${i}`),
+    debuggerKey: 'get-task-allow', pushKeys: { 'aps-environment': 'development', 'com.apple.developer.aps-environment': 'development' } });
+  expect(p.platforms).toEqual(['OSX']);
+  expect(p.devices).toHaveLength(14);
+  expect(p.dev).toBe(true);
+  expect(p.method).toBe('development');
+  expect(p.aps).toBe('development');
+  expect(p.entitlements).toContain('aps-environment');
+  expect(p.entitlements).toContain('com.apple.developer.aps-environment');
+  expect(allows(p, ['aps-environment'])).toBe(true);
+});
+
+for (const [name, options, dev, method] of [
+  ['iOS development', { devices: ['TEST-PHONE'], debuggerKey: 'get-task-allow', push: 'development' }, true, 'development'],
+  ['iOS Ad Hoc distribution', { devices: ['TEST-PHONE'], debuggerKey: 'get-task-allow', debug: false }, false, 'adhoc'],
+  ['iOS App Store distribution', { debuggerKey: 'get-task-allow', debug: false }, false, 'appstore'],
+  ['iOS enterprise distribution', { allDevices: true }, false, 'enterprise'],
+  ['Mac development without a debugger entitlement', { mac: true, devices: ['TEST-MAC'], push: 'development' }, true, 'development'],
+  ['Mac development with its debugger entitlement', { mac: true, devices: ['TEST-MAC'], debuggerKey: 'com.apple.security.get-task-allow', push: 'development' }, true, 'development'],
+  ['Mac Developer ID', { mac: true, allDevices: true }, false, 'developerid'],
+  ['Mac App Store', { mac: true }, false, 'appstore'],
+]) test(`profile decoding: ${name}`, async () => {
+  const p = await fixtureProfile(options);
+  expect(p.dev).toBe(dev);
+  expect(p.method).toBe(method);
+  expect(p.appId).toBe('TESTTEAM00.com.example.profile');
+  expect(p.prefix).toBe('TESTTEAM00');
+  expect(p.devices).toEqual(options.devices ?? []);
+  expect(p.platforms).toEqual([options.mac ? 'OSX' : 'iOS']);
+});
+
+test('profile decoding reads each platform\'s push environment and preserves its entitlement key', async () => {
+  for (const mac of [false, true]) for (const push of ['development', 'production', null]) {
+    const p = await fixtureProfile({ mac, push });
+    expect(p.aps).toBe(push);
+    const key = mac ? 'com.apple.developer.aps-environment' : 'aps-environment';
+    expect(p.entitlements.includes(key)).toBe(push !== null);
+  }
+});
+
+test('decoded Mac profiles reach the widget and the app profile searches by build kind', async () => {
+  const { macWidgetProfiles } = await import('./widgets.mjs');
+  const { macProfile } = await import('./presence.mjs');
+  const app = { id: 'com.example.profile' }, team = 'TESTTEAM00', required = ['keychain-access-groups'];
+  for (const [options, distribution, method] of [
+    [{ mac: true, devices: ['TEST-MAC'], push: 'development' }, false, 'development'],
+    [{ mac: true, allDevices: true }, true, 'developerid'],
+    [{ mac: true }, true, 'appstore'],
+  ]) {
+    const owner = await fixtureProfile(options), extension = await fixtureProfile({ ...options, id: app.id + '.widgets' });
+    const installed = [owner, extension], named = null, udid = distribution ? null : 'TEST-MAC';
+    const pair = macWidgetProfiles({ app, team, installed, named, udid, distribution });
+    expect(pair?.app).toBe(owner);
+    expect(pair?.extension).toBe(extension);
+    expect(pair?.keychain).toBe(`${team}.${app.id}`);
+    expect(macProfile(app, required, { installed, named, method, udid })).toBe(owner);
+    expect(macWidgetProfiles({ app, team, installed, named, udid, distribution: !distribution })).toBeNull();
+    for (const other of ['development', 'developerid', 'appstore'].filter((m) => m !== method)) expect(macProfile(app, required, { installed, named, method: other, udid: 'TEST-MAC' })).toBeNull();
+    if (!distribution) expect(macWidgetProfiles({ app, team, installed, named, udid: 'OTHER-MAC' })).toBeNull();
+    if (!distribution) expect(macProfile(app, required, { installed, named, udid: 'OTHER-MAC' })).toBeNull();
+  }
+});
+
+// #325: a Mac build's push grant signs, under a Mac profile that allows it, push's Mac key in the profile's
+// environment, the application identifier and the team, with that team's identity; or names what is missing.
+test('a Mac build signs push from a development or Developer ID profile that allows it (LLP 1133.010 D7)', async () => {
+  const { macProvisioning, macProfile, macProfileIdentity } = await import('./presence.mjs');
+  const app = { id: 'com.example.profile' };
+  const compat = { reach: { profileEntitlements: ['com.apple.developer.aps-environment'] }, inputs: { grantCeiling: 'device.notifications n\ndevice.push' } };
+  const development = await fixtureProfile({ mac: true, devices: ['TEST-MAC'], push: 'development' });
+  const dist = 'C'.repeat(40), developerId = { ...await fixtureProfile({ mac: true, allDevices: true, push: 'production' }), certificates: [dist] };
+  const noPush = await fixtureProfile({ mac: true, devices: ['TEST-MAC'], push: null });
+  const iosOne = await fixtureProfile({ devices: ['TEST-MAC'], push: 'development' });
+  const installed = [noPush, iosOne, development, developerId];
+  const find = (a, required, options) => macProfile(a, required, { ...options, installed, named: null, udid: 'TEST-MAC' });
+  const said = [];
+  const dev = macProvisioning(app, compat, { find, log: (l) => said.push(l) });
+  expect(dev.profile).toBe(development);
+  expect(dev.entitlements).toEqual({ 'com.apple.application-identifier': 'TESTTEAM00.com.example.profile',
+    'com.apple.developer.team-identifier': 'TESTTEAM00', 'com.apple.developer.aps-environment': 'development' });
+  expect(said[0]).toMatch(/^macOS profile: "Synthetic profile" \(team TESTTEAM00, development\) signs com\.apple\.developer\.aps-environment for device\.push/);
+  const shipped = macProvisioning(app, compat, { release: true, method: 'developerid', find, log: () => {} });
+  expect(shipped.profile).toBe(developerId);
+  expect(shipped.entitlements['com.apple.developer.aps-environment']).toBe('production');
+  // The identity is the profile's team's, whichever names it: the development one by team, its certificate checked
+  // as an explicit EXACT_IDENTITY's is; a Developer ID one of another team is refused.
+  const teams = { DEV: ['TESTTEAM00', false], OTHER: ['OTHERTEAM0', false], [dist]: ['TESTTEAM00', true] };
+  const teamOf = (sha1, distribution) => teams[sha1]?.[1] === distribution ? teams[sha1][0] : null;
+  expect(macProfileIdentity(development, 'X', { find: () => 'DEV', teamOf })).toBe('DEV');
+  expect(() => macProfileIdentity(development, 'X', { find: () => 'OTHER', teamOf })).toThrow(/is team TESTTEAM00's, and OTHER is not that team's Apple Development identity/);
+  expect(() => macProfileIdentity(development, 'X', { find: () => dist, teamOf })).toThrow(/not that team's Apple Development identity/);
+  expect(() => macProfileIdentity(development, 'X', { find: () => '-', teamOf })).toThrow(/not that team's Apple Development identity/);
+  expect(macProfileIdentity(developerId, dist, { distribution: true, teamOf })).toBe(dist);
+  expect(() => macProfileIdentity(developerId, 'DEV', { distribution: true, teamOf })).toThrow(/is team TESTTEAM00's; sign with that team's Developer ID/);
+  // No profile allows push: the build signs none and says what the app reports; a release ships so (§9 P7), where
+  // a row a release must keep is refused.
+  const none = (a, required, options) => macProfile(a, required, { ...options, installed: [noPush, iosOne], named: null, udid: 'TEST-MAC' });
+  const told = [];
+  expect(macProvisioning(app, compat, { find: none, log: (l) => told.push(l) })).toBeNull();
+  expect(told[0]).toMatch(/^device\.push: this build signs no com\.apple\.developer\.aps-environment, since no development macOS provisioning profile .* pushPermissionState\(\)\.available is false/);
+  expect(macProvisioning(app, compat, { release: true, find: none, log: () => {} })).toBeNull();
+  const attest = { ...compat, reach: { profileEntitlements: ['com.apple.developer.aps-environment', 'com.apple.developer.devicecheck.appattest-environment'] } };
+  expect(() => macProvisioning(app, attest, { release: true, find: none, log: () => {} })).toThrow(/^grant-needs-profile: device\.attestation: no development macOS provisioning profile on this Mac for com\.example\.profile/);
+  // A named profile that does not fit is refused, saying why.
+  expect(() => macProfile(app, ['com.apple.developer.aps-environment'], { installed, named: noPush, udid: 'TEST-MAC' })).toThrow(/EXACT_MAC_PROFILE \(Synthetic profile\) does not allow com\.apple\.developer\.aps-environment/);
+  expect(() => macProfile(app, [], { installed, named: iosOne, udid: 'TEST-MAC' })).toThrow(/is for iOS, not macOS/);
+  expect(() => macProfile(app, [], { installed, named: development, udid: 'OTHER-MAC' })).toThrow(/does not include this Mac/);
+  // Nothing in the grants needs a profile: no provisioning at all.
+  expect(macProvisioning(app, { reach: {}, inputs: { grantCeiling: 'device.notifications n' } }, { find: () => { throw new Error('asked'); } })).toBeNull();
+});
+
+// One profile serves the Mac widgets and the grants: the newest widget profile lacks push and an older one has both,
+// so the older is chosen for both and the identity stays the widgets' team's; with none that does both, nothing is
+// signed for the grants. An ad hoc build signs no profile's entitlements.
+test('a Mac build with widgets and push resolves one profile and one team for both (LLP 1133.010 D7)', async () => {
+  const { macSigning, macProfile } = await import('./presence.mjs');
+  const { macWidgetProfiles } = await import('./widgets.mjs');
+  const app = { id: 'com.example.profile' }, team = 'TESTTEAM00';
+  const compat = { reach: { profileEntitlements: ['com.apple.developer.aps-environment'] }, inputs: { grantCeiling: 'device.notifications n\ndevice.push' } };
+  const later = (p, days) => ({ ...p, expires: new Date(Date.now() + days * 864e5) });
+  const both = later(await fixtureProfile({ mac: true, devices: ['TEST-MAC'], push: 'development' }), 100);
+  const newest = later({ ...await fixtureProfile({ mac: true, devices: ['TEST-MAC'], push: null }), path: '/newest' }, 300);
+  const extension = await fixtureProfile({ mac: true, devices: ['TEST-MAC'], id: app.id + '.widgets' });
+  const widgetProfiles = (options) => macWidgetProfiles({ ...options, installed: [newest, both, extension], named: null, udid: 'TEST-MAC' });
+  const widgets = { team, profiles: widgetProfiles({ app, team }) };
+  expect(widgets.profiles.app).toBe(newest);
+  const otherTeam = { ...both, team: 'OTHERTEAM0', path: '/other' };
+  const find = (a, required, options) => macProfile(a, required, { ...options, installed: [otherTeam], named: null, udid: 'TEST-MAC' });
+  const signed = macSigning(app, compat, { current: 'DEV', widgets, find, widgetProfiles, identityFor: () => 'DEV', log: () => {} });
+  expect(signed.provisioning.profile).toBe(both);
+  expect(signed.widgets.profiles.app).toBe(both);
+  expect(signed.widgets.profiles.extension).toBe(extension);
+  expect(signed.sha1).toBe('DEV');
+  expect(signed.provisioning.entitlements['com.apple.developer.team-identifier']).toBe(team);
+  // No profile of the widgets' team does both: the grants sign nothing, and another team's profile is never taken.
+  const said = [];
+  const alone = macSigning(app, compat, { current: 'DEV', widgets, find, identityFor: () => 'DEV', log: (l) => said.push(l),
+    widgetProfiles: (options) => macWidgetProfiles({ ...options, installed: [newest, extension], named: null, udid: 'TEST-MAC' }) });
+  expect(alone).toEqual({ provisioning: null, widgets, sha1: 'DEV' });
+  expect(said[0]).toMatch(/with the Mac widgets' App Group and shared Keychain group for team TESTTEAM00 \(one profile signs both\)/);
+  // Without widgets the profile's team's identity signs.
+  const identityFor = (profile) => `identity of ${profile.team}`;
+  expect(macSigning(app, compat, { current: 'DEV', find, identityFor, log: () => {} }).sha1).toBe('identity of OTHERTEAM0');
+  // Ad hoc: nothing is signed, and the build says why.
+  const adHoc = [];
+  expect(macSigning(app, compat, { current: '-', find, identityFor, log: (l) => adHoc.push(l) }).provisioning).toBeNull();
+  expect(adHoc[0]).toMatch(/since this build is signed ad hoc \(EXACT_IDENTITY=-\)/);
+});
+
+test('Mac launches preserve exit statuses, signals and launch failures', async () => {
+  const {runMac}=await import('./devices.mjs');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-mac-exit-')), binary=resolve(dir,'app'), said=[];
+  const options={stdio:'ignore',say:line=>said.push(line)};
+  try {
+    writeFileSync(binary,'#!/bin/sh\nexit 7\n'); chmodSync(binary,0o755);
+    expect(runMac(binary,process.env,options)).toBe(7); expect(said).toEqual([]);
+    writeFileSync(binary,'#!/bin/sh\nkill -TERM $$\n');
+    expect(runMac(binary,process.env,options)).toBe(143);
+    expect(said).toEqual([`${binary}: killed by SIGTERM`]);
+    said.length=0;
+    expect(runMac(resolve(dir,'missing'),process.env,options)).toBe(1); expect(said[0]).toContain('launch failed');
+    writeFileSync(binary,'#!/bin/sh\nexit 0\n');
+    expect(runMac(binary,process.env,options)).toBe(0);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+
+test.skipIf(process.platform !== 'darwin')('Mac aborts print the real delayed diagnostic report', async () => {
+  const {runMac}=await import('./devices.mjs'), {basename}=await import('node:path');
+  const dir=mkdtempSync(resolve(tmpdir(),'exact-abort-')), binary=resolve(dir,'exactDriveCrash'+basename(dir).slice(-6)), said=[];
+  try {
+    const source=resolve(dir,'abort.c'); writeFileSync(source,'#include <stdlib.h>\nint main(void) { abort(); }\n');
+    const compiled=spawnSync('cc',[source,'-o',binary],{encoding:'utf8'}); expect(compiled.status,compiled.stderr).toBe(0);
+    expect(runMac(binary,process.env,{stdio:'ignore',say:line=>said.push(line)})).toBe(134);
+    expect(said[0]).toBe(`${binary}: killed by SIGABRT`);
+    const report=said.find(line=>line.startsWith('crash report: '));
+    expect(report).toMatch(/Library\/Logs\/DiagnosticReports\/exactDriveCrash.*\.(ips|crash)/);
+    expect(existsSync(report.slice('crash report: '.length).split(' (')[0])).toBe(true);
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+}, 20_000);
+
+test('multi-display simulators resolve --display by matching screen or pixel dimensions and cache the table', async () => {
+  const { parseSimulatorDisplays, simulatorScreenshot, forgetSimulator } = await import('./devices.mjs');
+  const stderr = [
+    'An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=22):',
+    'Cannot choose between 2 displays. Specify one with --display:',
+    '    --display=3  LCD-1 (primary-1) 2007x2853',
+    '    --display=1  LCD (primary) 1398x2034',
+    'Invalid argument',
+  ].join('\n');
+  expect(parseSimulatorDisplays(stderr)).toEqual([
+    { display: '3', width: 2007, height: 2853 },
+    { display: '1', width: 1398, height: 2034 },
+  ]);
+
+  const dir = mkdtempSync(resolve(tmpdir(), 'devices-duo-'));
+  const saved = { PATH: process.env.PATH, DEVELOPER_DIR: process.env.DEVELOPER_DIR };
+  const calls = resolve(dir, 'calls'), openPng = solid(6, 8, [10, 20, 30, 255]), closedPng = solid(4, 6, [40, 50, 60, 255]);
+  const udid = 'DUO-MULTI-TEST';
+  try {
+    writeFileSync(resolve(dir, 'open.png'), openPng);
+    writeFileSync(resolve(dir, 'closed.png'), closedPng);
+    // Fake xcrun: refuses calls without --display, accepts --display=3 (6x8) and --display=1 (4x6).
+    writeFileSync(resolve(dir, 'xcrun'), `#!/bin/sh
+echo "$*" >> '${calls}'
+disp=""
+for arg in "$@"; do
+  case "$arg" in --display=*) disp="$arg" ;; esac
+  last="$arg"
+done
+if [ -z "$disp" ]; then
+  printf 'Cannot choose between 2 displays. Specify one with --display:\\n    --display=3  LCD-1 (primary-1) 6x8\\n    --display=1  LCD (primary) 4x6\\nInvalid argument\\n' >&2
+  exit 22
+fi
+if [ "$disp" = "--display=3" ]; then cp '${resolve(dir, 'open.png')}' "$last"; exit 0; fi
+if [ "$disp" = "--display=1" ]; then cp '${resolve(dir, 'closed.png')}' "$last"; exit 0; fi
+exit 1
+`);
+    chmodSync(resolve(dir, 'xcrun'), 0o755);
+    process.env.PATH = `${dir}:${saved.PATH}`;
+    process.env.DEVELOPER_DIR ??= '/Applications/Xcode.app/Contents/Developer';
+
+    // 1. First simulatorScreenshot discovers the display table and picks --display=3 for rotated 8x6 pixels.
+    const out1 = resolve(dir, 'out1.png');
+    expect(simulatorScreenshot(udid, out1, { type: 'png', pixels: { width: 8, height: 6 } }).status).toBe(0);
+    expect(readFileSync(out1)).toEqual(openPng);
+
+    // 2. Second call uses the cached table directly without a failed probe, picking --display=1 for 2x3 points @2x.
+    const out2 = resolve(dir, 'out2.png');
+    expect(simulatorScreenshot(udid, out2, { type: 'png', screen: { w: 2, h: 3 } }).status).toBe(0);
+    expect(readFileSync(out2)).toEqual(closedPng);
+
+    // 3. withDisplay passes the app PNG dimensions so displayReads selects the matching display on Duo.
+    const appShot = resolve(dir, 'app.png');
+    writeFileSync(appShot, openPng);
+    const reply = await withDisplay(
+      { screenshot: appShot, w: 3, h: 4, scale: 2, front: true, epoch: 1, incarnation: 1, clock: 0, opaque: [[1, 1]] },
+      appShot,
+      udid,
+      0,
+      { gap: 10, probe: async () => ({ front: true, epoch: 1, incarnation: 1, clock: 0 }) },
+    );
+    expect(reply.pixels).toBe('display');
+
+    const lines = readFileSync(calls, 'utf8').trim().split('\n');
+    // Only the very first call lacked --display; every subsequent call reused the cached display table.
+    expect(lines.filter((l) => !l.includes('--display=')).length).toBe(1);
+    expect(lines[1]).toContain('--display=3');
+    expect(lines[2]).toContain('--display=1');
+  } finally {
+    forgetSimulator(udid);
+    process.env.PATH = saved.PATH;
+    if (saved.DEVELOPER_DIR === undefined) delete process.env.DEVELOPER_DIR;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

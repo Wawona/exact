@@ -2,6 +2,7 @@
 import AppKit
 import XCTest
 @testable import ExactKit
+@testable import ExactNativeViews
 
 /// x2apps codeedit #2 on AppKit: a text field's `input` reports the
 /// selection its edit left; its `select` fires for the person's
@@ -324,6 +325,26 @@ final class FieldSelectionMacTests: XCTestCase {
         }
     }
 
+    /// `maxlength` stops an edit that grows the editor's own string past it,
+    /// as the text area and iOS do; an authored `value` longer than the
+    /// limit does not let typing back up to its length.
+    func testMaxLengthFollowsTheEditorNotTheValueProp() throws {
+        let p = presenter()
+        let node = try XCTUnwrap(p.views[3])
+        node.props["maxlength"] = "3"
+        let formatter = TextInputFormatter(node)
+        let valid = { (from: String, to: String) -> Bool in
+            var proposed = to as NSString
+            return formatter.isPartialStringValid(&proposed, proposedSelectedRange: nil, originalString: from,
+                                                  originalSelectedRange: NSRange(location: from.utf16.count, length: 0),
+                                                  errorDescription: nil)
+        }
+        XCTAssertTrue(valid("hello", "hell"), "a deletion")
+        XCTAssertTrue(valid("hell", "helx"), "a replacement that does not grow")
+        XCTAssertFalse(valid("hell", "hellx"), "growth past maxlength, though the value prop is longer")
+        XCTAssertTrue(valid("he", "hel"), "growth within maxlength")
+    }
+
     func testRangeReplacementDoesNotSwallowTheNextUserDeletion() throws {
         let p = presenter()
         var inputs: [String] = []
@@ -395,7 +416,7 @@ final class FieldSelectionMacTests: XCTestCase {
         p.fieldSelections.onReplacement = { _, value, s in events.append("\(value):\(s.start)-\(s.end)") }
         for id in [UInt32(2), UInt32(3)] {
             events.removeAll()
-            XCTAssertTrue(p.elements.input(id, "Palo"))
+            XCTAssertTrue(p.hatchElements!.input(id, "Palo"))
             p.elements.drain()
             XCTAssertEqual(events, ["Palo:4-4"])
             XCTAssertEqual(p.edited, id)
@@ -447,6 +468,39 @@ final class FieldSelectionMacTests: XCTestCase {
             XCTAssertEqual(p.fieldSelections.current(node), FieldSelection(start: 1, end: 5))
             XCTAssertEqual(events, ["input:none", "select:none"])
         }
+    }
+
+    /// Focusing an unfocused field reports its initial selection, and a toolbar
+    /// `press` flushes queued `selectionchange` synchronously before running (#2418).
+    func testSelectionChangeFlushesBeforePressAndFiresOnInitialFocus() throws {
+        let p = presenter()
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "button", "props": ["id": "fmt", "text": "Bold", "retainFocus": "true"], "handlers": ["press"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 5]],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 180.0, "w": 80.0, "h": 30.0],
+        ]))
+        let node = try XCTUnwrap(p.views[2])
+        node.handlers.insert("selectionchange")
+        let editor = try XCTUnwrap(node.textArea)
+        var order: [String] = []
+        p.fieldSelections.onChange = { _, _, s in order.append("sel:\(s.start)-\(s.end)") }
+        p.onPress = { _ in order.append("press") }
+
+        window.makeFirstResponder(editor)
+        editor.setSelectedRange(NSRange(location: 1, length: 3))
+        p.press(5)
+        XCTAssertEqual(order, ["sel:1-4", "press"])
+        drainSelectTasks()
+        XCTAssertEqual(order, ["sel:1-4", "press"])
+
+        // Focusing an unfocused field with no subsequent move still reports its initial caret.
+        let line = try XCTUnwrap(p.views[3])
+        line.handlers.insert("selectionchange")
+        order.removeAll()
+        window.makeFirstResponder(line.field!)
+        p.fieldSelections.focused(line)
+        drainSelectTasks()
+        XCTAssertFalse(order.isEmpty)
     }
 
 }

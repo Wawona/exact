@@ -117,7 +117,7 @@ public final class ActivityRender {
             defer { layouts += 1; nanoseconds += DispatchTime.now().uptimeNanoseconds - start }
             let snapshot = try session.resize(to: viewport)
             guard let root = Self.root(of: placement, in: snapshot) else {
-                throw HeadlessSession.Failure(description: "activity plan has no \(placement.name) placement")
+                throw ExactFailure(description: "activity plan has no \(placement.name) placement")
             }
             let box = session.placementBox(root.id)
             return Laid(snapshot: snapshot, root: root, margins: box?.margins ?? (0, 0, 0, 0), authoredWidth: box?.authoredWidth ?? false, minimumWidth: box?.minimumWidth ?? 0, viewport: viewport)
@@ -230,9 +230,13 @@ public enum SnapshotActivity {
     /// StandBy), a `background-image`'s gradients paint full bleed behind
     /// the margins over that tint, as a widget's container background does;
     /// both unsaid leaves the system's material.
-    public static func background(of laid: ActivityRender.Laid, dark: Bool) -> ActivityBackground {
-        let style = SnapshotStyle(laid.root)
-        let tint = SnapshotColor.color(style.color("background_color"), dark: dark)
+    public static func background(of laid: ActivityRender.Laid, dark: Bool) -> ActivityBackground { background(of: laid.root, dark: dark) }
+
+    public static func background(of root: HeadlessSession.Node, dark: Bool) -> ActivityBackground {
+        let style = SnapshotStyle(root)
+        // The system draws this colour outside the view, so a tint role in it is resolved against the root's accent here
+        let accent = SnapshotTint.accent(style.color("accent_color"), dark: dark)
+        let tint = SnapshotTint.color(style.color("background_color"), around: accent, dark: dark)
         let gradients = style.gradients("background_image").isEmpty ? nil : SnapshotPaint(style: style, dark: dark)
         return ActivityBackground(tint: tint, gradients: gradients)
     }
@@ -318,7 +322,7 @@ private struct RegionClip: Shape {
 private struct Tinted: ViewModifier {
     let color: Color?
     func body(content: Content) -> some View {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         content.activityBackgroundTint(color)
         #else
         content

@@ -15,17 +15,23 @@ package final class Owner: @unchecked Sendable {
         var done = false
         /// Signalled when the job is done, or when a call waits for main.
         let wake: DispatchSemaphore
-        init(_ body: @escaping () -> Void, wake: DispatchSemaphore = DispatchSemaphore(value: 0)) {
+        /// Whether `jobsAsked` counts it.
+        let counted: Bool
+        init(_ body: @escaping () -> Void, wake: DispatchSemaphore = DispatchSemaphore(value: 0), counted: Bool = true) {
             self.body = body
             self.wake = wake
+            self.counted = counted
         }
     }
     private final class MainCall {
         var body: (() -> Void)?
         /// 0 posted, 1 claimed, 2 done: each call runs once.
         var state = 0
-        let done = DispatchSemaphore(value: 0)
-        init(_ body: @escaping () -> Void) { self.body = body }
+        var done: DispatchSemaphore?
+        init(_ body: @escaping () -> Void, done: DispatchSemaphore? = nil) {
+            self.body = body
+            self.done = done
+        }
     }
 
     // One lock guards the queues and states; semaphores carry the wakes, so
@@ -33,15 +39,29 @@ package final class Owner: @unchecked Sendable {
     private let lock = NSLock()
     private let work = DispatchSemaphore(value: 0)
     private var jobs: [Job] = []
+    #if DEBUG
+    private var posts = 0
+    package var postedJobsForTests: Int { lock.withLock { posts } }
+    #endif
     /// Notifications (T5): run after the job that posted them.
     private var later: [Job] = []
     private var mailbox: [MainCall] = []
-    /// Wakes `sync` waited on, kept for the next: a semaphore makes its
-    /// kernel object at its first wait, a Mach call that a frame task's
-    /// sixty syncs a second each paid. A wake is signalled only under the
-    /// lock, and drained under it before it goes back, so none comes back
-    /// holding a count.
+    private var scrolls = ScrollMailbox()
+    /// Wakes `sync` and `callMain` waited on, kept for the next: a semaphore
+    /// makes its kernel object at its first wait, a Mach call that a frame
+    /// task's sixty syncs a second each paid. A `sync` wake is signalled only
+    /// under `lock` and drained under it before return; a `callMain` call is
+    /// claimed once under `lock` and `wake.wait()` consumes that single signal
+    /// before return, so no wake goes back holding a count.
     private var spareWakes: [DispatchSemaphore] = []
+    /// Counted jobs the owner has begun, and uncounted ones waiting.
+    private var started: UInt64 = 0, uncounted = 0
+    /// How many counted jobs the owner has begun: in one, its number.
+    package var jobsBegun: UInt64 { lock.withLock { started } }
+    /// The counted jobs the owner has begun and those waiting: a reply read
+    /// when `jobsBegun` was `n` had no counted job begin after the read, or
+    /// wait, while this is still `n`.
+    package var jobsAsked: UInt64 { lock.withLock { started + UInt64(jobs.count - uncounted + later.count) } }
     /// The job main is waiting on: a call for main wakes it.
     private var mainWaits: Job?
     private var thread: pthread_t?
@@ -60,6 +80,8 @@ package final class Owner: @unchecked Sendable {
         }
         worker.name = "exact.owner"
         worker.qualityOfService = .userInteractive
+        // Owner-thread stack size (8 MiB), matching Android (`host/android/canvas/src/main/java/dev/exact/canvas/Owner.kt`)
+        // and Windows (`host/windows/src/lib.rs`, `exact_runner::OWNER_STACK_BYTES`) so view nesting depth does not depend on the host.
         worker.stackSize = 8 << 20
         worker.start()
         started.wait()
@@ -76,14 +98,30 @@ package final class Owner: @unchecked Sendable {
     /// owner again; otherwise its resize is refused while the view has moved.
     package var isServingMain: Bool { Thread.isMainThread && serving > 0 }
 
+    /// Serve any pending `callMain` requests from `exact.owner` without blocking.
+    /// Called at launch checkpoints so speculative background boot does not stall
+    /// on main-thread UIKit measurements while UIKit constructs the scene and window.
+    package func drainMainCalls() {
+        guard Thread.isMainThread else { return }
+        while true {
+            lock.lock()
+            let call = mailbox.first(where: { $0.state == 0 })
+            if let call { claim(call) }
+            lock.unlock()
+            guard let call else { return }
+            serve(call)
+        }
+    }
+
     private func run() {
         while true {
             work.wait()
             lock.lock()
             // A notification was posted during an earlier job: it goes first.
             let job = later.isEmpty ? jobs.removeFirst() : later.removeFirst()
+            if job.counted { started &+= 1 } else { uncounted -= 1 }
             lock.unlock()
-            autoreleasepool { job.body?() }
+            autoreleasepool { drainOffsets(); job.body?() }
             lock.lock()
             job.body = nil
             job.done = true
@@ -96,7 +134,7 @@ package final class Owner: @unchecked Sendable {
     /// Main waits, serving the owner's `callMain` requests meanwhile. From a
     /// call main serves for the owner, nothing can run: `busy` answers.
     package func sync<T>(_ body: () -> T, busy: @autoclosure () -> T) -> T {
-        if isOwner { return body() }
+        if isOwner { drainOffsets(); return body() }
         let main = Thread.isMainThread
         if main && serving > 0 {
             NSLog("exact: a runtime call from inside a callback the owner is waiting on was refused (LLP 1072 T5)")
@@ -120,7 +158,11 @@ package final class Owner: @unchecked Sendable {
                     if main { mainWaits = nil }
                     while job.wake.wait(timeout: .now()) == .success {}
                     spareWakes.append(job.wake)
+                    // What the job posted for main (`postMain`) is done before main reads its result
+                    let posted = main ? mailbox : []
+                    for call in posted { claim(call) }
                     lock.unlock()
+                    for call in posted { serve(call) }
                     break
                 }
                 // A call posted before this job was registered is served too.
@@ -143,13 +185,43 @@ package final class Owner: @unchecked Sendable {
 
     /// Run `body` on the owner after the jobs before it, without waiting
     /// (LLP 1072 T3: the collection fill). What it produces goes back to
-    /// main by its own publication.
-    package func post(_ body: @escaping () -> Void) {
+    /// main by its own publication. `counted: false` for a read that begins
+    /// no work (a metric's): `jobsAsked` leaves it out.
+    package func post(counted: Bool = true, _ body: @escaping () -> Void) {
         lock.lock()
-        jobs.append(Job(body))
+        jobs.append(Job(body, counted: counted))
+        if !counted { uncounted += 1 }
+        #if DEBUG
+        posts += 1
+        #endif
         lock.unlock()
         work.signal()
     }
+
+    /// Replace a scroll fact without waking the owner. Every job reads the
+    /// latest facts before running, including jobs for another runtime.
+    package func noteScroll(_ values: ScrollMailbox.Values, observing: Bool = false) {
+        lock.lock()
+        let note = scrolls.record(values, observing: observing)
+        guard observing else { lock.unlock(); return }
+        if isOwner { lock.unlock(); applyScroll(note); return }
+        jobs.append(Job { self.applyScroll(note) })
+        #if DEBUG
+        posts += 1
+        #endif
+        lock.unlock()
+        work.signal()
+    }
+    private func applyScroll(_ note: ScrollMailbox.Note) {
+        if lock.withLock({ scrolls.claim(note) }) { note.values.apply() }
+    }
+    private func drainOffsets() {
+        let pending = lock.withLock { scrolls.take() }
+        for note in pending { applyScroll(note) }
+    }
+    #if DEBUG
+    package var pendingScrollsForTests: Int { lock.withLock { scrolls.pending } }
+    #endif
 
     /// Give the stack pages under the boot back. A boot's decode, realize
     /// and first layout reach some 180 KB down this thread's 8 MB stack,
@@ -188,8 +260,9 @@ package final class Owner: @unchecked Sendable {
         guard isOwner else { return DispatchQueue.main.sync(execute: body) }
         return withoutActuallyEscaping(body) { body in
             var result: T?
-            let call = MainCall { result = body() }
             lock.lock()
+            let wake = spareWakes.popLast() ?? DispatchSemaphore(value: 0)
+            let call = MainCall({ result = body() }, done: wake)
             mailbox.append(call)
             mainWaits?.wake.signal()
             lock.unlock()
@@ -202,8 +275,32 @@ package final class Owner: @unchecked Sendable {
                 lock.unlock()
                 if mine { serve(call) }
             }
-            call.done.wait()
+            wake.wait()
+            lock.lock()
+            call.done = nil
+            spareWakes.append(wake)
+            lock.unlock()
             return result!
+        }
+    }
+
+    /// Run `body` on main without waiting for it: from main, now; from the owner, in order with its other calls for
+    /// main, before main returns from a `sync` it waits in (so before it reads that job's result) or at main's next
+    /// turn; from any other thread, at main's next turn.
+    package func postMain(_ body: @escaping () -> Void) {
+        if Thread.isMainThread { return body() }
+        guard isOwner else { return DispatchQueue.main.async(execute: body) }
+        let call = MainCall(body)
+        lock.lock()
+        mailbox.append(call)
+        mainWaits?.wake.signal()
+        lock.unlock()
+        DispatchQueue.main.async { [self] in
+            lock.lock()
+            let mine = call.state == 0
+            if mine { claim(call) }
+            lock.unlock()
+            if mine { serve(call) }
         }
     }
 
@@ -221,8 +318,9 @@ package final class Owner: @unchecked Sendable {
         lock.lock()
         call.body = nil
         call.state = 2
+        let done = call.done
         lock.unlock()
-        call.done.signal()
+        done?.signal()
     }
 }
 

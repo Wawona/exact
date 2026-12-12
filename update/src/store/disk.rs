@@ -4,18 +4,43 @@
 //!
 //! @ref LLP 1026 D11 (crash recovery; assets by digest)
 
-use crate::envelope::{sha256_hex, FileCard};
+use super::EmbeddedAsset;
+use crate::envelope::{resolve_url, sha256_hex, CohortReceipt, FileCard};
 use std::collections::BTreeSet;
+#[cfg(not(test))]
+use std::fs::hard_link;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use tests::hard_link;
 
-/// Refuse an unqualified durable-store platform before touching its directory.
-pub(super) fn require_durable_store() -> Result<(), String> {
-    if cfg!(windows) {
-        Err("Windows durable update storage is unsupported (LLP 1026 D11a); no store files were touched".into())
-    } else {
+/// Move `from` to `to`, replacing a file there, durably: on Windows
+/// `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` returns once the move is on
+/// disk ([MoveFileExW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw));
+/// elsewhere the caller syncs the directory after the rename.
+#[cfg_attr(windows, allow(unsafe_code))]
+pub(super) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+        let (from, to) = (wide(from), wide(to));
+        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok(())
     }
+    #[cfg(not(windows))]
+    std::fs::rename(from, to)
 }
 
 /// Remove every `.tmp-…` left in `dir` by a write that did not finish.
@@ -34,6 +59,151 @@ pub(super) fn sweep(dir: &Path) {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// Take `file`'s advisory lock without waiting, exclusive or shared;
+/// `Ok(false)` when another holder has it. std's `File::try_lock` is
+/// unsupported on Android, so there it is `flock(2)`, as std's is on Linux.
+pub(super) fn try_lock(file: &std::fs::File, exclusive: bool) -> std::io::Result<bool> {
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let kind = if exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        // SAFETY: `flock` reads only the descriptor, which `file` owns.
+        #[allow(unsafe_code)]
+        let done = unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) };
+        if done == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let taken = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match taken {
+            Ok(()) => Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// A shared lock on an entry's `exact.json`, for a process that runs the
+/// entry without owning the store. [`remove_entry`] keeps an entry so held.
+pub(super) fn hold_entry(entry: &Path) -> Result<std::fs::File, String> {
+    let path = entry.join("exact.json");
+    let file =
+        std::fs::File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match try_lock(&file, false) {
+        Ok(true) => Ok(file),
+        Ok(false) => Err(format!(
+            "cannot hold {}: it is being removed",
+            path.display()
+        )),
+        Err(e) => Err(format!("cannot hold {}: {e}", path.display())),
+    }
+}
+
+/// Remove an entry unless a reader holds it ([`hold_entry`]); `false` when
+/// one does. The exclusive lock taken here lasts through the removal, so a
+/// reader that locks after it finds the entry gone.
+pub(super) fn remove_entry(entry: &Path) -> bool {
+    let lock = std::fs::File::open(entry.join("exact.json"));
+    if let Ok(file) = &lock {
+        if matches!(try_lock(file, true), Ok(false)) {
+            return false;
+        }
+    }
+    let _ = std::fs::remove_dir_all(entry);
+    true
+}
+
+/// Take an exclusive non-blocking advisory lock on an entry's `exact.json` so
+/// replacement never touches a directory a secondary reader runs ([`hold_entry`]).
+/// Returns `Ok(None)` when `exact.json` is absent.
+pub(super) fn lock_entry(entry: &Path) -> Result<Option<std::fs::File>, String> {
+    let path = entry.join("exact.json");
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+    };
+    match try_lock(&file, true) {
+        Ok(true) => Ok(Some(file)),
+        Ok(false) => Err(format!(
+            "cannot replace {}: another instance is using it",
+            entry.display()
+        )),
+        Err(e) => Err(format!("cannot lock {}: {e}", path.display())),
+    }
+}
+
+fn remove_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| format!("cannot clear {}: {e}", path.display()))
+}
+
+/// Replace an existing entry's payload files from `tmp` while keeping its
+/// verified `exact.json` floor witness intact and publishing `app.plan` last.
+pub(super) fn replace_entry_in_place(tmp: &Path, target: &Path) -> Result<(), String> {
+    remove_path(&target.join("app.plan"))?;
+    remove_path(&target.join("assets"))?;
+    if tmp.join("assets").exists() {
+        std::fs::rename(tmp.join("assets"), target.join("assets"))
+            .map_err(|e| format!("cannot replace assets: {e}"))?;
+    }
+    remove_path(&target.join("assets.json"))?;
+    if tmp.join("assets.json").exists() {
+        std::fs::rename(tmp.join("assets.json"), target.join("assets.json"))
+            .map_err(|e| format!("cannot replace assets.json: {e}"))?;
+    }
+    sync_dir(target)?;
+    std::fs::rename(tmp.join("app.plan"), target.join("app.plan"))
+        .map_err(|e| format!("cannot replace app.plan: {e}"))?;
+    sync_dir(target)
+}
+
+/// Swap a verified `tmp` directory into an existing `target` that holds no
+/// valid witness, restoring `target` if the rename into place fails.
+pub(super) fn swap_entry(tmp: &Path, target: &Path) -> Result<(), String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("{} has no parent", target.display()))?;
+    let backup = parent.join(temporary_name());
+    std::fs::rename(target, &backup)
+        .map_err(|e| format!("cannot move {} aside: {e}", target.display()))?;
+    if let Err(e) = std::fs::rename(tmp, target) {
+        let _ = std::fs::rename(&backup, target);
+        return Err(format!("cannot put {} in place: {e}", target.display()));
+    }
+    sync_dir(parent)?;
+    let _ = remove_path(&backup);
+    Ok(())
 }
 
 pub(super) fn regular_file(path: &Path) -> bool {
@@ -115,7 +285,17 @@ pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Sync a directory's entries — a name added, renamed or removed in it —
 /// to disk.
 pub(super) fn sync_dir(dir: &Path) -> Result<(), String> {
-    std::fs::File::open(dir)
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // Windows opens a directory only with backup semantics, and flushes one
+    // (`FlushFileBuffers`) only through a handle that may write.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        open.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    open.open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| format!("cannot sync {}: {e}", dir.display()))
 }
@@ -138,7 +318,7 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> Result<(
     written.inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot put {} in place: {e}", path.display())
     })?;
@@ -165,9 +345,8 @@ pub(super) fn temporary_name() -> String {
 }
 
 /// Content stored once by SHA-256 at `blobs/<digest>`. An entry's plan and
-/// assets are hard links to it (copies where a filesystem refuses links), so
-/// an asset unchanged across releases takes its bytes once however many
-/// entries name it, and finding what the store holds is a path, not a scan.
+/// assets are hard links to it where allowed, synced copies otherwise.
+/// Finding what the store holds is a path, not a scan.
 pub(super) struct Blobs(PathBuf);
 
 impl Blobs {
@@ -185,6 +364,76 @@ impl Blobs {
         read_card(&self.0.join(&card.sha256), card).is_ok()
     }
 
+    /// Reuse a verified file from the blob store or the binary before fetching it.
+    pub(super) fn obtain(
+        &self,
+        card: &FileCard,
+        base: &str,
+        fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+        embedded_asset: &mut dyn FnMut(&str) -> Option<EmbeddedAsset>,
+    ) -> Result<(), String> {
+        let url = resolve_url(base, &card.url)?;
+        if self.holds(card) {
+            return Ok(());
+        }
+        // The binary's digest only rules a file out. Its bytes may have changed.
+        if let Some(embedded) = embedded_asset(&card.name).filter(|e| e.sha256 == card.sha256) {
+            if let Ok(bytes) = read_card(&embedded.path, card) {
+                return self.put(&card.sha256, &bytes);
+            }
+        }
+        let bytes = fetch(&url)?;
+        if bytes.len() as u64 != card.bytes {
+            return Err(format!(
+                "{} is {} bytes; the head declared {}",
+                card.name,
+                bytes.len(),
+                card.bytes
+            ));
+        }
+        let digest = sha256_hex(&bytes);
+        if digest != card.sha256 {
+            return Err(format!(
+                "{} hashes to {digest}; the head declared {}",
+                card.name, card.sha256
+            ));
+        }
+        self.put(&card.sha256, &bytes)
+    }
+
+    pub(super) fn obtain_cohort(
+        &self,
+        receipt: &CohortReceipt,
+        head_url: &str,
+        fetch: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        self.obtain(&receipt.card, head_url, fetch, &mut |_| None)?;
+        if receipt.chunked {
+            let base = resolve_url(head_url, &receipt.card.url)?;
+            for card in self.cohort_chunks(receipt)? {
+                self.obtain(&card, &base, fetch, &mut |_| None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cohort_chunks(&self, receipt: &CohortReceipt) -> Result<Vec<FileCard>, String> {
+        CohortReceipt::chunks(&read_card(
+            &self.0.join(&receipt.card.sha256),
+            &receipt.card,
+        )?)
+    }
+
+    pub(super) fn keep_cohort(&self, receipt: &CohortReceipt, keep: &mut BTreeSet<String>) {
+        keep.insert(receipt.card.sha256.clone());
+        if !receipt.chunked {
+            return;
+        }
+        if let Ok(chunks) = self.cohort_chunks(receipt) {
+            keep.extend(chunks.into_iter().map(|card| card.sha256));
+        }
+    }
+
     /// Keep `bytes`, already checked against `digest`, whole and durable.
     pub(super) fn put(&self, digest: &str, bytes: &[u8]) -> Result<(), String> {
         std::fs::create_dir_all(&self.0)
@@ -192,14 +441,19 @@ impl Blobs {
         write_atomic(&self.0.join(digest), bytes, true)
     }
 
-    /// Give an entry blob `digest` at `path`: a hard link, else a synced copy.
+    /// Give an entry blob `digest` at `path`: a hard link where allowed, else a synced copy.
     pub(super) fn place(&self, digest: &str, path: &Path) -> Result<(), String> {
+        // Android's app_neverallows.te forbids hard links for untrusted apps.
+        self.place_with_links(digest, path, !cfg!(target_os = "android"))
+    }
+
+    fn place_with_links(&self, digest: &str, path: &Path, link: bool) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot make {}: {e}", parent.display()))?;
         }
         let blob = self.0.join(digest);
-        if std::fs::hard_link(&blob, path).is_ok() {
+        if link && hard_link(&blob, path).is_ok() {
             return Ok(());
         }
         std::fs::copy(&blob, path)
@@ -226,6 +480,66 @@ impl Blobs {
 mod tests {
     use super::*;
 
+    std::thread_local! {
+        static LINK_CALLS: std::cell::Cell<(usize, usize, bool)> = const {
+            std::cell::Cell::new((0, 0, false))
+        };
+    }
+
+    pub(super) fn hard_link(source: &Path, target: &Path) -> std::io::Result<()> {
+        let (attempts, successes, refuse) = LINK_CALLS.get();
+        let result = if refuse {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            std::fs::hard_link(source, target)
+        };
+        LINK_CALLS.set((
+            attempts + 1,
+            successes + usize::from(result.is_ok()),
+            refuse,
+        ));
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn placement_links_only_when_allowed() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let store = std::env::temp_dir().join(temporary_name());
+        let blobs = Blobs::at(&store);
+        let digest = sha256_hex(b"plan");
+        blobs.put(&digest, b"plan").unwrap();
+        let blob = blobs.dir().join(&digest);
+        let platform_links = !cfg!(target_os = "android");
+        for (name, link, refuse) in [
+            ("copy", false, false),
+            ("copy-refused", false, true),
+            ("platform", platform_links, false),
+            ("platform-refused", platform_links, true),
+            ("refused", true, true),
+        ] {
+            LINK_CALLS.set((0, 0, refuse));
+            let placed = store.join("entries").join(name).join("app.plan");
+            if matches!(name, "platform" | "platform-refused") {
+                blobs.place(&digest, &placed).unwrap();
+            } else {
+                blobs.place_with_links(&digest, &placed, link).unwrap();
+            }
+            let (attempts, successes, _) = LINK_CALLS.get();
+            assert_eq!(attempts, usize::from(link), "{name}");
+            assert_eq!(std::fs::read(&placed).unwrap(), b"plan");
+            let source = std::fs::metadata(&blob).unwrap();
+            let entry = std::fs::metadata(&placed).unwrap();
+            let linked = (source.dev(), source.ino()) == (entry.dev(), entry.ino());
+            std::fs::remove_file(&placed).unwrap();
+            assert_eq!(linked, successes == 1, "{name}");
+            assert_eq!(std::fs::read(&blob).unwrap(), b"plan");
+        }
+        LINK_CALLS.set((0, 0, false));
+        std::fs::remove_dir_all(store).unwrap();
+    }
+
     #[test]
     fn oversized_card_is_refused_before_reading_its_bytes() {
         let path = std::env::temp_dir().join(temporary_name());
@@ -241,7 +555,7 @@ mod tests {
         let error = read_card(&path, &card).unwrap_err();
         for max in [
             crate::MAX_ENVELOPE_BYTES as u64,
-            super::super::MAX_RECORD_BYTES,
+            super::super::record::MAX_RECORD_BYTES,
         ] {
             assert!(read_bounded(&path, max)
                 .unwrap_err()

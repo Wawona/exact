@@ -7,6 +7,7 @@
   "display": "standalone",
   "theme_color": "#f7f7f5",
   "background_color": "#ffffff",
+  "color_scheme_dark": { "background_color": "#17181b" },
   "file_handlers": [
     {
       "action": "/",
@@ -31,5 +32,6 @@
     "ios": { "minimumOS": "17.0", "deviceFamily": ["iphone", "ipad"], "backgroundModes": ["audio"] },
     "web": {}
   },
-  "deploy": { "store": { "web": "0", "macos": "0", "ios": "0" } }
+  "deploy": { "store": { "web": "0", "macos": "0", "ios": "0" } },
+  "rust": { "data": { "crate": "markdown-data", "type": "markdown_data::Markdown", "source": "markdown_data::Markdown::new()" } }
 }

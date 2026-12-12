@@ -41,7 +41,8 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
         private var client: BillingClient? = null
         private var ready = false
         private var connecting = false
-        private val waiting = ArrayList<() -> Unit>()
+        /** Calls waiting on the first connection: each body, and its reply should the client end first. */
+        private val waiting = ArrayList<Pair<() -> Unit, (JSONObject) -> Unit>>()
         private var flowReply: ((JSONObject) -> Unit)? = null
         private var flowItem = ""
         private var country: String? = null
@@ -70,6 +71,18 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
 
     private fun say(line: String) = context.log("purchases: $line")
 
+    // Above `init`, whose `connect()` hands it to the builder: Kotlin runs initialisers and `init` blocks in the order
+    // they are declared, so one declared below is still null there and `build()` throws.
+    private val updated = PurchasesUpdatedListener { result, purchases ->
+        val answer = flowReply
+        flowReply = null
+        if (answer != null) {
+            val bought = purchases?.firstOrNull { flowItem in it.products }
+            answer(if (result.responseCode == BillingClient.BillingResponseCode.OK && bought != null) details(bought) else failure(result))
+        }
+        changed()
+    }
+
     init {
         sessions.add(this)
         if (!context.agent && client == null) connect()
@@ -85,7 +98,7 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
 
     override fun later(name: String, args: JSONObject, preferred: Any?, reply: (JSONObject) -> Unit) {
         if (context.agent) return agentLater(name, args, preferred as? JSONObject, reply)
-        afterConnect { realLater(name, args, reply) }
+        afterConnect(reply) { realLater(name, args, reply) }
     }
 
     override fun preferred(values: JSONObject) {
@@ -103,9 +116,20 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
         changed()
     }
 
+    /** The client, its connection's waiters and the sheet's reply are the process's: the last session ends the client,
+     * and every call still waiting on it is answered, so none stays open and the next session can show a sheet. */
     override fun destroy(done: () -> Unit) {
         sessions.remove(this)
-        if (sessions.isEmpty()) { client?.endConnection(); client = null; ready = false; connecting = false; waiting.clear() }
+        if (sessions.isEmpty()) {
+            client?.endConnection(); client = null; ready = false; connecting = false
+            val ended = error("AbortError", "the purchases session ended")
+            val calls = ArrayList(waiting)
+            waiting.clear()
+            calls.forEach { (_, reply) -> reply(ended) }
+            val sheet = flowReply
+            flowReply = null
+            sheet?.invoke(ended)
+        }
         done()
     }
 
@@ -119,8 +143,13 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
 
     private fun agentStore(): AgentStore? {
         store?.let { return it }
-        val file = context.file("app:/data/exact-agent-purchases.json") ?: return null
-        return AgentStore(file) { say(it) }.also { store = it }
+        val path = "app:/data/exact-agent-purchases.json"
+        if (context.file(path) == null) return null
+        return AgentStore(
+            read = { context.openRead(path)?.use { android.os.ParcelFileDescriptor.AutoCloseInputStream(it).use { s -> s.readBytes().toString(Charsets.UTF_8) } } },
+            write = { bytes -> context.write(path, bytes) },
+            log = { say(it) },
+        ).also { store = it }
     }
 
     private fun agentLater(name: String, args: JSONObject, sheet: JSONObject?, reply: (JSONObject) -> Unit) {
@@ -167,16 +196,6 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
 
     // MARK: Play Billing (stage 2)
 
-    private val updated = PurchasesUpdatedListener { result, purchases ->
-        val answer = flowReply
-        flowReply = null
-        if (answer != null) {
-            val bought = purchases?.firstOrNull { flowItem in it.products }
-            answer(if (result.responseCode == BillingClient.BillingResponseCode.OK && bought != null) details(bought) else failure(result))
-        }
-        changed()
-    }
-
     private fun connect() {
         val b = BillingClient.newBuilder(context.application).setListener(updated)
             .enablePendingPurchases(PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
@@ -197,7 +216,7 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
                 }
                 val now = ArrayList(waiting)
                 waiting.clear()
-                now.forEach { it() }
+                now.forEach { (body, _) -> body() }
                 changed()
             }
             override fun onBillingServiceDisconnected() { if (client === c) ready = false }
@@ -205,7 +224,7 @@ class PurchasesModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     /** [body] once the client's first connection has answered (D6: a call waits for the first query's chance). */
-    private fun afterConnect(body: () -> Unit) { if (connecting) waiting.add(body) else body() }
+    private fun afterConnect(reply: (JSONObject) -> Unit, body: () -> Unit) { if (connecting) waiting.add(body to reply) else body() }
 
     private fun realLater(name: String, args: JSONObject, reply: (JSONObject) -> Unit) {
         val c = client ?: return reply(error("NotSupportedError"))
