@@ -22,7 +22,7 @@ import { stripForDistribution, stripProductionExecutable } from './link.mjs';
 import { assertLibraryNames, placeLibrary } from '../../scripts/package-libraries.mjs';
 import { embedWatch, watchProfiles, watchSyncKeys, watchSyncSelected } from './watch.mjs';
 import { fileURLToPath } from 'node:url';
-import { closeMacClosure } from './close-closure.mjs';
+import { closeMacClosure, enforceMacClosure } from './close-closure.mjs';
 // The App Intents module the bundle places, built before the executable links it (LLP 1133.023 D8).
 export { buildIntents, shortcutKeys, searchKeys } from './intents.mjs';
 import { offeredControls } from './controls.mjs';
@@ -126,7 +126,7 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
     // A local .app gives Launch Services an owner for development links, and is what `--run` launches (a bare executable has no Info.plist).
     // A profile's entitlements hold only in a bundle that embeds it.
     // What runs beside an executable in its bundle's MacOS directory: the app's and the sample host's.
-    const beside = [...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load), ...(hasGpu ? [loadName] : []), ...moduleDylibs.map(m => m.load)];
+    const beside = [...closed, ...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load), ...(hasGpu ? [loadName] : []), ...moduleDylibs.map(m => m.load)];
     if (shared || provisioning || unsigned || args.includes('--bundle') || args.includes('--run') || buildReceipt.binary.metadata.appleAssetCatalogs?.length) {
       const bundleDestination = unsigned ? paths.bundle : appleArtifacts(app).bundle;
       const output = resolve(bundleDestination, '..');
@@ -151,7 +151,7 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
       const whole = readFileSync(resolve(binDir, 'receipt.json'), 'utf8');
       writeFileSync(resolve(resources, 'receipt.json'), production || distribution ? shippedReceipt(whole, app.dir, { identityKind: macShippedIdentityKind }) : whole);
       // Preserve the GPU artifact signatures that the baked receipt names.
-      for (const file of [...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load)]) sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', resolve(executables, file)]);
+      for (const file of [...closed, ...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load)]) sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', resolve(executables, file)]);
       copyNativeResources(app, contents, buildReceipt.binary.metadata.nativeResources ?? []);
       // Prebuilt frameworks keep their linker output and are signed before the bundle (LLP 1154 D3).
       placeMacLibraries(resolve(contents, 'Frameworks'), { library, moduleLibraries },
@@ -181,6 +181,7 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
       writePrivacyManifest(resources, [paths.executable, ...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load), ...(hasGpu ? [loadName] : []), ...moduleDylibs.map(m => m.load)].map(name => resolve(executables, name)), { mac: true,
         manifests: [...(buildReceipt.binary.privacyManifests ?? []), ...packageLibraries.flatMap(p => p.privacyManifests ?? [])] });
       sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', ...(ent ? ['--entitlements', ent] : []), bundle]);
+      enforceMacClosure(executables, { bundleRoot: bundle, targetArch: 'arm64' });
       const placed = bundleDestination;
       assertAppleIdentity(app, resolve(executables, paths.executable), bakedCompat.id, shared && resolve(contents, 'Frameworks/ExactCore.framework/ExactCore'));
       placeAppleArtifact(bundle, placed);
@@ -214,7 +215,7 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
       const hostReceipt = readFileSync(resolve(binDir, 'receipt.json'), 'utf8');
       writeFileSync(resolve(resources, 'receipt.json'), production || distribution ? shippedReceipt(hostReceipt, app.dir, { identityKind: macShippedIdentityKind }) : hostReceipt);
       if (signedBy) copyFileSync(signedBy.path, resolve(contents, 'embedded.provisionprofile'));
-      for (const file of [...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load)]) sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', resolve(executables, file)]);
+      for (const file of [...closed, ...loaded, ...(canvasGpuBuilt ? [canvasGpuLoadName] : []), ...(modulesBuilt ? [modulesLoadName] : []), ...serviceDylibs.map(svc => svc.load), ...packageLibraries.map(p => p.load)]) sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', resolve(executables, file)]);
       copyNativeResources(app, contents, buildReceipt.binary.metadata.nativeResources ?? []);
       const frameworks = resolve(contents, 'Frameworks');
       placeMacLibraries(frameworks, { library, moduleLibraries }, (placed) => sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', placed]));
@@ -227,6 +228,7 @@ export function assembleMac({intents, shared, library, moduleLibraries = [], pac
       helperEntitlements(bundle, app.manifest, bakedCompat, order);
       for (const file of order.filter(file => nativeRoots.some(root => file === root || file.startsWith(root + '/')))) sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', file]);
       sign(['--force', '--sign', sha1 ?? '-', '--timestamp=none', ...(ent ? ['--entitlements', ent] : []), bundle]);
+      enforceMacClosure(executables, { bundleRoot: bundle, targetArch: 'arm64' });
       assertAppleIdentity(app, resolve(executables, 'ExactHostMac'), bakedCompat.id, shared && resolve(frameworks, 'ExactCore.framework/ExactCore'));
       placeAppleArtifact(bundle, destination);
       console.log(`sample host: ${destination} (${host.id}${signedBy ? `, under "${signedBy.name}"` : ''})`);
