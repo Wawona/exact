@@ -69,17 +69,17 @@ fn target_to_asset_mapping_includes_apple_simulator_aliases() {
         "hermes-vanilla-universal-apple-ios-simulator.tar.gz"
     );
     assert_eq!(
-        pin_for_target("aarch64-apple-tvos")
-            .expect("tvOS device pin")
-            .asset,
-        "hermes-vanilla-aarch64-apple-tvos.tar.gz"
-    );
-    assert_eq!(
         pin_for_target("aarch64-apple-tvos-sim")
             .expect("tvOS simulator pin")
             .asset,
         "hermes-vanilla-aarch64-apple-tvos-simulator.tar.gz"
     );
+    // Device tvOS / iOS / Linux / Windows / Intel macOS pins ship only when
+    // Wawona/hermes-lean-sys-pins publishes matching archives (scope 1 fill).
+    let error = pin_for_target("aarch64-apple-tvos").expect_err("tvOS device not published yet");
+    assert!(error.contains("HERMES_LEAN_SYS_DIR"), "{error}");
+    let error = pin_for_target("aarch64-apple-ios").expect_err("iOS device not published yet");
+    assert!(error.contains("HERMES_LEAN_SYS_DIR"), "{error}");
     let error = pin_for_target("riscv64-unknown-linux-gnu").expect_err("unsupported target");
     assert!(error.contains("HERMES_LEAN_SYS_DIR"), "{error}");
     // The Intel tvOS Simulator exists in Rust but has no bundle; it must never

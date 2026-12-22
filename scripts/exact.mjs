@@ -89,9 +89,14 @@ export function appleCrossTargets(os = process.platform, cpu = process.arch) {
   if (!['darwin', 'linux'].includes(os)) return [];
   return [
     { target: os === 'linux' ? iosSimulatorTarget(process.env.EXACT_IOS_SIM_ARCH ?? 'arm64').target : cpu === 'x64' ? 'x86_64-apple-ios' : 'aarch64-apple-ios-sim', destination: 'iOS Simulator' },
-    { target: 'aarch64-apple-ios', destination: 'iOS device' },
+    // iOS device pin returns when Wawona/hermes-lean-sys-pins publishes hermes-vanilla-aarch64-apple-ios.tar.gz.
+    ...(hermesPinPublished('aarch64-apple-ios') ? [{ target: 'aarch64-apple-ios', destination: 'iOS device' }] : []),
     ...(os === 'darwin' ? [{ target: 'aarch64-apple-tvos-sim', destination: 'tvOS Simulator' }] : []),
   ];
+}
+/** True when hermes-lean-sys PINNED_BUNDLES lists this Rust target (published Wawona pin). */
+function hermesPinPublished(target) {
+  try { return !!hermesBundle(target).digest; } catch { return false; }
 }
 /** The cross targets `setup` installs: the simulators', and the iOS device's wherever a device build can run (Xcode
  * with the iphoneos SDK), so a first device build finds them without a second command. */
@@ -180,7 +185,7 @@ export async function devPlan(app) {
   const plan = resolve(dist, 'app.plan');
   if (!existsSync(plan)) return { path: null, why: `no dev server has built into ${dist.replace(ROOT + '/', '')}` };
   if (!await builtAppMatches(dist, app).finally(closeFilesystemReader)) return { path: null, why: `${dist.replace(ROOT + '/', '')} holds another app's build` };
-  if (jsTargetBuild(dist)) return { path: null, why: `the dev server runs ${app.name} on the JS target; a native window live-reloads from the wasm loop (bun host/web/dev.mjs --app ${app.name} --wasm)` };
+  if (jsTargetBuild(dist)) return { path: null, why: `the dev server runs ${app.name} on the JS target` };
   return { path: plan, why: null };
 }
 /** `exact run` — the foreground app: its log is this terminal's, and ^C ends it. */
@@ -191,7 +196,7 @@ async function run(app, files) {
   const dev = await devPlan(app);
   console.log(dev.path
     ? `live reload: watching ${dev.path.replace(ROOT + '/', '')} — edit ${app.name}/app.contract and this window restarts from it`
-    : `live reload: off (${dev.why}). Start it with: bun host/web/dev.mjs --app ${app.name}`);
+    : `live reload: off (${dev.why}). For Contract edits, run bun scripts/exact.mjs dev ${app.name} --native-plan and launch with its EXACT_DEV_PLAN`);
   const child = spawn(executableIn(bundle, app), documents, {
     stdio: 'inherit',
     // Use the merged shader/asset generation captured by this bake.
@@ -1463,7 +1468,7 @@ async function main(argv) {
     await snapbackDevice.devicePreflight(app, nextOrigin ? [nextOrigin] : []);
     return;
   }
-  if (verb === 'dev') { if (!name) { console.error('exact dev: name an app (exact list)'); process.exit(2); } const r = spawnSync(process.execPath, [resolve(ROOT, 'host/web/dev.mjs'), '--app', name, ...rest], { stdio: 'inherit' }); process.exit(r.status ?? 1); }
+  if (verb === 'dev') { if (!name) { console.error('exact dev: name an app (exact list)'); process.exit(2); } if (rest.includes('--native-plan')) return (await import('./agent-build.mjs')).watchNativePlan(name, rest); const r = spawnSync(process.execPath, [resolve(ROOT, 'host/web/dev.mjs'), '--app', name, ...rest], { stdio: 'inherit' }); process.exit(r.status ?? 1); }
   if (!['run', 'install', 'uninstall', 'release', 'appstore'].includes(verb)) { console.error(`exact: no verb ${verb}\n\n${USAGE}`); process.exit(2); }
   if (!name) { console.error(`exact ${verb}: name an app (exact list)`); process.exit(2); }
   // An app outside the repository (EXACT_APP_DIR, or a path): a bare `run` of one that names no native platform runs

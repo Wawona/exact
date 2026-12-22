@@ -100,9 +100,16 @@ with substituted Security calls; signed Keychain access still needs profiles.
 - Source trees: `crates/{ibex2,ibex2-sqlite,hermes-lean-sys,hermes-lean-sys-installer}`.
 - Data inputs: `scripts/icu74-filter-{root-en,en-intl}.json` and
   `third_party/wpt/urltestdata.json`.
-- Hermes bundle is `hermes-vanilla-d412d3bd8512-v7`, source
-  `d412d3bd…` / Hermes `260318099.0.4`. Repository engine-output directories
-  remain absent; builds validate the paired compiler and VM in the bundle cache.
+- `ibex2` `process/darwin.rs`: `proc_bsdinfo` / `proc_pidinfo` /
+  `proc_listpgrppids` are macOS-only in `libc`. Non-macOS Apple targets
+  (`ios`, `tvos`, `watchos`, `visionos`) keep `posix_spawn` but stub
+  `start_time` / `group_members` so cross builds link.
+- Hermes bundle pin is Wawona-owned `hermes-vanilla-d412d3bd8512-wawona-1`
+  (attested archives from the d412d3bd / Hermes `260318099` line), hosted at
+  `https://github.com/Wawona/hermes-lean-sys-pins/releases/download`. Expo
+  `ibex` GitHub Release URLs for v5/v7 return 404 and must not be the default.
+  Repository engine-output directories remain absent; builds validate the
+  paired compiler and VM in the bundle cache.
 - The two standalone `Cargo.lock` files under `ibex2` and
   `hermes-lean-sys-installer` are consumer integration files. The installer
   shares pinned dependency versions with Exact's root lock.

@@ -36,16 +36,23 @@ bundle setup installs. `HERMES_LEAN_SYS_DIR` remains a development override.
 When `SSL_CERT_FILE` is set, the Hermes download trusts the PEM certificates in that
 file instead of the default roots, which lets it pass a proxy with a private CA.
 The pinned SHA-256 still decides what is extracted.
-The v7 set supports macOS, Linux, Windows, Android arm64, iOS devices and the
-universal iOS Simulator, plus tvOS devices and the arm64 tvOS Simulator. Exact
-selects Ibex's `intl-all-locales` on Linux, which links ICU's full locale data,
-and the English `intl` data tier on Android; Windows uses OS ICU and Apple keeps
-Hermes's OS-backed Intl. Android's receipt enables Intl and binds the English
-ICU tier. A Rust-only app needs no engine at run time.
+Default downloads use the Wawona pin host
+(`https://github.com/Wawona/hermes-lean-sys-pins/releases/download`, tag
+`hermes-vanilla-d412d3bd8512-wawona-1`). Override with `HERMES_LEAN_SYS_MIRROR`.
+Expo `ibex` GitHub Release URLs for older v5/v7 tags return 404 and must not be
+the default. Scope-1 published targets: macOS arm64 host, universal iOS
+Simulator, tvOS Simulator arm64, Android arm64. iOS/tvOS device, Linux, Windows,
+and Intel macOS land when matching archives are added to that release and the
+pin table in the same change. Web needs no Hermes pin. watchOS stubs the engine
+until scope 2. Exact selects Ibex's `intl-all-locales` on Linux, which links
+ICU's full locale data, and the English `intl` data tier on Android; Windows
+uses OS ICU and Apple keeps Hermes's OS-backed Intl. Android's receipt enables
+Intl and binds the English ICU tier. A Rust-only app needs no engine at run time.
 `exact setup` installs the host bundle and, on macOS, the iOS and tvOS Simulator
-bundles, and the iOS device bundle where Xcode's iphoneos SDK is installed. The
-bundles live under `$HOME/.cargo`, and setup also fetches the locked crates: a
-copied or archived checkout, or a fresh `HOME`, needs `exact setup` again.
+bundles when those pins exist, and the iOS device bundle where Xcode's iphoneos
+SDK is installed and that pin is published. The bundles live under `$HOME/.cargo`,
+and setup also fetches the locked crates: a copied or archived checkout, or a
+fresh `HOME`, needs `exact setup` again.
 `exact setup --check` runs Ibex's own offline resolver validation over that
 same set. On a CI worker, `bun <exact2>/scripts/exact.mjs setup --check
 --platform ios --device` checks the archive's prerequisites; `--platform

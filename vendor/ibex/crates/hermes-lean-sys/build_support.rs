@@ -12,8 +12,9 @@ use std::path::{Component, Path, PathBuf};
 #[path = "receipt_schema.rs"]
 mod receipt_schema;
 
-pub(crate) const RELEASE_TAG: &str = "hermes-vanilla-d412d3bd8512-v7";
-const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/expo/ibex/releases/download";
+pub(crate) const RELEASE_TAG: &str = "hermes-vanilla-d412d3bd8512-wawona-1";
+const DEFAULT_RELEASE_BASE_URL: &str =
+    "https://github.com/Wawona/hermes-lean-sys-pins/releases/download";
 pub(crate) const CACHE_ARCHIVE: &str = ".hermes-lean-sys-bundle.tar.gz";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,70 +26,34 @@ pub(crate) struct BundlePin {
 
 // @ref LLP 0057.000#l1--the-bindings-door — this table is the trust root for
 // the compiler/VM identity shared by the bindings and the owning runtime.
-// These are the authenticated immutable v7 release digests. Keep this tag and
-// complete table together until a successor release is published and every
-// archive attestation is verified; scripts/update-hermes-lean-sys-pins.mjs
-// performs that single transition.
+// Wawona scope-1 pin set: only targets with published archives on
+// Wawona/hermes-lean-sys-pins. Add a row only together with the matching
+// GitHub Release asset. Expo ibex v7 URLs are retired (404).
 pub(crate) const PINNED_BUNDLES: &[BundlePin] = &[
     BundlePin {
         target: "aarch64-apple-darwin",
         asset: "hermes-vanilla-aarch64-apple-darwin.tar.gz",
-        sha256: "19eb7756be608f262acf88964a4710e4399211ce1e9923e1228380368d7aa650",
-    },
-    BundlePin {
-        target: "x86_64-apple-darwin",
-        asset: "hermes-vanilla-x86_64-apple-darwin.tar.gz",
-        sha256: "a0666fceef68cdede0f154e06f6f777a3236f41ed8a79f93449789eddbbabe22",
-    },
-    BundlePin {
-        target: "aarch64-apple-ios",
-        asset: "hermes-vanilla-aarch64-apple-ios.tar.gz",
-        sha256: "c081d2bd24b6b2a7b046b3e33947d3520c33861386e2d51814931891ec006344",
+        sha256: "bc71c7b398f1d41a5390761b75ce72e7be234aa48cb1ddec947224188ed6a4f2",
     },
     BundlePin {
         target: "aarch64-apple-ios-sim",
         asset: "hermes-vanilla-universal-apple-ios-simulator.tar.gz",
-        sha256: "39c4da04ad504ca4b8b55a1cbf591f248333b0692cf0f85ffab76c66df8d624d",
+        sha256: "bd15b09b7e448d4eaec268309cee653dd4b880bcfe17d277d886daae5db0696e",
     },
     BundlePin {
         target: "x86_64-apple-ios",
         asset: "hermes-vanilla-universal-apple-ios-simulator.tar.gz",
-        sha256: "39c4da04ad504ca4b8b55a1cbf591f248333b0692cf0f85ffab76c66df8d624d",
-    },
-    BundlePin {
-        target: "aarch64-apple-tvos",
-        asset: "hermes-vanilla-aarch64-apple-tvos.tar.gz",
-        sha256: "9aca7fb1e8ee894c58c805c4ac4acaba1af9726075761ce1ef8a48c5a7f778b4",
+        sha256: "bd15b09b7e448d4eaec268309cee653dd4b880bcfe17d277d886daae5db0696e",
     },
     BundlePin {
         target: "aarch64-apple-tvos-sim",
         asset: "hermes-vanilla-aarch64-apple-tvos-simulator.tar.gz",
-        sha256: "74fbc78a3570c7999596007324cce537aca39b686fb2014cbf43625e8c94cef6",
-    },
-    BundlePin {
-        target: "x86_64-unknown-linux-gnu",
-        asset: "hermes-vanilla-x86_64-unknown-linux-gnu.tar.gz",
-        sha256: "44cf949d369b2e5386d114a47b9cee7ce3da469037626e55cb357bd0515c0e5a",
-    },
-    BundlePin {
-        target: "aarch64-unknown-linux-gnu",
-        asset: "hermes-vanilla-aarch64-unknown-linux-gnu.tar.gz",
-        sha256: "0ba28748512bb5d437952cb4037cd85e235a982ba16d0c2cb9cf0d7330b72e05",
+        sha256: "697c2789686b8f48a1ddeec9d7a57ac2a460d3ef65fc3c28e59df5a2d5ab6438",
     },
     BundlePin {
         target: "aarch64-linux-android",
         asset: "hermes-vanilla-aarch64-linux-android.tar.gz",
-        sha256: "7caacc204f4561d36e574e20b97edd6a1c15e0a3444179ce215983972485473c",
-    },
-    BundlePin {
-        target: "x86_64-linux-android",
-        asset: "hermes-vanilla-x86_64-linux-android.tar.gz",
-        sha256: "acb4986fa61307d108dcd229591aa4ef23fd6f936041a8b4abb752c86f5f09f6",
-    },
-    BundlePin {
-        target: "x86_64-pc-windows-msvc",
-        asset: "hermes-vanilla-x86_64-pc-windows-msvc.tar.gz",
-        sha256: "3d558d3b15e58908dd71b8c36fb3b5e518d2678072137f2d795eb04a1677c183",
+        sha256: "f91fc8048be351320bc93fff83e94b75d0bcd3b879cc7d5f439ad462178701c6",
     },
 ];
 

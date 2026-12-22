@@ -111,11 +111,23 @@ pub(super) fn spawn(
 }
 
 pub(super) fn start_time(pid: i32) -> Option<u64> {
-    info(pid)
-        .ok()
-        .map(|i| i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
+    #[cfg(target_os = "macos")]
+    {
+        info(pid)
+            .ok()
+            .map(|i| i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
+    }
+    // libproc (proc_bsdinfo / PROC_PIDTBSDINFO) is macOS-only in libc; iOS /
+    // tvOS / watchOS / visionOS builds keep the Apple spawn path but omit
+    // process-table introspection.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
+#[cfg(target_os = "macos")]
 fn info(pid: i32) -> io::Result<libc::proc_bsdinfo> {
     // SAFETY: a zeroed proc_bsdinfo is valid, and proc_pidinfo writes at
     // most its size.
@@ -165,25 +177,34 @@ pub(super) fn boot_id() -> Option<String> {
 }
 
 pub(super) fn group_members(pgid: i32) -> io::Result<Vec<i32>> {
-    let members = group_members_with(|pids| {
-        let bytes = std::mem::size_of_val(pids) as libc::c_int;
-        let buffer = if pids.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            pids.as_mut_ptr().cast()
-        };
-        // SAFETY: the buffer holds `bytes` bytes, or is null for the count query.
-        unsafe { libc::proc_listpgrppids(pgid, buffer, bytes) }
-    })?;
-    Ok(members
-        .into_iter()
-        .filter(|pid| match info(*pid) {
-            Ok(i) => i.pbi_status != libc::SZOMB,
-            Err(e) => e.raw_os_error() != Some(libc::ESRCH),
-        })
-        .collect())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pgid;
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let members = group_members_with(|pids| {
+            let bytes = std::mem::size_of_val(pids) as libc::c_int;
+            let buffer = if pids.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                pids.as_mut_ptr().cast()
+            };
+            // SAFETY: the buffer holds `bytes` bytes, or is null for the count query.
+            unsafe { libc::proc_listpgrppids(pgid, buffer, bytes) }
+        })?;
+        Ok(members
+            .into_iter()
+            .filter(|pid| match info(*pid) {
+                Ok(i) => i.pbi_status != libc::SZOMB,
+                Err(e) => e.raw_os_error() != Some(libc::ESRCH),
+            })
+            .collect())
+    }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn group_members_with(
     mut list: impl FnMut(&mut [libc::pid_t]) -> libc::c_int,
 ) -> io::Result<Vec<i32>> {
